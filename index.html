@@ -1,0 +1,1110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="light dark" />
+<link rel="icon" href="data:," />
+<title>SystemVerilog Wiki — Design, Testbenches, UVM &amp; cocotb</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Serif:wght@600;700&display=swap" rel="stylesheet">
+<style>
+  button, [role="button"], select, summary, input:not([type="checkbox"],[type="radio"]) { min-height: 2.25rem; }
+  * { box-sizing: border-box; }
+  :root{
+    --bg:#f6f5f1; --bg2:#efece5; --surface:#ffffff; --surface2:#faf8f3;
+    --ink:#1c2420; --ink2:#47534d; --ink3:#6b7a72;
+    --line:#ddd8cc; --line2:#cbc4b2;
+    --accent:#0b6b57; --accent-ink:#ffffff; --accent-soft:#e0efe9;
+    --amber:#9a6206; --amber-soft:#fbf0d3;
+    --code-bg:#14201c; --code-ink:#e6efe9; --code-line:#2a3d36;
+    --kw:#7ee0b8; --type:#f2c879; --num:#f09a7a; --com:#7d968a; --str:#a8d8f0;
+    --chip:#ffffff;
+    --shadow:0 1px 2px rgba(28,36,32,.06), 0 8px 24px rgba(28,36,32,.06);
+    --radius:12px;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#101613; --bg2:#0c100e; --surface:#171e1a; --surface2:#1c2420;
+      --ink:#e8ede9; --ink2:#b3c0b8; --ink3:#87978d;
+      --line:#2b362f; --line2:#3a4a40;
+      --accent:#2fbf9b; --accent-ink:#0b1512; --accent-soft:#17352c;
+      --amber:#e8b34b; --amber-soft:#33270e;
+      --code-bg:#0b100e; --code-ink:#e6efe9; --code-line:#243129;
+      --chip:#1c2420;
+      --shadow:0 1px 2px rgba(0,0,0,.35), 0 8px 24px rgba(0,0,0,.3);
+    }
+  }
+  html{ scroll-behavior:smooth; }
+  body{ margin:0; background:var(--bg); color:var(--ink); font-family:"IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif; font-size:16px; line-height:1.55; }
+  a{ color:var(--accent); }
+  code, pre, kbd{ font-family:"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+  :focus-visible{ outline:2px solid var(--accent); outline-offset:2px; border-radius:4px; }
+
+  /* ---------- toolbar ---------- */
+  .toolbar{ position:sticky; top:0; z-index:40; background:color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter:blur(10px); border-bottom:1px solid var(--line); }
+  .toolbar-in{ max-width:1440px; margin:0 auto; padding:10px 20px; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  .search{ flex:1 1 260px; display:flex; align-items:center; gap:8px; background:var(--surface); border:1px solid var(--line2); border-radius:10px; padding:0 12px; }
+  .search svg{ flex:none; color:var(--ink3); }
+  .search input{ flex:1; border:0; background:transparent; color:var(--ink); font:inherit; font-size:15px; min-height:2.5rem; }
+  .search input:focus{ outline:none; }
+  .search input::placeholder{ color:var(--ink3); }
+  .chips{ display:flex; gap:6px; flex-wrap:wrap; }
+  .chip{ border:1px solid var(--line2); background:var(--chip); color:var(--ink2); border-radius:999px; padding:6px 14px; font:inherit; font-size:13.5px; font-weight:600; cursor:pointer; min-height:2.25rem; }
+  .chip[aria-pressed="true"]{ background:var(--accent); border-color:var(--accent); color:var(--accent-ink); }
+  .result-count{ font-size:13px; color:var(--ink3); white-space:nowrap; }
+
+  /* ---------- layout ---------- */
+  .layout{ max-width:1440px; margin:0 auto; display:grid; grid-template-columns:248px minmax(0,1fr); gap:28px; padding:24px 20px 64px; align-items:start; }
+  .sidebar{ position:sticky; top:76px; max-height:calc(100vh - 96px); overflow:auto; padding-right:4px; }
+  .sidebar h3{ font-size:11.5px; letter-spacing:.09em; text-transform:uppercase; color:var(--ink3); margin:18px 0 6px; font-weight:700; }
+  .sidebar h3:first-child{ margin-top:0; }
+  .sidebar a{ display:block; padding:6px 10px; border-radius:7px; color:var(--ink2); text-decoration:none; font-size:14px; line-height:1.35; }
+  .sidebar a:hover{ background:var(--surface2); color:var(--ink); }
+  .sidebar a.active{ background:var(--accent-soft); color:var(--accent); font-weight:600; }
+  main{ min-width:0; }
+  .sidebar-toggle{ display:none; }
+
+  /* ---------- intro ---------- */
+  .intro{ background:var(--surface); border:1px solid var(--line); border-radius:16px; padding:26px 28px; box-shadow:var(--shadow); }
+  .intro h1{ font-family:"IBM Plex Serif", Georgia, serif; font-size:clamp(26px, 4vw, 38px); line-height:1.15; margin:0 0 10px; letter-spacing:-.01em; }
+  .intro p.lede{ font-size:17px; color:var(--ink2); margin:0 0 18px; max-width:68ch; }
+  .path{ display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin:0; padding:0; list-style:none; counter-reset:step; }
+  .path li{ background:var(--surface2); border:1px solid var(--line); border-radius:10px; padding:12px 14px; font-size:13.5px; color:var(--ink2); }
+  .path li b{ display:block; color:var(--ink); font-size:14px; margin-bottom:2px; }
+  .path li b::before{ counter-increment:step; content:counter(step) " · "; color:var(--accent); }
+  .path a{ text-decoration:none; font-weight:600; }
+
+  /* ---------- articles ---------- */
+  article.topic{ background:var(--surface); border:1px solid var(--line); border-radius:var(--radius); padding:24px 26px; margin-top:20px; box-shadow:var(--shadow); scroll-margin-top:84px; }
+  article.topic.hidden, .intro.hidden{ display:none; }
+  .topic-head{ display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; margin-bottom:6px; }
+  .topic-head h2{ font-family:"IBM Plex Serif", Georgia, serif; font-size:24px; margin:0; letter-spacing:-.01em; }
+  .tag{ font-size:11px; font-weight:700; letter-spacing:.07em; text-transform:uppercase; padding:3px 9px; border-radius:999px; background:var(--accent-soft); color:var(--accent); }
+  .tag.amber{ background:var(--amber-soft); color:var(--amber); }
+  article p{ color:var(--ink2); margin:8px 0; max-width:75ch; }
+  article p strong, article li strong{ color:var(--ink); }
+  article h3{ font-size:17px; margin:22px 0 6px; }
+  article ul, article ol{ color:var(--ink2); margin:8px 0; padding-left:22px; max-width:75ch; }
+  article li{ margin:4px 0; }
+  article li::marker{ color:var(--accent); }
+  p code, li code, td code{ background:var(--bg2); border:1px solid var(--line); border-radius:5px; padding:0 5px; font-size:.86em; color:var(--ink); white-space:nowrap; }
+
+  /* ---------- code blocks ---------- */
+  .codeblock{ background:var(--code-bg); border-radius:10px; margin:14px 0; overflow:hidden; border:1px solid var(--code-line); }
+  .codeblock-bar{ display:flex; align-items:center; justify-content:space-between; gap:10px; padding:6px 8px 6px 14px; border-bottom:1px solid var(--code-line); }
+  .codeblock-bar span{ font-family:"IBM Plex Mono", monospace; font-size:12px; color:#9db8ab; letter-spacing:.02em; }
+  .copy-btn{ background:transparent; border:1px solid var(--code-line); color:#cfe3d8; border-radius:7px; font:inherit; font-size:12.5px; font-weight:600; padding:4px 12px; cursor:pointer; min-height:2rem; }
+  .copy-btn:hover{ background:#1d2f28; }
+  .codeblock pre{ margin:0; padding:14px 16px; overflow-x:auto; font-size:13.5px; line-height:1.6; color:var(--code-ink); }
+  .codeblock pre code{ font-family:inherit; }
+  .kw{ color:var(--kw); font-weight:500; } .tp{ color:var(--type); } .nm{ color:var(--num); } .cm{ color:var(--com); font-style:italic; } .st{ color:var(--str); }
+
+  /* ---------- tables ---------- */
+  .tbl-wrap{ margin:14px 0; border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  table{ border-collapse:collapse; width:100%; font-size:14px; }
+  th{ text-align:left; background:var(--surface2); color:var(--ink); font-weight:600; padding:9px 12px; border-bottom:1px solid var(--line2); vertical-align:top; }
+  td{ padding:8px 12px; border-bottom:1px solid var(--line); color:var(--ink2); vertical-align:top; }
+  tr:last-child td{ border-bottom:0; }
+  td:first-child{ color:var(--ink); font-weight:500; }
+
+  .callout{ border:1px solid var(--line2); background:var(--surface2); border-radius:10px; padding:14px 16px; margin:14px 0; font-size:14.5px; color:var(--ink2); }
+  .callout b{ color:var(--ink); }
+  .callout.warn{ background:var(--amber-soft); border-color:color-mix(in srgb, var(--amber) 40%, var(--line)); }
+  .two-col{ display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  .mini-card{ border:1px solid var(--line); border-radius:10px; padding:14px 16px; background:var(--surface2); }
+  .mini-card h4{ margin:0 0 6px; font-size:15px; }
+  .mini-card p, .mini-card li{ font-size:14px; }
+  details{ border:1px solid var(--line); border-radius:10px; margin:12px 0; background:var(--surface2); }
+  summary{ cursor:pointer; font-weight:600; padding:10px 16px; font-size:15px; color:var(--ink); }
+  details > div{ padding:0 16px 14px; }
+  .checklist{ list-style:none; padding:0; margin:10px 0; }
+  .checklist li{ padding:7px 0 7px 30px; position:relative; border-bottom:1px dashed var(--line); color:var(--ink2); font-size:14.5px; }
+  .checklist li:last-child{ border-bottom:0; }
+  .checklist li::before{ content:"✓"; position:absolute; left:4px; top:7px; color:var(--accent); font-weight:700; }
+  .empty-state{ display:none; background:var(--surface); border:1px dashed var(--line2); border-radius:12px; padding:28px; text-align:center; color:var(--ink2); margin-top:20px; }
+  .empty-state.show{ display:block; }
+  footer{ max-width:1440px; margin:0 auto; padding:0 20px 40px; color:var(--ink3); font-size:13.5px; }
+  footer a{ color:var(--ink2); }
+
+  @media (max-width: 900px){
+    .layout{ grid-template-columns:1fr; gap:14px; padding:16px 14px 48px; }
+    .sidebar{ position:static; max-height:none; overflow:visible; display:none; background:var(--surface); border:1px solid var(--line); border-radius:12px; padding:14px 16px; }
+    .sidebar.open{ display:block; }
+    .sidebar-toggle{ display:block; width:100%; background:var(--surface); border:1px solid var(--line2); color:var(--ink); border-radius:10px; font:inherit; font-weight:600; font-size:15px; padding:8px 14px; cursor:pointer; text-align:left; }
+    .path{ grid-template-columns:1fr 1fr; }
+    .two-col{ grid-template-columns:1fr; }
+    article.topic{ padding:20px 16px; }
+    .intro{ padding:20px 16px; }
+    .toolbar-in{ padding:10px 14px; }
+    table{ font-size:13px; }
+    th, td{ padding:7px 8px; }
+  }
+  @media (prefers-reduced-motion: reduce){ html{ scroll-behavior:auto; } }
+</style>
+</head>
+<body>
+
+<div class="toolbar">
+  <div class="toolbar-in">
+    <label class="search">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>
+      <input id="searchInput" type="search" placeholder="Search the wiki — try “constraint”, “uvm_config_db”, “RisingEdge”…" aria-label="Search the wiki" />
+    </label>
+    <div class="chips" role="group" aria-label="Filter by area">
+      <button class="chip" data-filter="all" aria-pressed="true">All</button>
+      <button class="chip" data-filter="design" aria-pressed="false">Design (RTL)</button>
+      <button class="chip" data-filter="language" aria-pressed="false">Language</button>
+      <button class="chip" data-filter="testbench" aria-pressed="false">Testbench</button>
+      <button class="chip" data-filter="uvm" aria-pressed="false">UVM</button>
+      <button class="chip" data-filter="cocotb" aria-pressed="false">cocotb</button>
+    </div>
+    <span class="result-count" id="resultCount" aria-live="polite"></span>
+  </div>
+</div>
+
+<div class="layout">
+  <div>
+    <button class="sidebar-toggle" id="navToggle" aria-expanded="false">☰ &nbsp;Browse topics</button>
+    <nav class="sidebar" id="sidebar" aria-label="Wiki topics">
+      <h3>Language core</h3>
+      <a href="#data-types">Data types &amp; literals</a>
+      <a href="#operators">Operators</a>
+      <a href="#procedural">Procedural blocks</a>
+      <a href="#interfaces">Interfaces &amp; modports</a>
+      <a href="#packages">Packages, parameters, generate</a>
+      <a href="#oop">Classes &amp; OOP</a>
+      <a href="#randomization">Randomization &amp; constraints</a>
+      <a href="#coverage">Functional coverage</a>
+      <a href="#assertions">Assertions (SVA)</a>
+      <h3>Design</h3>
+      <a href="#rtl-style">RTL style that synthesizes cleanly</a>
+      <a href="#fsm">FSMs</a>
+      <a href="#fifo-example">Worked example: sync FIFO</a>
+      <a href="#cdc">Clocks, resets &amp; CDC basics</a>
+      <h3>Testbenches</h3>
+      <a href="#tb-architecture">Testbench architecture</a>
+      <a href="#clocking">Clocking blocks &amp; timing</a>
+      <a href="#mailboxes">Mailboxes, events &amp; semaphores</a>
+      <h3>UVM</h3>
+      <a href="#uvm-overview">UVM overview &amp; hierarchy</a>
+      <a href="#uvm-components">Components: env, agent, driver…</a>
+      <a href="#uvm-sequences">Sequences &amp; sequence items</a>
+      <a href="#uvm-factory">Factory, config_db &amp; phases</a>
+      <a href="#uvm-tlm">TLM, analysis ports &amp; scoreboards</a>
+      <h3>cocotb</h3>
+      <a href="#cocotb-start">cocotb: Python testbenches</a>
+      <a href="#cocotb-patterns">cocotb drivers, monitors, scoreboards</a>
+      <a href="#uvm-vs-cocotb">UVM vs cocotb — choosing</a>
+      <h3>Reference</h3>
+      <a href="#synth-table">Synthesizable vs testbench-only</a>
+      <a href="#pitfalls">Common pitfalls</a>
+      <a href="#checklist">Pre-tapeout verification checklist</a>
+    </nav>
+  </div>
+
+  <main id="main">
+    <section class="intro" data-cats="language design testbench uvm cocotb" data-search="systemverilog overview introduction learning path ieee 1800 verilog rtl verification">
+      <h1>SystemVerilog, from RTL to a closing testbench</h1>
+      <p class="lede">SystemVerilog (IEEE 1800) is one language with two jobs: describing hardware that synthesizes, and building the object-oriented, constrained-random testbenches that prove it works. This wiki covers both sides, plus the two frameworks you’ll meet on real projects — <strong>UVM</strong> in SystemVerilog and <strong>cocotb</strong> in Python.</p>
+      <ol class="path">
+        <li><b>Learn the core</b>Types, procedural blocks, interfaces — the synthesizable subset first. <a href="#data-types">Start →</a></li>
+        <li><b>Write clean RTL</b><code>always_ff</code> / <code>always_comb</code> discipline, FSMs, a full FIFO. <a href="#rtl-style">Go →</a></li>
+        <li><b>Verify it</b>Classes, constraints, coverage, assertions, testbench structure. <a href="#tb-architecture">Go →</a></li>
+        <li><b>Pick a framework</b>UVM for large SoC teams, cocotb for fast Python-driven benches. <a href="#uvm-vs-cocotb">Compare →</a></li>
+      </ol>
+    </section>
+
+    <!-- ================= DATA TYPES ================= -->
+    <article class="topic" id="data-types" data-cats="language design" data-search="data types logic bit reg wire integer int byte shortint longint real string enum struct union packed unpacked array queue associative dynamic signed unsigned four state two state x z">
+      <div class="topic-head"><h2>Data types &amp; literals</h2><span class="tag">Language</span></div>
+      <p>The single most important distinction in SystemVerilog: <strong>4-state</strong> types can hold <code>0, 1, X, Z</code> (they model real wires, including “unknown” and “high-impedance”); <strong>2-state</strong> types hold only <code>0, 1</code> and simulate faster — use them in testbenches, not on chip pins.</p>
+      <div class="tbl-wrap"><table>
+        <tr><th>Type</th><th>States</th><th>Signed?</th><th>Typical use</th></tr>
+        <tr><td><code>logic</code></td><td>4</td><td>No</td><td>The default RTL type — replaces both <code>reg</code> and <code>wire</code> in modern code</td></tr>
+        <tr><td><code>bit</code></td><td>2</td><td>No</td><td>Testbench variables, class fields</td></tr>
+        <tr><td><code>byte</code> / <code>shortint</code> / <code>int</code> / <code>longint</code></td><td>2</td><td>Yes</td><td>8 / 16 / 32 / 64-bit integers for TB math and counters</td></tr>
+        <tr><td><code>integer</code></td><td>4</td><td>Yes</td><td>Legacy 32-bit signed integer — prefer <code>int</code> in new code</td></tr>
+        <tr><td><code>time</code></td><td>4</td><td>No</td><td>64-bit unsigned — the type returned by <code>$time</code></td></tr>
+        <tr><td><code>real</code> / <code>shortreal</code></td><td>—</td><td>Yes</td><td>Floating point (TB / models only, not synthesizable)</td></tr>
+        <tr><td><code>string</code></td><td>—</td><td>—</td><td>Dynamic text, TB messages, file I/O</td></tr>
+        <tr><td><code>event</code>, <code>mailbox</code>, <code>semaphore</code></td><td>—</td><td>—</td><td>TB synchronization primitives</td></tr>
+      </table></div>
+      <h3>Packed vs unpacked</h3>
+      <p><strong>Packed</strong> dimensions come <em>before</em> the name and form one contiguous vector — this is what becomes wires in hardware. <strong>Unpacked</strong> dimensions come <em>after</em> the name and form an array of separate elements (memories, queues).</p>
+      <div class="codeblock"><div class="codeblock-bar"><span>types.sv</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">logic</span> [7:0]  byte_lane;        <span class="cm">// packed: one 8-bit vector</span>
+<span class="kw">logic</span> [7:0]  mem [0:255];      <span class="cm">// packed 8-bit × unpacked 256 entries = a RAM</span>
+<span class="kw">bit</span>   [3:0][7:0] word;         <span class="cm">// packed 2-D: a 32-bit word as 4 bytes</span>
+
+<span class="kw">typedef enum logic</span> [1:0] {IDLE, BURST, DONE} state_e;  <span class="cm">// enums are typed + debuggable</span>
+<span class="kw">typedef struct packed</span> {
+  <span class="kw">logic</span> [15:0] addr;
+  <span class="kw">logic</span> [31:0] data;
+  <span class="kw">logic</span>        we;
+} bus_req_t;                     <span class="cm">// packed structs map onto a flat bus</span>
+
+<span class="cm">// Literals: size'base digits — always size your constants in RTL</span>
+<span class="kw">logic</span> [11:0] cfg = <span class="nm">12'hA5C</span>;   <span class="cm">// hex</span>
+<span class="kw">int</span>   mask       = <span class="nm">'b1010</span>;    <span class="cm">// unsized binary fills to the LHS width — careful</span>
+<span class="kw">logic</span> [7:0] all1 = <span class="nm">'1</span>;       <span class="cm">// fill literal: all bits 1 (also '0, 'x, 'z)</span></code></pre></div>
+      <div class="callout"><b>Rule of thumb:</b> in RTL, declare everything <code>logic</code> and let the block type (<code>always_ff</code>, <code>assign</code>) say how it’s driven. In classes and testbenches, prefer 2-state types (<code>bit</code>, <code>int</code>) — X’s in a scoreboard usually mean a bug in the bench, not the design.</div>
+      <h3>Arrays you’ll actually use</h3>
+      <ul>
+        <li><strong>Dynamic array</strong> <code>int a[] = new[n]</code> — resizable at runtime; TB stimulus storage.</li>
+        <li><strong>Queue</strong> <code>int q[$]</code> — <code>push_back()</code>, <code>pop_front()</code>, <code>insert()</code>, <code>delete()</code>. The workhorse for scoreboards and expected-data FIFOs. Bounded form: <code>int q[$:15]</code>.</li>
+        <li><strong>Associative array</strong> <code>int mem[int]</code> — sparse storage indexed by any type; models big address spaces without allocating them. Iterate with <code>foreach</code>, probe with <code>.exists(addr)</code>.</li>
+      </ul>
+    </article>
+
+    <!-- ================= OPERATORS ================= -->
+    <article class="topic" id="operators" data-cats="language design" data-search="operators arithmetic bitwise reduction logical equality case equality wildcard shift concatenation replication streaming inside ternary">
+      <div class="topic-head"><h2>Operators</h2><span class="tag">Language</span></div>
+      <p>Most operator bugs in RTL are width or signedness bugs, not logic bugs. SystemVerilog sizes an expression from the assignment target <em>and</em> the operands — and a single unsigned operand makes the whole expression unsigned.</p>
+      <div class="tbl-wrap"><table>
+        <tr><th>Group</th><th>Operators</th><th>Watch out for</th></tr>
+        <tr><td>Bitwise / reduction</td><td><code>&amp; | ^ ~</code> and unary <code>&amp;a |a ^a</code> (reduce)</td><td><code>&amp;a</code> (reduction, 1-bit result) vs <code>a &amp; b</code> (bitwise) — easy to mistype</td></tr>
+        <tr><td>Logical vs equality</td><td><code>&amp;&amp; || !</code>, <code>== !=</code></td><td><code>==</code> returns X if either side has X/Z. Use <code>===</code> / <code>!==</code> (case equality) in testbenches to compare against X/Z exactly</td></tr>
+        <tr><td>Wildcard equality</td><td><code>==?</code> <code>!=?</code></td><td>X/Z in the <em>right</em> operand act as don’t-cares — handy for opcode decode masks</td></tr>
+        <tr><td>Shifts</td><td><code>&lt;&lt; &gt;&gt;</code> logical, <code>&lt;&lt;&lt; &gt;&gt;&gt;</code> arithmetic</td><td><code>&gt;&gt;&gt;</code> sign-extends only if the operand is signed</td></tr>
+        <tr><td>Set membership</td><td><code>x inside {1, 3, [8:15]}</code></td><td>Cleanest way to write range/set checks in constraints, coverage and RTL decode</td></tr>
+        <tr><td>Concatenation</td><td><code>{a, b}</code>, <code>{4{clk}}</code> replication</td><td>Unsized literals inside <code>{}</code> are illegal — size everything</td></tr>
+        <tr><td>Streaming</td><td><code>{&lt;&lt;{bytes}}</code> / <code>{&gt;&gt;{bytes}}</code></td><td>Repacks/slices a stream — byte-swaps and struct↔vector casts in one line</td></tr>
+      </table></div>
+      <div class="codeblock"><div class="codeblock-bar"><span>operators.sv</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">logic</span> [7:0] a = <span class="nm">8'd200</span>, b = <span class="nm">8'd100</span>;
+<span class="kw">logic</span> [8:0] sum = a + b;        <span class="cm">// 9-bit LHS keeps the carry — context sets the width</span>
+
+<span class="kw">logic</span> is_op = opcode <span class="kw">inside</span> {<span class="nm">4'b001?</span>};  <span class="cm">// pair with ==? for mask compares</span>
+<span class="kw">logic</span> hit   = (tag <span class="kw">==?</span> <span class="nm">8'b1111_????</span>);   <span class="cm">// ? bits are don't-cares</span>
+
+<span class="cm">// Signed trap: s is signed, u is not → the compare is UNSIGNED</span>
+<span class="kw">logic signed</span> [7:0] s = -<span class="nm">1</span>;  <span class="kw">logic</span> [7:0] u = <span class="nm">1</span>;
+<span class="cm">// if (s &lt; u) …  // FALSE! Fix: if ($signed({1'b0,u}) &gt; s) or make both signed</span></code></pre></div>
+    </article>
+
+    <!-- ================= PROCEDURAL ================= -->
+    <article class="topic" id="procedural" data-cats="language design testbench" data-search="always_ff always_comb always_latch always initial begin end fork join fork join_any join_none blocking nonblocking assignment task function automatic static void return">
+      <div class="topic-head"><h2>Procedural blocks</h2><span class="tag">Language</span><span class="tag amber">Design + TB</span></div>
+      <p>SystemVerilog’s three specialized <code>always</code> blocks exist so the compiler and synthesis tool can check your <em>intent</em>, not just your code. Use them — plain <code>always</code> in new RTL is a code-review finding.</p>
+      <div class="tbl-wrap"><table>
+        <tr><th>Block</th><th>Meaning</th><th>Assignment style</th><th>Tool checks</th></tr>
+        <tr><td><code>always_ff @(posedge clk)</code></td><td>Sequential logic (flip-flops)</td><td>Nonblocking <code>&lt;=</code></td><td>Errors if a variable is written anywhere else; sensitivity must be edge-only (+ async reset)</td></tr>
+        <tr><td><code>always_comb</code></td><td>Combinational logic</td><td>Blocking <code>=</code></td><td>Auto sensitivity list (includes function contents); warns on incomplete assignment → inferred latch</td></tr>
+        <tr><td><code>always_latch</code></td><td>Intentional latch</td><td>Blocking <code>=</code></td><td>Same checks as comb, but a latch is expected, not warned</td></tr>
+        <tr><td><code>initial</code></td><td>Runs once at time 0</td><td>Either</td><td>Testbenches, memory init, FPGA power-up values — not ASIC RTL</td></tr>
+      </table></div>
+      <div class="codeblock"><div class="codeblock-bar"><span>counter.sv</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">module</span> counter #(<span class="kw">parameter int</span> W = <span class="nm">8</span>) (
+  <span class="kw">input  logic</span>         clk, rst_n, en,
+  <span class="kw">output logic</span> [W-1:0] count
+);
+  <span class="kw">always_ff</span> @(<span class="kw">posedge</span> clk <span class="kw">or negedge</span> rst_n) <span class="kw">begin</span>
+    <span class="kw">if</span> (!rst_n)      count &lt;= <span class="nm">'0</span>;
+    <span class="kw">else if</span> (en)     count &lt;= count + <span class="nm">1'b1</span>;
+  <span class="kw">end</span>
+<span class="kw">endmodule</span></code></pre></div>
+      <div class="callout warn"><b>The blocking/nonblocking rule:</b> <code>=</code> in <code>always_comb</code>, <code>&lt;=</code> in <code>always_ff</code>, never mix both on the same variable. Mixing them is the #1 source of “works in sim, wrong in silicon” races — reads of a nonblocking-assigned signal inside the same timestep see the <em>old</em> value.</div>
+      <h3>Tasks, functions, and parallelism (testbench side)</h3>
+      <ul>
+        <li><strong>Functions</strong> consume no time, can’t contain <code>#</code> delays or event controls, and return a value (or <code>void</code>). Declare them <code>automatic</code> in TB code so recursive/concurrent calls don’t share static storage.</li>
+        <li><strong>Tasks</strong> may consume time and have <code>input / output / inout / ref</code> arguments. Protocol drivers are tasks.</li>
+        <li><strong><code>fork…join</code></strong> waits for <em>all</em> threads; <strong><code>join_any</code></strong> resumes when the first finishes (others keep running unless you <code>disable fork</code>); <strong><code>join_none</code></strong> fires and forgets. Timeouts are built as <code>fork : timeout … join_any</code> races against a watchdog branch.</li>
+      </ul>
+      <div class="codeblock"><div class="codeblock-bar"><span>timeout_pattern.sv</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">fork</span> : wait_ack
+  <span class="kw">begin</span> @(<span class="kw">posedge</span> ack);            <span class="cm">// branch 1: the event we want</span> <span class="kw">end</span>
+  <span class="kw">begin</span> #(<span class="nm">1us</span>); `uvm_error(<span class="st">"TB"</span>, <span class="st">"ACK timeout"</span>) <span class="kw">end</span>  <span class="cm">// branch 2: watchdog</span>
+<span class="kw">join_any</span>
+<span class="kw">disable fork</span>;                    <span class="cm">// kill whichever branch is still running</span></code></pre></div>
+    </article>
+
+    <!-- ================= INTERFACES ================= -->
+    <article class="topic" id="interfaces" data-cats="design language" data-search="interface modport bundle signals bus protocol handshake ready valid axi apb ahb clocking">
+      <div class="topic-head"><h2>Interfaces &amp; modports</h2><span class="tag">Design</span></div>
+      <p>An <code>interface</code> bundles a bus’s signals, timing, and even its protocol checks into one named object you pass around instead of 20 loose ports. <strong>Modports</strong> give each connected module its own directional view of the same bundle — the source drives what the sink samples, enforced by the compiler.</p>
+      <div class="codeblock"><div class="codeblock-bar"><span>stream_if.sv</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">interface</span> stream_if (<span class="kw">input logic</span> clk, rst_n);
+  <span class="kw">logic</span>        valid, ready;
+  <span class="kw">logic</span> [31:0] data;
+  <span class="kw">logic</span>        last;
+
+  <span class="kw">modport</span> source (<span class="kw">output</span> valid, data, last, <span class="kw">input</span>  ready);
+  <span class="kw">modport</span> sink   (<span class="kw">input</span>  valid, data, last, <span class="kw">output</span> ready);
+
+  <span class="cm">// Protocol rule living with the bus itself — fires in every TB that uses it</span>
+  <span class="kw">property</span> p_stable_while_waiting;
+    @(<span class="kw">posedge</span> clk) <span class="kw">disable iff</span> (!rst_n)
+    (valid &amp;&amp; !ready) |=&gt; valid &amp;&amp; $stable(data);
+  <span class="kw">endproperty</span>
+  a_stable: <span class="kw">assert property</span> (p_stable_while_waiting);
+<span class="kw">endinterface</span>
+
+<span class="kw">module</span> producer (stream_if.source bus);  <span class="cm">// sees only its modport view</span>
+  <span class="kw">always_ff</span> @(<span class="kw">posedge</span> bus.clk) <span class="cm">/* … */</span>
+<span class="kw">endmodule</span></code></pre></div>
+      <ul>
+        <li>Pass interfaces through module ports, into classes via <code>virtual interface</code> handles (that’s how UVM drivers touch real pins), and into <code>uvm_config_db</code> at the top level.</li>
+        <li>Parameterized interfaces (<code>interface fifo_if #(parameter W=32)</code>) plus <code>generate</code> cover bus-width variants without copy-paste.</li>
+        <li>Put assertions and covergroups <em>inside</em> the interface — every instance gets protocol checking for free.</li>
+      </ul>
+    </article>
+
+    <!-- ================= PACKAGES ================= -->
+    <article class="topic" id="packages" data-cats="design language" data-search="package parameter localparam typedef generate genvar defparam compilation unit import enum constants">
+      <div class="topic-head"><h2>Packages, parameters &amp; generate</h2><span class="tag">Design</span><span class="tag amber">Language</span></div>
+      <p>A <code>package</code> is the shared home for typedefs, enums, constants and utility functions used across modules — compile it first, <code>import pkg::*</code> where needed, and stop re-declaring the same struct in five files.</p>
+      <div class="codeblock"><div class="codeblock-bar"><span>chip_pkg.sv + parameterized RTL</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">package</span> chip_pkg;
+  <span class="kw">parameter int</span> AXI_W = <span class="nm">64</span>;
+  <span class="kw">typedef enum logic</span> [1:0] {FIXED, INCR, WRAP} burst_e;
+  <span class="kw">function automatic int</span> clog2_or1(<span class="kw">input int</span> n);
+    <span class="kw">return</span> (n &lt;= <span class="nm">1</span>) ? <span class="nm">1</span> : $clog2(n);
+  <span class="kw">endfunction</span>
+<span class="kw">endpackage</span>
+
+<span class="kw">module</span> lanes #(<span class="kw">parameter int</span> N = <span class="nm">4</span>) (<span class="kw">input logic</span> clk, <span class="kw">input logic</span> [N-1:0] in, <span class="kw">output logic</span> [N-1:0] out);
+  <span class="kw">genvar</span> g;
+  <span class="kw">generate for</span> (g = <span class="nm">0</span>; g &lt; N; g++) <span class="kw">begin</span> : lane
+    <span class="kw">always_ff</span> @(<span class="kw">posedge</span> clk) out[g] &lt;= in[g];   <span class="cm">// N flops, written once</span>
+  <span class="kw">end endgenerate</span>
+<span class="kw">endmodule</span></code></pre></div>
+      <ul>
+        <li><code>parameter</code> = overridable at instantiation (<code>fifo #(.DEPTH(16)) u_fifo (…)</code>); <code>localparam</code> = internal, derived. Prefer deriving widths with <code>$clog2</code> over passing redundant parameters.</li>
+        <li>Never put <code>`define</code> macros in place of parameters for widths — macros are global, untyped, and invisible to debuggers.</li>
+        <li>Compilation order matters: packages → interfaces → modules → testbench top. Most build scripts (<code>-f filelist.f</code>) encode exactly that.</li>
+      </ul>
+    </article>
+
+    <!-- ================= OOP ================= -->
+    <article class="topic" id="oop" data-cats="language testbench" data-search="class object handle new constructor extends inheritance polymorphism virtual function handle copy clone shallow deep scope resolution this super">
+      <div class="topic-head"><h2>Classes &amp; OOP</h2><span class="tag">Testbench</span></div>
+      <p>Everything in a modern testbench — transactions, drivers, scoreboards, UVM itself — is classes. The mental model: a class variable is a <strong>handle</strong> (pointer). Assignment copies the handle, not the object; two handles can point at one object, which is either exactly what you want or a subtle bug.</p>
+      <div class="codeblock"><div class="codeblock-bar"><span>packet.sv</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">class</span> packet;
+  <span class="kw">rand bit</span> [15:0] addr;
+  <span class="kw">rand bit</span> [31:0] data;
+  <span class="kw">function new</span>(<span class="kw">bit</span> [15:0] a = <span class="nm">'0</span>); addr = a; <span class="kw">endfunction</span>
+  <span class="kw">virtual function</span> packet clone();        <span class="cm">// virtual → polymorphic dispatch</span>
+    clone = <span class="kw">new</span>(); clone.addr = addr; clone.data = data;
+  <span class="kw">endfunction</span>
+<span class="kw">endclass</span>
+
+<span class="kw">class</span> error_packet <span class="kw">extends</span> packet;     <span class="cm">// inheritance: is-a packet, plus parity fault</span>
+  <span class="kw">rand bit</span> inject_bad_parity;
+  <span class="kw">function</span> packet clone();               <span class="cm">// override keeps clone() honest for children</span>
+    error_packet e = <span class="kw">new</span>(); e.copy_from(<span class="kw">this</span>); <span class="kw">return</span> e;
+  <span class="kw">endfunction</span>
+<span class="kw">endclass</span>
+
+packet p = <span class="kw">new</span>(.<span class="nm">a</span>(<span class="nm">16'h1000</span>));          <span class="cm">// construct, then randomize, then use</span>
+<span class="kw">assert</span> (p.randomize());</code></pre></div>
+      <ul>
+        <li><strong>Shallow vs deep copy:</strong> copying fields one-by-one still shares handles to nested objects. Scoreboards must deep-copy (or <code>clone()</code>) transactions they queue — otherwise the driver mutates your “expected” data.</li>
+        <li><strong><code>virtual</code> methods</strong> dispatch on the object’s real type, not the handle’s declared type. Non-virtual methods dispatch on the handle — the classic polymorphism trap.</li>
+        <li>Objects are garbage-collected: when the last handle goes away, the object disappears. No <code>delete</code> needed (and none exists).</li>
+        <li><code>static</code> members belong to the class, shared by all objects — good for ID counters, dangerous for per-object state.</li>
+      </ul>
+    </article>
+
+    <!-- ================= RANDOMIZATION ================= -->
+    <article class="topic" id="randomization" data-cats="testbench language" data-search="rand randc randomize constraint solver dist inside solve before std randomize pre_randomize post_randomize soft constraint implication bidirectional">
+      <div class="topic-head"><h2>Randomization &amp; constraints</h2><span class="tag">Testbench</span></div>
+      <p>Constrained-random verification in one idea: you describe the <em>space of legal stimulus</em> declaratively, and the solver picks values you’d never hand-write — corner cases included. Constraints are <strong>bidirectional</strong> and solved together; they are not a sequence of assignments.</p>
+      <div class="codeblock"><div class="codeblock-bar"><span>txn_constraints.sv</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">class</span> txn;
+  <span class="kw">typedef enum</span> {READ, WRITE, RMW} op_e;
+  <span class="kw">rand</span> op_e       op;
+  <span class="kw">rand bit</span> [31:0] addr, data;
+  <span class="kw">rand int</span>        len;
+
+  <span class="kw">constraint</span> c_align   { addr[<span class="nm">1:0</span>] == <span class="nm">2'b00</span>; }                 <span class="cm">// word-aligned</span>
+  <span class="kw">constraint</span> c_range   { addr <span class="kw">inside</span> {[<span class="nm">32'h1000</span>:<span class="nm">32'h1FFF</span>]}; }      <span class="cm">// legal window</span>
+  <span class="kw">constraint</span> c_len     { len <span class="kw">inside</span> {[<span class="nm">1</span>:<span class="nm">16</span>]}; (op == READ) -&gt; len == <span class="nm">1</span>; }
+  <span class="kw">constraint</span> c_dist    { op <span class="kw">dist</span> {WRITE := <span class="nm">60</span>, READ := <span class="nm">35</span>, RMW := <span class="nm">5</span>}; } <span class="cm">// weighted mix</span>
+  <span class="kw">constraint</span> c_order   { <span class="kw">solve</span> op <span class="kw">before</span> len; }              <span class="cm">// distribution control only</span>
+<span class="kw">endclass</span>
+
+txn t = <span class="kw">new</span>();
+<span class="kw">assert</span> (t.randomize() <span class="kw">with</span> { op == WRITE; });  <span class="cm">// inline constraint, layered on top</span>
+<span class="cm">// t.randomize() with { len &gt; 100; } would FAIL against c_len — solver conflicts</span>
+<span class="cm">// return 0, they don't silently relax. Always assert the return.</span></code></pre></div>
+      <ul>
+        <li><code>rand</code> re-rolls every call; <code>randc</code> cycles through all values in its range before repeating (great for opcodes, port IDs).</li>
+        <li><code>soft</code> constraints are defaults that inline <code>with {}</code> constraints may override — the standard way to make reusable transaction classes.</li>
+        <li><code>pre_randomize()</code> / <code>post_randomize()</code> hooks: set up derived fields, log, or fix up values the solver can’t express.</li>
+        <li>Debug solver failures with the vendor’s constraint debugger — a contradiction usually hides in an implication (<code>-&gt;</code>) whose antecedent is true more often than you think.</li>
+      </ul>
+    </article>
+
+    <!-- ================= COVERAGE ================= -->
+    <article class="topic" id="coverage" data-cats="testbench" data-search="covergroup coverpoint bins cross ignore_bins illegal_bins sample coverage closure functional code toggle fsm">
+      <div class="topic-head"><h2>Functional coverage</h2><span class="tag">Testbench</span></div>
+      <p>Coverage answers “have we <em>seen</em> it?” — as opposed to assertions’ “did it behave?”. You define the interesting value space as <strong>coverpoints</strong> and <strong>bins</strong>, cross them, and the regression reports what percentage of that space stimulus actually reached. Uncovered bins are either a stimulus gap or a spec question — both are findings.</p>
+      <div class="codeblock"><div class="codeblock-bar"><span>coverage.sv</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">covergroup</span> cg_bus @(<span class="kw">posedge</span> clk);
+  cp_op:   <span class="kw">coverpoint</span> op {
+    <span class="kw">bins</span> rd = {READ}; <span class="kw">bins</span> wr = {WRITE};
+    <span class="kw">illegal_bins</span> bad = {RMW};            <span class="cm">// hitting this fails the test</span>
+  }
+  cp_len:  <span class="kw">coverpoint</span> len {
+    <span class="kw">bins</span> single = {<span class="nm">1</span>}; <span class="kw">bins</span> short = {[<span class="nm">2</span>:<span class="nm">4</span>]}; <span class="kw">bins</span> long = {[<span class="nm">5</span>:<span class="nm">16</span>]};
+  }
+  cp_addr: <span class="kw">coverpoint</span> addr[<span class="nm">15:12</span>] { <span class="kw">bins</span> region[] = {[<span class="nm">0</span>:<span class="nm">15</span>]}; }
+  x_op_len: <span class="kw">cross</span> cp_op, cp_len;          <span class="cm">// the combinations are where bugs live</span>
+<span class="kw">endgroup</span></code></pre></div>
+      <ul>
+        <li>Sample in the monitor (on completed transactions), not in the driver — coverage should measure what the DUT actually saw.</li>
+        <li>Set goals per covergroup (<code>option.goal = 95</code>) and merge coverage across the whole regression before judging closure; a single test rarely closes anything.</li>
+        <li>Coverage without a checker is tourism: every interesting bin should pair with an assertion or scoreboard rule that would catch wrong behavior in that bin.</li>
+      </ul>
+    </article>
+
+    <!-- ================= ASSERTIONS ================= -->
+    <article class="topic" id="assertions" data-cats="design testbench language" data-search="sva assertions property sequence assert assume cover implication overlapping non-overlapping throughout disable iff stable rose fell past">
+      <div class="topic-head"><h2>Assertions (SVA)</h2><span class="tag">Design + TB</span></div>
+      <p>SystemVerilog Assertions state temporal rules — “if a request rises, grant must follow within 1–3 cycles” — and the simulator (or formal tool) checks them on every clock. They live in RTL or interfaces, run in simulation <em>and</em> formal, and catch protocol bugs at the pin where they happen instead of 10,000 cycles later in a scoreboard.</p>
+      <div class="codeblock"><div class="codeblock-bar"><span>sva.sv</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="cm">// Sequences: temporal building blocks</span>
+<span class="kw">sequence</span> s_req_gnt; req ##[<span class="nm">1:3</span>] gnt; <span class="kw">endsequence</span>   <span class="cm">// grant 1–3 cycles after request</span>
+
+<span class="kw">property</span> p_no_x_on_valid;
+  @(<span class="kw">posedge</span> clk) <span class="kw">disable iff</span> (!rst_n)
+  valid |-&gt; !$isunknown(data);              <span class="cm">// overlapping implication: same cycle</span>
+<span class="kw">endproperty</span>
+
+<span class="kw">property</span> p_req_until_ack;
+  @(<span class="kw">posedge</span> clk) <span class="kw">disable iff</span> (!rst_n)
+  $rose(req) |=&gt; req [*1:$] ##<span class="nm">1</span> ack;       <span class="cm">// |=&gt; starts next cycle; [*1:$] = hold 1..∞</span>
+<span class="kw">endproperty</span>
+
+a1: <span class="kw">assert property</span> (p_no_x_on_valid) <span class="kw">else</span> $error(<span class="st">"X on data while valid"</span>);
+a2: <span class="kw">assert property</span> (p_req_until_ack);
+c1: <span class="kw">cover  property</span> (@(<span class="kw">posedge</span> clk) s_req_gnt);  <span class="cm">// prove stimulus reaches it</span></code></pre></div>
+      <div class="tbl-wrap"><table>
+        <tr><th>Operator</th><th>Meaning</th></tr>
+        <tr><td><code>##n</code>, <code>##[a:b]</code></td><td>Delay n cycles / between a and b cycles</td></tr>
+        <tr><td><code>|-></code> vs <code>|=&gt;</code></td><td>Consequent starts same cycle / next cycle</td></tr>
+        <tr><td><code>[*n]</code>, <code>[->n]</code>, <code>[=n]</code></td><td>Consecutive / goto / non-consecutive repetition</td></tr>
+        <tr><td><code>$rose $fell $stable $past(x,n)</code></td><td>Edge detection and history — sampled in the clock’s preponed region</td></tr>
+        <tr><td><code>assert / assume / cover</code></td><td>Check it / constrain formal &amp; TB inputs / measure it happens</td></tr>
+      </table></div>
+      <div class="callout"><b>assert vs assume:</b> in simulation both just check. In formal, <code>assert</code> is what you prove about outputs; <code>assume</code> is what you promise about inputs. Writing an output rule as an assume makes formal “prove” a lie — reviewers check this first.</div>
+    </article>
+    <!-- ================= RTL STYLE ================= -->
+    <article class="topic" id="rtl-style" data-cats="design" data-search="rtl style synthesizable coding guidelines lint reset strategy clock gating one process two process three process case casez priority full case parallel case">
+      <div class="topic-head"><h2>RTL style that synthesizes cleanly</h2><span class="tag">Design</span></div>
+      <p>Synthesis doesn’t read your intentions — it reads your code. These habits keep simulation and synthesized hardware in agreement, which is the whole game:</p>
+      <ul class="checklist">
+        <li>One <code>always_ff</code> per register group, one driver per signal — never assign the same variable in two blocks.</li>
+        <li>Default-assign every output at the top of <code>always_comb</code>; an unassigned path is an inferred latch, and latches in ASIC datapaths are almost never intended.</li>
+        <li>Use <code>unique case</code> when branches are mutually exclusive (lets the tool parallelize, and the simulator checks overlap); use <code>priority case</code> only when priority is real.</li>
+        <li>Async reset for the few global control flops that need it; synchronous reset (or none, with a known init sequence) for datapath registers — smaller, and friendly to reset-tree timing.</li>
+        <li>No delays (<code>#</code>), no <code>initial</code> behavior, no file I/O in synthesizable code. If the simulator needs it, it belongs in the testbench.</li>
+        <li>Match widths explicitly at boundaries; cast with <code>'(expr)</code> instead of letting context silently truncate.</li>
+      </ul>
+      <div class="two-col">
+        <div class="mini-card"><h4>Two-process FSM style</h4><p>One <code>always_ff</code> holds <code>state_q</code>; one <code>always_comb</code> computes <code>state_d</code> and outputs. Separates “what’s next” from “what is”, debugs well, and is the style most lint decks enforce.</p></div>
+        <div class="mini-card"><h4>One-process style</h4><p>State and outputs registered together in a single <code>always_ff</code>. Fewer signals, glitch-free outputs, but next-state logic is harder to reuse or assert on. Either is fine — mixing both in one design is not.</p></div>
+      </div>
+    </article>
+
+    <!-- ================= FSM ================= -->
+    <article class="topic" id="fsm" data-cats="design" data-search="fsm finite state machine mealy moore one hot encoding state transition default safe fsm">
+      <div class="topic-head"><h2>FSMs</h2><span class="tag">Design</span></div>
+      <div class="codeblock"><div class="codeblock-bar"><span>fsm.sv — two-process, enum-typed</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">typedef enum logic</span> [1:0] {S_IDLE, S_SEND, S_WAIT, S_ERR} state_e;
+state_e state_q, state_d;
+
+<span class="kw">always_ff</span> @(<span class="kw">posedge</span> clk <span class="kw">or negedge</span> rst_n)
+  <span class="kw">if</span> (!rst_n) state_q &lt;= S_IDLE; <span class="kw">else</span> state_q &lt;= state_d;
+
+<span class="kw">always_comb</span> <span class="kw">begin</span>
+  state_d = state_q;                       <span class="cm">// default: hold</span>
+  done = <span class="nm">1'b0</span>;
+  <span class="kw">unique case</span> (state_q)
+    S_IDLE: <span class="kw">if</span> (start)        state_d = S_SEND;
+    S_SEND:                    state_d = S_WAIT;
+    S_WAIT: <span class="kw">if</span> (ack)          state_d = S_IDLE;
+            <span class="kw">else if</span> (timeout) state_d = S_ERR;
+    S_ERR:                     state_d = S_IDLE;
+    <span class="kw">default</span>:                   state_d = S_IDLE;  <span class="cm">// safe recovery from illegal states</span>
+  <span class="kw">endcase</span>
+  done = (state_q == S_WAIT) &amp;&amp; ack;       <span class="cm">// Moore-style output from state</span>
+<span class="kw">end</span></code></pre></div>
+      <ul>
+        <li><strong>Moore</strong> outputs depend only on state (stable, one cycle later); <strong>Mealy</strong> outputs also depend on inputs (faster, can glitch). Register Mealy outputs before they leave the block.</li>
+        <li>Let the tool pick the encoding by default; force one-hot (<code>logic [3:0]</code> enum or synthesis attribute) for high-speed or many-state machines where decode delay dominates.</li>
+        <li>Always write the <code>default</code> branch: radiation, X-propagation, and bad constraints can all land an FSM in an unlisted state, and “hang forever” is the worst failure mode.</li>
+        <li>Cover the transitions, not just the states — an uncovered arc (e.g. S_WAIT → S_ERR) is usually an untested timeout path.</li>
+      </ul>
+    </article>
+
+    <!-- ================= FIFO ================= -->
+    <article class="topic" id="fifo-example" data-cats="design" data-search="fifo synchronous queue full empty almost full pointer gray code example complete module">
+      <div class="topic-head"><h2>Worked example: synchronous FIFO</h2><span class="tag">Design</span><span class="tag amber">Complete module</span></div>
+      <p>The classic interview-and-silicon block: circular buffer, one extra pointer bit to distinguish full from empty, and flags computed from the pointers — never from a separate counter that can drift.</p>
+      <div class="codeblock"><div class="codeblock-bar"><span>sync_fifo.sv</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">module</span> sync_fifo #(
+  <span class="kw">parameter int</span> W = <span class="nm">32</span>, <span class="kw">parameter int</span> DEPTH = <span class="nm">16</span>,
+  <span class="kw">localparam int</span> AW = $clog2(DEPTH)
+) (
+  <span class="kw">input  logic</span>         clk, rst_n,
+  <span class="kw">input  logic</span>         wr_en, <span class="kw">input  logic</span> [W-1:0] wr_data,
+  <span class="kw">input  logic</span>         rd_en, <span class="kw">output logic</span> [W-1:0] rd_data,
+  <span class="kw">output logic</span>         full, empty
+);
+  <span class="kw">logic</span> [W-1:0]    mem [DEPTH];
+  <span class="kw">logic</span> [AW:0]     wptr, rptr;            <span class="cm">// extra MSB = wrap/phase bit</span>
+  <span class="kw">logic</span>            do_wr, do_rd;
+  <span class="kw">assign</span> do_wr  = wr_en &amp;&amp; !full;
+  <span class="kw">assign</span> do_rd  = rd_en &amp;&amp; !empty;
+  <span class="kw">assign</span> empty  = (wptr == rptr);
+  <span class="kw">assign</span> full   = (wptr[AW-1:0] == rptr[AW-1:0]) &amp;&amp; (wptr[AW] != rptr[AW]);
+
+  <span class="kw">always_ff</span> @(<span class="kw">posedge</span> clk <span class="kw">or negedge</span> rst_n) <span class="kw">begin</span>
+    <span class="kw">if</span> (!rst_n) <span class="kw">begin</span> wptr &lt;= <span class="nm">'0</span>; rptr &lt;= <span class="nm">'0</span>; <span class="kw">end</span>
+    <span class="kw">else begin</span>
+      <span class="kw">if</span> (do_wr) <span class="kw">begin</span> mem[wptr[AW-1:0]] &lt;= wr_data; wptr &lt;= wptr + <span class="nm">1'b1</span>; <span class="kw">end</span>
+      <span class="kw">if</span> (do_rd) rptr &lt;= rptr + <span class="nm">1'b1</span>;
+    <span class="kw">end</span>
+  <span class="kw">end</span>
+  <span class="kw">assign</span> rd_data = mem[rptr[AW-1:0]];     <span class="cm">// show-ahead (FWFT-style) read</span>
+
+  <span class="cm">// The two assertions that catch 90% of FIFO bugs:</span>
+  a_no_overflow:  <span class="kw">assert property</span> (@(<span class="kw">posedge</span> clk) <span class="kw">disable iff</span>(!rst_n) full  |-&gt; !do_wr);
+  a_no_underflow: <span class="kw">assert property</span> (@(<span class="kw">posedge</span> clk) <span class="kw">disable iff</span>(!rst_n) empty |-&gt; !do_rd);
+<span class="kw">endmodule</span></code></pre></div>
+      <p>Crossing clock domains? The pointers must be Gray-coded and double-flopped into the other domain before flag comparison — that variant is the <em>async FIFO</em>, and the two rules are: only compare Gray pointers across domains, and synchronize each pointer separately.</p>
+    </article>
+
+    <!-- ================= CDC ================= -->
+    <article class="topic" id="cdc" data-cats="design" data-search="cdc clock domain crossing reset synchronizer metastability two flop mcp handshake pulse stretcher async fifo gray">
+      <div class="topic-head"><h2>Clocks, resets &amp; CDC basics</h2><span class="tag">Design</span></div>
+      <ul>
+        <li><strong>Single-bit level crossing:</strong> 2-flop synchronizer in the receiving domain. Never synchronize a multi-bit bus bit-by-bit — bits skew and the receiver samples a torn value.</li>
+        <li><strong>Multi-bit data:</strong> hold it stable and cross a synchronized handshake (req/ack), use an MCP formulation with a load-enable, or use an async FIFO.</li>
+        <li><strong>Pulses:</strong> a 1-cycle pulse can vanish between domains. Cross a toggle (edge-detect after synchronizing) or a req/ack handshake instead.</li>
+        <li><strong>Resets:</strong> assert asynchronously, de-assert synchronously per domain (<em>reset synchronizer</em>). A reset released near a clock edge is a metastability source just like data.</li>
+        <li>Metastability is never eliminated, only made exponentially improbable — MTBF improves with settling time, which is exactly what the second flop buys.</li>
+      </ul>
+      <div class="codeblock"><div class="codeblock-bar"><span>sync2.sv</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">module</span> sync2 (<span class="kw">input logic</span> clk, rst_n, d, <span class="kw">output logic</span> q);
+  <span class="kw">logic</span> meta;
+  <span class="kw">always_ff</span> @(<span class="kw">posedge</span> clk <span class="kw">or negedge</span> rst_n) <span class="kw">begin</span>
+    <span class="kw">if</span> (!rst_n) <span class="kw">begin</span> meta &lt;= <span class="nm">1'b0</span>; q &lt;= <span class="nm">1'b0</span>; <span class="kw">end</span>
+    <span class="kw">else begin</span> meta &lt;= d; q &lt;= meta; <span class="kw">end</span>   <span class="cm">// mark meta ASYNC_REG in FPGA flows</span>
+  <span class="kw">end</span>
+<span class="kw">endmodule</span></code></pre></div>
+    </article>
+
+    <!-- ================= TB ARCHITECTURE ================= -->
+    <article class="topic" id="tb-architecture" data-cats="testbench" data-search="testbench architecture generator driver monitor scoreboard checker environment test directed constrained random self checking reference model">
+      <div class="topic-head"><h2>Testbench architecture</h2><span class="tag">Testbench</span></div>
+      <p>Every scalable testbench — hand-rolled SV or UVM — has the same five roles. Learn to see them and any bench you inherit becomes readable:</p>
+      <div class="tbl-wrap"><table>
+        <tr><th>Role</th><th>Job</th><th>Golden rule</th></tr>
+        <tr><td>Generator / sequence</td><td>Creates transactions (directed or constrained-random)</td><td>Knows the protocol’s <em>meaning</em>, never its pin timing</td></tr>
+        <tr><td>Driver</td><td>Turns transactions into clocked pin wiggles on a virtual interface</td><td>One driver per interface; drives only on clocking-block edges</td></tr>
+        <tr><td>Monitor</td><td>Passively samples pins, rebuilds transactions, broadcasts them</td><td>Never drives anything; what it reports is what the DUT saw</td></tr>
+        <tr><td>Scoreboard / checker</td><td>Compares DUT behavior against a reference model or expected queue</td><td>Compares <em>semantics</em> (payloads, ordering), tolerates legal timing variation</td></tr>
+        <tr><td>Coverage collector</td><td>Samples covergroups from monitored transactions</td><td>Fed by the monitor, so coverage reflects reality, not intent</td></tr>
+      </table></div>
+      <div class="codeblock"><div class="codeblock-bar"><span>tb_top.sv — the wiring pattern</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">module</span> tb_top;
+  <span class="kw">logic</span> clk = <span class="nm">0</span>, rst_n;
+  <span class="kw">always</span> #<span class="nm">5</span> clk = ~clk;                       <span class="cm">// 100 MHz</span>
+
+  stream_if bus (.<span class="nm">clk</span>(clk), .<span class="nm">rst_n</span>(rst_n));   <span class="cm">// one interface instance…</span>
+  dut u_dut (.<span class="nm">bus</span>(bus));                        <span class="cm">// …shared by DUT and bench</span>
+
+  <span class="kw">initial begin</span>
+    uvm_config_db#(virtual stream_if)::set(<span class="kw">null</span>, <span class="st">"uvm_test_top.*"</span>, <span class="st">"vif"</span>, bus);
+    rst_n = <span class="nm">0</span>; <span class="kw">repeat</span> (<span class="nm">4</span>) @(<span class="kw">posedge</span> clk); rst_n = <span class="nm">1</span>;
+    run_test(<span class="st">"fifo_random_test"</span>);            <span class="cm">// or a hand-rolled env.run() without UVM</span>
+  <span class="kw">end</span>
+<span class="kw">endmodule</span></code></pre></div>
+      <div class="callout"><b>Self-checking or it didn’t happen.</b> A testbench that only generates stimulus and leaves a human to read waveforms does not scale past one test. If there’s no scoreboard and no assertions, there is no regression — just animation.</div>
+    </article>
+
+    <!-- ================= CLOCKING ================= -->
+    <article class="topic" id="clocking" data-cats="testbench" data-search="clocking block input output skew default sample drive race program block reactive region">
+      <div class="topic-head"><h2>Clocking blocks &amp; timing control</h2><span class="tag">Testbench</span></div>
+      <p>A <code>clocking block</code> declares, in one place, when the testbench samples inputs and drives outputs relative to the clock — eliminating the drive/sample races that make naive benches flaky.</p>
+      <div class="codeblock"><div class="codeblock-bar"><span>clocking in an interface</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">interface</span> stream_if (<span class="kw">input logic</span> clk, rst_n);
+  <span class="kw">logic</span> valid, ready, last; <span class="kw">logic</span> [31:0] data;
+  <span class="kw">clocking</span> drv_cb @(<span class="kw">posedge</span> clk);
+    <span class="kw">default input</span> #<span class="nm">1</span> <span class="kw">output</span> #<span class="nm">1</span>;         <span class="cm">// sample 1 step before edge, drive 1 after</span>
+    <span class="kw">output</span> valid, data, last; <span class="kw">input</span> ready;
+  <span class="kw">endclocking</span>
+  <span class="kw">clocking</span> mon_cb @(<span class="kw">posedge</span> clk);
+    <span class="kw">default input</span> #<span class="nm">1</span>;
+    <span class="kw">input</span> valid, ready, data, last;
+  <span class="kw">endclocking</span>
+<span class="kw">endinterface</span>
+
+<span class="cm">// In the driver: vif.drv_cb.valid &lt;= 1'b1;  — timed by the block, race-free</span>
+<span class="cm">// In the monitor: @(vif.mon_cb); if (vif.mon_cb.valid) …</span></code></pre></div>
+      <ul>
+        <li>Synchronous drives via a clocking block use <code>&lt;=</code> semantics automatically; never also add manual <code>#</code> delays on the same signal.</li>
+        <li><code>program</code> blocks were the old race-avoidance mechanism — legacy code has them; new code uses classes + clocking blocks instead.</li>
+        <li>Sample with the clocking block, not raw signals at <code>@(posedge clk)</code> — raw sampling races with the DUT’s nonblocking updates.</li>
+      </ul>
+    </article>
+
+    <!-- ================= MAILBOXES ================= -->
+    <article class="topic" id="mailboxes" data-cats="testbench" data-search="mailbox event semaphore process synchronization get put try_get peek triggered wait interprocess communication ipc">
+      <div class="topic-head"><h2>Mailboxes, events &amp; semaphores</h2><span class="tag">Testbench</span></div>
+      <div class="tbl-wrap"><table>
+        <tr><th>Primitive</th><th>Semantics</th><th>Use it for</th></tr>
+        <tr><td><code>mailbox #(T)</code></td><td>FIFO queue between processes; <code>put</code> blocks when a bounded box is full, <code>get</code> blocks when empty</td><td>Generator → driver transaction flow; monitor → scoreboard</td></tr>
+        <tr><td><code>event</code></td><td>Instantaneous trigger; <code>-&gt;e</code> fires, <code>@(e)</code> / <code>wait(e.triggered)</code> catches</td><td>“Reset done”, “interrupt seen” flags. Prefer <code>.triggered</code> waits — a plain <code>@(e)</code> can miss a trigger in the same timestep</td></tr>
+        <tr><td><code>semaphore</code></td><td>Counting lock: <code>get(n)</code> / <code>put(n)</code></td><td>Mutual exclusion on a shared resource (one bus master at a time, shared memory model)</td></tr>
+      </table></div>
+      <div class="codeblock"><div class="codeblock-bar"><span>mailbox flow</span><button class="copy-btn" type="button">Copy</button></div><pre><code>mailbox #(packet) gen2drv = <span class="kw">new</span>(<span class="nm">1</span>);   <span class="cm">// depth 1 = natural backpressure</span>
+<span class="kw">fork</span>
+  <span class="kw">forever begin</span> packet p = <span class="kw">new</span>(); <span class="kw">assert</span>(p.randomize()); gen2drv.put(p); <span class="kw">end</span>
+  <span class="kw">forever begin</span> packet p; gen2drv.get(p); drive_packet(p); <span class="kw">end</span>
+<span class="kw">join</span></code></pre></div>
+    </article>
+
+    <!-- ================= UVM OVERVIEW ================= -->
+    <article class="topic" id="uvm-overview" data-cats="uvm" data-search="uvm overview universal verification methodology hierarchy test env agent component object base library accellera phases run_test">
+      <div class="topic-head"><h2>UVM overview &amp; hierarchy</h2><span class="tag">UVM</span></div>
+      <p>The Universal Verification Methodology (IEEE 1800.2) is a SystemVerilog class library plus a set of conventions for building reusable, layered testbenches. Its value isn’t any single class — it’s that every team’s bench has the same shape, so components, sequences and tests are portable between projects and vendors.</p>
+      <div class="tbl-wrap"><table>
+        <tr><th>Level</th><th>Contains</th><th>Base class</th></tr>
+        <tr><td>Test</td><td>Builds the env, sets configuration, starts sequences</td><td><code>uvm_test</code></td></tr>
+        <tr><td>Environment (env)</td><td>Agents + scoreboard + coverage for one block or subsystem</td><td><code>uvm_env</code></td></tr>
+        <tr><td>Agent</td><td>Sequencer + driver + monitor for one interface</td><td><code>uvm_agent</code></td></tr>
+        <tr><td>Driver / Monitor</td><td>Pin-level protocol on a virtual interface</td><td><code>uvm_driver</code> / <code>uvm_monitor</code></td></tr>
+        <tr><td>Sequence / item</td><td>Reusable stimulus: items are data, sequences are behavior</td><td><code>uvm_sequence_item</code> / <code>uvm_sequence</code></td></tr>
+      </table></div>
+      <ul>
+        <li><strong>Components</strong> (<code>uvm_component</code> tree) are built once, live for the whole sim, and are created with <code>type_id::create("name", parent)</code> so the factory can override them.</li>
+        <li><strong>Objects</strong> (<code>uvm_object</code>: items, sequences, configs) are lightweight, created and destroyed constantly, and carry no hierarchy.</li>
+        <li>An agent is <strong>active</strong> (has a driver+sequencer) or <strong>passive</strong> (monitor only) — the same agent serves block-level (active) and SoC-level (passive, just watching) benches via <code>uvm_active_passive_enum</code>.</li>
+        <li>Run any test with <code>+UVM_TESTNAME=my_test</code> on the command line — no recompilation, which is what makes nightly regressions practical.</li>
+      </ul>
+    </article>
+
+    <!-- ================= UVM COMPONENTS ================= -->
+    <article class="topic" id="uvm-components" data-cats="uvm" data-search="uvm component driver monitor agent env code example virtual interface build phase run phase seq_item_port get_next_item item_done">
+      <div class="topic-head"><h2>UVM components: agent, driver, monitor, env</h2><span class="tag">UVM</span></div>
+      <div class="codeblock"><div class="codeblock-bar"><span>stream_driver.sv</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">class</span> stream_driver <span class="kw">extends</span> uvm_driver #(stream_item);
+  `uvm_component_utils(stream_driver)
+  <span class="kw">virtual</span> stream_if vif;
+
+  <span class="kw">function new</span>(<span class="kw">string</span> name, uvm_component parent); <span class="kw">super.new</span>(name, parent); <span class="kw">endfunction</span>
+
+  <span class="kw">function void</span> build_phase(uvm_phase phase);
+    <span class="kw">super</span>.build_phase(phase);
+    <span class="kw">if</span> (!uvm_config_db#(<span class="kw">virtual</span> stream_if)::get(<span class="kw">this</span>, <span class="st">""</span>, <span class="st">"vif"</span>, vif))
+      `uvm_fatal(<span class="st">"NOVIF"</span>, <span class="st">"virtual interface not set"</span>)
+  <span class="kw">endfunction</span>
+
+  <span class="kw">task</span> run_phase(uvm_phase phase);
+    <span class="kw">forever begin</span>
+      seq_item_port.get_next_item(req);      <span class="cm">// pull one item from the sequencer</span>
+      vif.drv_cb.valid &lt;= <span class="nm">1'b1</span>; vif.drv_cb.data &lt;= req.data;
+      @(vif.drv_cb); <span class="kw">while</span> (!vif.drv_cb.ready) @(vif.drv_cb);
+      vif.drv_cb.valid &lt;= <span class="nm">1'b0</span>;
+      seq_item_port.item_done();             <span class="cm">// handshake complete — next item</span>
+    <span class="kw">end</span>
+  <span class="kw">endtask</span>
+<span class="kw">endclass</span></code></pre></div>
+      <div class="codeblock"><div class="codeblock-bar"><span>stream_agent.sv + env skeleton</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">class</span> stream_agent <span class="kw">extends</span> uvm_agent;
+  `uvm_component_utils(stream_agent)
+  stream_driver    drv; stream_monitor mon;
+  uvm_sequencer #(stream_item) sqr;
+  uvm_analysis_port #(stream_item) ap;       <span class="cm">// re-broadcasts the monitor's items</span>
+
+  <span class="kw">function void</span> build_phase(uvm_phase phase);
+    <span class="kw">super</span>.build_phase(phase);
+    mon = stream_monitor::type_id::create(<span class="st">"mon"</span>, <span class="kw">this</span>);
+    <span class="kw">if</span> (is_active == UVM_ACTIVE) <span class="kw">begin</span>
+      drv = stream_driver::type_id::create(<span class="st">"drv"</span>, <span class="kw">this</span>);
+      sqr = uvm_sequencer#(stream_item)::type_id::create(<span class="st">"sqr"</span>, <span class="kw">this</span>);
+    <span class="kw">end</span>
+  <span class="kw">endfunction</span>
+
+  <span class="kw">function void</span> connect_phase(uvm_phase phase);
+    <span class="kw">if</span> (is_active == UVM_ACTIVE) drv.seq_item_port.connect(sqr.seq_item_export);
+    ap = mon.ap;                             <span class="cm">// env connects scoreboard to agent.ap</span>
+  <span class="kw">endfunction</span>
+<span class="kw">endclass</span></code></pre></div>
+      <ul>
+        <li>The <strong>monitor</strong> mirrors the driver’s timing in reverse: sample the clocking block, assemble a <code>stream_item</code>, and <code>ap.write(item)</code> it to whoever is listening (scoreboard, coverage).</li>
+        <li>The <strong>env</strong> creates agents and the scoreboard in <code>build_phase</code>, then wires <code>agent.ap.connect(scoreboard.item_export)</code> in <code>connect_phase</code>. Nothing time-consuming happens outside <code>run_phase</code> (and its sub-phases).</li>
+      </ul>
+    </article>
+
+    <!-- ================= UVM SEQUENCES ================= -->
+    <article class="topic" id="uvm-sequences" data-cats="uvm" data-search="uvm sequence sequence item sequencer body start_item finish_item uvm_do virtual sequence objection raise drop test example">
+      <div class="topic-head"><h2>UVM sequences &amp; sequence items</h2><span class="tag">UVM</span></div>
+      <p>Items are the data; sequences are reusable stimulus programs that create, randomize and send items. Tests stay thin: pick an env configuration, start sequences, drop the objection, end.</p>
+      <div class="codeblock"><div class="codeblock-bar"><span>stream_item.sv + sequence + test</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">class</span> stream_item <span class="kw">extends</span> uvm_sequence_item;
+  <span class="kw">rand bit</span> [31:0] data; <span class="kw">rand int</span> gap;
+  <span class="kw">constraint</span> c_gap { gap <span class="kw">inside</span> {[<span class="nm">0</span>:<span class="nm">5</span>]}; }
+  `uvm_object_utils_begin(stream_item)
+    `uvm_field_int(data, UVM_ALL_ON) `uvm_field_int(gap, UVM_ALL_ON)
+  `uvm_object_utils_end
+  <span class="kw">function new</span>(<span class="kw">string</span> name = <span class="st">"stream_item"</span>); <span class="kw">super.new</span>(name); <span class="kw">endfunction</span>
+<span class="kw">endclass</span>
+
+<span class="kw">class</span> burst_seq <span class="kw">extends</span> uvm_sequence #(stream_item);
+  `uvm_object_utils(burst_seq)
+  <span class="kw">rand int</span> n = <span class="nm">10</span>;
+  <span class="kw">task</span> body();
+    <span class="kw">repeat</span> (n) <span class="kw">begin</span>
+      req = stream_item::type_id::create(<span class="st">"req"</span>);
+      start_item(req);
+      <span class="kw">assert</span> (req.randomize());
+      finish_item(req);
+    <span class="kw">end</span>
+  <span class="kw">endtask</span>
+<span class="kw">endclass</span>
+
+<span class="kw">class</span> smoke_test <span class="kw">extends</span> uvm_test;
+  `uvm_component_utils(smoke_test)
+  stream_env env;
+  <span class="kw">function void</span> build_phase(uvm_phase phase);
+    <span class="kw">super</span>.build_phase(phase);
+    env = stream_env::type_id::create(<span class="st">"env"</span>, <span class="kw">this</span>);
+  <span class="kw">endfunction</span>
+  <span class="kw">task</span> run_phase(uvm_phase phase);
+    burst_seq seq = burst_seq::type_id::create(<span class="st">"seq"</span>);
+    phase.raise_objection(<span class="kw">this</span>);          <span class="cm">// "don't end the sim yet"</span>
+    seq.start(env.agent.sqr);               <span class="cm">// run on the agent's sequencer</span>
+    phase.drop_objection(<span class="kw">this</span>);
+  <span class="kw">endtask</span>
+<span class="kw">endclass</span></code></pre></div>
+      <ul>
+        <li><strong>Virtual sequences</strong> coordinate several agents at once (start the AXI write seq and the stream seq together) — they run on a virtual sequencer that holds handles to the real ones.</li>
+        <li>Never forget the <strong>objection</strong>: with none raised, <code>run_phase</code> ends at time 0 and your test “passes” instantly having done nothing. A zero-time pass is always suspicious.</li>
+        <li>Prefer explicit <code>start_item/finish_item</code> over the <code>`uvm_do</code> macros in new code — the macros hide the create/randomize steps you most often need to customize.</li>
+      </ul>
+    </article>
+
+    <!-- ================= UVM FACTORY ================= -->
+    <article class="topic" id="uvm-factory" data-cats="uvm" data-search="uvm factory config db phases build connect end_of_elaboration run extract check report objection override set type inst">
+      <div class="topic-head"><h2>Factory, config_db &amp; phases</h2><span class="tag">UVM</span></div>
+      <h3>The factory</h3>
+      <p>Register classes with <code>`uvm_component_utils</code> / <code>`uvm_object_utils</code> and create them via <code>type_id::create()</code>, and a test can swap any class for a subclass without touching the env code — error-injection drivers and extended items are built this way.</p>
+      <div class="codeblock"><div class="codeblock-bar"><span>factory override</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="cm">// In the test's build_phase, BEFORE the env is built:</span>
+stream_driver::type_id::set_type_override(flaky_driver::get_type());
+<span class="cm">// or scoped to one instance path:</span>
+factory.set_inst_override_by_type(stream_item::get_type(),
+                                  error_item::get_type(), <span class="st">"env.agent.*"</span>);</code></pre></div>
+      <h3>uvm_config_db</h3>
+      <p>A typed, hierarchical key-value store. The testbench top deposits virtual interfaces; components retrieve them in <code>build_phase</code>. The same mechanism passes configuration objects (agent counts, modes) down the tree.</p>
+      <div class="codeblock"><div class="codeblock-bar"><span>config_db set/get</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="cm">// top (initial block) or test build_phase — set:</span>
+uvm_config_db#(<span class="kw">virtual</span> stream_if)::set(<span class="kw">null</span>, <span class="st">"uvm_test_top.env.agent.*"</span>, <span class="st">"vif"</span>, bus);
+uvm_config_db#(<span class="kw">int</span>)::set(<span class="kw">this</span>, <span class="st">"env"</span>, <span class="st">"num_items"</span>, <span class="nm">1000</span>);
+
+<span class="cm">// component build_phase — get (fail loudly if missing):</span>
+<span class="kw">if</span> (!uvm_config_db#(<span class="kw">int</span>)::get(<span class="kw">this</span>, <span class="st">""</span>, <span class="st">"num_items"</span>, n))
+  `uvm_fatal(<span class="st">"NOCFG"</span>, <span class="st">"num_items not configured"</span>)</code></pre></div>
+      <h3>Phases</h3>
+      <div class="tbl-wrap"><table>
+        <tr><th>Phase</th><th>Kind</th><th>What happens there</th></tr>
+        <tr><td><code>build</code></td><td>Function, top-down</td><td>Create child components, read config_db</td></tr>
+        <tr><td><code>connect</code></td><td>Function, bottom-up</td><td>Wire TLM ports/exports</td></tr>
+        <tr><td><code>end_of_elaboration</code></td><td>Function</td><td>Topology final; print checks, adjust hierarchy</td></tr>
+        <tr><td><code>run</code></td><td>Task, parallel</td><td>Stimulus + checking; objections control when it ends. (Sub-phases: reset → configure → main → shutdown)</td></tr>
+        <tr><td><code>extract / check / report</code></td><td>Function, bottom-up</td><td>Gather results, final scoreboard flush, pass/fail summary</td></tr>
+      </table></div>
+      <div class="callout warn"><b>Debug order for “my get() returned nothing”:</b> (1) the <code>set</code> ran <em>before</em> build (top initial vs test build race — set in the test or use <code>null</code> context in top), (2) the instance-path glob matches the real hierarchy (run with <code>+UVM_CONFIG_DB_TRACE</code>), (3) the type parameter matches <em>exactly</em>, including <code>virtual</code>.</div>
+    </article>
+
+    <!-- ================= UVM TLM ================= -->
+    <article class="topic" id="uvm-tlm" data-cats="uvm" data-search="uvm tlm analysis port export imp scoreboard in_order comparator predictor write function fifo ral register layer frontdoor backdoor">
+      <div class="topic-head"><h2>TLM, analysis ports &amp; scoreboards</h2><span class="tag">UVM</span></div>
+      <p>Monitors broadcast with <code>uvm_analysis_port.write()</code> — a one-to-many, non-blocking publish. Subscribers implement <code>write()</code> via an <code>uvm_analysis_imp</code>. This decouples producers from consumers: the same monitor feeds a scoreboard today and a coverage collector tomorrow with zero changes.</p>
+      <div class="codeblock"><div class="codeblock-bar"><span>scoreboard.sv</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">class</span> stream_scoreboard <span class="kw">extends</span> uvm_scoreboard;
+  `uvm_component_utils(stream_scoreboard)
+  uvm_analysis_imp #(stream_item, stream_scoreboard) item_export;
+  stream_item expected[$];                  <span class="cm">// queue fed by a predictor or input monitor</span>
+  <span class="kw">int</span> matched, errors;
+
+  <span class="kw">function void</span> build_phase(uvm_phase phase);
+    <span class="kw">super</span>.build_phase(phase);
+    item_export = <span class="kw">new</span>(<span class="st">"item_export"</span>, <span class="kw">this</span>);
+  <span class="kw">endfunction</span>
+
+  <span class="kw">function void</span> write(stream_item got);    <span class="cm">// called by the output monitor's ap.write()</span>
+    stream_item exp = expected.pop_front();
+    <span class="kw">if</span> (exp == <span class="kw">null</span>) <span class="kw">begin</span> `uvm_error(<span class="st">"SB"</span>, <span class="st">"unexpected output item"</span>) errors++; <span class="kw">end</span>
+    <span class="kw">else if</span> (!got.compare(exp)) <span class="kw">begin</span>
+      `uvm_error(<span class="st">"SB"</span>, $sformatf(<span class="st">"mismatch: got %0h exp %0h"</span>, got.data, exp.data)) errors++;
+    <span class="kw">end else</span> matched++;
+  <span class="kw">endfunction</span>
+
+  <span class="kw">function void</span> check_phase(uvm_phase phase);  <span class="cm">// leftovers = lost transactions</span>
+    <span class="kw">if</span> (expected.size()) `uvm_error(<span class="st">"SB"</span>, $sformatf(<span class="st">"%0d items never arrived"</span>, expected.size()))
+  <span class="kw">endfunction</span>
+<span class="kw">endclass</span></code></pre></div>
+      <ul>
+        <li><strong>In-order vs out-of-order:</strong> queue-compare (above) works when outputs preserve input order. For reordering DUTs, key expected items by tag/address in an associative array and match on arrival.</li>
+        <li><strong>Predictor pattern:</strong> the input monitor feeds a reference model (predictor), whose outputs populate <code>expected</code>; the output monitor feeds the comparator. <code>uvm_in_order_comparator</code> packages the simple case.</li>
+        <li><strong>RAL (Register Abstraction Layer):</strong> <code>uvm_reg_block</code> mirrors the DUT’s register map; tests read/write registers by name via front-door (real bus cycles through an adapter + sequencer) or back-door (hierarchical peek/poke). Generate the model from the register spec (e.g. with a register tool) — never hand-maintain it.</li>
+        <li>End every test with a <em>drain time</em> (a final delay or shutdown-phase objection) so the last transactions reach the scoreboard before <code>check_phase</code> runs.</li>
+      </ul>
+    </article>
+
+    <!-- ================= COCOTB START ================= -->
+    <article class="topic" id="cocotb-start" data-cats="cocotb" data-search="cocotb python testbench coroutine async await clock rising edge falling edge timer dut handle makefile test decorator simulator verilator icarus">
+      <div class="topic-head"><h2>cocotb: testbenches in Python</h2><span class="tag">cocotb</span></div>
+      <p>cocotb flips the stack: the DUT is still Verilog/SystemVerilog simulated by an event simulator (Verilator, Icarus, or a commercial tool), but the testbench is <strong>Python coroutines</strong>. You get Python’s ecosystem — NumPy reference models, pytest, real file formats — and iteration speed that SV benches can’t match. Tests are <code>async</code> functions decorated with <code>@cocotb.test()</code>; time moves only at <code>await</code> points.</p>
+      <div class="codeblock"><div class="codeblock-bar"><span>test_fifo.py</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">import</span> cocotb
+<span class="kw">from</span> cocotb.clock <span class="kw">import</span> Clock
+<span class="kw">from</span> cocotb.triggers <span class="kw">import</span> RisingEdge, FallingEdge, Timer, ClockCycles
+
+@cocotb.test()
+<span class="kw">async def</span> fifo_fill_and_drain(dut):
+    cocotb.start_soon(Clock(dut.clk, <span class="nm">10</span>, unit=<span class="st">"ns"</span>).start())   <span class="cm"># background clock</span>
+
+    dut.rst_n.value = <span class="nm">0</span>; dut.wr_en.value = <span class="nm">0</span>; dut.rd_en.value = <span class="nm">0</span>
+    <span class="kw">await</span> ClockCycles(dut.clk, <span class="nm">4</span>)
+    dut.rst_n.value = <span class="nm">1</span>
+    <span class="kw">await</span> RisingEdge(dut.clk)
+    <span class="kw">assert</span> dut.empty.value == <span class="nm">1</span>, <span class="st">"FIFO must start empty"</span>
+
+    <span class="kw">for</span> i <span class="kw">in range</span>(<span class="nm">4</span>):                       <span class="cm"># write 0,1,2,3</span>
+        dut.wr_data.value = i; dut.wr_en.value = <span class="nm">1</span>
+        <span class="kw">await</span> RisingEdge(dut.clk)
+    dut.wr_en.value = <span class="nm">0</span>
+
+    got = []
+    dut.rd_en.value = <span class="nm">1</span>
+    <span class="kw">for</span> _ <span class="kw">in range</span>(<span class="nm">4</span>):
+        got.append(<span class="kw">int</span>(dut.rd_data.value))  <span class="cm"># show-ahead FIFO: data already valid</span>
+        <span class="kw">await</span> RisingEdge(dut.clk)
+    dut.rd_en.value = <span class="nm">0</span>
+    <span class="kw">assert</span> got == [<span class="nm">0</span>, <span class="nm">1</span>, <span class="nm">2</span>, <span class="nm">3</span>], f<span class="st">"order broken: {got}"</span></code></pre></div>
+      <div class="codeblock"><div class="codeblock-bar"><span>Makefile — how a cocotb sim is launched</span><button class="copy-btn" type="button">Copy</button></div><pre><code>SIM ?= verilator                 <span class="cm"># or icarus / riviera / questa …</span>
+TOPLEVEL_LANG = verilog
+VERILOG_SOURCES = $(PWD)/sync_fifo.sv
+TOPLEVEL = sync_fifo              <span class="cm"># the DUT module name</span>
+MODULE = test_fifo                <span class="cm"># the Python file (comma-separate several)</span>
+EXTRA_ARGS += --timing            <span class="cm"># Verilator: enable delays/coroutine timing</span>
+include $(shell cocotb-config --makefiles)/Makefile.sim</code></pre></div>
+      <div class="tbl-wrap"><table>
+        <tr><th>Trigger</th><th>Resumes when…</th></tr>
+        <tr><td><code>RisingEdge(sig)</code> / <code>FallingEdge(sig)</code> / <code>Edge(sig)</code></td><td>The signal makes that transition</td></tr>
+        <tr><td><code>ClockCycles(sig, n)</code></td><td>n rising edges have passed</td></tr>
+        <tr><td><code>Timer(t, unit="ns")</code></td><td>Absolute sim time advances (use sparingly — prefer clock edges)</td></tr>
+        <tr><td><code>Combine(a, b)</code> / <code>First(a, b)</code></td><td>All triggers fire / the first one fires (cocotb’s join / join_any)</td></tr>
+        <tr><td><code>with_timeout(trigger, t, "ns")</code></td><td>Trigger fires, else raises — the standard watchdog pattern</td></tr>
+      </table></div>
+      <ul>
+        <li>Drive inputs, then <code>await</code> an edge — assignments made between edges are what the DUT samples, exactly like a clocking block. Drive on the falling edge (or use <code>ReadOnly</code> before sampling outputs) to avoid read/write races.</li>
+        <li>Signal values are <code>LogicArray</code>s: compare with <code>int(dut.x.value)</code>, and expect <code>ValueError</code> if the value contains X/Z — check <code>dut.x.value.is_resolvable</code> first when X’s are legal.</li>
+        <li><code>cocotb.start_soon(coro())</code> forks a concurrent coroutine (monitors, clock generators, bus responders). Keep a handle if you need to <code>kill()</code> it at test end.</li>
+      </ul>
+    </article>
+
+    <!-- ================= COCOTB PATTERNS ================= -->
+    <article class="topic" id="cocotb-patterns" data-cats="cocotb" data-search="cocotb driver monitor scoreboard bus agent cocotb-bus cocotbext axi stream randomized pytest regression reference model queue">
+      <div class="topic-head"><h2>cocotb drivers, monitors &amp; scoreboards</h2><span class="tag">cocotb</span></div>
+      <p>The same five roles as a SystemVerilog bench, expressed as Python classes and queues. The <code>cocotb-bus</code> package provides base <code>Driver</code>/<code>Monitor</code> classes, and <code>cocotbext-*</code> packages ship ready-made AXI, AXI-Stream, Avalon, Wishbone and Ethernet agents — check there before writing a bus driver from scratch.</p>
+      <div class="codeblock"><div class="codeblock-bar"><span>stream_agent.py — driver + monitor + scoreboard sketch</span><button class="copy-btn" type="button">Copy</button></div><pre><code><span class="kw">import</span> cocotb
+<span class="kw">from</span> cocotb.queue <span class="kw">import</span> Queue
+<span class="kw">from</span> cocotb.triggers <span class="kw">import</span> RisingEdge
+
+<span class="kw">class</span> StreamDriver:
+    <span class="kw">def</span> __init__(self, dut): self.dut, self.q = dut, Queue()
+    <span class="kw">async def</span> run(self):
+        <span class="kw">while True</span>:
+            data = <span class="kw">await</span> self.q.get()
+            self.dut.valid.value = <span class="nm">1</span>; self.dut.data.value = data
+            <span class="kw">while True</span>:
+                <span class="kw">await</span> RisingEdge(self.dut.clk)
+                <span class="kw">if</span> self.dut.ready.value: <span class="kw">break</span>
+            self.dut.valid.value = <span class="nm">0</span>
+
+<span class="kw">class</span> StreamMonitor:
+    <span class="kw">def</span> __init__(self, dut, callback): self.dut, self.cb = dut, callback
+    <span class="kw">async def</span> run(self):
+        <span class="kw">while True</span>:
+            <span class="kw">await</span> RisingEdge(self.dut.clk)
+            <span class="kw">if</span> self.dut.valid.value <span class="kw">and</span> self.dut.ready.value:
+                self.cb(<span class="kw">int</span>(self.dut.data.value))     <span class="cm"># completed handshake → callback</span>
+
+<span class="cm"># Scoreboard = a Python queue of expected values + a callback that pops &amp; compares.</span>
+<span class="cm"># Random stimulus: random.randint / a constrained generator function; coverage:</span>
+<span class="cm"># cocotb-coverage (covergroups in Python) or track hit-bins in a set and assert on it.</span></code></pre></div>
+      <ul>
+        <li><strong>Reference models</strong> are cocotb’s superpower: model the DUT in NumPy/plain Python, feed both the same stimulus, compare outputs. A bit-accurate Python model of a DSP block is a weekend project; in SV it’s a month.</li>
+        <li><strong>Randomization:</strong> Python has no constraint solver built in — use <code>random</code> with hand-rolled generators, or a constraint library (e.g. <code>python-constraint</code> / <code>cocotb-coverage</code>’s crv) when relationships get complex. This is the honest trade: UVM’s solver is genuinely stronger here.</li>
+        <li><strong>Regression:</strong> each <code>@cocotb.test()</code> can be parametrized with <code>cocotb.parameterize</code> / pytest-style options; seed control comes from <code>COCOTB_RANDOM_SEED</code> / <code>cocotb.RANDOM_SEED</code> — log it on every failure so the run reproduces.</li>
+        <li>Keep the Python side layered like UVM (test → env → agents) even though nothing forces you to. Future-you inherits this bench.</li>
+      </ul>
+    </article>
+
+    <!-- ================= UVM VS COCOTB ================= -->
+    <article class="topic" id="uvm-vs-cocotb" data-cats="uvm cocotb" data-search="uvm vs cocotb compare comparison choose which framework python systemverilog pros cons ecosystem hiring industry">
+      <div class="topic-head"><h2>UVM vs cocotb — choosing</h2><span class="tag">UVM</span><span class="tag amber">cocotb</span></div>
+      <div class="tbl-wrap"><table>
+        <tr><th>Dimension</th><th>UVM (SystemVerilog)</th><th>cocotb (Python)</th></tr>
+        <tr><td>Language &amp; learning curve</td><td>SV OOP + UVM conventions; months to fluency, but it’s the industry lingua franca</td><td>Python + async basics; productive in days for anyone who knows Python</td></tr>
+        <tr><td>Constrained random</td><td>Built-in declarative solver — best in class</td><td>Manual generators / add-on libraries; workable, not equal</td></tr>
+        <tr><td>Reference models &amp; data</td><td>SV models; file I/O and math are clunky</td><td>NumPy, SciPy, real file formats, ML frameworks — best in class</td></tr>
+        <tr><td>Reuse &amp; VIP ecosystem</td><td>Huge: vendor VIP for every standard bus, RAL, register tooling</td><td>Growing: cocotbext-* bus agents; far less commercial VIP</td></tr>
+        <tr><td>Simulator cost</td><td>Needs a full SV simulator license</td><td>Runs on open-source Verilator/Icarus for many designs; commercial sims also supported</td></tr>
+        <tr><td>Team &amp; hiring</td><td>Expected at large ASIC/SoC houses; block-to-SoC reuse story is proven</td><td>Common at startups, FPGA shops, and design teams where DV isn’t a separate org</td></tr>
+        <tr><td>Formal &amp; emulation fit</td><td>SVA + UVM is the standard flow into formal and Palladium/ZeBu-style emulation</td><td>SVA still written in SV; cocotb benches don’t port to emulators</td></tr>
+      </table></div>
+      <div class="callout"><b>Practical rule:</b> block is part of a big SoC program with existing UVM infrastructure and vendor VIP → UVM. Standalone block, FPGA target, algorithm-heavy DUT (DSP, codecs, ML datapaths), or a small team that lives in Python → cocotb. Mixed shops are normal: cocotb for unit-level, UVM at subsystem/SoC level, SVA everywhere.</div>
+    </article>
+
+    <!-- ================= SYNTH TABLE ================= -->
+    <article class="topic" id="synth-table" data-cats="design testbench language" data-search="synthesizable not synthesizable subset reference table delay initial fork class dynamic queue string file io">
+      <div class="topic-head"><h2>Synthesizable vs testbench-only</h2><span class="tag">Reference</span></div>
+      <div class="tbl-wrap"><table>
+        <tr><th>Construct</th><th>RTL (synthesizes)</th><th>Testbench only</th></tr>
+        <tr><td><code>logic</code>, packed arrays, structs, enums</td><td>✓</td><td></td></tr>
+        <tr><td><code>always_ff / always_comb / always_latch</code>, <code>assign</code></td><td>✓</td><td></td></tr>
+        <tr><td>Interfaces + modports, packages, generate</td><td>✓</td><td></td></tr>
+        <tr><td>Assertions (<code>assert property</code>)</td><td>✓ (synthesized as checkers or stripped)</td><td></td></tr>
+        <tr><td><code>initial</code> with delays, <code>#10</code>, <code>wait</code>, <code>fork/join</code></td><td></td><td>✓</td></tr>
+        <tr><td>Classes, inheritance, virtual methods</td><td></td><td>✓</td></tr>
+        <tr><td><code>rand</code> / constraints, covergroups</td><td></td><td>✓</td></tr>
+        <tr><td>Queues, dynamic &amp; associative arrays, strings, mailboxes</td><td></td><td>✓ (bounded queues/arrays: some FPGA flows only)</td></tr>
+        <tr><td><code>$display</code>, file I/O, <code>$urandom</code>, DPI calls</td><td></td><td>✓</td></tr>
+      </table></div>
+      <p>Keep the two worlds in separate files and directories (<code>rtl/</code> vs <code>tb/</code> / <code>verif/</code>) and let the filelist enforce it — a stray <code>#</code> delay in RTL compiles fine in simulation and silently changes what synthesis builds.</p>
+    </article>
+
+    <!-- ================= PITFALLS ================= -->
+    <article class="topic" id="pitfalls" data-cats="design testbench uvm cocotb" data-search="pitfalls mistakes bugs common errors race x optimism latch width signed missing objection config db virtual interface">
+      <div class="topic-head"><h2>Common pitfalls</h2><span class="tag">Reference</span></div>
+      <ul>
+        <li><strong>X-optimism:</strong> <code>if (x)</code> treats X as false in simulation, but silicon picks a real value. Use <code>if (x === 1'b1)</code> in reset/enable paths where it matters, and assert <code>!$isunknown()</code> on control inputs.</li>
+        <li><strong>The missing default:</strong> an <code>always_comb</code> path that doesn’t assign an output infers a latch. Default-assign first, override in branches.</li>
+        <li><strong>Full/parallel case pragmas:</strong> legacy <code>// synopsys full_case</code> comments lie to synthesis while the simulator still sees the unlisted cases — a classic sim/synth mismatch. <code>unique case</code> + explicit <code>default</code> is the safe modern form.</li>
+        <li><strong>Sampling races in the TB:</strong> reading DUT outputs at <code>@(posedge clk)</code> in the same region the DUT updates them. Clocking blocks (SV) or driving/sampling discipline (cocotb) exist precisely to kill this class of bug.</li>
+        <li><strong>UVM: zero-time “pass”.</strong> No objection raised, or a sequence started on a null sequencer handle, and the test ends at time 0 green. Always check the sim actually ran (transaction counts in the scoreboard’s report phase).</li>
+        <li><strong>UVM: config_db path typos</strong> fail silently when the get has no fatal. Make missing config fatal during bring-up; relax later if you must.</li>
+        <li><strong>Shallow-copy scoreboard bugs:</strong> queueing the same transaction handle the driver later mutates. <code>clone()</code> on enqueue — in SV benches and (as <code>copy.deepcopy</code>) in cocotb alike.</li>
+        <li><strong>cocotb: forgetting <code>await</code></strong> on a trigger returns a trigger object, not time passing — the test then reads stale values and fails confusingly downstream. Linters (<code>ruff</code> with async rules) catch most of these.</li>
+        <li><strong>Unseeded randomness:</strong> every random flow must log its seed and reproduce from it. A failure you can’t reproduce is a failure you can’t fix.</li>
+      </ul>
+    </article>
+
+    <!-- ================= CHECKLIST ================= -->
+    <article class="topic" id="checklist" data-cats="testbench uvm cocotb design" data-search="checklist signoff closure verification complete regression coverage assertions lint cdc tapeout readiness">
+      <div class="topic-head"><h2>Pre-tapeout verification checklist</h2><span class="tag">Reference</span></div>
+      <p>The questions a verification lead gets asked at sign-off — a healthy block can answer all of them with links, not opinions:</p>
+      <ul class="checklist">
+        <li>Functional coverage at goal (typically ≥ 95% of the agreed cover model), with every remaining hole waived in writing or proven unreachable.</li>
+        <li>Code coverage (line / branch / toggle / FSM) reviewed — uncovered code explained, not just measured.</li>
+        <li>All assertions enabled in regression, zero failures, and key properties also proven or bounded-proven in formal.</li>
+        <li>Scoreboards checked-in and active on every test — no waveform-eyeball tests in the sign-off regression.</li>
+        <li>Every regression failure from the last N runs triaged to a root cause: RTL bug (fixed), TB bug (fixed), or waived with a ticket.</li>
+        <li>Lint and CDC/RDC tools clean or waived; reset strategy verified per clock domain.</li>
+        <li>Random seeds: nightly breadth (many seeds) plus the exact seed set reproduced for the sign-off run.</li>
+        <li>Gate-level / X-propagation runs done for reset and power-up behavior where the flow requires them.</li>
+      </ul>
+      <details>
+        <summary>Key references &amp; further reading</summary>
+        <div>
+          <ul>
+            <li><strong>IEEE Std 1800-2017</strong> — the SystemVerilog language reference manual (LRM); the final word on semantics.</li>
+            <li><strong>IEEE Std 1800.2-2020</strong> — the UVM standard; the Accellera UVM 1.2 / 2020 class library and user guides ship with your simulator and from <a href="https://www.accellera.org/downloads/standards/uvm" target="_blank" rel="noopener">Accellera</a>.</li>
+            <li><strong>cocotb documentation</strong> — <a href="https://docs.cocotb.org" target="_blank" rel="noopener">docs.cocotb.org</a>: tutorials, trigger reference, and the cocotb-bus / cocotbext ecosystem.</li>
+            <li>Stuart Sutherland et al., <em>SystemVerilog for Design</em> and <em>SystemVerilog for Verification</em> (Chris Spear &amp; Greg Tumbush) — the standard book pair for the design and TB halves.</li>
+            <li>Clifford Cummings’ papers (Sunburst Design) on FSMs, CDC, and nonblocking assignments — short, free, and cited in most coding guidelines.</li>
+          </ul>
+        </div>
+      </details>
+    </article>
+
+    <div class="empty-state" id="emptyState">
+      <p><strong>No topics match.</strong></p>
+      <p>Try a shorter term — “fifo”, “constraint”, “phase”, “await” — or clear the category filter.</p>
+    </div>
+  </main>
+</div>
+
+<footer>
+  <p>Reference summary aligned to IEEE 1800-2017 (SystemVerilog), IEEE 1800.2 (UVM), and cocotb 1.9/2.x APIs. Code is illustrative teaching material — run your project’s lint, CDC, and coding-guideline decks before using any of it in production RTL. Simulators differ in corner-case behavior; the LRM wins arguments.</p>
+</footer>
+
+<script>
+(function(){
+  var searchInput = document.getElementById('searchInput');
+  var chips = Array.prototype.slice.call(document.querySelectorAll('.chip'));
+  var topics = Array.prototype.slice.call(document.querySelectorAll('[data-cats]'));
+  var resultCount = document.getElementById('resultCount');
+  var emptyState = document.getElementById('emptyState');
+  var activeFilter = 'all';
+
+  function applyFilters(){
+    var q = (searchInput.value || '').trim().toLowerCase();
+    var visible = 0;
+    topics.forEach(function(el){
+      var cats = (el.getAttribute('data-cats') || '').split(/\s+/);
+      var catOk = (activeFilter === 'all') || cats.indexOf(activeFilter) !== -1;
+      var hay = ((el.getAttribute('data-search') || '') + ' ' + el.textContent).toLowerCase();
+      var qOk = !q || hay.indexOf(q) !== -1;
+      var show = catOk && qOk;
+      el.classList.toggle('hidden', !show);
+      if (show) visible++;
+    });
+    resultCount.textContent = (q || activeFilter !== 'all') ? (visible + (visible === 1 ? ' topic' : ' topics')) : '';
+    emptyState.classList.toggle('show', visible === 0);
+  }
+  searchInput.addEventListener('input', applyFilters);
+  chips.forEach(function(chip){
+    chip.addEventListener('click', function(){
+      chips.forEach(function(c){ c.setAttribute('aria-pressed', 'false'); });
+      chip.setAttribute('aria-pressed', 'true');
+      activeFilter = chip.getAttribute('data-filter');
+      applyFilters();
+    });
+  });
+
+  // Copy buttons
+  document.querySelectorAll('.codeblock').forEach(function(block){
+    var btn = block.querySelector('.copy-btn');
+    var code = block.querySelector('pre code');
+    if (!btn || !code) return;
+    btn.addEventListener('click', function(){
+      var text = code.innerText;
+      function done(){ btn.textContent = 'Copied ✓'; setTimeout(function(){ btn.textContent = 'Copy'; }, 1600); }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, function(){ fallback(); });
+      } else { fallback(); }
+      function fallback(){
+        var ta = document.createElement('textarea');
+        ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+        document.body.appendChild(ta); ta.select();
+        try { document.execCommand('copy'); done(); } catch(e) { btn.textContent = 'Select & copy manually'; }
+        document.body.removeChild(ta);
+      }
+    });
+  });
+
+  // Mobile nav toggle
+  var toggle = document.getElementById('navToggle');
+  var sidebar = document.getElementById('sidebar');
+  toggle.addEventListener('click', function(){
+    var open = sidebar.classList.toggle('open');
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+  });
+  sidebar.querySelectorAll('a').forEach(function(a){
+    a.addEventListener('click', function(){
+      if (window.innerWidth <= 900) { sidebar.classList.remove('open'); toggle.setAttribute('aria-expanded', 'false'); }
+    });
+  });
+
+  // Active section highlight
+  var links = Array.prototype.slice.call(sidebar.querySelectorAll('a'));
+  var byId = {};
+  links.forEach(function(a){ byId[a.getAttribute('href').slice(1)] = a; });
+  if ('IntersectionObserver' in window) {
+    var obs = new IntersectionObserver(function(entries){
+      entries.forEach(function(en){
+        if (en.isIntersecting) {
+          links.forEach(function(a){ a.classList.remove('active'); });
+          var link = byId[en.target.id];
+          if (link) link.classList.add('active');
+        }
+      });
+    }, { rootMargin: '-70px 0px -65% 0px' });
+    document.querySelectorAll('article.topic').forEach(function(a){ obs.observe(a); });
+  }
+  applyFilters();
+})();
+</script>
+</body>
+</html>
+
