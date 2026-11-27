@@ -18,7 +18,6 @@ code examples throughout.
 
 The wiki grows continuously: one new training-grade topic at a time (async
 FIFO/CDC, advanced SVA, UVM virtual sequences and RAL, cocotb BFMs, DPI-C, AXI,
-formal basics, debugging, and more). This repo is a snapshot — refreshed on
-request, not per topic.
+formal basics, debugging, and more). This repo is a snapshot — refreshed daily.
 
-Snapshot: Nov 21, 2026 (launch edition).
+Snapshot: Nov 26, 2026 — 142 articles (115 topics added since the Nov 21, 2026 launch edition).
