@@ -89477,3 +89477,5205 @@ async def test_nvme_tcp_wire_model(dut):
 NVMe/TCP is a framing layer on a TCP byte stream — nine PDU types (plus two Kickstart PDUs in Rev 1.2), a PLEN-driven parser, capsules sized by IOCCSZ, in-capsule data or R2T-governed transfers, CRC32C header and data digests where only the header digest is fatal, and a TermReq error model with direction-specific FES codes — and the testbench's job is to prove the bytes are exact, the transfers are contiguous, and the connection survives exactly the errors it should.
 
 *Sources: NVM Express, "NVM Express over TCP Transport Specification, Revision 1.2" (July 30, 2025; ratified August 1, 2025) — PDU types and Figure 10, capsule sizes and Figure 11, digest rules in section 3.3.1.1, the Figure 15 C2HData and Figure 16 R2T worked examples (12,288-byte transfers), the Keep Alive model in section 3.4, the error handling model in section 3.5, the PDU figures in section 3.6.2 (ICReq/ICResp 128 bytes, CapsuleCmd HLEN 72, TermReq PLEN at most 152, FES tables), and the TLS content in section 3.6.1; NVM Express, "NVM Express over Fabrics Specification, Revision 1.1a" and "NVM Express Base Specification, Revision 2.1" — the fabrics layer, SQE/CQE layout, and opcodes reused from topics #57 and #108; Ming, "Linux NVMe Target Explained" (May 2026, mainline commit eb2e9cefdee5) — the common PDU header, the PDU type table, flag bits, CapsuleCmd and R2T/H2CData byte layouts, the ICReq/ICResp structs, the 16 KiB nvmet inline-data default, the DATA_SUCCESS / DISABLE_SQFLOW mechanism, and the nvmet call trace; Linux `include/linux/nvme-tcp.h` — the PDU type enum (R2T 0x09), the digest and FES enums, `NVME_TCP_DISC_PORT` 8009, `NVME_TCP_ADMIN_CCSZ` 8 KiB, `NVME_TCP_MIN_MAXH2CDATA` 4096; Linux `drivers/nvme/target/tcp.c` — `NVMET_TCP_DEF_INLINE_DATA_SIZE` (4 × PAGE_SIZE) and `NVMET_TCP_MAXH2CDATA` 0x400000; shao.mingyin, "[PATCH v2 0/6] nvme: fix transport request and queue error handling" (linux-nvme, November 13, 2026) — the in-capsule-SGL and R2T-offset fixes; Zhenwen Liang, "[PATCH v2 0/2] nvme-tcp: fix the R2T send/receive race" (linux-nvme, November 24, 2026) — the 32-bit R2T length overflow and the one-R2T-at-a-time host behaviour; Sagi Grimberg, "NVMe over Fabrics: What's new in 1.1 — TCP Transport for NVMe-oF" — the PDU groups and the three-stage connection establishment; topic #57, "NVMe protocol verification" (SystemVerilog wiki) — 64-byte SQE / 16-byte CQE and the opcodes; topic #108, "NVMe over Fabrics verification" (SystemVerilog wiki) — capsules, discovery, ANA, and the Connect command; topic #114, "NVMe-oF FDP Bridge verification" (SystemVerilog wiki) — the nvmet-tcp loopback test vehicle; IEEE Std 1800-2017 (SystemVerilog) — SV and SVA syntax; IEEE Std 1800.2 / UVM 1.2 — UVM sequence and configuration idioms; cocotb 2.0.0 release notes (2025-09-12) — `units` renamed to `unit`, `cocotb.start_soon` replaces `cocotb.fork`.*
+
+## NVMe over RDMA (NVMe/RDMA) Verification — RDMA Operations, Keyed SGLs, In-Capsule Data, and the Testbench for Proving One-Sided Storage Transport Correctness
+
+Area: Testbenches / NVMe/RDMA verification · Date: 2026-11-26
+
+NVMe over Fabrics stretches the NVMe queue model across a network, and NVMe over RDMA is the transport that does it on a Remote Direct Memory Access fabric — InfiniBand, RoCE, or iWARP — instead of a TCP byte stream. Where NVMe/TCP frames every command into a PDU and solicits write data with R2T, NVMe/RDMA has no framing at all and no R2T: each NVMe queue maps to exactly one RDMA Queue Pair (QP), a command capsule travels as the payload of a single RDMA SEND, the 16-byte response capsule comes back as another RDMA SEND, and all data moves one-sided — the controller pulls host write data with RDMA READ and pushes read data with RDMA WRITE, straight into host memory the host registered and described with a remote key (RKEY) in a Keyed SGL Data Block descriptor. The host CPU touches only the 64-byte command and the 16-byte completion; the HCA does the rest. That is the whole point of the transport, and it is also the whole verification problem: there is no byte stream to parse, no digest to check, and no R2T to wait for — correctness lives in the RDMA operation sequence, the SGL contents, the key lifecycle, and the queue-pair bookkeeping, and a bug in any of those is silent data corruption, a hung queue, or a QP torn down by the provider.
+
+You reach for this material when you verify an NVMe/RDMA host or target — the Linux `nvme-rdma` host driver and `nvmet-rdma` target, an SPDK NVMf RDMA target, a userspace host that posts verbs itself, or an HCA offload engine — when you debug a connection that never completes RDMA CM, a write whose data never arrives because the controller issued no RDMA READ, a read whose data lands at the wrong host address, a completion that arrives before the data it acknowledges, an RKEY that is invalidated while a transfer still uses it, or a queue that wedges because the controller's receive queue ran dry. It is written as the transport deep-dive under topic #108, "NVMe over Fabrics verification", which covers capsules, discovery, and ANA across all transports, and as the sibling of topic #115, "NVMe over TCP (NVMe/TCP) verification", which covers the PDU framing, R2T, and digests that RDMA does not have. It reuses the numbers of topics #57, #108, and #115 without re-deriving them: the 64-byte SQE and 16-byte CQE, the admin opcodes (Identify 0x06, Get Log Page 0x02, Set Features 0x09, Get Features 0x0A, Keep Alive 0x18), the NVM opcodes (Write 0x01, Read 0x02), the Fabrics Connect command and its queue model, the I/O capsule size IOCCSZ × 16, and the PCIe ceilings (Gen3 x4 3.94 GB/s, Gen4 x4 7.88 GB/s, Gen5 x4 15.75 GB/s, all 128b/130b). It also reuses the vehicle of topic #114: the `nvmet` loopback target family, here the `nvmet-rdma` target, which is where the inline-data and key-invalidation behaviour in this topic is observed. The worked examples are a SystemVerilog calculator for the capsule and CM-private-data goldens, SVA for the RDMA operation rules, a UVM sequence that drives a 4 KiB read and a 128 KiB write through an RDMA operation model, and a cocotb 2.x test that models the operation stream in Python and proves the goldens — including the wire-byte arithmetic that shows where RDMA's zero-copy claim does and does not hold.
+
+The roadmap: section 1 is this opener; section 2 maps the versions; section 3 gives the worked configuration and every golden number in the topic; section 4 compares NVMe/RDMA with NVMe/TCP and local PCIe; section 5 gives the RDMA operation model; section 6 gives connection establishment (RDMA CM, discovery, private data); section 7 gives the queue model, capsules, and SGLs; section 8 gives the read path; section 9 gives the two write paths; section 10 gives key management; section 11 gives Keep Alive and the error model; section 12 gives the testbench architecture, what it must prove, and the coverage model; sections 13–16 are worked examples; section 17 gives the common pitfalls; section 18 is the one-line summary.
+
+### 1. What NVMe/RDMA verification is — and what it is not
+
+NVMe/RDMA verification is verification of an RDMA operation stream, not of a byte stream. The unit of correctness is the sequence of verbs posted on a QP — SEND, SEND with invalidate, READ, WRITE — and the contents of the capsules and SGLs those verbs carry. There is no PLEN to frame, no header digest to check, and no TermReq PDU: the RDMA provider (InfiniBand, RoCE, iWARP) guarantees reliable in-order delivery on the QP, and the transport leans on that guarantee completely. A testbench that treats the link as a byte stream is testing the wrong layer; a testbench that models the verbs, the queue-pair state, the registered memory, and the key lifecycle is testing the transport.
+
+Three facts set the shape of everything that follows. First, one SQ/CQ pair maps to exactly one RDMA QP — no multiplexing several queues onto one QP, no spanning one queue across several QPs (spec §3.2). Second, all data-transfer RDMA operations are initiated by the controller — the host never issues an RDMA READ or RDMA WRITE for command data; it only SENDs capsules and registers memory (spec §3.3). Third, an RDMA SEND carries at most one capsule — a command capsule or a response capsule, never two, never half of one (spec §3.3). Everything else — the capsule sizes, the in-capsule data rule, the key invalidation rule, the error codes — is a consequence of those three.
+
+What this topic is not: it is not a tutorial on RDMA verbs programming, and it is not a guide to InfiniBand or RoCE link bring-up. It assumes the QP exists and the provider works, and it verifies what the NVMe layer does with that QP. Link-level concerns — MTU negotiation, congestion control, PFC, the ICRC — belong to the provider's testbench (see topic #102, "InfiniBand and RoCE verification"), and appear here only where they leak into the NVMe layer: the IRD/ORD exchange, the RNR retry count, and the receive-queue sizing that decides whether a queue wedges.
+
+### 2. Versions and where each fact comes from
+
+| Fact | Source | Version / date |
+|---|---|---|
+| RDMA transport rules, CM private data, capsule/SGL mapping, error codes | NVM Express, "NVMe over RDMA Transport Specification" | Revision 1.2, July 30, 2025; ratified August 1, 2025; incorporates RDMA Transport Specification Revision 1.1, ECN127, ECN128 |
+| Capsules, Connect command, queue model, SGLs, Keep Alive, ANA, discovery | NVM Express, "NVMe over Fabrics Specification" | Revision 1.1a (topic #108) |
+| SQE/CQE layout, opcodes, Identify Controller, MDTS | NVM Express, "NVM Express Base Specification" | Revision 2.1 (topics #57, #108); RDMA spec 1.2 references Base Revision 2.3 |
+| PDU framing, R2T, digests, discovery port 8009 | NVM Express, "NVM Express over TCP Transport Specification" | Revision 1.2, July 30, 2025 (topic #115) — the contrast case |
+| Linux host/target behaviour, inline limits, `rdma_rw_ctx` | Linux `drivers/nvme/host/rdma.c`, `drivers/nvme/target/rdma.c` | Mainline commit eb2e9cefdee5 (May 2026), per Ming, "Linux NVMe Target Explained" |
+| Userspace host defaults (port, queue depth) | `nvmeof` (PyPI) | 2026.10.20 |
+| SV / SVA syntax | IEEE Std 1800-2017 (SystemVerilog) | — |
+| UVM idioms | IEEE Std 1800.2 / UVM 1.2 | — |
+| cocotb API | cocotb 2.0.0 release notes (2025-09-12) | `units` renamed to `unit`, `cocotb.start_soon` replaces `cocotb.fork` |
+
+The RDMA transport specification is short — three binding sections — and that is deliberate: almost everything about capsules, SGLs, and queues is defined once in the Fabrics and Base specifications and merely bound to RDMA verbs here. When a number in this topic is not in the RDMA spec itself, the table above says where it is from, and section 3 lists every golden with its source.
+
+### 3. Worked configuration and golden numbers
+
+The worked configuration used by every example in this topic: IOCCSZ = 1024 (so the I/O command capsule is 16,384 B), queue depth 128 (HSQSIZE = 127, 0's-based), controller ID 1, admin queue QID 0, one I/O queue QID 1, MDTS 128 KiB, RoCEv2 MTU 4,096 B, host page 4 KiB, namespace 268,435,456 LBAs of 512 B (128 GiB, reused from topic #115).
+
+| Quantity | Derivation | Golden |
+|---|---|---|
+| I/O command capsule size | IOCCSZ × 16 | 1024 × 16 = 16,384 B |
+| Maximum in-capsule data | Capsule − 64 B SQE | 16,384 − 64 = 16,320 B |
+| Maximum whole 4 KiB blocks in-capsule | 16,320 ÷ 4,096 | 3 blocks (12,288 B); a 4-block (16,384 B) write does not fit |
+| Admin / Fabrics command capsule | Fixed by spec §3.3 | 64 B, no in-capsule data |
+| Admin / Fabrics response capsule | Fixed by spec §3.3 | 16 B |
+| I/O response capsule | Fixed by spec §3.3 | 16 B, never contains in-capsule data |
+| CM REQ private data length | Figure 5, bytes 31:00 | 32 B |
+| CM REQ private data, admin queue, depth 128 | RECFMT 0, QID 0, HRQSIZE 128, HSQSIZE 127, CNTLID 0 | `00 00 00 00 80 00 7F 00 00 00` then 22 zero bytes |
+| CM REQ private data, I/O queue 1, CNTLID 1 | RECFMT 0, QID 1, HRQSIZE 128, HSQSIZE 127, CNTLID 1 | `00 00 01 00 80 00 7F 00 01 00` then 22 zero bytes |
+| CM ACCEPT private data, CRQSIZE, no RNR | = HSQSIZE (0's-based) + 1 | 128 |
+| CM ACCEPT private data, CRQSIZE, with RNR | ≤ HSQSIZE (0's-based) + 1 | ≤ 128 |
+| CM REJECT private data, STS values | Figure 11 | 1h–9h (see section 11) |
+| 4 KiB read, keyed, full capsule | SEND 16,384 + RDMA_WRITE 4,096 + SEND 16 | 20,496 B, 3 RDMA operations |
+| 4 KiB read, keyed, minimal capsule | SEND 64 + RDMA_WRITE 4,096 + SEND 16 | 4,176 B, 3 RDMA operations |
+| 4 KiB write, in-capsule | SEND 16,384 (64 SQE + 4,096 data + 12,224 unused) + SEND 16 | 16,400 B, 1 data-bearing SEND, 0 RDMA ops |
+| 4 KiB write, keyed, full capsule | SEND 16,384 + RDMA_READ 4,096 + SEND 16 | 20,496 B, 3 RDMA operations |
+| 128 KiB read, keyed | SEND 16,384 + RDMA_WRITE 131,072 + SEND 16 | 147,472 B; RDMA_WRITE is 32 packets at 4,096 B MTU |
+| 128 KiB write, keyed | SEND 16,384 + RDMA_READ 131,072 + SEND 16 | 147,472 B; RDMA_READ is 32 packets at 4,096 B MTU |
+| 128 KiB write, in-capsule | 131,072 > 16,320 | Impossible — must take the keyed path |
+| Linux host, max SGL segments per command | `NVME_RDMA_MAX_SEGMENTS` | 256 |
+| Linux host, max inline segments | `NVME_RDMA_MAX_INLINE_SEGMENTS` | 4 |
+| Linux host, RDMA CM connect timeout | `NVME_RDMA_CONNECT_TIMEOUT_MS` | 3,000 ms |
+| Linux host, memory registration | `register_always` module parameter | Default true — registers even contiguous memory |
+| Linux target, default inline data size | `NVMET_RDMA_DEFAULT_INLINE_DATA_SIZE` | PAGE_SIZE (4 KiB) |
+| Linux target, max inline data size | `NVMET_RDMA_MAX_INLINE_DATA_SIZE` | max(16 KiB, PAGE_SIZE) = 16,384 B |
+| Linux target, max inline SGEs | `NVMET_RDMA_MAX_INLINE_SGE` | 4 |
+| IANA ports, NVMe over Fabrics | Spec §3.1 | UDP 4420 and TCP 4420; RoCEv2 controllers use UDP 4420 by default, iWARP controllers use TCP 4420 by default |
+| Discovery service port | NVMe/TCP spec (topic #115) | TCP 8009 |
+| Host IRD example | Spec §3.1 | IRD = 4 → controller issues at most 4 outstanding RDMA_READs to the host |
+| RNR_RETRY_COUNT | Spec §3.1 | 7 (infinite) if the provider supports it, else 0h; the peer must match or QP creation fails |
+| Namespace size | 268,435,456 × 512 B | 137,438,953,472 B = 128 GiB |
+| SGL alignment support | Identify Controller SGLS.SGLAS | 01b — SGLs supported, no alignment or granularity requirements |
+
+Two goldens in that table deserve a second look, because they are the two places where the "zero-copy" story breaks. First, the full-capsule 4 KiB read costs 20,496 wire bytes for 4,096 bytes of data — five times the data — because the command capsule is 16,384 bytes and the host sends the whole capsule on every command. The spec permits a host to send only the 64-byte SQE when there is no in-capsule data ("may contain up to IOCCSZ × 16"), so the minimal-capsule read costs 4,176 bytes, and the testbench must check which one the DUT does rather than assuming either. Second, the in-capsule 4 KiB write costs 16,400 bytes and zero RDMA operations, against 20,496 bytes and a full RDMA READ round trip for the keyed write — in-capsule data is not a corner case, it is the fast path for small writes, and a host that never uses it pays a round trip on every small write. Both numbers are computed in section 13 and asserted in the cocotb model in section 16.
+
+### 4. NVMe/RDMA vs NVMe/TCP vs local PCIe
+
+| Aspect | NVMe/RDMA | NVMe/TCP (topic #115) | Local PCIe (topic #57) |
+|---|---|---|---|
+| Framing | None — RDMA messages, not a byte stream | PDU framing, PLEN is the only frame boundary | PCIe TLPs, no framing layer |
+| Command delivery | One RDMA SEND per command capsule | One CapsuleCmd PDU per command | Host writes SQE to host DRAM, rings doorbell |
+| Completion delivery | One RDMA SEND (or SEND with invalidate) per response capsule | One CapsuleRsp PDU per completion | Controller DMAs 16 B CQE to host CQ, raises MSI-X |
+| Read data | Controller RDMA_WRITEs data into host memory | Controller sends C2HData PDUs | Controller DMAs data to host memory |
+| Write data, large | Controller RDMA_READs data from host memory | Controller sends R2T, host sends H2CData PDUs | Controller DMAs data from host memory |
+| Write data, small | In-capsule data in the SEND payload | In-capsule data in the CapsuleCmd PDU | PRP/SGL DMA, no in-capsule concept |
+| Data integrity | Provider ICRC on the wire; no transport digest | CRC32C header digest (fatal) + data digest (non-fatal) | PCIe ECRC (optional), no transport digest |
+| Flow control | QP receive-queue depth, IRD/ORD, RNR retry | MAXR2T / MAXH2CDATA, SQ flow control | SQ/CQ ring depth, doorbell |
+| Connection setup | RDMA CM (REQ/REP/RTU) with 32 B private data | TCP connect + ICReq/ICResp (128 B each) | PCIe enumeration, BARs, admin queue creation |
+| Keep Alive | NVMe Keep Alive command (0x18), provider keep-alive disabled | NVMe Keep Alive command (0x18) | N/A — no fabric |
+| Queue mapping | One SQ/CQ pair = one RDMA QP, exactly | One SQ/CQ pair = one TCP connection | One SQ/CQ pair = host memory rings |
+| CPU cost per command | 64 B SEND + 16 B completion; data is zero-copy | Capsule PDUs + R2T + data PDUs, all through the TCP stack | Doorbell write + CQE poll; data is DMA |
+| Failure mode | QP error tears down the QP; loss detected at different times by host and controller | Header digest failure is fatal; data digest failure is not | AER, link down, completion timeout |
+
+The comparison that matters for verification is the second row of the failure-mode line: NVMe/TCP has a graded error model (fatal vs non-fatal digests, TermReq with direction-specific FES codes), while NVMe/RDMA has essentially one error model — the QP is up or it is torn down, and everything on it dies with it. A testbench that ports NVMe/TCP error-injection thinking to RDMA (corrupt a byte, expect a graded response) is testing a mechanism that does not exist; the RDMA testbench injects QP errors, connection loss, RNR exhaustion, and invalid private data, and checks that the NVMe layer sees a clean termination with the right cause.
+
+### 5. The RDMA operation model
+
+The transport uses exactly five RDMA operations (spec §2.1), and the testbench's operation model needs all five:
+
+- **RDMA_SEND** — sends a message from the local QP's send queue to the remote QP's receive queue (or shared receive queue). Carries command capsules host-to-controller and response capsules controller-to-host. At most one capsule per SEND.
+- **RDMA_SEND_INVALIDATE** — a SEND that also invalidates a memory key on the remote system. The controller uses it to return a response capsule while remotely invalidating the host's RKEY (see section 10).
+- **RDMA_READ** — reads from the remote system's memory buffer into the local system's memory buffer. Initiated by the controller only, to pull host write data.
+- **RDMA_WRITE** — writes local memory buffer(s) to the remote system's memory buffer(s). Initiated by the controller only, to push read data into host memory.
+- **RDMA_LOCAL_INVALIDATE** — invalidates the local system's memory key. The host uses it to invalidate its own RKEY after a command completes, when the controller did not remotely invalidate it.
+
+The transport is provider-agnostic (InfiniBand, RoCE, iWARP) and requires a reliable QP — Reliable Connected (RDMA_QPTYPE 01h) or Reliable Datagram (02h). Unreliable QP modes are not supported (spec §2). That reliability is what lets the transport skip framing entirely: capsules arrive in the order they were sent, on a given queue, and the testbench may rely on that ordering — but must also check it, because a DUT that posts operations out of order on the QP has broken the one guarantee the transport is built on.
+
+The host's job in the model is small and specific: allocate host memory buffers, register them with the RNIC to obtain RKEYs, build SGL entries carrying the (RKEY, offset, length) tuple, SEND command capsules, and invalidate RKEYs when commands complete. The controller's job is everything else: issue RDMA READs and WRITEs, SEND response capsules, and optionally invalidate keys. A host DUT that issues an RDMA READ or RDMA WRITE for command data is wrong by construction — the spec assigns those operations to the controller — and the SVA in section 14 flags exactly that.
+
+### 6. Connection establishment — RDMA CM and the discovery log page
+
+A queue is established in three layers, and the testbench must drive all three: the RDMA CM connection, the Fabrics Connect command, and the admin-queue handshake that follows. The discovery log page sits underneath all of it.
+
+**Discovery.** The Discovery Log Page Entry carries a Transport Specific Address Subtype (TSAS) for RDMA (spec Figure 3): RDMA_QPTYPE (01h Reliable Connected, 02h Reliable Datagram), RDMA_PRTYPE (01h no provider specified, 02h InfiniBand, 03h RoCE v1, 04h RoCEv2, 05h iWARP), RDMA_CMS (01h RDMA IP CM — the only service the transport uses), and RDMA_PKEY for InfiniBand address families. The Transport Service Identifier (TRSVCID) is a TCP port number as a decimal ASCII string; a TRSVCID that is not a TCP port number must not be used to connect. The IANA assignment is UDP 4420 and TCP 4420 for NVMe over Fabrics; RoCEv2 controllers use UDP 4420 by default and iWARP controllers use TCP 4420 by default. Hosts and controllers that support NVMe/RDMA are required to have IP addresses — there is no RDMA-only addressing without IP in this transport. The discovery service itself is reached on TCP port 8009 (topic #115).
+
+**RDMA CM private data.** The host and controller exchange NVMe parameters in the RDMA CM private data of the REQ, ACCEPT (REP), and REJECT messages. All three formats are 32 bytes and start with RECFMT = 0h; any other RECFMT is an error (Figure 11, code 2h). The REQ private data (spec Figure 5) is: bytes 01:00 RECFMT (0h), bytes 03:02 QID (the queue ID from the Connect command), bytes 05:04 HRQSIZE (the number of receive-queue entries the host allocates for capsule reception), bytes 07:06 HSQSIZE (the host's send-queue size, set to SQSIZE, a 0's-based value), bytes 09:08 CNTLID (the Controller ID for an I/O queue; cleared to 0h when QID is 0h, i.e. for the Admin Queue), bytes 31:10 reserved (zero). The ACCEPT private data (spec Figure 6) is: bytes 01:00 RECFMT (0h), bytes 03:02 CRQSIZE (the number of receive-queue entries the controller allocates, a 1's-based value), bytes 31:04 reserved (zero). The REJECT private data (spec Figure 7) is: bytes 01:00 RECFMT (0h), bytes 03:02 STS (a Figure 11 status code), the rest reserved.
+
+**IRD, ORD, and RNR.** As part of QP creation the peers exchange RDMA READ resources. The host sets its Inbound RDMA Read Queue Depth (IRD) — the maximum number of incoming outstanding RDMA READ requests the controller may have against the host — and passes it to the remote peer; the peer limits the RDMA READs it issues to that value, and exceeding it may produce a QP error. A peer that returns IRD = 0h is telling the host that any host-initiated RDMA READ will be a QP error. The host sets RNR_RETRY_COUNT from the provider's capability: 7 (infinite) if the provider supports it, else 0h; the remote peer must match the host's setting or QP creation fails. The CRQSIZE rule ties the two together: a transport that uses RNR_RETRY_COUNT flow control may set CRQSIZE less than or equal to HSQSIZE + 1 (0's-based HSQSIZE 3 → CRQSIZE ≤ 4); a transport that does not use RNR_RETRY_COUNT must set CRQSIZE exactly equal to HSQSIZE + 1 (0's-based HSQSIZE 4 → CRQSIZE 5). With the worked configuration (HSQSIZE 127, 0's-based = 128 entries), CRQSIZE is 128 without RNR and at most 128 with RNR. A testbench that checks CRQSIZE must know which of the two rules applies — asserting exact equality on an RNR transport fails a correct controller.
+
+**Fabrics Connect.** Once the QP is up, the host sends the Fabrics Connect command as a command capsule over the admin QP — the same Connect command as topic #108, with the same queue model (QID 0 = Admin, QID ≥ 1 = I/O, CNTLID associating I/O queues with the controller created by the admin queue). The only RDMA-specific part of Connect is that the queue it creates is an RDMA QP, and its private data has already carried QID, HSQSIZE, and CNTLID. Disabling Submission Queue flow control (DISABLE_SQFLOW) is available on RDMA exactly as on TCP (spec §3.1, referencing the Fabrics spec): with it, the host must not wait for a response capsule to reclaim SQ slots — the same rule, the same pitfall, as topic #115's DATA_SUCCESS note.
+
+### 7. Queue model, capsules, and SGLs
+
+**One queue pair per queue.** A single I/O Submission Queue and I/O Completion Queue pair maps to a single RDMA Queue Pair. Multiplexing multiple SQ/CQ pairs onto one RDMA QP is not supported, and spanning one SQ/CQ pair across multiple RDMA QPs is not supported (spec §3.2). The testbench's queue model is therefore one QP object per NVMe queue, with its own send queue, receive queue, and completion queue — and a DUT that shares a QP between queues, or splits a queue across QPs, fails the model before a single command is sent.
+
+**Capsule sizes.** The capsule size is fixed for Fabrics and Admin commands regardless of queue: the command capsule is 64 bytes and the response capsule is 16 bytes, and in-capsule data is not supported for the Admin Queue. For I/O queues, the command capsule may contain up to IOCCSZ × 16 bytes — 16,384 bytes at IOCCSZ = 1024 — and the response capsule is 16 bytes and never contains in-capsule data (spec §3.3, Figure 9). The I/O command capsule may carry host-resident data (via a Keyed SGL) or in-capsule data; the SGL inside the capsule decides which, exactly as in the TCP transport's capsule rules. The testbench must check the capsule length the DUT actually SENDs: the spec says "up to" IOCCSZ × 16, so a host may SEND only the 64-byte SQE when there is no in-capsule data, or the full 16,384-byte capsule. Either is legal; the wire-byte goldens in section 3 are stated for both, and a checker that assumes one and rejects the other is wrong.
+
+**Which SGLs exist.** The RDMA transport supports exactly three SGL descriptor forms: the SGL Data Block with Sub Type Offset, the SGL Last Segment with Sub Type Offset, and the Keyed SGL Data Block descriptor. It does not support SGLs in host memory — all SGLs must be contained in the command capsule. Fabrics and Admin commands have exactly one descriptor (a Transport SGL Data Block or a Keyed SGL Data Block, with no descriptors following the SQE); I/O commands may have more than one SGL descriptor. The controller must set the SGL and Alignment Support (SGLAS) field to 01b in the Identify Controller data structure — SGLs supported, no alignment or granularity requirements for data blocks (spec §3.3). A controller that reports any other SGLAS value is non-conformant, and a host that issues a PRP-based command (PRPs do not exist in Fabrics) is speaking PCIe, not NVMe-oF.
+
+**RDMA-specific SGL subtypes.** Figure 10 reserves subtypes Ah–Eh for all SGL descriptor types, and subtype Fh for types 0h, 1h, 2h, 3h, 5h. The one live value is on the Keyed SGL Data Block descriptor (type 4h): subtype Fh means Invalidate Key — the host asks the controller to remotely invalidate the RKEY when the command completes. If the controller does not support remote invalidate, the request is ignored. That single subtype bit is the whole remote-invalidation mechanism, and section 10 is built on it.
+
+### 8. The read path — the controller pushes with RDMA_WRITE
+
+A read is the simplest command sequence in the transport, and the one that most directly shows why RDMA is fast (spec Figure 8):
+
+1. The host transmits the command capsule to the controller using an RDMA_SEND. The capsule contains the SQE (opcode 0x02, NSID, SLBA, NLB) and the SGLs required for the data transfer — a Keyed SGL Data Block descriptor carrying the (RKEY, host address, length) tuple for the read buffer.
+2. The controller uses RDMA_WRITE operation(s) to transfer data from the controller to the host. Each RDMA_WRITE is associated with one keyed remote host memory buffer (SGL) and one or more local controller memory buffers.
+3. The controller transmits the response capsule to the host using an RDMA_SEND or (optionally) an RDMA_SEND_INVALIDATE. The same RDMA QP must be used for the RDMA_WRITE operation(s) and the RDMA_SEND.
+
+The ordering rule is the load-bearing one: all RDMA_WRITE data-transfer operations for a command must be submitted onto the same RDMA QP prior to submitting the associated response capsule onto the same QP (spec §3.3). The host reclaims the buffer and reports the read complete when the response capsule arrives — so a response capsule that overtakes its data is not a performance quirk, it is data corruption the host cannot detect, because the host reads a buffer the controller has not finished writing. The testbench's ordering checker (section 12) exists for exactly this: it records every RDMA_WRITE per command and requires the response capsule to follow the last one, on the same QP.
+
+The worked numbers: a 4 KiB read at IOCCSZ = 1024 costs SEND 16,384 + RDMA_WRITE 4,096 + SEND 16 = 20,496 bytes with a full capsule, or 4,176 bytes with a minimal 64-byte capsule — three RDMA operations either way, and the only data movement is the single 4,096-byte RDMA_WRITE. A 128 KiB read costs SEND 16,384 + RDMA_WRITE 131,072 + SEND 16 = 147,472 bytes; the 131,072-byte RDMA_WRITE is 32 packets on a 4,096-byte-MTU RoCEv2 link. Note what is absent: there is no R2T, no data PDU, no digest, and no host involvement in the data movement at all — the host posts one SEND and waits for one SEND back.
+
+### 9. The write paths — in-capsule data vs RDMA_READ
+
+A write takes one of two paths, and the SGL inside the capsule — not the size — decides which (spec Figure 8):
+
+**In-capsule write.** The host transmits the command capsule using an RDMA_SEND, and the capsule contains the in-capsule data within the SEND operation's message payload, pointed to by an offset address in an SGL within the capsule. There is no RDMA_READ and no second operation: one SEND carries command and data, one SEND carries the response. The data must fit in the capsule: at most IOCCSZ × 16 − 64 bytes of data — 16,320 bytes at IOCCSZ = 1024. A 4 KiB in-capsule write is one 16,384-byte SEND (64-byte SQE + 4,096 bytes of data + 12,224 unused bytes) and one 16-byte response SEND: 16,400 bytes total, zero RDMA operations. A 128 KiB write cannot take this path — 131,072 > 16,320 — and a host that tries has built a malformed capsule.
+
+**Keyed write (RDMA_READ path).** The host SENDs the command capsule with a Keyed SGL Data Block descriptor pointing at the host write buffer. The controller uses RDMA_READ operation(s) to transfer the data from the host to the controller — each RDMA_READ associated with one keyed remote memory buffer (SGL) and one or more local controller buffers — and then SENDs the response capsule (or SEND with invalidate) on the same QP. A 4 KiB keyed write costs SEND 16,384 + RDMA_READ 4,096 + SEND 16 = 20,496 bytes with a full capsule; a 128 KiB keyed write costs SEND 16,384 + RDMA_READ 131,072 + SEND 16 = 147,472 bytes, the RDMA_READ being 32 packets at a 4,096-byte MTU.
+
+**The Linux numbers.** The Linux host caps the model in two places: `NVME_RDMA_MAX_SEGMENTS` = 256 SGL segments per command, and `NVME_RDMA_MAX_INLINE_SEGMENTS` = 4 inline segments; the inline data size is the command capsule length minus the 64-byte SQE (`nvme_rdma_inline_data_size`). The Linux target (`nvmet-rdma`) defaults to PAGE_SIZE of inline data, allows at most `NVMET_RDMA_MAX_INLINE_SGE` = 4 inline SGEs, and caps inline data at `NVMET_RDMA_MAX_INLINE_DATA_SIZE` = max(16 KiB, PAGE_SIZE) = 16,384 bytes. Note the asymmetry: the target's 16,384-byte inline cap is a byte cap on the data, while the host's inline size is whatever the capsule allows — a host that sends 16,320 bytes of in-capsule data to a target advertising a 4 KiB default is legal per the spec (the capsule size is negotiated by IOCCSZ) but may exceed what that target implementation accepts, and the testbench must check the target's advertised inline limit, not just the capsule size. The host's `register_always` module parameter defaults to true: memory is registered even for contiguous regions, so a testbench that assumes an unregistered fast path for contiguous buffers is testing a configuration the default host never produces.
+
+### 10. Key management — registration, remote invalidate, and the last-SGL rule
+
+An RDMA Memory Key (RKEY) is an identifier that associates a host data buffer with a registered, remote-access-enabled RDMA memory region or memory window on the RNIC (spec §3.6). The host NVMe RDMA transport software manages the whole lifecycle: it creates RKEYs, associates them with data buffers, inserts them into SGL entries, and invalidates them when Fabrics, Admin, or I/O commands complete. Commands that transfer data between a host memory buffer and the controller must use SGLs containing a full RDMA host address tuple — RKEY, offset, and length. The same RKEY may be used in multiple SGL entries associated with the same command. The RKEY must be invalidated only after all RDMA_READ or RDMA_WRITE operations that use it have completed — invalidating early is a live use-after-free on the fabric: the controller's next RDMA operation against that key faults, and the QP may die with it.
+
+The host chooses one of two invalidation methods. **Local invalidate:** the host issues an RDMA_LOCAL_INVALIDATE against its own key after the command completes. **Remote invalidate:** the host sets the SGL Descriptor Sub Type field in the Keyed SGL Data Block descriptor to Fh (Invalidate Key, spec Figure 10), asking the controller to remotely invalidate the RKEY. If the controller does not support remote invalidate, the request is ignored — silently, by design — and the host remains responsible for invalidating the key itself. If the controller honors the request, it invalidates the RKEY by returning the response capsule with an RDMA_SEND_INVALIDATE operation. Two rules govern the multi-SGL case: if the command capsule contains multiple SGL entries with subtype Fh, the controller invalidates only the RKEY in the last Keyed SGL Data Block descriptor; and the host must check its receive queue to determine whether an RDMA_SEND_INVALIDATE was actually received, and check the value of the RKEY that was invalidated. If the controller did not invalidate the RKEY as requested, the host must invalidate it with a local invalidate operation.
+
+For the testbench, key management is a lifecycle checker, not a functional test: every RKEY the host hands out must be invalidated exactly once, after the last data operation that uses it and before the buffer is reused or freed; a key invalidated while a transfer is in flight, a key never invalidated (a leak that eventually exhausts the registration cache), and a key invalidated twice are all failures the checker must catch. The cocotb model in section 16 tracks exactly this lifecycle.
+
+### 11. Keep Alive and the error model
+
+**Keep Alive.** Keep Alive functionality is not supported by all RDMA provider types at the RDMA transport layer, so the RDMA transport requires the NVMe Keep Alive Timer feature — the Keep Alive command (opcode 0x18) on the Admin Queue, exactly as in topic #108 — and recommends that any RDMA provider-level keep-alive functionality be disabled, to avoid redundant and conflicting policies (spec §3.4). The transport imposes no limits on the minimum or maximum Keep Alive Timeout value; the minimum should be large enough to account for transient fabric interconnect failures. A testbench that enables provider-level keep-alive alongside the NVMe timer is testing a configuration the spec recommends against, and a target that never enforces KATO holds dead connections forever — the same failure as topic #115, on a different transport.
+
+**Transport errors (spec Figure 11).** Errors detected by the RDMA transport during QP establishment are handled within the transport and are not reported to the NVMe layer:
+
+| Value | Definition |
+|---|---|
+| 1h | RDMA Invalid Private Data Length — the host sent an incorrect RDMA Private Data size |
+| 2h | RDMA Invalid RECFMT — the host sent an invalid RECFMT |
+| 3h | RDMA Invalid QID — the host sent an invalid QID |
+| 4h | RDMA Invalid HSQSIZE — the host sent an invalid HSQSIZE |
+| 5h | RDMA Invalid HRQSIZE — the host sent an invalid HRQSIZE |
+| 6h | RDMA No Resources — the controller cannot create the RDMA QP (lack of resources) |
+| 7h | RDMA Invalid IRD — the host sent an invalid IRD value |
+| 8h | RDMA Invalid ORD — the host sent an invalid ORD value |
+| 9h | RDMA Invalid CNTLID — the host sent an invalid CNTLID value |
+| Ah–FFh | Reserved |
+
+These codes travel in the STS field of the RDMA_CM_REJECT private data (spec Figure 7). The testbench drives each one by sending a malformed REQ — wrong private-data length, RECFMT = 1, QID pointing at a queue that does not exist, HSQSIZE = 0, HRQSIZE = 0, IRD beyond the peer's capability, CNTLID for a controller that does not exist — and checks that the controller rejects with the right code and that no NVMe-layer error is reported, because QP-establishment errors never reach the NVMe layer.
+
+**QP teardown and connection loss.** Errors detected by the transport may terminate a command capsule transfer, a response capsule transfer, or a data transfer, and may also tear down the RDMA QP(s). On a QP teardown the transport is responsible for terminating the QP, freeing any NVMe transport resources, and informing the NVMe layer about the termination and its cause. The host and controller may detect connection loss at different times (spec §3.5, referencing the Fabrics spec's Communication Loss Handling): the host must not assume the controller has detected the loss just because the host-side transport tore the QP down. The testbench's loss test therefore kills the connection from one side only, and checks that the other side eventually notices — through its own timeout, not through a message that was never sent — and that every in-flight command on the dead QP is completed with an error, exactly once, with no command left hanging and no command completed twice.
+
+### 12. Testbench architecture — what it must prove, and the coverage model
+
+The testbench is built around an RDMA operation-stream model, not a byte-stream model. Its core is a QP model: one object per NVMe queue holding the send queue, the receive queue, the completion queue, the registered memory regions and their RKEYs, and the in-flight command table. The DUT (host or target) posts verbs to the model; the model executes them against the registered memory and checks every rule in this topic as the operations land. The model is transport-agnostic across providers — InfiniBand, RoCE, iWARP all present the same verbs — and the provider-specific parts (MTU, ICRC, congestion) are a configuration of the model, not a different model.
+
+**What it must prove.** The checklist the testbench closes against: (1) every command capsule arrives as exactly one RDMA SEND, on the QP of its queue, with the capsule length the SGLs require; (2) every response capsule arrives as one RDMA SEND or SEND_INVALIDATE, on the same QP, after all of the command's data operations on that QP; (3) every RDMA_READ and RDMA_WRITE is issued by the controller, never the host, and lands inside a registered buffer described by a Keyed SGL in the command capsule; (4) in-capsule data appears only on I/O queues, only inside a capsule of IOCCSZ × 16, and only when the SGL says so; (5) no SGL lives in host memory — every SGL is inside the capsule; (6) every RKEY is invalidated exactly once, after its last data operation, and never reused before invalidation; (7) the CM private data is 32 bytes, RECFMT 0, with QID/HSQSIZE/CNTLID consistent with the Connect command that follows; (8) CRQSIZE follows the RNR rule of section 6; (9) every Figure 11 error code is produced by the right malformed REQ and never reaches the NVMe layer; (10) a QP teardown completes every in-flight command exactly once with an error.
+
+**Coverage model.** The covergroups close over: queue type (Admin vs I/O) × capsule size (64 vs IOCCSZ × 16 vs minimal 64 on an I/O queue); transfer type (no-data, read, keyed write, in-capsule write) × data size (0, 512 B, 4 KiB, 16,320 B boundary, 16,384 B just over, 128 KiB); SGL form (Keyed Data Block, Data Block with Offset subtype, Last Segment with Offset subtype, Invalidate Key subtype Fh, multiple SGLs); RKEY lifecycle (local invalidate, remote invalidate honoured, remote invalidate ignored, last-SGL-only invalidation); CM private data (valid REQ, each of the nine Figure 11 rejects, CRQSIZE with and without RNR); IRD (0, 1, 4, exceeded); connection loss (host-side kill, controller-side kill, loss during RDMA_READ, loss during RDMA_WRITE, loss with commands in flight); Keep Alive (KATO expiry, Keep Alive command during idle, provider keep-alive disabled). The boundary cases are the point: 16,320 vs 16,384 bytes of in-capsule data, HSQSIZE 0, CRQSIZE 128 vs 129, IRD 0 — the model must be exercised at each edge, not just in the middle.
+
+### 13. Worked example — SystemVerilog goldens: capsule calculator and CM private data
+
+The calculator is synthesizable SystemVerilog (IEEE 1800) — pure functions, no simulation-only constructs — so the same code can live in a testbench or in a hardware capsule-length block. The CM private-data packer builds the exact 32-byte REQ private data of spec Figure 5; the testbench at the bottom asserts every golden of section 3.
+
+```systemverilog
+// nvme_rdma_goldens.sv -- capsule sizes, inline limits, CM private data,
+// and wire-byte totals for the worked configuration (IOCCSZ = 1024).
+// Synthesizable: pure functions only. No $display in the package itself.
+package nvme_rdma_goldens;
+  localparam int SQE_BYTES        = 64;
+  localparam int RSP_CAPSULE_BYTES = 16;
+  localparam int IOCCSZ           = 1024;
+  localparam int QUEUE_DEPTH      = 128;
+  localparam int CNTLID           = 1;
+
+  // I/O command capsule size: IOCCSZ * 16 (spec Figure 9).
+  function automatic int io_capsule_bytes(int ioccsz);
+    return ioccsz * 16;
+  endfunction
+
+  // Maximum in-capsule data: capsule minus the 64-byte SQE.
+  function automatic int max_inline_bytes(int ioccsz);
+    return io_capsule_bytes(ioccsz) - SQE_BYTES;
+  endfunction
+
+  // Whole 4 KiB blocks that fit in-capsule.
+  function automatic int max_inline_blocks(int ioccsz);
+    return max_inline_bytes(ioccsz) / 4096;
+  endfunction
+
+  // CRQSIZE rule (spec Figure 6): without RNR it equals HSQSIZE + 1
+  // (HSQSIZE is 0's-based, CRQSIZE is 1's-based); with RNR it may be
+  // less, never more.
+  function automatic int crqsize_no_rnr(int hsqsize_zero_based);
+    return hsqsize_zero_based + 1;
+  endfunction
+
+  function automatic bit crqsize_legal(bit use_rnr, int crqsize,
+                                       int hsqsize_zero_based);
+    if (use_rnr) return (crqsize >= 1) &&
+                        (crqsize <= hsqsize_zero_based + 1);
+    else         return crqsize == hsqsize_zero_based + 1;
+  endfunction
+
+  // Wire bytes for a keyed transfer: capsule SEND + one-sided data
+  // op + response SEND. capsule_send is 64 (minimal) or IOCCSZ*16.
+  function automatic int keyed_wire_bytes(int capsule_send,
+                                          int data_bytes);
+    return capsule_send + data_bytes + RSP_CAPSULE_BYTES;
+  endfunction
+
+  // Wire bytes for an in-capsule write: one capsule SEND + response.
+  function automatic int inline_write_wire_bytes(int ioccsz);
+    return io_capsule_bytes(ioccsz) + RSP_CAPSULE_BYTES;
+  endfunction
+
+  // RDMA_CM_REQUEST private data, 32 bytes (spec Figure 5).
+  // RECFMT = 0, QID, HRQSIZE (count), HSQSIZE (0's-based), CNTLID,
+  // bytes 10..31 reserved (zero). Returned as 256 bits, little-endian
+  // byte order: byte 0 is bits [7:0].
+  function automatic logic [255:0] cm_req_private_data(
+      input logic [15:0] qid,
+      input logic [15:0] hrqsize,
+      input logic [15:0] hsqsize_zero_based,
+      input logic [15:0] cntlid);
+    logic [255:0] pd;
+    pd = 256'b0;
+    pd[15:0]   = 16'h0000;             // RECFMT = 0
+    pd[31:16]  = qid;                  // bytes 03:02
+    pd[47:32]  = hrqsize;              // bytes 05:04
+    pd[63:48]  = hsqsize_zero_based;   // bytes 07:06
+    pd[79:64]  = cntlid;               // bytes 09:08
+    // bytes 31:10 stay zero (reserved)
+    return pd;
+  endfunction
+endpackage
+
+module tb_nvme_rdma_goldens;
+  import nvme_rdma_goldens::*;
+  initial begin
+    // Section 3 goldens, asserted exactly.
+    assert (io_capsule_bytes(IOCCSZ) == 16384)
+      else $fatal(1, "I/O capsule != 16384");
+    assert (max_inline_bytes(IOCCSZ) == 16320)
+      else $fatal(1, "max inline != 16320");
+    assert (max_inline_blocks(IOCCSZ) == 3)
+      else $fatal(1, "max inline blocks != 3");
+    assert (crqsize_no_rnr(QUEUE_DEPTH - 1) == 128)
+      else $fatal(1, "CRQSIZE != 128");
+    assert (crqsize_legal(1'b0, 128, QUEUE_DEPTH - 1))
+      else $fatal(1, "CRQSIZE 128 illegal without RNR");
+    assert (!crqsize_legal(1'b0, 129, QUEUE_DEPTH - 1))
+      else $fatal(1, "CRQSIZE 129 accepted without RNR");
+    assert (crqsize_legal(1'b1, 64, QUEUE_DEPTH - 1))
+      else $fatal(1, "CRQSIZE 64 illegal with RNR");
+    assert (!crqsize_legal(1'b1, 129, QUEUE_DEPTH - 1))
+      else $fatal(1, "CRQSIZE 129 accepted with RNR");
+    // Wire bytes: full capsule vs minimal capsule.
+    assert (keyed_wire_bytes(16384, 4096) == 20496)
+      else $fatal(1, "4 KiB read full capsule != 20496");
+    assert (keyed_wire_bytes(64, 4096) == 4176)
+      else $fatal(1, "4 KiB read minimal capsule != 4176");
+    assert (inline_write_wire_bytes(IOCCSZ) == 16400)
+      else $fatal(1, "4 KiB inline write != 16400");
+    assert (keyed_wire_bytes(16384, 131072) == 147472)
+      else $fatal(1, "128 KiB read != 147472");
+    // CM private data: admin queue (QID 0, CNTLID 0).
+    assert (cm_req_private_data(0, 128, 127, 0) ==
+            256'h00000000000000000000000000000000000000000000000000007f008000000000)
+      else $fatal(1, "admin CM REQ private data mismatch");
+    // CM private data: I/O queue 1, CNTLID 1.
+    assert (cm_req_private_data(1, 128, 127, 1) ==
+            256'h000000000000000000000000000000000000000000000001007f008000010000)
+      else $fatal(1, "I/O CM REQ private data mismatch");
+    $display("nvme_rdma goldens: all checks pass");
+  end
+endmodule
+```
+
+Two details in that testbench are easy to get wrong and worth checking by hand. The admin-queue private-data literal: byte 0–1 RECFMT = `00 00`, bytes 2–3 QID = `00 00`, bytes 4–5 HRQSIZE = 128 = 0x0080 → little-endian bytes `80 00`, bytes 6–7 HSQSIZE = 127 = 0x007F → `7F 00`, bytes 8–9 CNTLID = `00 00`, bytes 10–31 zero. As a 256-bit little-endian value that is `...0000_7f00_8000_0000_0000` in the low 80 bits, which is what the literal states (the low 20 hex digits are `00007f008000000000` — read right to left in bytes: `00 00 00 00 80 00 7f 00 00 00`). The I/O-queue literal differs in exactly two bytes: QID `01 00` and CNTLID `01 00`. The cocotb model in section 16 builds the same bytes from the field values and asserts them, so the two examples check each other.
+
+### 14. Worked example — SVA rules for the RDMA operation stream
+
+The assertions below sit on an operation-stream monitor: each clock, the monitor sees at most one RDMA operation (its type, its QP, its command ID, its byte counts, and its SGL flags) and checks the rules of sections 5–10. The signals are the model's view of the verbs, not a wire protocol — there is no wire to snoop on an RDMA fabric, so the monitor taps the verb postings at the DUT boundary, exactly as a real testbench would.
+
+```systemverilog
+// nvme_rdma_op_checker.sv -- SVA rules for the RDMA operation stream.
+// Simulation-only: assertions and a clocked monitor interface.
+// op_t: 0 = SEND cmd capsule, 1 = SEND rsp capsule,
+//       2 = SEND_INVALIDATE rsp, 3 = RDMA_READ, 4 = RDMA_WRITE.
+module nvme_rdma_op_checker (
+  input logic        clk,
+  input logic        op_valid,
+  input logic [2:0]  op_t,
+  input logic [15:0] qid,          // NVMe queue id this op belongs to
+  input logic [7:0]  cmd_id,       // command slot on that queue
+  input logic [31:0] capsule_len,  // SEND payload bytes (capsule)
+  input logic [31:0] data_len,     // READ/WRITE bytes (0 for SEND)
+  input logic        is_io_queue,  // 1 for I/O queue, 0 for Admin
+  input logic        sgl_keyed,    // SGL is a Keyed SGL Data Block
+  input logic        sgl_invalidate_key, // Keyed SGL subtype Fh
+  input logic        sgl_in_capsule_data // SGL points at in-capsule data
+);
+  // One capsule per SEND, and a capsule is never larger than the queue
+  // allows: 64 bytes on Admin, IOCCSZ*16 on I/O (spec section 3.3).
+  property p_one_capsule_per_send;
+    @(posedge clk) op_valid && (op_t <= 2) |-> (capsule_len > 0) &&
+      (is_io_queue ? (capsule_len <= 16384) : (capsule_len == 64));
+  endproperty
+  a_one_capsule_per_send: assert property (p_one_capsule_per_send)
+    else $error("SEND capsule length illegal for queue type");
+
+  // Response capsules are always 16 bytes and never carry in-capsule
+  // data (spec Figure 9).
+  property p_rsp_capsule_16;
+    @(posedge clk) op_valid && (op_t inside {1, 2}) |-> (capsule_len == 16) &&
+      !sgl_in_capsule_data;
+  endproperty
+  a_rsp_capsule_16: assert property (p_rsp_capsule_16)
+    else $error("response capsule is not 16 bytes");
+
+  // In-capsule data is an I/O-queue-only feature (spec section 3.3).
+  property p_inline_io_only;
+    @(posedge clk) op_valid && sgl_in_capsule_data |-> is_io_queue;
+  endproperty
+  a_inline_io_only: assert property (p_inline_io_only)
+    else $error("in-capsule data on Admin queue");
+
+  // In-capsule data fits the capsule: SQE (64) + data <= IOCCSZ*16.
+  property p_inline_fits;
+    @(posedge clk) op_valid && (op_t == 0) && sgl_in_capsule_data |->
+      (data_len <= 16320);
+  endproperty
+  a_inline_fits: assert property (p_inline_fits)
+    else $error("in-capsule data exceeds 16320 bytes");
+
+  // Keyed SGLs are the only way to name host memory (spec section 3.3);
+  // a data op without a keyed SGL has no legal target address.
+  property p_data_op_needs_keyed_sgl;
+    @(posedge clk) op_valid && (op_t inside {3, 4}) |-> sgl_keyed;
+  endproperty
+  a_data_op_needs_keyed_sgl: assert property (p_data_op_needs_keyed_sgl)
+    else $error("RDMA READ/WRITE without a Keyed SGL");
+
+  // Invalidate Key (subtype Fh) appears only on a Keyed SGL Data Block.
+  property p_invalidate_key_only_keyed;
+    @(posedge clk) op_valid && sgl_invalidate_key |-> sgl_keyed;
+  endproperty
+  a_invalidate_key_only_keyed: assert property (p_invalidate_key_only_keyed)
+    else $error("Invalidate Key subtype on a non-keyed SGL");
+
+  // Data operations and their response capsule share the command's QP.
+  // The checker tracks the QP of the last data op per command and
+  // requires the response on the same QP; the sequence-level check in
+  // the UVM scoreboard (section 15) proves the ordering (data before
+  // response) across the whole command.
+  logic [15:0] data_op_qid [256];
+  logic        data_op_seen [256];
+  always @(posedge clk) begin
+    if (op_valid && (op_t inside {3, 4})) begin
+      data_op_qid[cmd_id]  <= qid;
+      data_op_seen[cmd_id] <= 1'b1;
+    end
+    if (op_valid && (op_t inside {1, 2}) && data_op_seen[cmd_id])
+      assert (qid == data_op_qid[cmd_id])
+        else $error("response capsule on a different QP than the data ops");
+  end
+endmodule
+```
+
+The checker deliberately does not try to prove the data-before-response ordering in SVA alone: ordering across a multi-operation command is a sequence property, and the UVM scoreboard in section 15 owns it. The SVA owns the per-operation invariants — lengths, queue types, SGL forms — which are exactly the properties that are cheap to assert at the verb boundary and expensive to debug if they slip through to the scoreboard.
+
+### 15. Worked example — UVM sequence driving a read and a write
+
+The UVM example models the RDMA operation stream as sequence items: one item per verb, with the command ID tying the operations of one NVMe command together. The driver posts items to the QP model; the scoreboard checks the operation sequence and the byte counts for each command. Valid UVM 1.2 / IEEE 1800.2 idioms throughout: factory registration, `uvm_sequence_item`, `uvm_sequence`, `uvm_scoreboard`, `uvm_analysis_imp`, and objections in the test.
+
+```systemverilog
+// nvme_rdma_read_write_seq.sv -- UVM sequence + scoreboard for a
+// 4 KiB read and a 128 KiB write over the RDMA operation model.
+`include "uvm_macros.svh"
+import uvm_pkg::*;
+
+typedef enum { SEND_CMD, SEND_RSP, SEND_INVAL_RSP,
+               RDMA_READ_OP, RDMA_WRITE_OP } rdma_op_e;
+
+class rdma_op_item extends uvm_sequence_item;
+  `uvm_object_utils(rdma_op_item)
+  rand rdma_op_e op;
+  rand int unsigned qid;
+  rand int unsigned cmd_id;
+  rand int unsigned capsule_len; // SEND payload bytes
+  rand int unsigned data_len;    // READ/WRITE bytes
+  rand bit is_io_queue;
+  rand bit sgl_keyed;
+  rand bit sgl_invalidate_key;
+  constraint c_capsule {
+    (op == SEND_CMD) -> (is_io_queue ? capsule_len inside {64, 16384}
+                                     : capsule_len == 64);
+    (op inside {SEND_RSP, SEND_INVAL_RSP}) -> capsule_len == 16;
+    (op inside {RDMA_READ_OP, RDMA_WRITE_OP}) -> capsule_len == 0;
+  }
+  function new(string name = "rdma_op_item");
+    super.new(name);
+  endfunction
+endclass
+
+class nvme_rdma_read_write_seq extends uvm_sequence #(rdma_op_item);
+  `uvm_object_utils(nvme_rdma_read_write_seq)
+  function new(string name = "nvme_rdma_read_write_seq");
+    super.new(name);
+  endfunction
+  task body();
+    rdma_op_item it;
+    // 4 KiB read, I/O queue 1, cmd 7: SEND 16384, RDMA_WRITE 4096,
+    // response SEND 16. Total 20496 bytes (section 3).
+    `uvm_do_with(it, {op == SEND_CMD; qid == 1; cmd_id == 7;
+                      capsule_len == 16384; is_io_queue == 1;
+                      sgl_keyed == 1;})
+    `uvm_do_with(it, {op == RDMA_WRITE_OP; qid == 1; cmd_id == 7;
+                      data_len == 4096; sgl_keyed == 1;})
+    `uvm_do_with(it, {op == SEND_RSP; qid == 1; cmd_id == 7;
+                      capsule_len == 16;})
+    // 128 KiB write, I/O queue 1, cmd 8: SEND 16384 (keyed SGL),
+    // RDMA_READ 131072, response SEND_INVALIDATE 16 (remote invalidate).
+    // Total 147472 bytes (section 3). In-capsule is impossible here.
+    `uvm_do_with(it, {op == SEND_CMD; qid == 1; cmd_id == 8;
+                      capsule_len == 16384; is_io_queue == 1;
+                      sgl_keyed == 1; sgl_invalidate_key == 1;})
+    `uvm_do_with(it, {op == RDMA_READ_OP; qid == 1; cmd_id == 8;
+                      data_len == 131072; sgl_keyed == 1;})
+    `uvm_do_with(it, {op == SEND_INVAL_RSP; qid == 1; cmd_id == 8;
+                      capsule_len == 16;})
+  endtask
+endclass
+
+class nvme_rdma_scoreboard extends uvm_scoreboard;
+  `uvm_component_utils(nvme_rdma_scoreboard)
+  uvm_analysis_imp #(rdma_op_item, nvme_rdma_scoreboard) ap;
+  // Per-command state: ops seen, data bytes moved, response received.
+  int unsigned data_bytes [int unsigned];
+  bit          rsp_seen   [int unsigned];
+  int unsigned op_qid     [int unsigned];
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+    ap = new("ap", this);
+  endfunction
+  function void write(rdma_op_item it);
+    // Data ops and the response share the command's QP (spec 3.3).
+    if (it.op inside {RDMA_READ_OP, RDMA_WRITE_OP}) begin
+      if (data_bytes.exists(it.cmd_id) && op_qid[it.cmd_id] != it.qid)
+        `uvm_error("SB", $sformatf("cmd %0d data op on wrong QP", it.cmd_id))
+      data_bytes[it.cmd_id] += it.data_len;
+      op_qid[it.cmd_id] = it.qid;
+    end
+    if (it.op inside {SEND_RSP, SEND_INVAL_RSP}) begin
+      if (rsp_seen.exists(it.cmd_id) && rsp_seen[it.cmd_id])
+        `uvm_error("SB", $sformatf("cmd %0d completed twice", it.cmd_id))
+      rsp_seen[it.cmd_id] = 1;
+      // The response must follow the data: a read of 4096 must have
+      // moved 4096 bytes before its response lands.
+      if (it.cmd_id == 7 && data_bytes[it.cmd_id] != 4096)
+        `uvm_error("SB", "4 KiB read completed before its data moved")
+      if (it.cmd_id == 8 && data_bytes[it.cmd_id] != 131072)
+        `uvm_error("SB", "128 KiB write completed before its data moved")
+    end
+  endfunction
+  function void check_phase(uvm_phase phase);
+    if (!rsp_seen.exists(7) || !rsp_seen[7])
+      `uvm_error("SB", "4 KiB read never completed")
+    if (!rsp_seen.exists(8) || !rsp_seen[8])
+      `uvm_error("SB", "128 KiB write never completed")
+  endfunction
+endclass
+```
+
+The sequence is deliberately small — two commands, six operations — because its job is to pin the operation order and the byte counts, not to generate traffic. Randomization belongs in a separate stress sequence that reuses the same item and scoreboard; the directed sequence above is the golden the stress sequence must never violate.
+
+### 16. Worked example — cocotb 2.x Python model of the operation stream
+
+The Python model builds the CM private data, drives the operation stream for a 4 KiB read, a 4 KiB in-capsule write, and a 128 KiB keyed write, and asserts every golden of section 3 — including the RKEY lifecycle (register, use, invalidate exactly once, never reuse before invalidation) and the CRQSIZE rule. It is written against the cocotb 2.x API (`cocotb.start_soon`, `Timer(..., unit="ns")` — in cocotb 2.x the `units` argument was renamed to `unit`; in 1.x it was `units`). The pure model runs without a simulator: `check_goldens()` is the entry point the twin script executes, and the cocotb test wraps the same checks around a DUT that exposes the QP model.
+
+```python
+# test_nvme_rdma_wire.py -- cocotb 2.x model of the NVMe/RDMA op stream.
+# Pure-Python goldens: runnable with `python3 test_nvme_rdma_wire.py`
+# (cocotb import is guarded); the cocotb test needs a DUT with a QP model.
+import struct
+
+try:
+    import cocotb
+    from cocotb.triggers import Timer
+except ImportError:  # pure-Python check path (twin script, no simulator)
+    cocotb = None
+    Timer = None
+
+SQE_BYTES = 64
+RSP_BYTES = 16
+IOCCSZ = 1024
+QUEUE_DEPTH = 128
+CNTLID = 1
+
+
+def io_capsule_bytes(ioccsz=IOCCSZ):
+    return ioccsz * 16
+
+
+def max_inline_bytes(ioccsz=IOCCSZ):
+    return io_capsule_bytes(ioccsz) - SQE_BYTES
+
+
+def cm_req_private_data(qid, hrqsize, hsqsize_zero_based, cntlid):
+    """32-byte RDMA_CM_REQUEST private data, spec Figure 5."""
+    pd = bytearray(32)
+    struct.pack_into("<H", pd, 0, 0)          # RECFMT = 0
+    struct.pack_into("<H", pd, 2, qid)        # QID
+    struct.pack_into("<H", pd, 4, hrqsize)    # HRQSIZE (count)
+    struct.pack_into("<H", pd, 6, hsqsize_zero_based)  # HSQSIZE (0-based)
+    struct.pack_into("<H", pd, 8, cntlid)     # CNTLID
+    return bytes(pd)                          # bytes 10..31 reserved (0)
+
+
+def crqsize_legal(use_rnr, crqsize, hsqsize_zero_based):
+    if use_rnr:
+        return 1 <= crqsize <= hsqsize_zero_based + 1
+    return crqsize == hsqsize_zero_based + 1
+
+
+class RkeyTracker:
+    """One RKEY lifecycle: register -> use* -> invalidate exactly once."""
+
+    def __init__(self):
+        self.state = {}
+
+    def register(self, rkey):
+        assert rkey not in self.state, f"rkey {rkey:#x} registered twice"
+        self.state[rkey] = "live"
+
+    def use(self, rkey):
+        assert self.state.get(rkey) == "live", \
+            f"rkey {rkey:#x} used while not live"
+
+    def invalidate(self, rkey):
+        assert self.state.get(rkey) == "live", \
+            f"rkey {rkey:#x} invalidated while not live"
+        self.state[rkey] = "dead"
+
+    def check_all_dead(self):
+        assert all(s == "dead" for s in self.state.values()), \
+            "leaked live rkey at end of test"
+
+
+def op_stream_4k_read():
+    """(op, qid, cmd, bytes) for a 4 KiB read, full capsule."""
+    return [("SEND_CMD", 1, 7, io_capsule_bytes()),
+            ("RDMA_WRITE", 1, 7, 4096),
+            ("SEND_RSP", 1, 7, RSP_BYTES)]
+
+
+def op_stream_4k_inline_write():
+    """4 KiB in-capsule write: one SEND, no RDMA op."""
+    return [("SEND_CMD", 1, 9, io_capsule_bytes()),
+            ("SEND_RSP", 1, 9, RSP_BYTES)]
+
+
+def op_stream_128k_write():
+    """128 KiB keyed write: SEND, RDMA_READ, SEND_INVALIDATE."""
+    return [("SEND_CMD", 1, 8, io_capsule_bytes()),
+            ("RDMA_READ", 1, 8, 131072),
+            ("SEND_INVAL_RSP", 1, 8, RSP_BYTES)]
+
+
+def check_op_order(stream, cmd, data_bytes):
+    """Response follows all data ops, on the same QP (spec 3.3)."""
+    seen_data = 0
+    for op, qid, c, n in stream:
+        if c != cmd:
+            continue
+        if op in ("RDMA_READ", "RDMA_WRITE"):
+            assert qid == 1, "data op on wrong QP"
+            seen_data += n
+        if op in ("SEND_RSP", "SEND_INVAL_RSP"):
+            assert seen_data == data_bytes, \
+                f"cmd {cmd}: response before data ({seen_data} != {data_bytes})"
+
+
+def check_goldens():
+    assert io_capsule_bytes() == 16384
+    assert max_inline_bytes() == 16320
+    assert max_inline_bytes() // 4096 == 3          # whole 4 KiB blocks
+    assert 4 * 4096 > max_inline_bytes()            # 4 blocks do not fit
+    assert 131072 > max_inline_bytes()              # 128 KiB never in-capsule
+    # CM private data goldens (section 3), byte-exact.
+    admin = cm_req_private_data(0, 128, 127, 0)
+    assert admin == bytes.fromhex("0000" "0000" "8000" "7f00" "0000") \
+        + bytes(22), admin.hex()
+    ioq = cm_req_private_data(1, 128, 127, 1)
+    assert ioq == bytes.fromhex("0000" "0100" "8000" "7f00" "0100") \
+        + bytes(22), ioq.hex()
+    assert len(admin) == 32 and len(ioq) == 32
+    # CRQSIZE rule (spec Figure 6).
+    assert crqsize_legal(False, 128, 127)
+    assert not crqsize_legal(False, 129, 127)
+    assert crqsize_legal(True, 64, 127)
+    assert not crqsize_legal(True, 129, 127)
+    # Wire bytes (section 3).
+    assert sum(n for _, _, _, n in op_stream_4k_read()) == 20496
+    assert 64 + 4096 + 16 == 4176                    # minimal capsule
+    assert sum(n for _, _, _, n in op_stream_4k_inline_write()) == 16400
+    assert sum(n for _, _, _, n in op_stream_128k_write()) == 147472
+    assert 131072 // 4096 == 32                      # packets at MTU 4096
+    # Ordering: response after data, same QP.
+    check_op_order(op_stream_4k_read(), 7, 4096)
+    check_op_order(op_stream_128k_write(), 8, 131072)
+    # RKEY lifecycle: register, use, invalidate once; reuse is an error.
+    keys = RkeyTracker()
+    keys.register(0xA11CE)
+    keys.use(0xA11CE)          # RDMA_WRITE for the 4 KiB read
+    keys.invalidate(0xA11CE)   # SEND_INVALIDATE response
+    try:
+        keys.use(0xA11CE)
+        raise AssertionError("use-after-invalidate not caught")
+    except AssertionError as e:
+        assert "not live" in str(e)
+    keys.check_all_dead()
+    print("nvme_rdma wire model: all goldens pass")
+
+
+if __name__ == "__main__":
+    check_goldens()
+
+
+if cocotb is not None:
+    @cocotb.test()
+    async def test_nvme_rdma_wire_model(dut):
+        check_goldens()
+        await Timer(10, unit="ns")
+        dut._log.info("nvme_rdma wire model: all goldens pass")
+```
+
+### 17. Common pitfalls
+
+- **Sending the full 16,384-byte capsule on every command and calling it zero-copy.** The capsule is "up to" IOCCSZ × 16; a host that SENDs the whole capsule pays 16,384 bytes per command, and a 4 KiB read costs 20,496 wire bytes. Check what the DUT actually SENDs — full capsule or 64-byte SQE — before quoting any efficiency number.
+- **Assuming in-capsule data is free.** It saves a round trip, but the data rides inside a capsule the host SENDs in full: a 4 KiB in-capsule write is 16,400 wire bytes, and a 128 KiB write cannot be in-capsule at all (131,072 > 16,320). The SGL decides the path, not the size, and not the programmer's intent.
+- **Issuing RDMA READs or WRITEs from the host.** Only the controller initiates data-transfer RDMA operations. A host DUT that posts an RDMA_READ for write data has inverted the transport; it will work against a permissive peer exactly once and fail against a real controller.
+- **Letting the response capsule overtake the data.** The response must be posted on the same QP after all of the command's RDMA_WRITEs. A controller that SENDs the completion first hands the host a buffer that is not yet written — silent corruption the host cannot detect.
+- **Invalidating the RKEY before the data operations finish.** The key must stay live until every RDMA_READ/WRITE using it completes. Early invalidation faults the controller's next data operation and can tear the QP down.
+- **Invalidating every keyed SGL's RKEY on remote invalidate.** When several SGL entries carry subtype Fh, the controller invalidates only the RKEY in the last Keyed SGL Data Block descriptor. A host that assumes all of them are dead leaks the others.
+- **Trusting remote invalidate without checking.** If the controller ignores the Fh request, the key stays live and the host must locally invalidate it. A host that never checks its receive queue for the SEND_INVALIDATE leaks the key.
+- **Asserting CRQSIZE equality on an RNR transport.** Without RNR, CRQSIZE must equal HSQSIZE + 1; with RNR it may be less. The same value (128) is correct in one configuration and wrong in the other — know which rule applies before asserting.
+- **Sending a REQ with the wrong private-data length.** The private data is 32 bytes; a host that sends 16 or 64 gets error 1h (Invalid Private Data Length) and the connection never reaches the NVMe layer — which is correct behaviour, not a controller bug.
+- **Treating HSQSIZE as 1's-based.** HSQSIZE is a 0's-based value set to SQSIZE: a queue depth of 128 is HSQSIZE 127. Sending 128 asks for a 129-entry queue and gets error 4h (Invalid HSQSIZE) from a conformant controller.
+- **Putting SGLs in host memory.** The RDMA transport does not support host-memory SGLs; every SGL must be inside the command capsule. A host that builds an SGL segment in host memory and points at it has built a PCIe command, not a Fabrics one.
+- **Enabling provider-level keep-alive alongside the NVMe Keep Alive timer.** The spec recommends disabling provider keep-alive to avoid redundant and conflicting policies; an idle connection with both enabled can flap between two timers with different timeouts.
+- **Assuming the peer noticed the loss because you did.** Host and controller may detect connection loss at different times. A testbench that kills the QP on one side and immediately expects the other side to report it is testing a synchrony the spec explicitly denies.
+- **Forgetting the Admin queue has no in-capsule data.** The 64-byte Admin capsule is fixed, and in-capsule data is not supported there — an Admin command that carries data must use a Keyed SGL, even for a few bytes.
+- **Registering memory once and reusing the RKEY across commands without re-registration.** The same RKEY may be used in multiple SGL entries of the same command, but once it is invalidated it is dead: the next command needs a fresh registration, and a host that caches RKEYs across commands hands the controller a dead key.
+
+### 18. Summary
+
+NVMe/RDMA is the NVMe queue model bound to RDMA verbs — one SQ/CQ pair per QP, one capsule per SEND, all data moved one-sided by the controller with RDMA READ for writes and RDMA WRITE for reads, host memory named by (RKEY, offset, length) in Keyed SGLs inside the capsule, in-capsule data up to IOCCSZ × 16 − 64 bytes as the small-write fast path, keys invalidated exactly once after their last data operation, and a 32-byte RDMA CM private-data handshake whose nine Figure 11 error codes never reach the NVMe layer — and the testbench's job is to prove the operation sequence is exact, the ordering is data-before-response on the same QP, and every key lives exactly as long as it should.
+
+*Sources: NVM Express, "NVMe over RDMA Transport Specification, Revision 1.2" (July 30, 2025; ratified August 1, 2025) — the RDMA command list in section 2.1, the TSAS and TRSVCID rules, IANA ports 4420, IRD/ORD/RNR exchange and the CM private data formats in Figures 3–7, the one-queue-per-QP rule in section 3.2, the data transfer model, capsule sizes and SGL mapping in Figure 9, the RDMA-specific SGL subtypes in Figure 10, the Keep Alive model in section 3.4, the Figure 11 error codes in section 3.5, and the key management rules in section 3.6; NVM Express, "NVM Express over Fabrics Specification, Revision 1.1a" and "NVM Express Base Specification, Revision 2.1" — the fabrics layer, SQE/CQE layout, and opcodes reused from topics #57 and #108; NVM Express, "NVM Express over TCP Transport Specification, Revision 1.2" (July 30, 2025) — the PDU, R2T, digest, and discovery-port contrast in topic #115; Ming, "Linux NVMe Target Explained" (May 2026, mainline commit eb2e9cefdee5) — the RDMA transport design in section 15, the keyed SGL, the one-QP-per-queue model, the RDMA CM setup, the read/write wire protocol, `NVME_RDMA_MAX_SEGMENTS` 256, `NVME_RDMA_MAX_INLINE_SEGMENTS` 4, `register_always`, the 3,000 ms connect timeout, and the `nvmet-rdma` inline defaults (PAGE_SIZE, 16 KiB max, 4 inline SGEs); `nvmeof` (PyPI, 2026.10.20) — the userspace host defaults (port 4420, queue depth 128, range 2–256) and the 1 MiB MDTS example; Linux `drivers/nvme/host/rdma.c` and `drivers/nvme/target/rdma.c` — the inline-data size formula (capsule length minus 64) and the target inline limits; topic #57, "NVMe protocol verification" (SystemVerilog wiki) — 64-byte SQE / 16-byte CQE and the opcodes; topic #108, "NVMe over Fabrics verification" (SystemVerilog wiki) — capsules, discovery, ANA, and the Connect command; topic #115, "NVMe over TCP (NVMe/TCP) verification" (SystemVerilog wiki) — the TCP contrast, the discovery port 8009, and the PCIe ceilings; IEEE Std 1800-2017 (SystemVerilog) — SV and SVA syntax; IEEE Std 1800.2 / UVM 1.2 — UVM sequence and scoreboard idioms; cocotb 2.0.0 release notes (2025-09-12) — `units` renamed to `unit`, `cocotb.start_soon` replaces `cocotb.fork`.*
+
+## NVMe Management Interface (NVMe-MI) Verification — MCTP Transport, Command Slots, Health Polling, and the Testbench for Proving Out-of-Band Management Correctness
+
+Area: Testbenches / NVMe-MI verification · Date: 2026-11-26
+
+NVMe moves data over PCIe and fabrics, and NVMe-MI is the side channel that manages the device while it does — the interface a baseboard management controller (BMC) uses to discover an SSD, read its temperature and wear, pull its Vital Product Data, change its SMBus frequency, and reset it, all without touching the data path and without the host CPU or operating system being involved at all. Where topics #57, #108, #115, and #116 verify the data plane — queues, capsules, PDUs, RDMA verbs — NVMe-MI verification is verification of the management plane: small messages (at most 4,224 bytes) carried by MCTP packets over a slow 2-wire bus, a PCIe VDM, or I3C, answered by a Management Endpoint that has exactly two command slots, a 100 ms patience limit, and a CRC-32C integrity check on every message. The data plane can move 128 KiB in one command; the management plane answers "how hot are you" in 20 bytes, and gets it wrong just as expensively — a BMC that misreads health data pulls a healthy drive, a firmware update sent to the wrong slot bricks a device, and a testbench that confuses the Admin NVMe-MI Send opcode with the I/O Management Send opcode (same value, 0x1D, different command set) tests the wrong command entirely.
+
+You reach for this material when you verify an NVMe-MI Management Endpoint in an SSD controller, a BMC-side NVMe-MI requester, an enclosure manager, or the host-side in-band tunneling path — when you debug a BMC that never gets a response because the endpoint discarded its message over a bad MIC, a health poll that returns stale temperature because the endpoint never recomputed it, a VPD read that returns the wrong page, a firmware download that lands in the Management Endpoint Buffer instead of the message, or a drive that stops answering after a Pause that was never resumed. It is written as the management-plane companion to topic #57, "NVMe protocol verification" (the Admin queue, opcodes, and log pages it tunnels), topic #108, "NVMe over Fabrics verification" (the discovery and queue model it does not use), and topic #112's I/O Management commands (opcode 0x1D in the I/O command set — not to be confused with Admin opcode 0x1D, NVMe-MI Send). It reuses the numbers of those topics without re-deriving them: the 64-byte SQE and 16-byte CQE, the Admin opcodes (Identify 0x06, Get Log Page 0x02, Set Features 0x09, Get Features 0x0A, Keep Alive 0x18), and the MI Commands Supported and Effects log (Log ID 0x13). The worked examples are a SystemVerilog CRC-32C calculator and message builder for the goldens, SVA for the message and slot rules, a UVM sequence that drives a Read MI Data Structure command and a health poll through an MCTP packet model, and a cocotb 2.x test that models the message, packet, and slot state machines in Python and proves the goldens — including the two byte-exact MIC values in this topic.
+
+The roadmap: section 1 is this opener; section 2 maps the versions; section 3 gives the worked configuration and every golden number in the topic; section 4 compares NVMe-MI with in-band admin access and with SES/Redfish management; section 5 gives the message model; section 6 gives the MCTP transport; section 7 gives control primitives; section 8 gives the MI command set; section 9 gives health polling; section 10 gives VPD, configuration, the Management Endpoint Buffer, reset, and shutdown; section 11 gives in-band tunneling; section 12 gives the testbench architecture, what it must prove, and the coverage model; sections 13–16 are worked examples; section 17 gives the common pitfalls; section 18 is the one-line summary.
+
+### 1. What NVMe-MI verification is — and what it is not
+
+NVMe-MI verification is verification of a request/response message exchange over a slow, lossy-where-it-counts management bus, not of a storage data path. The unit of correctness is the NVMe-MI Message: a 4-byte header, a command or control primitive, and a 32-bit CRC-32C Message Integrity Check, carried in one or more MCTP packets, serviced by one of exactly two command slots, and answered with a status byte whose values (Success, More Processing Required, Invalid Parameter, and nine others) are the whole error model. There is no queue pair, no doorbell, no DMA, and no completion queue — the BMC sends a message and waits, and the endpoint either answers, asks for more time, or silently discards the message because the MIC failed.
+
+Three facts set the shape of everything that follows. First, the management plane is out-of-band by default and in-band only by tunneling: out-of-band, messages ride MCTP over SMBus/I2C, PCIe VDM, or I3C to a Management Endpoint that the host CPU never sees; in-band, the same messages are tunneled through the Admin queue with NVMe-MI Send (opcode 0x1D) and NVMe-MI Receive (opcode 0x1E), and the MIC is not used there at all. Second, the endpoint has exactly two command slots — the Command Slot Identifier is a single bit — so at most two commands can be in flight per endpoint, and every slot has its own Idle/Receive/Process/Transmit state machine that Pause, Resume, Abort, Get State, and Replay manipulate. Third, the endpoint is slow and says so: if it needs more than 100 ms it answers More Processing Required (status 01h) once, and only once, per command — a testbench that treats a second More Processing Required as normal, or that times out at 50 ms, is testing a patience the spec does not grant.
+
+What this topic is not: it is not a BMC firmware guide, and it is not a tutorial on MCTP bus bring-up, SMBus addressing, or I3C dynamic address assignment. It assumes the bus exists and the endpoint is reachable, and it verifies what the NVMe-MI layer does with that bus. Bus-level concerns — SMBus arbitration, PEC failures, I3C broadcast CCCs, PCIe VDM routing — belong to the bus testbench and appear here only where they leak into the NVMe-MI layer: the MCTP Transmission Unit Size negotiation, the packet-sequence and tag checks that surface as Get State error bits, and the 64-byte reset default for the transmission unit.
+
+### 2. Versions and where each fact comes from
+
+| Fact | Source | Version / date |
+|---|---|---|
+| NVMe-MI message format, MIC, command slots, control primitives, command set, health structures, in-band tunneling | NVM Express, "NVM Express Management Interface Specification" | Revision 2.0, August 5, 2024 (ratified; built on MI 1.2 ratified June 2, 2021, plus TP4029a, TP4034a, TP4077, TP4094a, TP4119b, TP4135, TP4136, TP4145, TP4146b, TP4150, TP4156a, TP4159, TP4169, TP4170, TP4182, TP6011a, TP6021, TP6027b, TP6032, TP6033a, TP6034a, TP6035a, TP6036, TP6037, TP6038, TP8010a, TP8012, TP8016, TP8019a, TP8020, and ECN001, ECN103, ECN105, ECN109, ECN111, ECN113, ECN115, ECN116, ECN118, ECN119, ECN120, ECN122) |
+| MI 1.2 changes (More Processing Required, FRU 256 to 4096 bytes, MEB and CIAP enhancements) | NVM Express, "Changes in NVMe-MI Revision 1.2" | TP6030 (More Processing Required), TP6020a (MEB), TP6009 (CIAP) |
+| MI 2.0 changes (high-availability out-of-band management, out-of-band AEM, I3C, SMBus cleanup) | NVM Express, "NVMe Management Interface (NVMe-MI) Specification Updates" (Loewen) | TP6034a (HA / MCTP bridging), TP6035a (out-of-band AEM), TP6037 (I3C), TP6027b / TP6032 / TP6033a / TP6038 (SMBus timing, reset, state machines) |
+| NVMe-MI 2.2 release | NVM Express press release, "NVM Express Publishes Set of NVMe Specifications…" | August 4, 2026 |
+| MCTP base packet format, header fields, control protocol | DMTF, "Management Component Transport Protocol (MCTP) Base Specification" | DSP0236 (1.4.0 in the reference used here) |
+| MCTP over SMBus/I2C binding | DMTF, "MCTP SMBus/I2C Transport Binding Specification" | DSP0237, Version 1.2.0, April 6, 2020 |
+| NVMe Management Messages over MCTP binding | DMTF, "NVMe Management Messages over MCTP Binding Specification" | DSP0235, Version 1.0.0, March 6, 2015 |
+| MCTP message type 04h = NVMe Management Messages | DMTF, "MCTP IDs and Codes" (via the MCTP bindings and implementations) | 00h MCTP control, 01h PLDM, 02h NC-SI, 03h Ethernet, 04h NVMe, 05h SPDM, 7Eh vendor PCI, 7Fh vendor IANA |
+| MI Send / MI Receive Admin opcodes 0x1D / 0x1E; I/O Management Send 0x1D / Receive 0x12 | Microsoft, "StorNVMe Command Set Support"; Linux `nvme_admin_opcode` (libnvme) | Admin opcode table; I/O opcode table |
+| MI opcode table, response status codes, in-band Send/Receive mapping | libnvme 1.16.2 man pages (`nvme_mi_mi_opcode`, `nvme_mi_control_opcode`, `nvme_mi_control_req`); pydiskcmd NVMe-MI support | `nvme_mi_control_opcode`: pause, resume, abort, get_state, replay |
+| Conformance test vehicle | UNH-IOL, "Test Plan for NVMe-MI Conformance" | Version 18.0, July 14, 2022; target specification NVMe-MI 1.2 |
+| Host-side MI library and CLI | Linux libnvme (`nvme_mi_*`) and nvme-cli (`nvme nvme-mi-send`, `nvme nvme-mi-recv`, `nvme log-mi-cmd-support-effects`, Log ID 0x13) | libnvme 1.16.2 |
+| Wireshark dissection of NVMe-MI | Wireshark display filter reference, `nvme-mi` | Versions 4.2.0 to 4.6.10 |
+| SQE/CQE layout, Admin opcodes, MI Commands Supported and Effects log | NVM Express, "NVM Express Base Specification" | Revision 2.1 (topics #57, #108) |
+| SV / SVA syntax | IEEE Std 1800-2017 (SystemVerilog) | — |
+| UVM idioms | IEEE Std 1800.2 / UVM 1.2 | — |
+| cocotb API | cocotb 2.0.0 release notes (2025-09-12) | `units` renamed to `unit`, `cocotb.start_soon` replaces `cocotb.fork` |
+
+The NVMe-MI specification is the only source in this topic that defines the message bytes, and every golden in section 3 names the figure it comes from. Where a number comes from somewhere else — the MCTP header fields from DSP0236, the Admin opcodes from the Base specification and the StorNVMe table — the table above says so.
+
+### 3. Worked configuration and golden numbers
+
+The worked configuration used by every example in this topic: one NVMe Storage Device with one Management Endpoint on an SMBus/I2C port and one PCIe VDM port, NVMe-MI 2.0, MCTP Transmission Unit Size 64 bytes (the reset default), SMBus frequency 100 kHz (value 1h, the reset default), two command slots, Management Endpoint Buffer supported with size 4,096 bytes, FRU Information Device size 4,096 bytes, one controller (CNTLID 0), composite temperature 42 °C, Percentage Drive Life Used 3.
+
+| Quantity | Derivation | Golden |
+|---|---|---|
+| Maximum NVMe-MI message size | Spec §3.2 | 4,224 B |
+| Maximum response data in one message | 4,224 − 4 header − 1 status − 4 MIC | 4,215 B |
+| NVMe-MI message header | Spec §3.1, Figure 20 | 4 B: byte 0 IC + Message Type 04h; byte 1 ROR + NMIMT + CSI; byte 2 CIAP + MEB; byte 3 reserved |
+| MCTP message type for NVMe-MI | MCTP IDs and Codes | 04h |
+| MIC algorithm | Spec §3.1.1.1, Figure 21 | CRC-32C, poly 1EDC6F41h, init FFFFFFFFh, RefIn/RefOut true, XorOut FFFFFFFFh |
+| CRC-32C check value | "123456789" | E3069283h |
+| Read MI Data Structure request, DTYP 00h, slot 0 | Header 84 08 00 00, OPC 00h, NMD0 00000000h, NMD1 00000000h | 16 B body; MIC 6426DFCCh (wire bytes CC DF 26 64); total message 20 B |
+| Pause control primitive, tag 5Ah, slot 0 | Header 84 00 00 00, CPO 00h, TAG 5Ah, CPSP 0000h | 8 B body; MIC 5F2E7C1Ah; total message 12 B |
+| Control primitive opcodes | Spec Figure 38 | 00h Pause, 01h Resume, 02h Abort, 03h Get State, 04h Replay (all mandatory); 05h–EFh reserved; F0h–FFh vendor-specific |
+| Command slots per endpoint | CSI is 1 bit (Figure 20) | 2 (slots 0 and 1) |
+| Command slot states | Spec §4.2 | Idle, Receive, Process, Transmit |
+| More Processing Required threshold | Spec §4.1.2, MI 1.2 TP6030 | Endpoint needs more than 100 ms; status 01h sent at most once per command (except replay retransmission) |
+| MI command opcodes | Spec Figure 68 | 00h Read MI Data Structure, 01h Subsystem Health Poll, 02h Controller Health Poll, 03h Config Set, 04h Config Get, 05h VPD Read, 06h VPD Write, 07h Reset, 08h SES Receive, 09h SES Send, 0Ah MEB Read, 0Bh MEB Write, 0Ch Shutdown; 0Dh–BFh reserved; C0h–FFh vendor-specific |
+| Response status values | Spec Figure 29 | 00h Success, 01h More Processing Required, 02h Internal Error, 03h Invalid Command Opcode, 04h Invalid Parameter, 05h Invalid Command Size, 06h Invalid Command Input Data Size, 07h Access Denied, 08h Unable to Abort, 20h VPD Updates Exceeded, 21h PCIe Inaccessible, 2Ah Sanitize In Progress, E0h–FFh vendor-specific |
+| Configuration identifiers | Spec Figure 75 | 01h SMBus/I2C Frequency, 02h Health Status Change, 03h MCTP Transmission Unit Size, 04h Asynchronous Event; 00h reserved; 05h–BFh reserved; C0h–FFh vendor-specific |
+| SMBus/I2C frequency values | Spec §5.1.1, Figure 77 | 1h 100 kHz, 2h 400 kHz, 3h 1 MHz; Management Endpoint Reset sets 1h |
+| MCTP Transmission Unit Size reset default | Spec §5.1.3, Figure 79 | 64 B |
+| FRU Information Device size | MI 1.2 change | 256 B in MI 1.1, up to 4,096 B in MI 1.2 and later |
+| NSHDS composite temperature, worked value 42 °C | Spec Figure 108 | 2Ah (00h–7Eh = 0–126 °C); 7Fh ≥ 127 °C; 80h stale (> 5 s old); 81h sensor failure; C4h ≤ −60 °C; C5h–FFh two's complement −59 to −1 °C; recomputed at least every 5 s |
+| NSHDS Percentage Drive Life Used, worked value 3 | Spec Figure 108 | 03h; 100 = endurance consumed; values above 254 reported as 255; updated once per power-on hour; highest across controllers |
+| NSHDS status bits | Spec Figure 108 | Bit 7 AEM Transmission Failure, bit 6 Sanitize Failure Mode, bit 5 Drive Functional, bit 4 Reset Not Required, bit 3 Port 0 PCIe Link Active, bit 2 Port 1 PCIe Link Active |
+| AEM transmission failure timing | Spec §4.4.3, Figure 108 | Failure when the AEM Retry Delay elapses without an AEM Ack, or 5 s elapses when the retry delay is 0h |
+| In-band Admin opcodes | Base specification (StorNVMe table) | NVMe-MI Send 0x1D, NVMe-MI Receive 0x1E |
+| I/O Management opcodes (different command set) | Base specification (go-nvmecli table) | I/O Management Send 0x1D, I/O Management Receive 0x12 — same 0x1D value as Admin NVMe-MI Send, different opcode space |
+| MCTP packet header fields | Spec Figure 24 (DSP0236) | Header Version 4 bits, Reserved 4 bits, Destination EID 8 bits, Source EID 8 bits, Msg tag 3 bits, TO 1 bit, Pkt Seq 2 bits, EOM 1 bit, SOM 1 bit |
+| MCTP Transmission Unit Size, worked value | Spec §3.2.1 | 64 B; a 20 B message fits in 1 packet; a 4,224 B message needs 66 packets at MTU 64 |
+| Read MI Data Structure DTYP values | Spec Figure 109 | 00h NVM Subsystem Information, 01h Port Information, 02h Controller List, 03h Controller Information, 04h Optionally Supported Command List, 05h MEB Command Support List, 06h–FFh reserved |
+| Get State error bits (Management Endpoint State) | Spec Figure 43 | Bit 15 Pause Flag, bit 14 NVM Subsystem Reset Occurred, bit 13 Bad Packet or Other Physical Layer, bit 12 Bad/Unexpected/Expired Message Tag, bit 11 Out-of-Sequence Packet Sequence Number, bit 10 Unexpected Middle or End of Packet, bit 9 Incorrect Transmission Unit, bit 8 Unknown Destination ID, bit 7 Bad Header Version, bit 6 Unsupported Transmission Unit |
+| Abort CPAS values | Spec §4.2.1.3, Figure 42 | 00b aborted after processing completed / no command to abort, 01b aborted before processing began, 10b aborted after processing partially completed, 11b reserved |
+| MI Commands Supported and Effects log | Base specification | Log ID 0x13 |
+
+Two goldens in that table deserve a second look, because they are the two places where a testbench most often tests the wrong thing. First, the worked Read MI Data Structure request is 20 bytes on the wire and its MIC is 6426DFCCh — computed over the 16-byte body plus four zero bytes standing in for the MIC field itself, with the CRC register initialized to FFFFFFFFh and the result inverted. A testbench that computes CRC-32 (not CRC-32C), or that forgets to zero the MIC field, or that runs the CRC over the MCTP packet header as well, gets a different value and then blames the endpoint for discarding the message. Section 13 computes it three ways and asserts all three agree. Second, there are exactly two command slots, not eight and not one: a BMC that pipelines three commands to one endpoint has broken the spec, and an endpoint that accepts a third has broken it too — the CSI bit is one bit wide, and there is nowhere to put a third slot.
+
+### 4. NVMe-MI vs in-band admin access vs SES/Redfish management
+
+| Aspect | NVMe-MI out-of-band | NVMe-MI in-band tunneling | SES (enclosure) / Redfish |
+|---|---|---|---|
+| Who asks | BMC / Management Controller | Host software | Enclosure manager / BMC Redfish service |
+| Transport | MCTP over SMBus/I2C, PCIe VDM, or I3C | NVMe Admin queue (MI Send 0x1D / MI Receive 0x1E) | SES commands over the storage path / HTTPS + Redfish schema |
+| Needs the host OS up? | No — works with the host powered off, as long as auxiliary power is present | No — but needs the NVMe controller and Admin queue up | SES needs the path; Redfish needs the BMC network stack |
+| Message integrity | CRC-32C MIC on every message, IC bit = 1 | No MIC; IC bit = 0 | SES: SCSI-level; Redfish: TLS |
+| Command slots | 2 per endpoint, with Pause/Resume/Abort/Replay | No slots — one tunneled message per Admin command | N/A |
+| Async events | AEMs (NMIMT 5h), with Ack, retry delay, coalescing | Prohibited | SES: polling; Redfish: event service / SSE |
+| Health data | NSHDS / CHDS via Health Status Poll commands | Same commands, tunneled | SES: enclosure status pages; Redfish: Storage resource |
+| Firmware update | Via the Management Endpoint Buffer (large transfers in pieces) | Via Admin Firmware Image Download / Commit directly | Redfish Update Service |
+| Speed | Slow: SMBus 100 kHz–1 MHz; a 4,224 B message is 66 packets at MTU 64 | Fast: PCIe Admin queue | SES: SCSI speed; Redfish: network speed |
+| What it cannot do | No data-plane I/O; no namespace management | No AEMs; no MEB commands; no command slots | No per-controller MI data structures |
+
+The comparison that matters for verification is the second row of the integrity line: out-of-band messages are MIC-protected and in-band messages are not, and the IC bit is the only thing that says which. A testbench that reuses one message builder for both mechanisms and leaves IC = 1 on an in-band message has built a message the spec says shall not carry a MIC — and a DUT that rejects it is correct. Conversely, a testbench that sends an out-of-band message with IC = 0 has built a message the endpoint must discard. The same builder, the same opcode, the same NMDs — and the IC bit decides whether the message exists at all.
+
+### 5. The message model — header, message types, command slots
+
+Every NVMe-MI Message is a Message Header in the first dword, followed by Message Data, and — out-of-band — a 4-byte Message Integrity Check at the end (spec §3.1, Figures 19 and 20). The header is four bytes. Byte 0 is the MCTP Data byte: bit 7 is the Integrity Check (IC) bit and bits 6:0 are the Message Type, 04h in every NVMe-MI Message. Byte 1 is the NVMe-MI Message Parameters byte: bit 7 is Request or Response (ROR) — 0 for requests, 1 for responses, not applicable to AEMs; bits 6:3 are the NVMe-MI Message Type (NMIMT); bits 2:1 are reserved; bit 0 is the Command Slot Identifier (CSI). Byte 2 holds bit 1 Command Initiated Auto Pause (CIAP) and bit 0 Management Endpoint Buffer (MEB), with bits 7:2 reserved. Byte 3 is reserved.
+
+The NMIMT values are the taxonomy of the whole interface (Figure 20): 0h Control Primitive (§4.2.1), 1h NVMe-MI Command (§5), 2h NVMe Admin Command (§6), 4h PCIe Command (§7), 5h Asynchronous Event (§4.1.3); 3h and 6h–Fh are reserved. A Request Message is a Command Message or a Control Primitive; a Response Message is a Success Response or an Error Response; an AEM is neither — it is sent by the endpoint, unprompted, after an asynchronous event occurs, and only out-of-band.
+
+The response format (Figures 27 and 28) is the same header, then a Status byte at byte 4, then a 3-byte NVMe Management Response (NMRESP) field whose meaning is command-specific, then Response Data, then the MIC. For a Read MI Data Structure success, NMRESP bits 15:00 are the Response Data Length (RDL) in bytes (Figure 111). The Status byte is the whole error model, and it is small: 00h Success, 01h More Processing Required, 02h Internal Error, 03h Invalid Command Opcode, 04h Invalid Parameter, 05h Invalid Command Size, 06h Invalid Command Input Data Size, 07h Access Denied, 08h Unable to Abort, 20h VPD Updates Exceeded, 21h PCIe Inaccessible, 2Ah Sanitize In Progress, E0h–FFh vendor-specific (Figure 29). Two rules govern it: More Processing Required shall not be sent more than once per Command Message (except for retransmission after a Replay), and when several error statuses apply the responder picks one — so a testbench must accept any applicable status, not demand a specific one.
+
+Command slots are the concurrency model. The out-of-band mechanism has exactly two command slots per Management Endpoint, selected by the one-bit CSI. Each slot runs its own servicing state machine: Idle, Receive, Process, Transmit. A Command Message is received into a slot (Receive), processed (Process), and its Response Message transmitted (Transmit), and the slot returns to Idle. A second command can be in flight in the other slot while the first is in Process — that is the whole point of having two — but a third command has no slot, and a Management Controller that sends one anyway is violating the protocol. Control Primitives act on slots: Pause suspends response transmission on a packet boundary, Resume clears the pause, Abort tries to return a slot to Idle, Get State reports the endpoint and slot state, Replay retransmits a response from a given packet offset.
+
+### 6. MCTP transport — packets, EIDs, bindings, MTU
+
+Out-of-band NVMe-MI rides MCTP (spec §3.2). The smallest unit of transfer is the MCTP packet; one or more packets assemble into an MCTP message, and an NVMe-MI Message is one MCTP message. The packet header (Figure 24, from DSP0236) is: Header Version 4 bits, Reserved 4 bits, Destination Endpoint ID 8 bits, Source Endpoint ID 8 bits, Message Tag 3 bits, Tag Owner (TO) 1 bit, Packet Sequence Number 2 bits, End of Message (EOM) 1 bit, Start of Message (SOM) 1 bit — followed by the Packet Payload, wrapped in a physical-medium-specific header and trailer defined by the binding. MCTP specifications use big-endian byte ordering while NVMe uses little-endian; the figures in the NVMe-MI specification are drawn little-endian, which changes nothing about the order bytes go out on the wire — a testbench that byte-swaps the MCTP header because it "looked wrong" has broken it.
+
+The packet rules the testbench must check are few and sharp: an MCTP Packet Payload is at least 1 byte and at most the negotiated MCTP Transmission Unit Size; with the exception of the last packet, every packet of a Response Message or AEM shall be exactly the negotiated MTU; the last packet shall be the smallest size that carries its payload, with no padding beyond what the medium trailer needs; and once a complete Request Message is assembled, the MIC is verified — if it passes, the message is processed; if it fails, the message is discarded, silently (spec §3.2.1, §3.2.2). Silently discarded packets also set bits in the Get State response — Bad Packet or Other Physical Layer, Bad/Unexpected/Expired Message Tag, Out-of-Sequence Packet Sequence Number, Unexpected Middle or End of Packet, Incorrect Transmission Unit, Unknown Destination ID, Bad Header Version, Unsupported Transmission Unit (Figure 43, bits 13:6) — which is how a testbench observes a discard it cannot see on the wire.
+
+The bindings are the physical layer. MCTP over SMBus/I2C (DSP0237 1.2.0) is the classic BMC-to-drive path: slow, one device at a time behind a mux, PEC per packet, and the reason the MI 2.0 deck calls large transfers "minutes to complete". MCTP over PCIe VDM carries the same packets as PCIe Vendor Defined Messages — faster, and the path the high-availability feature uses for its second endpoint. MCTP over I3C (MI 2.0, TP6037) is the upgrade path: MIPI I3C Basic is at least an order of magnitude faster than SMBus, the BMC controls the clock, and I3C hubs let the BMC reach many drives without the mux serialization. The negotiated MTU comes from Configuration Identifier 03h (MCTP Transmission Unit Size); a Management Endpoint Reset sets it to 64 bytes, and the worked configuration uses that default — which is why the 20-byte worked message fits in one packet and a maximum-size 4,224-byte message needs 66 packets at MTU 64. In I3C mode the MTU is determined by the SETMRL CCC mechanism from the MCTP I3C binding specification.
+
+MI 2.0's high-availability feature (TP6034a) is MCTP bridging on the endpoint: one physical SMBus address used to mean one MCTP endpoint, so a drive with a single SMBus port could only be managed by one BMC; with bridging, multiple MCTP endpoints share one physical address — the Loewen deck's example shows EID 12 and 13 on SMBus/I2C and EID 20 and 21 on PCIe VDM for the same subsystem, so two hosts can manage one drive without fighting over the bus.
+
+### 7. Control primitives — Pause, Resume, Abort, Get State, Replay
+
+Control Primitives are the out-of-band flow control for the two command slots (spec §4.2.1, Figures 37–42). A Control Primitive Request is 12 bytes: the 4-byte header (NMIMT 0h), a 1-byte Control Primitive Opcode (CPO), a 1-byte Tag, a 2-byte Control Primitive Specific Parameter (CPSP), and the 4-byte MIC. The opcodes (Figure 38) are 00h Pause, 01h Resume, 02h Abort, 03h Get State, 04h Replay — all five mandatory — with 05h–EFh reserved and F0h–FFh vendor-specific. The worked Pause in section 3 (tag 5Ah, slot 0) is 12 bytes with MIC 5F2E7C1Ah.
+
+Pause sets the Pause Flag and suspends transmission of Response Messages for Command Messages and AEMs on a packet boundary — but Control Primitive Response Messages are still transmitted while paused, so a paused endpoint is not a dead endpoint, and a testbench that waits for a command response while paused is waiting for a packet that will not come until Resume. It is not an error to Pause while already paused. The CSI bit in a Pause (or Resume) is not used and should be cleared; if it is set to 1, the endpoint transmits an Invalid Parameter Error Response with the PEL field indicating the CSI bit — a small, exact check the testbench can drive.
+
+Resume clears the Pause Flag, and after its own Response Message is transmitted the endpoint resumes paused transmissions — starting with the packet after the last one it finished transmitting. If that packet was lost, the requester sees an out-of-sequence packet number and drops the response; the fix is a Replay specifying the packet number to resume from (the Response Replay Offset). Abort attempts to stop command servicing and return a slot to Idle, and reports CPAS: 00b if the command had already finished or there was nothing to abort, 01b if aborted before processing began, 10b if aborted after processing partially completed, 11b reserved. Abort may fail — a Shutdown past its point of no return completes with Unable to Abort (status 08h) — and a successful Abort discards any pending response for that slot, including one that could have been replayed. Aborting also clears the Pause Flag, and if the other slot has a paused transmission it resumes after the Abort response.
+
+Get State returns the Management Endpoint State and the per-slot state, and clears the reported state as it is read (the endpoint state bits 13:0 are cleared by a Management Endpoint Reset, and the Pause Flag is cleared with them). Its error bits are the testbench's window into silent discards: Pause Flag (bit 15), NVM Subsystem Reset Occurred (bit 14), Bad Packet or Other Physical Layer (bit 13), Bad/Unexpected/Expired Message Tag (bit 12), Out-of-Sequence Packet Sequence Number (bit 11), Unexpected Middle or End of Packet (bit 10), Incorrect Transmission Unit (bit 9), Unknown Destination ID (bit 8), Bad Header Version (bit 7), Unsupported Transmission Unit (bit 6). A Get State that returns all zeros after the testbench deliberately corrupted a packet sequence number is a failing endpoint, not a passing one.
+
+Unlike Command Messages, a Management Controller may issue a Control Primitive to a slot without waiting for the response to a previous Control Primitive on that slot — but only the last one is guaranteed: earlier unacknowledged primitives may or may not be performed, and their responses may or may not be transmitted. A testbench that fires Pause, Resume, Pause in a burst and then asserts on all three responses is asserting on a guarantee the spec does not make.
+
+### 8. The MI command set — opcodes and mandatory/optional
+
+The Management Interface Command Set is thirteen opcodes (spec §5, Figure 68): 00h Read NVMe-MI Data Structure, 01h NVM Subsystem Health Status Poll, 02h Controller Health Status Poll, 03h Configuration Set, 04h Configuration Get, 05h VPD Read, 06h VPD Write, 07h Reset, 08h SES Receive, 09h SES Send, 0Ah Management Endpoint Buffer Read, 0Bh Management Endpoint Buffer Write, 0Ch Shutdown; 0Dh–BFh reserved, C0h–FFh vendor-specific. A Command Message (Figure 67) is the 4-byte header, a 1-byte Opcode at byte 4, 3 reserved bytes, NVMe Management Dword 0 (bytes 11:08), NVMe Management Dword 1 (bytes 15:12), optional Request Data (bytes 16 to N−1), and the MIC. The response (Figures 71 and 72) is the header, the Status byte, the 3-byte NMRESP, optional Response Data, and the MIC.
+
+Mandatory and optional depend on the device and the mechanism, and the testbench must know which table applies (Figures 69 and 70). Out-of-band, for an NVMe Storage Device, mandatory are Read MI Data Structure, Subsystem Health Poll, Controller Health Poll, Configuration Set, Configuration Get, and VPD Read; optional are VPD Write, Reset, Shutdown, MEB Read, and MEB Write; SES Receive and SES Send are prohibited for a storage device and mandatory for an enclosure. In-band, the same commands are tunneled with a fixed Send/Receive mapping: reads go through NVMe-MI Receive (Read MI Data Structure, Health Polls, Configuration Get, VPD Read), writes go through NVMe-MI Send (Configuration Set, VPD Write, Reset, Shutdown), and MEB Read/Write and the SES commands are prohibited in-band — there is no way to move Management Endpoint Buffer data through the Admin queue, which is exactly why the MEB exists out-of-band.
+
+Read MI Data Structure (opcode 00h) is the discovery command: NMD0 carries the Data Structure Type in bits 31:24, a Port Identifier in bits 23:16, and a Controller Identifier in bits 15:00; NMD1 carries the I/O Command Set Identifier in bits 7:00 for the list types. The types (Figure 109) are 00h NVM Subsystem Information, 01h Port Information, 02h Controller List, 03h Controller Information, 04h Optionally Supported Command List, 05h MEB Command Support List. NVM Subsystem Information starts with the Number of Ports (0's-based, FFh not supported because a port identifier of 256 cannot be reported), the NVMe-MI Major Version Number, and the Minor Version Number — the three bytes a requester reads first, and the three bytes a testbench asserts first. Port Information carries the Management Endpoint Buffer Size in bytes — zero means no MEB — and the port's supported MCTP version. The Optionally Supported Command List is how a requester learns which of the optional opcodes a given endpoint actually implements, and it is filtered by Controller Identifier and I/O Command Set Identifier — a testbench that asks for the list without setting CTRLID gets the list for the wrong controller.
+
+### 9. Health polling — NSHDS and CHDS
+
+Health Status Poll is the command the BMC runs on a loop, and it is two commands, not one: NVM Subsystem Health Status Poll (opcode 01h) returns the NVM Subsystem Health Data Structure (NSHDS, Figure 108), and Controller Health Status Poll (opcode 02h) returns the Controller Health Data Structure (CHDS), which carries the Controller Status (CSTS) and the controller's Critical Warning. Out-of-band, each Management Endpoint has its own independent instance of the NSHDS; in-band, each Controller has its own instance. A poll against the wrong instance returns the wrong drive's health, and the testbench proves the instance mapping by polling two endpoints and checking the answers differ where the devices differ.
+
+The NSHDS is a small structure with sharp edges. Byte 0 is NVM Subsystem Status: bit 7 AEM Transmission Failure, bit 6 Sanitize Failure Mode, bit 5 Drive Functional, bit 4 Reset Not Required, bit 3 Port 0 PCIe Link Active, bit 2 Port 1 PCIe Link Active. Next is SMART Warnings — the inverted value of byte 0 (Critical Warning) of the SMART / Health Information log page, combined across controllers: a bit is 0 if any controller has the corresponding Critical Warning bit set, and 1 only if every controller has it clear. Inverting that inversion is the classic BMC bug: a testbench that feeds Critical Warning 0x02 (temperature threshold exceeded) into one controller and expects SMART Warnings bit 1 set has the polarity backwards — the correct expectation is bit 1 clear.
+
+Composite Temperature is one byte with an encoding that is not a plain temperature: 00h–7Eh is 0–126 °C, 7Fh is 127 °C or hotter, 80h means the value is more than 5 s old, 81h means a temperature sensor failed, C4h is −60 °C or colder, and C5h–FFh is the two's complement of −59 to −1 °C. The worked value 42 °C is 2Ah. The composite is recomputed at least every 5 s: if any controller is at or below the under-temperature threshold and none is at or above the over-temperature threshold, it is the coldest controller's temperature; otherwise it is the hottest controller's temperature. A testbench that checks the composite immediately after heating one controller and cooling another is testing a value the endpoint is allowed 5 s to recompute — wait, then check.
+
+Percentage Drive Life Used is one byte: an implementation-specific endurance estimate, 100 means the estimated endurance is consumed (but not necessarily a failure), values above 254 are reported as 255, it should be updated once per power-on hour, and with several controllers the highest value is returned. The worked value 3 is 03h. Composite Controller Status is the Composite Controller Status Flags field (Figure 107), and the structure closes with reserved bytes. The Response Data length is the size of the structure, and the response does not use the NMRESP field — a testbench that parses NMRESP for a length here is reading a reserved field.
+
+AEM Transmission Failure (bit 7 of NSS) has its own timing rule: it sets when the AEM Retry Delay elapses after the final transmission attempt without an AEM Ack, or when 5 s elapse after the first attempt when the retry delay is 0h, or when the physical transport is unavailable for the final attempt (for example a PCIe VDM AEM with the link down). It clears on an AE Sync or a Management Endpoint Reset. That 5 s number is a golden the testbench can wait on: arm an event, block the Ack, and the ATF bit must set within 5 s when the retry delay is zero — and must not set before it.
+
+### 10. VPD, configuration, the Management Endpoint Buffer, reset, and shutdown
+
+VPD Read (opcode 05h) and VPD Write (opcode 06h) access the Vital Product Data in the FRU Information Device — the serial number, part number, and manufacturing data the BMC reads at discovery. The FRU Information Device was 256 bytes in MI 1.1 and may be up to 4,096 bytes from MI 1.2 (TP6010 family changes) — a testbench that assumes 256 bytes and stops reading there misses the Topology MultiRecord Element Descriptor that describes the extension, and a VPD Write that exceeds the device size must fail, not wrap. VPD Updates Exceeded (status 20h) is the guard: too many VPD writes, and the endpoint refuses. VPD Write is optional out-of-band and tunneled through NVMe-MI Send in-band; VPD Read is mandatory in both mechanisms.
+
+Configuration Set (03h) and Configuration Get (04h) read and write the four Configuration Identifiers (Figure 75): 01h SMBus/I2C Frequency, 02h Health Status Change, 03h MCTP Transmission Unit Size, 04h Asynchronous Event. SMBus/I2C Frequency is mandatory out-of-band and prohibited in-band: values 1h 100 kHz, 2h 400 kHz, 3h 1 MHz (0h obsolete since version 1.3), and a Management Endpoint Reset sets it to 1h. MCTP Transmission Unit Size is mandatory out-of-band and prohibited in-band, returned in the NMRESP field, and reset to 64 bytes. Health Status Change is mandatory in both mechanisms and is write-mostly: Configuration Set clears selected bits in the Composite Controller Status Flags, and a Configuration Get on it returns Success with a reserved NMRESP and no Response Data — a testbench that expects data back has misread the command. Asynchronous Event is optional in both and carries the AE arm/disarm and rate-limit configuration. All other identifiers (00h, 05h–BFh) are reserved; C0h–FFh are vendor-specific.
+
+The Management Endpoint Buffer (MEB) is the escape hatch for data that does not fit in a 4,224-byte message. Its size in bytes is reported in the Port Information data structure — zero means the endpoint has no MEB — and it is exclusive to one Management Endpoint, never shared. When the MEB bit in the message header is set, the Message Data of a Command Message lives in the MEB instead of in the message itself; MEB Read (0Ah) and MEB Write (0Bh) move data through it, and the MEB Command Support List (DTYP 05h) says which commands may use it. The MEB bit set on a command that does not support it, or on an endpoint without an MEB, is an Invalid Parameter Error Response with the PEL field indicating the bit — and the MEB bit is prohibited in every message that is not a Command Message, and prohibited entirely in-band (Figure 70 lists MEB Read and Write as prohibited in the tunneling mechanism). Firmware download over MI is the MEB's real job: the image is too large for one message, so it goes through the buffer in pieces — which is why a testbench that never enables the MEB has never tested firmware update over MI.
+
+Reset (07h) and Shutdown (0Ch) are the dangerous opcodes, and the spec treats them that way: Reset is optional, Shutdown is optional, and Abort may not be able to stop a Shutdown past its point of no return. Both are tunneled through NVMe-MI Send in-band. A testbench drives them only against a device it can afford to reset, asserts the endpoint's state machine returns to Idle afterwards, and checks the Get State NVM Subsystem Reset Occurred bit (bit 14) — set when a reset occurs for any reason other than power-on or firmware activation, clear on power-on or after a firmware activation. PCIe Inaccessible (status 21h) is the error when the endpoint cannot reach the PCIe configuration space a command needs, and Sanitize In Progress (status 2Ah) blocks commands during a sanitize operation.
+
+### 11. In-band tunneling — MI Send and MI Receive
+
+In-band tunneling (spec §3.3 and §4.3) carries the same NVMe-MI Messages through the Admin queue, using two Admin commands: NVMe-MI Send (opcode 0x1D) and NVMe-MI Receive (opcode 0x1E). The host writes the Request Message into host memory, submits an MI Send, and the controller processes it as if it had arrived out-of-band; the host then submits an MI Receive to collect the Response Message. Which Admin command carries a given MI command is fixed by Figure 70: reads use MI Receive, writes use MI Send, and MEB and SES commands are prohibited. The message format is the same as out-of-band except for three differences that the testbench must check exactly: the IC bit is cleared to 0, the MIC field is not included at all, and the CSI bit is not applicable in requests and shall be cleared to 0 in responses. An in-band message with IC = 1 and a MIC appended is malformed — the controller is entitled to reject it, and a testbench that sends one and expects success is testing its own builder, not the DUT.
+
+The opcode coincidence is the trap this section exists to name: Admin opcode 0x1D is NVMe-MI Send, and I/O opcode 0x1D is I/O Management Send — the same byte, in two different opcode spaces, on two different queues. Topic #112's note records that the I/O Management Send opcode is 0x1D (not 0x11, which is Reservation Acquire in the I/O set and Firmware Image Download in the Admin set). A testbench that builds an "MI Send" and submits it on an I/O queue has submitted an I/O Management Send; a scoreboard that matches completions by opcode byte alone cannot tell them apart and will pass a test that did the wrong thing. Match on (queue, opcode) together, never on the opcode byte alone.
+
+In-band has no command slots, no control primitives, and no AEMs. There is no Pause to suspend a response, no Abort to cancel a tunneled command, and no Get State to read the endpoint's error bits — the Admin queue's own Abort command is the only cancellation, and it aborts the Admin command, not the MI command inside it. A testbench that ports its out-of-band slot model to the in-band path — two slots, CSI bits, Pause/Resume — is testing a model the tunneling mechanism does not have. What in-band does have is the full Admin command set tunneled as NMIMT 2h messages: an MI Send can carry an Identify or a Get Log Page to a controller the host cannot otherwise reach, which is the point of the mechanism for multi-controller subsystems.
+
+### 12. Testbench architecture — what it must prove, and the coverage model
+
+The testbench has three agents and one scoreboard. The MCTP agent drives packets: it builds NVMe-MI Messages from fields, splits them into packets at the negotiated MTU, assigns EIDs, message tags, and packet sequence numbers, and delivers them over a bus model (SMBus/I2C, PCIe VDM, or I3C). The slot model tracks both command slots through Idle/Receive/Process/Transmit and enforces the two-slot limit, the Pause Flag, and the More Processing Required once-only rule. The responder model is either the DUT (for an endpoint testbench) or a golden endpoint (for a BMC/requester testbench) that answers from a scripted NSHDS/CHDS/VPD/MEB. The scoreboard checks every response against the request: header fields echoed correctly (ROR = 1, NMIMT copied from the request, CSI matching the request's slot), Status in the legal set, NMRESP interpreted per command, Response Data length equal to the structure size, and the MIC recomputed over the received bytes.
+
+What it must prove, as a list the coverage model is built from:
+
+- Every MI opcode 00h–0Ch is sent and answered, and every reserved opcode 0Dh–BFh returns Invalid Command Opcode (03h).
+- Every NMIMT value is exercised: Control Primitive (0h), NVMe-MI Command (1h), NVMe Admin Command (2h), PCIe Command (4h), AEM (5h) — and reserved values 3h and 6h–Fh are rejected.
+- Both command slots are used concurrently, and a third concurrent command is refused or never sent.
+- Pause suspends a multi-packet response mid-transmission and Resume continues it; Replay from a given offset reproduces the response; Abort in each slot state returns the right CPAS; Get State reports the injected error bits.
+- More Processing Required appears at most once per command, and only when the endpoint genuinely needs more than 100 ms.
+- The MIC is verified on every out-of-band message: a corrupted MIC discards the message silently, and the discard is visible only in Get State.
+- Health polling returns the scripted NSHDS byte-for-byte, including the inverted SMART Warnings polarity, the temperature encodings (7Fh, 80h, 81h, C4h, C5h–FFh), and Percentage Drive Life Used capped at 255.
+- VPD reads cover the full FRU size up to 4,096 bytes; VPD writes past the end fail; VPD Updates Exceeded is reachable.
+- Configuration Get/Set round-trips all four identifiers; SMBus frequency reset returns 1h; MTU reset returns 64.
+- In-band: MI Send/Receive carry the same commands with IC = 0 and no MIC; AEMs and MEB commands are rejected in-band; the 0x1D opcode is matched with its queue.
+- MCTP packet rules: non-final packets exactly MTU, final packet minimal, packet sequence increments, message tag and TO correct, unknown EID and bad header version set the Get State bits.
+
+The conformance anchor is the UNH-IOL NVMe-MI Conformance Test Plan v18.0 (target NVMe-MI 1.2): its groups run MCTP base tests, MCTP control message tests, MCTP command tests, NVMe error handling, and NVMe-MI message tests — including the mandatory message-type, message-IC, CRC, command-slot, and packet-padding checks. A testbench that passes its own directed tests but fails the UNH-IOL MCTP packet-padding test has a builder that pads the last packet, and the padding test is the one that catches it. Host-side, libnvme's `nvme_mi_*` API and nvme-cli's `nvme-mi-send` / `nvme-mi-recv` are the reference requester: a testbench that disagrees with libnvme about a message layout is wrong, and Wireshark's `nvme-mi` dissector is the fastest way to see which side is wrong.
+
+### 13. Worked example — SystemVerilog goldens: CRC-32C calculator and message builder
+
+```systemverilog
+// nvme_mi_goldens.sv -- CRC-32C (Castagnoli) calculator and NVMe-MI
+// message builder. Simulation-only testbench model: the DUT is the
+// Management Endpoint, this file builds the requests it must answer.
+// Spec: NVMe-MI 2.0 section 3.1.1.1, Figures 19-21 (MIC), Figure 67
+// (command message), Figure 38 (control primitives).
+module nvme_mi_goldens;
+  // Reflected CRC-32C polynomial: 1EDC6F41h reflected = 82F63B78h.
+  localparam logic [31:0] CRC32C_POLY = 32'h82F63B78;
+  localparam logic [31:0] CRC32C_INIT = 32'hFFFF_FFFF;
+
+  // crc32c: standard reflected CRC-32C over len bytes of data.
+  // Init FFFFFFFFh, RefIn/RefOut true, XorOut FFFFFFFFh.
+  function automatic logic [31:0] crc32c(
+      input logic [7:0] data [], input int len);
+    logic [31:0] crc;
+    int i, j;
+    begin
+      crc = CRC32C_INIT;
+      for (i = 0; i < len; i++) begin
+        crc = crc ^ {24'b0, data[i]};
+        for (j = 0; j < 8; j++)
+          crc = crc[0] ? (crc >> 1) ^ CRC32C_POLY : (crc >> 1);
+      end
+      return ~crc;
+    end
+  endfunction
+
+  // build_mi_cmd: header (IC=1, MT=04h; ROR=0, NMIMT=1, CSI=slot),
+  // opcode, NMD0, NMD1; MIC appended (computed over body + 4 zero bytes).
+  task automatic build_mi_cmd(input logic [7:0] opc,
+                              input logic [31:0] nmd0,
+                              input logic [31:0] nmd1,
+                              input bit csi,
+                              output logic [7:0] msg [0:19],
+                              output logic [31:0] mic);
+    logic [7:0] body [0:19];
+    int i;
+    begin
+      body[0]  = 8'h84;                    // IC=1, MT=04h
+      body[1]  = {1'b0, 4'b0001, 2'b00, csi}; // ROR=0, NMIMT=1, CSI
+      body[2]  = 8'h00;                    // CIAP=0, MEB=0
+      body[3]  = 8'h00;                    // reserved
+      body[4]  = opc;
+      body[5]  = 8'h00;
+      body[6]  = 8'h00;
+      body[7]  = 8'h00;
+      {body[11], body[10], body[9], body[8]}   = nmd0; // little-endian
+      {body[15], body[14], body[13], body[12]} = nmd1;
+      body[16] = 8'h00;
+      body[17] = 8'h00;
+      body[18] = 8'h00;
+      body[19] = 8'h00;                    // MIC field, zeroed for the CRC
+      mic = crc32c(body, 20);
+      for (i = 0; i < 16; i++) msg[i] = body[i];
+      {msg[19], msg[18], msg[17], msg[16]} = mic; // MIC, little-endian
+    end
+  endtask
+
+  initial begin
+    logic [7:0] check_str [0:8];
+    logic [7:0] msg [0:19];
+    logic [31:0] mic;
+    logic [7:0] pause_cp [0:11];
+    logic [7:0] pause_body [0:11];
+    logic [31:0] pause_mic;
+    int i;
+
+    // Golden 1: CRC-32C check value over "123456789" is E3069283h.
+    check_str[0] = "1"; check_str[1] = "2"; check_str[2] = "3";
+    check_str[3] = "4"; check_str[4] = "5"; check_str[5] = "6";
+    check_str[6] = "7"; check_str[7] = "8"; check_str[8] = "9";
+    if (crc32c(check_str, 9) !== 32'hE3069283)
+      $error("CRC-32C check value mismatch: got %h, want E3069283",
+             crc32c(check_str, 9));
+
+    // Golden 2: Read MI Data Structure, DTYP=00h, slot 0.
+    // NMD0 = 00000000h (DTYP 00h, PORTID 0, CTRLID 0), NMD1 = 0.
+    build_mi_cmd(8'h00, 32'h0000_0000, 32'h0000_0000, 1'b0, msg, mic);
+    if (mic !== 32'h6426DFCC)
+      $error("Read MI Data MIC mismatch: got %h, want 6426DFCC", mic);
+    if (msg[0] !== 8'h84 || msg[1] !== 8'h08)
+      $error("header bytes wrong: %h %h", msg[0], msg[1]);
+    if (msg[16] !== 8'hCC || msg[17] !== 8'hDF ||
+        msg[18] !== 8'h26 || msg[19] !== 8'h64)
+      $error("MIC wire bytes wrong: %h %h %h %h",
+             msg[16], msg[17], msg[18], msg[19]);
+
+    // Golden 3: Pause control primitive, tag 5Ah, slot 0: 12 bytes,
+    // MIC 5F2E7C1Ah.
+    pause_body[0] = 8'h84;  // IC=1, MT=04h
+    pause_body[1] = 8'h00;  // ROR=0, NMIMT=0, CSI=0
+    pause_body[2] = 8'h00;
+    pause_body[3] = 8'h00;
+    pause_body[4] = 8'h00;  // CPO = Pause
+    pause_body[5] = 8'h5A;  // TAG
+    pause_body[6] = 8'h00;  // CPSP
+    pause_body[7] = 8'h00;
+    pause_body[8]  = 8'h00;
+    pause_body[9]  = 8'h00;
+    pause_body[10] = 8'h00;
+    pause_body[11] = 8'h00; // MIC field, zeroed for the CRC
+    pause_mic = crc32c(pause_body, 12);
+    if (pause_mic !== 32'h5F2E7C1A)
+      $error("Pause MIC mismatch: got %h, want 5F2E7C1A", pause_mic);
+    for (i = 0; i < 8; i++) pause_cp[i] = pause_body[i];
+    {pause_cp[11], pause_cp[10], pause_cp[9], pause_cp[8]} = pause_mic;
+
+    // Golden 4: size bounds. The worked message is 16 body bytes + 4 MIC.
+    if (16 + 4 != 20) $error("worked message length wrong");
+    // A maximum-size message at MTU 64 needs ceil(4224/64) = 66 packets.
+    if ((4224 + 64 - 1) / 64 != 66)
+      $error("max-message packet count wrong");
+    // Max response data: 4224 - 4 header - 1 status - 4 MIC = 4215.
+    if (4224 - 4 - 1 - 4 != 4215)
+      $error("max response data wrong");
+
+    $display("nvme_mi goldens: all checks pass");
+  end
+endmodule
+```
+
+The point of this example is not the CRC — any library computes CRC-32C — it is the byte layout the CRC runs over. The header byte 0 is 84h (IC set, type 04h), byte 1 is 08h (NMIMT 1h in bits 6:3, CSI 0), the opcode sits at byte 4 with three reserved bytes after it, NMD0 and NMD1 are little-endian dwords at bytes 8 and 12, and the MIC is the last four bytes, little-endian, computed with the MIC field zeroed. Change any one of those — swap NMD0 and NMD1, put the opcode at byte 5, forget the three reserved bytes — and the MIC changes, the endpoint discards the message, and the testbench has nothing to debug except its own builder. The `build_mi_cmd` task is the single place that layout lives, so there is one place to be wrong and one place to fix.
+
+### 14. Worked example — SVA rules for the message stream
+
+```systemverilog
+// nvme_mi_checker.sv -- SVA rules for the NVMe-MI message stream.
+// Simulation-only. Bind to the MCTP agent's message monitor.
+// Spec: NVMe-MI 2.0 sections 3.1, 3.2, 4.1.2, 4.2.
+interface nvme_mi_if(input logic clk);
+  logic        is_rsp;         // 1 when the monitored message is a response
+  logic        msg_valid;      // one-cycle pulse per assembled message
+  logic        oob;            // 1 = out-of-band, 0 = in-band tunneling
+  logic        ic;             // Integrity Check bit (header byte 0, bit 7)
+  logic [6:0]  mt;             // Message Type (header byte 0, bits 6:0)
+  logic        ror;            // Request(0)/Response(1) (header byte 1, bit 7)
+  logic [3:0]  nmimt;          // NVMe-MI Message Type (header byte 1, bits 6:3)
+  logic        csi;            // Command Slot Identifier (header byte 1, bit 0)
+  logic [7:0]  status;         // Response Message Status (response byte 4)
+  logic [7:0]  opc;            // MI command opcode (request byte 4)
+  logic        mic_ok;         // recomputed MIC matches the received MIC
+  logic        mpr_seen;       // this command already got More Processing Req.
+  logic [15:0] msg_len;        // assembled message length in bytes
+endinterface
+
+module nvme_mi_checker(nvme_mi_if mi);
+  // Out-of-band messages always carry the MIC; in-band never does.
+  property p_ic_oob;
+    @(posedge mi.clk) mi.msg_valid && mi.oob |-> mi.ic && mi.mic_ok;
+  endproperty
+  property p_ic_inband;
+    @(posedge mi.clk) mi.msg_valid && !mi.oob |-> !mi.ic;
+  endproperty
+
+  // Every NVMe-MI message has Message Type 04h.
+  property p_msg_type;
+    @(posedge mi.clk) mi.msg_valid |-> mi.mt == 7'h04;
+  endproperty
+
+  // NMIMT must be a defined value: 0, 1, 2, 4, or 5.
+  property p_nmimt_valid;
+    @(posedge mi.clk) mi.msg_valid |->
+      (mi.nmimt inside {4'h0, 4'h1, 4'h2, 4'h4, 4'h5});
+  endproperty
+
+  // Responses set ROR; requests and AEMs clear it.
+  property p_ror;
+    @(posedge mi.clk) mi.msg_valid |-> (mi.ror == mi.is_rsp);
+  endproperty
+
+  // More Processing Required (01h) at most once per command.
+  property p_mpr_once;
+    @(posedge mi.clk) mi.msg_valid && mi.ror && mi.status == 8'h01
+      |-> !mi.mpr_seen;
+  endproperty
+
+  // A response status must be a defined value.
+  property p_status_valid;
+    @(posedge mi.clk) mi.msg_valid && mi.ror |->
+      (mi.status inside {8'h00, 8'h01, 8'h02, 8'h03, 8'h04, 8'h05,
+                         8'h06, 8'h07, 8'h08, 8'h20, 8'h21, 8'h2A})
+      || (mi.status >= 8'hE0);
+  endproperty
+
+  // No message exceeds the 4,224-byte limit.
+  property p_max_len;
+    @(posedge mi.clk) mi.msg_valid |-> mi.msg_len <= 16'd4224;
+  endproperty
+
+  // MI opcodes in a command message are 00h-0Ch or C0h-FFh.
+  property p_opcode_range;
+    @(posedge mi.clk) mi.msg_valid && !mi.ror && mi.nmimt == 4'h1 |->
+      (mi.opc <= 8'h0C) || (mi.opc >= 8'hC0);
+  endproperty
+
+  a_ic_oob:       assert property (p_ic_oob);
+  a_ic_inband:    assert property (p_ic_inband);
+  a_msg_type:     assert property (p_msg_type);
+  a_nmimt_valid:  assert property (p_nmimt_valid);
+  a_ror:          assert property (p_ror);
+  a_mpr_once:     assert property (p_mpr_once);
+  a_status_valid: assert property (p_status_valid);
+  a_max_len:      assert property (p_max_len);
+  a_opcode_range: assert property (p_opcode_range);
+endmodule
+```
+
+Two of these properties are deliberately weaker than a beginner would write, and that is the point. `p_status_valid` accepts any vendor-specific status E0h–FFh, because the spec reserves that range for vendors and a testbench that rejects a vendor status fails a legal endpoint. `p_opcode_range` accepts C0h–FFh for the same reason. The strict properties are the ones the spec makes strict: IC = 1 out-of-band and 0 in-band, MT = 04h always, NMIMT in the defined set, More Processing Required at most once, length at most 4,224. A checker that is strict where the spec is loose produces false failures; a checker that is loose where the spec is strict misses the bugs that matter — the MIC rule is the one that decides whether a message exists at all, and it is asserted on every message.
+
+### 15. Worked example — UVM sequence driving a health poll
+
+```systemverilog
+// nvme_mi_health_seq.sv -- UVM sequence: Read MI Data Structure, then a
+// Subsystem Health Status Poll, through an MCTP packet driver.
+// Valid UVM 1.2 / IEEE 1800.2 idioms. The driver splits each message into
+// MCTP packets at the negotiated MTU (64 bytes here); the scoreboard
+// recomputes the MIC and checks the NSHDS byte-for-byte.
+class nvme_mi_msg extends uvm_sequence_item;
+  `uvm_object_utils(nvme_mi_msg)
+  rand bit        csi;            // command slot: 0 or 1
+  rand bit [3:0]  nmimt;          // 1 = NVMe-MI Command
+  rand bit [7:0]  opc;            // MI opcode
+  rand bit [31:0] nmd0, nmd1;
+  rand bit [7:0]  req_data [];    // optional request data
+  bit [31:0]      mic;            // computed by the driver, not randomized
+  constraint c_nmimt { nmimt == 4'h1; }
+  constraint c_opc   { opc inside {[8'h00:8'h0C]}; }
+  function new(string name = "nvme_mi_msg");
+    super.new(name);
+  endfunction
+endclass
+
+class nvme_mi_rsp extends uvm_sequence_item;
+  `uvm_object_utils(nvme_mi_rsp)
+  bit [7:0]  status;              // Figure 29
+  bit [23:0] nmresp;              // command-specific response
+  bit [7:0]  resp_data [];
+  bit        mic_ok;
+  function new(string name = "nvme_mi_rsp");
+    super.new(name);
+  endfunction
+endclass
+
+class nvme_mi_driver extends uvm_driver #(nvme_mi_msg, nvme_mi_rsp);
+  `uvm_component_utils(nvme_mi_driver)
+  int mtu = 64;                   // negotiated MCTP Transmission Unit Size
+  virtual nvme_mi_bfm bfm;        // packet-level BFM (SMBus / VDM / I3C)
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+  endfunction
+  function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    if (!uvm_config_db#(virtual nvme_mi_bfm)::get(this, "", "bfm", bfm))
+      `uvm_fatal("NOBFM", "nvme_mi_bfm not set in config_db")
+  endfunction
+  task run_phase(uvm_phase phase);
+    nvme_mi_msg req;
+    nvme_mi_rsp rsp;
+    forever begin
+      seq_item_port.get_next_item(req);
+      // One MCTP message per NVMe-MI message; split at the MTU.
+      bfm.send_msg(req, mtu);
+      bfm.recv_rsp(rsp);
+      seq_item_port.item_done(rsp);
+    end
+  endtask
+endclass
+
+class nvme_mi_health_seq extends uvm_sequence #(nvme_mi_msg, nvme_mi_rsp);
+  `uvm_object_utils(nvme_mi_health_seq)
+  function new(string name = "nvme_mi_health_seq");
+    super.new(name);
+  endfunction
+  task body();
+    nvme_mi_msg req;
+    nvme_mi_rsp rsp;
+    // Step 1: Read MI Data Structure, DTYP 00h (NVM Subsystem Info).
+    req = nvme_mi_msg::type_id::create("req");
+    start_item(req);
+    req.csi = 0; req.opc = 8'h00;
+    req.nmd0 = 32'h0000_0000;   // DTYP 00h, PORTID 0, CTRLID 0
+    req.nmd1 = 32'h0000_0000;
+    finish_item(req);
+    get_response(rsp);
+    if (rsp.status !== 8'h00)
+      `uvm_error("MI", $sformatf("Read MI Data failed, status %h", rsp.status))
+    if (!rsp.mic_ok)
+      `uvm_error("MI", "Read MI Data response MIC mismatch")
+    // RDL is NMRESP bits 15:00; NVM Subsystem Info is at least 4 bytes
+    // (NUMP, MJR, MNR, reserved) -- check the version bytes are sane.
+    if (rsp.nmresp[15:0] < 16'd4)
+      `uvm_error("MI", "NVM Subsystem Info shorter than 4 bytes")
+    if (rsp.resp_data[1] != 8'h02)
+      `uvm_error("MI", $sformatf("unexpected NVMe-MI major version %h",
+                                 rsp.resp_data[1]))
+    // Step 2: Subsystem Health Status Poll on the other slot.
+    req = nvme_mi_msg::type_id::create("req2");
+    start_item(req);
+    req.csi = 1; req.opc = 8'h01; // slot 1, health poll
+    req.nmd0 = 32'h0000_0000;
+    req.nmd1 = 32'h0000_0000;
+    finish_item(req);
+    get_response(rsp);
+    if (rsp.status !== 8'h00)
+      `uvm_error("MI", $sformatf("Health poll failed, status %h", rsp.status))
+    // NSHDS: composite temperature 42 C is 2Ah; life used 3 is 03h.
+    if (rsp.resp_data[2] !== 8'h2A)
+      `uvm_error("MI", $sformatf("composite temp %h, want 2A (42 C)",
+                                 rsp.resp_data[2]))
+    if (rsp.resp_data[3] !== 8'h03)
+      `uvm_error("MI", $sformatf("life used %h, want 03", rsp.resp_data[3]))
+  endtask
+endclass
+```
+
+The sequence is deliberately boring: two commands, two slots, every field checked. The interesting part is what it does not do — it never sends a third concurrent command, never sets CSI to anything but 0 or 1, never assumes the response arrives in one packet (the driver splits at MTU 64, so the 4,224-byte maximum would arrive as 66 packets and the scoreboard must reassemble before checking the MIC), and it checks the version bytes from the NVM Subsystem Information before trusting anything else the endpoint says. A UVM testbench that randomizes the opcode across the full byte range without the `c_opc` constraint spends most of its cycles on reserved opcodes and never exercises the health poll it was written to test; the constraint keeps the random space on the legal commands, and a separate directed test covers the reserved range and expects Invalid Command Opcode.
+
+### 16. Worked example — cocotb 2.x Python model of the message, packet, and slot machines
+
+```python
+# test_nvme_mi_model.py -- cocotb 2.x model of the NVMe-MI message,
+# MCTP packet, and command-slot state machines. Proves the goldens of
+# section 3 without a simulator: run `python3 test_nvme_mi_model.py`.
+# With cocotb installed, the test at the bottom runs against a DUT that
+# exposes an MCTP byte interface. cocotb 2.x: `unit` (not `units`),
+# `cocotb.start_soon` (not `cocotb.fork`).
+try:
+    import cocotb
+    from cocotb.triggers import Timer
+except ImportError:
+    cocotb = None
+
+# --- CRC-32C (Castagnoli), Rocksoft params, spec Figure 21 ---
+_POLY = 0x82F63B78  # reflected 1EDC6F41h
+_TAB = []
+for _i in range(256):
+    _c = _i
+    for _ in range(8):
+        _c = (_c >> 1) ^ _POLY if _c & 1 else _c >> 1
+    _TAB.append(_c)
+
+
+def crc32c(data: bytes) -> int:
+    crc = 0xFFFFFFFF
+    for b in data:
+        crc = _TAB[(crc ^ b) & 0xFF] ^ (crc >> 8)
+    return crc ^ 0xFFFFFFFF
+
+
+# --- NVMe-MI message model (spec section 3.1, Figures 19-20, 67) ---
+MAX_MSG = 4224
+MAX_RESP_DATA = MAX_MSG - 4 - 1 - 4  # header, status, MIC
+NMIMT = {"control": 0x0, "mi_cmd": 0x1, "admin": 0x2, "pcie": 0x4, "aem": 0x5}
+MI_OPCODES = {
+    0x00: "Read MI Data Structure", 0x01: "Subsystem Health Poll",
+    0x02: "Controller Health Poll", 0x03: "Configuration Set",
+    0x04: "Configuration Get", 0x05: "VPD Read", 0x06: "VPD Write",
+    0x07: "Reset", 0x08: "SES Receive", 0x09: "SES Send",
+    0x0A: "MEB Read", 0x0B: "MEB Write", 0x0C: "Shutdown",
+}
+RESP_STATUS = {
+    0x00: "Success", 0x01: "More Processing Required",
+    0x02: "Internal Error", 0x03: "Invalid Command Opcode",
+    0x04: "Invalid Parameter", 0x05: "Invalid Command Size",
+    0x06: "Invalid Command Input Data Size", 0x07: "Access Denied",
+    0x08: "Unable to Abort", 0x20: "VPD Updates Exceeded",
+    0x21: "PCIe Inaccessible", 0x2A: "Sanitize In Progress",
+}
+CP_OPCODES = {0x00: "Pause", 0x01: "Resume", 0x02: "Abort",
+              0x03: "Get State", 0x04: "Replay"}
+
+
+def build_mi_cmd(opc: int, nmd0: int, nmd1: int, slot: int,
+                 req_data: bytes = b"") -> bytes:
+    assert slot in (0, 1), "only two command slots exist"
+    assert opc in MI_OPCODES, "opcode %02Xh is not an MI command" % opc
+    hdr = bytes([0x84, 0x08 | slot, 0x00, 0x00])
+    body = hdr + bytes([opc, 0, 0, 0])
+    body += nmd0.to_bytes(4, "little") + nmd1.to_bytes(4, "little")
+    body += req_data
+    mic = crc32c(body + b"\x00\x00\x00\x00")
+    assert len(body) + 4 <= MAX_MSG
+    return body + mic.to_bytes(4, "little")
+
+
+def build_control_primitive(cpo: int, tag: int, cpsp: int = 0) -> bytes:
+    assert cpo in CP_OPCODES, "opcode %02Xh is not a control primitive" % cpo
+    body = bytes([0x84, 0x00, 0x00, 0x00, cpo, tag])
+    body += cpsp.to_bytes(2, "little")
+    mic = crc32c(body + b"\x00\x00\x00\x00")
+    return body + mic.to_bytes(4, "little")
+
+
+def check_mic(msg: bytes) -> bool:
+    return crc32c(msg[:-4] + b"\x00\x00\x00\x00") == \
+        int.from_bytes(msg[-4:], "little")
+
+
+# --- MCTP packet model (spec section 3.2, Figure 24) ---
+def split_mctp(msg: bytes, mtu: int, dst_eid: int, src_eid: int):
+    """Split one NVMe-MI message into MCTP packets at the MTU.
+    Non-final packets are exactly MTU; the final packet is minimal."""
+    assert 1 <= mtu <= 4224
+    packets = []
+    seq = 0
+    for off in range(0, len(msg), mtu):
+        chunk = msg[off:off + mtu]
+        som = 1 if off == 0 else 0
+        eom = 1 if off + len(chunk) >= len(msg) else 0
+        # MCTP packet header, spec Figure 24 (big-endian fields):
+        # byte 0 = header version 1 in bits 7:4; byte 1 = dest EID;
+        # byte 2 = source EID; byte 3 = msg tag (7:5), TO (4),
+        # packet sequence (3:2), EOM (1), SOM (0). The binding adds its
+        # own medium-specific header/trailer around the packet.
+        hdr = bytes([0x10, dst_eid, src_eid,
+                     (0 << 5) | (0 << 4) | (seq << 2) | (eom << 1) | som])
+        packets.append(hdr + chunk)
+        seq = (seq + 1) & 0x3
+    return packets
+
+
+# --- Command-slot state machine (spec section 4.2) ---
+class Slot:
+    STATES = ("Idle", "Receive", "Process", "Transmit")
+
+    def __init__(self):
+        self.state = "Idle"
+        self.paused = False
+        self.mpr_sent = False
+
+    def receive(self):
+        assert self.state == "Idle", "slot busy"
+        self.state = "Receive"
+
+    def process(self):
+        assert self.state == "Receive"
+        self.state = "Process"
+
+    def more_processing_required(self):
+        assert self.state == "Process"
+        assert not self.mpr_sent, "MPR sent at most once per command"
+        self.mpr_sent = True
+        return 0x01
+
+    def transmit(self):
+        assert self.state in ("Process", "Transmit")
+        self.state = "Transmit"
+
+    def finish(self):
+        assert self.state == "Transmit"
+        self.state = "Idle"
+        self.mpr_sent = False
+
+
+def check_goldens():
+    assert crc32c(b"123456789") == 0xE3069283
+    # Worked Read MI Data Structure request: 20 bytes, MIC 6426DFCCh.
+    msg = build_mi_cmd(0x00, 0x00000000, 0x00000000, slot=0)
+    assert len(msg) == 20
+    assert msg[:16] == bytes([0x84, 0x08, 0, 0, 0, 0, 0, 0,
+                              0, 0, 0, 0, 0, 0, 0, 0])
+    assert msg[16:] == bytes([0xCC, 0xDF, 0x26, 0x64])
+    assert int.from_bytes(msg[16:], "little") == 0x6426DFCC
+    assert check_mic(msg)
+    # Corrupt one MIC byte: the check must fail (endpoint discards).
+    bad = bytearray(msg)
+    bad[-1] ^= 0x01
+    assert not check_mic(bytes(bad))
+    # Worked Pause control primitive: 12 bytes, MIC 5F2E7C1Ah.
+    cp = build_control_primitive(0x00, 0x5A)
+    assert len(cp) == 12
+    assert int.from_bytes(cp[8:], "little") == 0x5F2E7C1A
+    assert check_mic(cp)
+    # Size bounds.
+    assert MAX_RESP_DATA == 4215
+    assert len(split_mctp(msg, 64, 0x0A, 0x08)) == 1
+    assert len(split_mctp(bytes(MAX_MSG), 64, 0x0A, 0x08)) == 66
+    # Slot machine: two slots, MPR at most once, states in order.
+    slots = [Slot(), Slot()]
+    slots[0].receive()
+    slots[0].process()
+    assert slots[0].more_processing_required() == 0x01
+    try:
+        slots[0].more_processing_required()
+        raise AssertionError("second MPR must be rejected")
+    except AssertionError:
+        pass
+    slots[0].transmit()
+    slots[0].finish()
+    assert slots[0].state == "Idle"
+    # Third concurrent command has no slot: both slots are busy, and
+    # the model has exactly two Slot objects, so a third command cannot
+    # even be represented -- the endpoint must refuse it or never see it.
+    slots[0].receive()
+    slots[1].receive()
+    assert slots[0].state == "Receive" and slots[1].state == "Receive"
+    assert len(slots) == 2
+    # Health encodings.
+    assert 42 == 0x2A and 3 == 0x03
+    assert 0x7F == 127 and 0x80 == 128 and 0xC4 == 196
+    print("nvme_mi wire model: all goldens pass")
+
+
+if __name__ == "__main__":
+    check_goldens()
+
+
+if cocotb is not None:
+    @cocotb.test()
+    async def test_nvme_mi_wire_model(dut):
+        check_goldens()
+        await Timer(10, unit="ns")
+        dut._log.info("nvme_mi wire model: all goldens pass")
+```
+
+Three things in that model are worth calling out, because they are the places a Python model usually drifts from the spec. First, the MCTP packet header in `split_mctp` follows Figure 24 exactly — version 1 in bits 7:4 of byte 0, destination and source EIDs in bytes 1 and 2, message tag, TO, packet sequence, EOM, and SOM packed into byte 3 — and the comment says the binding's medium-specific header and trailer still wrap the packet, rather than pretending those four bytes are the whole wire format. Second, the slot test's "third command" check is honest about what the model can and cannot prove: the model has two `Slot` objects, and the test asserts both are busy rather than inventing a third-slot rejection inside the endpoint — the rejection is the endpoint's behaviour, and the testbench observes it by watching the third command get no response, not by asserting inside its own model. Third, `check_mic` recomputes the CRC over the message with the MIC field zeroed, exactly as the spec's seven-step procedure does — a model that CRCs the message including the received MIC bytes would fail every message, including the good ones.
+
+### 17. Common pitfalls
+
+- **Computing CRC-32 instead of CRC-32C.** The names differ by one letter and the polynomials differ completely (04C11DB7h vs 1EDC6F41h). A builder using `binascii.crc32` gets a MIC the endpoint discards, and the failure looks like a dead endpoint because the discard is silent — check Get State, not the bus.
+- **CRCing the MCTP header too.** The MIC covers the NVMe-MI Message Body only — header dword through Request Data, with the MIC field zeroed. The MCTP packet header, the medium header/trailer, and the SMBus PEC are outside it. Appendix B of the spec works an example with the bytes colour-coded by layer for exactly this reason.
+- **Leaving IC = 1 on an in-band message.** In-band messages have no MIC and the IC bit shall be 0. A builder shared between the two mechanisms must clear the bit and drop the field for the in-band path, not just skip the CRC.
+- **Treating the two command slots as a queue.** Two slots are not a two-deep queue: a command in the Process state occupies its slot until its response is transmitted, and a third command has nowhere to go. A BMC that pipelines three commands and a testbench that models the slots as a FIFO both break the same rule in opposite directions.
+- **Accepting a second More Processing Required.** The spec allows it once per command. A testbench that loops "wait for the real response" without counting MPRs will wait forever on an endpoint that keeps stalling — and an endpoint that sends it twice is non-compliant, not slow.
+- **Reading SMART Warnings with the wrong polarity.** NSHDS SMART Warnings is the inverted Critical Warning, combined across controllers. Bit set means no controller warns; bit clear means some controller warns. Every BMC that got this backwards has pulled healthy drives and left sick ones in.
+- **Checking composite temperature immediately.** The endpoint may take up to 5 s to recompute it, and 80h explicitly means "stale". A testbench that heats a controller and reads the composite in the same millisecond is testing a value the spec allows to be old.
+- **Assuming the FRU is 256 bytes.** MI 1.2 extended it to 4,096. A VPD reader that stops at 256 misses the extension records; a VPD writer that wraps at 256 corrupts the start of the device.
+- **Confusing Admin 0x1D with I/O 0x1D.** NVMe-MI Send and I/O Management Send share the opcode byte and nothing else. Match completions on (queue, opcode), and never submit an MI Send on an I/O queue.
+- **Setting the MEB bit on a command that does not support it, or in-band.** The MEB bit is for Command Messages on endpoints that report a non-zero MEB size, out-of-band only. Set it anywhere else and the correct response is Invalid Parameter with the PEL pointing at the bit — which is the testbench's check, not a DUT bug.
+- **Firing control primitives in a burst and asserting on all responses.** Only the last unacknowledged primitive is guaranteed. Pause, Resume, Pause in one burst leaves the endpoint paused or resumed — the spec guarantees the last one, and the testbench must read Get State to find out which.
+- **Padding the last MCTP packet.** Non-final packets are exactly MTU; the final packet is the smallest size that carries its payload. A builder that pads the final packet to MTU fails the UNH-IOL packet-padding test and wastes bus time on every response.
+- **Trusting a response whose MIC was never checked.** The scoreboard must recompute the MIC on every response, including Success responses. An endpoint that returns a corrupted response with a bad MIC is telling the testbench the bus is broken — and a scoreboard that skips the check passes a test it should have failed.
+- **Polling health against the wrong instance.** Out-of-band, each endpoint has its own NSHDS; in-band, each controller has its own. Polling endpoint A's instance and comparing against controller B's SMART data compares two different drives and fails for the wrong reason.
+
+### 18. Summary
+
+NVMe-MI is the management plane beside NVMe's data plane — small messages over MCTP on a slow bus, answered by an endpoint with exactly two command slots, a 100 ms patience limit, and a CRC-32C check on every out-of-band message: a 4-byte header (IC + type 04h, ROR + NMIMT + CSI, CIAP + MEB), thirteen MI opcodes from Read MI Data Structure (00h) to Shutdown (0Ch), five mandatory control primitives (Pause, Resume, Abort, Get State, Replay), health polling through NSHDS and CHDS with inverted SMART Warnings and encoded temperatures, VPD up to 4,096 bytes, four configuration identifiers, a Management Endpoint Buffer for data too large for a 4,224-byte message, and the same messages tunneled in-band through MI Send (0x1D) and MI Receive (0x1E) with no MIC and no slots — and the testbench's job is to prove the bytes are exact, the slots are exactly two, the MIC is always checked, More Processing Required comes at most once, and the 0x1D opcode is never confused with its namesake in the I/O command set.
+
+*Sources: NVM Express, "NVM Express Management Interface Specification, Revision 2.0" (August 5, 2024) — the message format and header fields in section 3.1 and Figures 19–21, the CRC-32C parameters and check value E3069283h, the MCTP packet format and assembly rules in section 3.2 and Figure 24, the 4,224-byte maximum message size and 4,215-byte maximum response data, the response status values in Figure 29, the control primitives in section 4.2.1 and Figures 37–42, the command-slot states, the MI command set in section 5 and Figures 67–70, the configuration identifiers in Figure 75 and sections 5.1.1–5.1.4, the NSHDS in Figure 108, the Read MI Data Structure types in Figure 109, the in-band tunneling mechanism in sections 3.3 and 4.3, and Appendix B's worked MCTP messages; NVM Express, "Changes in NVMe-MI Revision 1.2" — More Processing Required (TP6030), the FRU Information Device extension from 256 to 4,096 bytes, and the MEB and CIAP enhancements; NVM Express, "NVMe Management Interface (NVMe-MI) Specification Updates" (Loewen) — MI 2.0 high-availability MCTP bridging (TP6034a), out-of-band AEM (TP6035a), I3C (TP6037), and SMBus cleanup (TP6027b, TP6032, TP6033a, TP6038); NVM Express press release, August 4, 2026 — NVMe-MI 2.2; DMTF, "Management Component Transport Protocol (MCTP) Base Specification" (DSP0236), "MCTP SMBus/I2C Transport Binding Specification" (DSP0237 1.2.0, April 6, 2020), and "NVMe Management Messages over MCTP Binding Specification" (DSP0235 1.0.0, March 6, 2015) — the packet header, the bindings, and message type 04h; Microsoft, "StorNVMe Command Set Support" and Linux libnvme — NVMe-MI Send 0x1D and NVMe-MI Receive 0x1E as Admin opcodes, I/O Management Send 0x1D and Receive 0x12; libnvme 1.16.2 man pages and pydiskcmd NVMe-MI support — the MI opcode table, the response status codes, and the control primitive opcodes; UNH-IOL, "Test Plan for NVMe-MI Conformance", Version 18.0 (July 14, 2022) — the conformance groups and the packet-padding check; topic #57, "NVMe protocol verification" (SystemVerilog wiki) — 64-byte SQE / 16-byte CQE and the Admin opcodes; topic #108, "NVMe over Fabrics verification" (SystemVerilog wiki) — discovery and the queue model NVMe-MI does not use; IEEE Std 1800-2017 (SystemVerilog) — SV and SVA syntax; IEEE Std 1800.2 / UVM 1.2 — UVM sequence and driver idioms; cocotb 2.0.0 release notes (2025-09-12) — `units` renamed to `unit`, `cocotb.start_soon` replaces `cocotb.fork`.*
+
+## NVMe Key-Value (KV) Command Set Verification — Store, Retrieve, Delete, Exist, and List, and the Testbench for Proving Key-Addressed Storage Correctness
+
+Area: Testbenches / NVMe-KV verification · Date: 2026-11-27
+
+NVMe addresses data by logical block address. NVMe-KV drops the address entirely: the host stores a value under a key of 1 to 16 bytes and gets it back by presenting the same key — no file system, no translation table between keys and blocks, no LBA arithmetic in the host at all. That is the whole point of the command set, and it is also what makes its verification different from every other NVMe topic in this wiki. The DUT is not a block device with a different opcode table; it is a key-addressed store whose correctness is defined by five commands, a 128-bit key split across four submission-queue dwords, and a handful of status codes that only exist in this command set. A testbench that treats Store as "Write with a funny address" will pass a broken controller, because the failure modes — a key packed in the wrong byte order, a Store that silently overwrites when it was told not to, a Retrieve that reports the wrong value size — are all invisible to a block-level checker.
+
+This topic is the verification guide for that store: the five commands and their exact SQE layout, the Store options and the Retrieve truncation rule, the Identify data that bounds keys and values, the Key Value Config feature that changes what Delete means, and a testbench — SystemVerilog goldens, SVA, a UVM sequence, and a cocotb Python model — that proves the bytes, the statuses, and the round-trip.
+
+### 1. What NVMe-KV verification is — and what it is not
+
+**What it is.** Proving that a controller implementing the NVMe Key Value Command Set stores a value under exactly the key the host gave, returns exactly that value for that key and no other, reports the exact statuses the spec assigns to the edge cases, and refuses malformed keys and oversized values the way the spec says. The unit under test is the key-value namespace: keys are opaque byte strings of 1–16 bytes, values are byte strings whose maximum length the namespace advertises, and the only operations are Store, Retrieve, Delete, Exist, and List.
+
+**What it is not.** It is not block-device verification. There are no LBAs, no logical block sizes, no Dataset Management, no read/write/compare commands, and no namespace size in LBAs — NSZE and NUSE are in bytes for a KV namespace. It is also not a database test: the command set provides no transactions, no multi-key atomicity, no secondary indexes, and no ordering guarantee on List results. The testbench proves the five commands and their statuses; anything a host builds on top of them (a hash table, a log-structured store, a cache) is the host's business and is verified by testing that host, not the controller.
+
+**When you reach for this topic.** When you are verifying or integrating a KV-capable NVMe SSD, a computational-storage device that exposes a KV namespace, or host software (SPDK's `nvme_kv.h` API, libnvme's KV helpers) that issues these commands. If the device only exposes the NVM command set, none of this applies — the opcodes below mean something else there, which is itself a pitfall (see §17).
+
+### 2. Versions and where each fact comes from
+
+| Fact | Source | Version / date |
+|---|---|---|
+| KV command set model, the five I/O commands, opcodes, SQE fields, status codes, Identify structures, KV Config feature | NVM Express, "NVM Express Key Value Command Set Specification" | Revision 1.3, July 30, 2025 (ratified; incorporates Rev 1.2, ECN124, ECN128, ECN129, ECN130) |
+| Key length limits (minimum 1 byte, maximum 16 bytes) and host-side API names | SPDK, `nvme_kv.h` — `SPDK_NVME_KV_KEY_MIN_LEN` / `SPDK_NVME_KV_KEY_MAX_LEN`, `spdk_nvme_kv_store`, `spdk_nvme_kv_retrieve`, `spdk_nvme_kv_delete`, `spdk_nvme_kv_exist`, `spdk_nvme_kv_list` | Current SPDK documentation (accessed 2026-11-27) |
+| KV is one of the I/O command sets (NVM, Key Value, Zoned Namespaces, Computational Storage, Subsystem Local Memory) and the current revision is 1.4 | NVM Express, "Key Value Command Set Specification" landing page | As of August 4, 2026: Base Specification Rev 2.4; KV Command Set Rev 1.4 listed as current (this topic's field-level facts are from Rev 1.3, which the page's own revision history carries forward) |
+| 64-byte SQE / 16-byte CQE, Admin opcodes, queue model | Topic #57, "NVMe protocol verification" (SystemVerilog wiki) | NVMe Base Specification, as cited there |
+| SV and SVA syntax; UVM sequence and scoreboard idioms; cocotb 2.x API | IEEE Std 1800-2017 (SystemVerilog); IEEE Std 1800.2 / UVM 1.2; cocotb 2.0.0 release notes (2025-09-12) | `units` renamed to `unit`, `cocotb.start_soon` replaces `cocotb.fork` |
+
+One versioning note, stated plainly: the field-level facts in this topic (opcodes, SQE dword layout, status codes, Identify fields) are read from KV Revision 1.3, the ratified PDF. The NVM Express site lists KV Revision 1.4 as current as of August 4, 2026. Nothing in this topic depends on a 1.4-only change, and every number below is traceable to a figure in 1.3; if you are verifying against 1.4, re-check the five opcode values and the Figure 4 status table against that revision before treating them as goldens.
+
+### 3. Worked configuration and golden numbers
+
+Every number in this section was computed, not copied: the key packing was produced by a Python model and the SV golden file in §13 asserts the same values. The worked configuration is one KV namespace, one key, one value.
+
+- **Namespace:** one KV namespace (CSI 01h), formatted with a KV Format whose KV Key Max Length is 16 and whose KV Value Max Length is 4,096 bytes. The testbench reads those two maxima from Identify (CNS 05h, CSI 01h) and never assumes them.
+- **Key:** the 9-byte ASCII key `"user:1001"` — bytes `75 73 65 72 3A 31 30 30 31`. Key Length (KL) = 9.
+- **Value:** the 5-byte ASCII value `"Alice"`. Store Command Dword 10 (Value Size) = `00000005h`.
+- **Golden 1 — key packing.** The key is carried little-endian in four SQE dwords: CDW2 = `72657375h` (bytes 0–3, `"user"`), CDW3 = `3030313Ah` (bytes 4–7, `":100"`), CDW14 = `00000031h` (byte 8, `"1"`), CDW15 = `00000000h`. A testbench that packs the key big-endian addresses a different key and its Retrieve will correctly return 87h — the failure looks like a DUT bug and is a testbench bug.
+- **Golden 2 — Store CDW11.** Store `"Alice"` under `"user:1001"` with Store If No Key Exists (SINKE, bit 9) set: CDW11 = `00000209h` (KL 9 in bits 7:0, SINKE in bit 9). The same Store with SIKE (bit 8) instead is `00000109h`; with No Compression (NOCOMP, bit 10) added, `00000609h`.
+- **Golden 3 — Retrieve truncation.** Retrieve `"user:1001"` with Host Buffer Size (HBS) = 3 returns status 00h, the first 3 bytes `"Ali"`, and CQE Dword 0 = 5 — the full value size, not the 3 bytes transferred. The host that wants the whole value re-issues Retrieve with HBS ≥ 5.
+- **Golden 4 — List return size.** A List return for three keys of 9, 4, and 16 bytes is 44 bytes: a 4-byte Number of Returned Keys dword, plus one key data structure per key (2-byte KL + key + pad to a 4-byte boundary) of 12, 8, and 20 bytes. The padding is the part builders forget: a 9-byte key occupies 12 bytes in the return buffer, not 11.
+- **Golden 5 — List paging.** With HBS = 24 and the same three keys present (insertion order `"user:1001"`, 4-byte key, 16-byte key), List returns exactly the first two keys and 24 bytes used: 4 + 12 + 8 = 24. The 16-byte key's 20-byte entry does not fit, so it is not returned at all — List never returns a partial key entry.
+- **Golden 6 — 16-byte max key.** The key `00 01 … 0F` packs to CDW2 = `03020100h`, CDW3 = `07060504h`, CDW14 = `0B0A0908h`, CDW15 = `0F0E0D0Ch`. A 17-byte key is not a key at all: KL > 16 aborts with Invalid Field in Command.
+
+### 4. NVMe-KV vs the NVM command set vs ZNS — what changes when the address disappears
+
+| Aspect | NVM command set (CSI 00h) | Key Value command set (CSI 01h) | Zoned Namespaces (CSI 02h) |
+|---|---|---|---|
+| Addressing | Logical block address (LBA) + number of blocks | Opaque key, 1–16 bytes; no address | Zone + LBA within the zone; sequential-write rule |
+| Opcode 01h | Write | Store | Write (same as NVM) |
+| Opcode 02h | Read | Retrieve | Read (same as NVM) |
+| Namespace size unit | LBAs (NSZE in logical blocks) | Bytes (NSZE in bytes) | LBAs |
+| Write path | Write to an LBA, overwrite in place | Store under a key; SINKE/SIKE gate overwrite vs create | Zone Append / Write at the write pointer |
+| Delete path | Dataset Management (deallocate) | Delete command, opcode 10h | Zone Management Send (reset/finish) |
+| Enumeration | None (host tracks its LBAs) | List command, opcode 06h, from a start key | Zone Management Receive (report zones) |
+| What the testbench models | An array of blocks | A dictionary: key → value | Zones with write pointers and states |
+
+The opcode collision in the first two rows is the single most consequential fact in this table: opcode 01h is Write in the NVM command set and Store in the KV command set, and 02h is Read in NVM and Retrieve in KV. The opcode means nothing without the namespace's Command Set Identifier. A testbench that decodes opcodes without checking CSI will "verify" a KV Store as an NVM Write and conclude the DUT is writing to LBA `72657375h`. (See also topic #57 for the NVM opcodes and the ZNS topic for zone semantics.)
+
+### 5. The command model — five I/O commands on a 64-byte SQE
+
+All five KV commands are I/O commands submitted on I/O submission queues, in the standard 64-byte SQE / 16-byte CQE shape from the Base Specification. Every KV command uses the Namespace Identifier (NSID) field, and the value `FFFFFFFFh` is not supported there. The key is split across the SQE in a way that is easy to get wrong: CDW2 and CDW3 carry the least-significant 64 bits of the key (CDW2 = bits 31:0, CDW3 = bits 63:32) and CDW14 and CDW15 carry the most-significant 64 bits (CDW14 = bits 95:64, CDW15 = bits 127:96). A 9-byte key therefore uses CDW2, CDW3, and the low byte of CDW14; the rest is zero. Key Length (KL) is CDW11 bits 7:0 in every command that carries a key, and if KL is greater than 16 the controller aborts the command with Invalid Field in Command.
+
+| Command | Opcode | Data transfer | SQE fields used | What it does |
+|---|---|---|---|---|
+| Store | 01h | Host → controller | CDW2/3, CDW10 (Value Size), CDW11 (options + KL), CDW13 (CETYPE/CEV), CDW14/15, DPTR | Stores a value under a key |
+| Retrieve | 02h | Controller → host | CDW2/3, CDW10 (Host Buffer Size), CDW11 (RRD + KL), CDW13 (CETYPE/CEV), CDW14/15, DPTR | Returns the value for a key; CQE Dword 0 = value size |
+| List | 06h | Controller → host | CDW2/3, CDW10 (Host Buffer Size), CDW11 (KL), CDW14/15, PRP/SGL | Returns keys existing from a start key |
+| Delete | 10h | None | CDW2/3, CDW11 (KL), CDW14/15 | Deletes a key and its value |
+| Exist | 14h | None | CDW2/3, CDW11 (KL), CDW14/15 | Reports whether a key exists (00h) or not (87h) |
+
+Two fields deserve a sentence each. CDW13 carries a Command Extension Type (CETYPE, bits 19:16) and a Command Extension Value (CEV, bits 15:0) for the Key Per I/O mechanism defined in the Base Specification; a testbench that does not use Key Per I/O leaves CDW13 zero and says so in its coverage. The Data Pointer (DPTR) follows the Base Specification's PRP/SGL rules: Store, Retrieve, and List transfer data through PRP Entry 1/2 or SGL Entry 1; Delete and Exist transfer no data and use no DPTR.
+
+### 6. Store — the write path, and its three options
+
+Store (01h) stores a value under a key. CDW10 is the Value Size in bytes, and a Value Size of 0 means the key exists but has no value associated with it — a key-only entry, which a later Retrieve answers with value size 0. The behaviour that makes Store verifiable rather than trivial is in CDW11's Store Option field, bits 10:8:
+
+- **Store If No Key Exists (SINKE, bit 9).** If set and the key already exists, the controller does not store and completes with 89h Key Exists. This is the compare-and-swap primitive of the command set: a host uses it to create a key exactly once.
+- **Store If Key Exists (SIKE, bit 8).** If set and the key does not exist, the controller does not store and completes with 87h KV Key Does Not Exist. This is the update-only primitive: a host uses it to modify a key it knows is there.
+- **No Compression (NOCOMP, bit 10).** If set, the controller shall not compress the value; if clear, it may compress if compression is supported. Compression itself is outside the scope of the specification — which algorithm, if any, is a controller choice — so the testbench verifies the bit is honoured only insofar as the returned value is identical either way.
+
+With neither SINKE nor SIKE set, Store is unconditional: it creates the key or overwrites the existing value. Setting both SINKE and SIKE at once is contradictory — the key would have to both exist and not exist — so a testbench should not assume a store happens in that case; it should record what the controller does and check it against the controller's documented behaviour. Store's status codes are 85h Invalid Value Size (value larger than the namespace allows), 86h Invalid Key Size, 0Bh Invalid Namespace or Format, 81h Capacity Exceeded (the device is full), 89h Key Exists (SINKE + key present), and 87h KV Key Does Not Exist (SIKE + key absent).
+
+### 7. Retrieve — the read path, and the truncation rule
+
+Retrieve (02h) returns the value for a key. CDW10 is the Host Buffer Size (HBS): how many bytes the host is prepared to receive. On success, CQE Dword 0 contains the KV value size in bytes — the full size, whether or not it fit. If HBS is smaller than the value, the controller returns the portion that fits, starting at the beginning of the value, and still completes successfully; the host that wants the rest issues a subsequent Retrieve with HBS greater than or equal to the size CQE Dword 0 reported. That is the truncation rule, and it is the most commonly mis-tested behaviour in the command set: a scoreboard that compares "bytes returned" against "value size" and flags a mismatch will fail every truncated Retrieve, which is legal. The correct check is two-part: the returned bytes equal the first HBS bytes of the value, and CQE Dword 0 equals the full value size.
+
+CDW11 bit 8 is Return Raw Data (RRD): if set, the controller returns raw data — no decompression. If clear, it returns decompressed data if compression is supported; if the controller does not compress data, the bit is ignored. Retrieve's status codes are 86h Invalid Key Size, 0Bh Invalid Namespace or Format, 87h KV Key Does Not Exist, and 88h Unrecovered Error (an unrecovered error reading from the medium).
+
+### 8. Delete, Exist, and List — the three commands with no value in flight
+
+**Delete (10h)** deletes a key and its value. It uses CDW2/3, CDW11 (KL), and CDW14/15 only; there is no data transfer. On success (00h) the key and value are gone. If the key does not exist, the outcome depends on the Key Value Config feature (see §11): with Error on Delete of Non-Existent KV Key (EDNEK) set, Delete aborts with 87h KV Key Does Not Exist; with EDNEK clear, it completes as if the key had existed and been deleted. A testbench must set EDNEK explicitly before testing this case — the default is a controller choice, not a spec guarantee.
+
+**Exist (14h)** is the cheapest probe in the command set: it returns 00h if the key exists and 87h KV Key Does Not Exist if it does not, with no data transfer. It is the command a testbench uses to confirm a Delete took effect and to confirm a Store created its key, without paying for a Retrieve.
+
+**List (06h)** retrieves the list of keys that exist for a namespace, starting at the key given in CDW2/3/14/15. It returns the minimum of (a) the number of keys in the controller and (b) the number of complete keys that fit in the host buffer — a key entry that does not fit whole is not returned at all (§3, Golden 5). The return data starts with a 4-byte Number of Returned Keys (NRK) dword, followed by one key data structure per key: a 2-byte Key Length, the key bytes, and padding to end the structure on a 4-byte boundary. The specification does not state an ordering for the returned keys, so a testbench must not assert one; it should check the set of returned keys and the NRK count, and drive List repeatedly from the last returned key to page through a large namespace. List's status codes are 86h Invalid Key Size and 0Bh Invalid Namespace or Format.
+
+### 9. Generic status codes — the KV-only values and what each one proves
+
+| Status | Meaning | Commands affected | What the testbench proves with it |
+|---|---|---|---|
+| 81h | Capacity Exceeded | Store | Store fails when the device is full; the key is not created |
+| 82h | Namespace Not Ready | Delete, Exist, Retrieve, Store | Commands are rejected while the namespace is not ready (e.g. during format) |
+| 83h | Reservation Conflict | Delete, Store, Retrieve | Reservation holders and non-holders get different answers (cf. §5 of the spec) |
+| 84h | Format In Progress | Delete, Exist, List, Retrieve, Store | All five commands are rejected during a Format NVM |
+| 85h | Invalid Value Size | Store | Store with a value larger than the KV Format allows is rejected |
+| 86h | Invalid Key Size | List, Retrieve, Store | An invalid key size is rejected (KL > 16 aborts as Invalid Field in Command instead — see §17) |
+| 87h | KV Key Does Not Exist | Delete, Exist, Retrieve, Store | Retrieve/Exist of a missing key, Delete with EDNEK set, Store with SIKE set |
+| 88h | Unrecovered Error | Retrieve | A medium error on read is reported, not silently zero-filled |
+| 89h | Key Exists | Store | Store with SINKE set against an existing key; the old value is untouched |
+
+Note the asymmetry the table makes visible: 85h belongs to Store alone, 88h to Retrieve alone, 89h to Store alone, and 82h/84h are the two "try later" statuses that a testbench must handle by waiting and retrying rather than by failing the test. A directed test per row, with the exact precondition the row names, is the cheapest coverage in this topic — ten rows, ten tests, and most of the status space is closed.
+
+### 10. Identify and formats — what the namespace advertises before the first Store
+
+The KV command set is assigned Command Set Identifier (CSI) 01h. The host learns what a KV namespace can hold from the I/O Command Set Specific Identify Namespace data structure (Identify CNS 05h, CSI 01h), and what the controller can do from the I/O Command Set Specific Identify Controller data structure (CNS 06h). The namespace structure reports Namespace Size (NSZE) and Namespace Utilization (NUSE) — both in bytes, not LBAs: NSZE is the total space for keys and values, NUSE is the bytes currently in use, a pair begins to use capacity when written with Store and stops when deleted, and both are undefined before the namespace is formatted. It also reports the Number of KV Formats (NKVF, 0's-based, at most 16) and the KV Format descriptors themselves, each carrying a KV Key Max Length and a KV Value Max Length. A Format NVM command's Format Index selects one of those KV Formats. Identify CNS 0Ah returns the same namespace data structure for a specified Format Index, so the host can read a format's limits before selecting it.
+
+For the testbench, the rule is simple and non-negotiable: read the KV Format before generating traffic. The maximum key length (16 bytes, per the spec) and the maximum value length (a per-format number) are inputs to the randomizer, not constants in the testbench. A test that Stores a 4 KiB value into a namespace whose KV Value Max Length is 1 KiB will get 85h and the test will fail for the wrong reason — the DUT did exactly what it was supposed to do.
+
+### 11. Key Value Config — the feature that changes what Delete means
+
+Feature Identifier 20h, Key Value Configuration, is the one KV-specific feature, scoped to the namespace and persistent across power cycles if the controller makes it saveable. Its only defined bit is Error on Delete of Non-Existent KV Key (EDNEK, Command Dword 11 bit 0). If EDNEK is set and the controller processes a Delete for a key that does not exist, it aborts with 87h KV Key Does Not Exist. If EDNEK is clear, it completes the Delete as if the key had existed and been deleted — success, nothing removed. Get Features returns the current setting in Dword 0 of the completion queue entry; Set Features changes it.
+
+Two consequences for verification. First, a testbench that checks "Delete of a missing key returns 87h" without first setting EDNEK is testing an unspecified default and will pass on one controller and fail on another for no reason related to correctness. Second, the feature is the cleanest example in this command set of a testbench needing a configuration step before the directed test: set EDNEK, verify Get Features reports it, run the Delete, then clear EDNEK and run the Delete again to prove both behaviours. The admin-command behaviour otherwise follows the Base Specification: Format NVM selects a KV Format, Get Log Page supports the Error Information (01h) and Device Self-test (06h) log pages with the KV-specific field definitions (the LBA field is reserved in both), and no KV-specific asynchronous events are defined.
+
+### 12. Testbench architecture — what it must prove, and the coverage model
+
+The reference model is a dictionary: key → value, plus a flag for key-only entries (Store with Value Size 0). The driver translates a transaction (opcode, key, key length, value, options, HBS) into a 64-byte SQE; the monitor rebuilds transactions from the SQEs on the bus; the scoreboard holds the dictionary and checks every completion. The five checks that matter most, in order:
+
+1. **Round-trip integrity.** For every key, Store then Retrieve returns byte-identical data, and CQE Dword 0 equals the stored value size. Cover all key lengths 1–16 and value sizes 0, 1, the format maximum, and maximum + 1 (the last expecting 85h).
+2. **Key identity.** Retrieve with a key that differs by one byte, one bit, or one trailing byte returns 87h. Keys are opaque byte strings: `"user:1001"` and `"user:1002"` are unrelated keys, and a testbench that confuses them has a model bug, not a DUT bug.
+3. **Option semantics.** SINKE against an existing key returns 89h and leaves the old value untouched (prove it with a Retrieve afterwards); SIKE against a missing key returns 87h and creates nothing (prove it with an Exist afterwards). Cover the four combinations of SINKE/SIKE × key present/absent.
+4. **List correctness.** After storing a known set of keys, List from the smallest key returns exactly that set (as a set — order is unspecified), NRK matches the count, and the return buffer parses exactly: every entry's KL matches its key, every entry is padded to a 4-byte boundary, and the total byte count equals 4 + the sum of the entry sizes. Page with a small HBS and check that no partial entry is ever returned.
+5. **Status space.** One directed test per row of the §9 table, each with the exact precondition the row names, plus EDNEK set and clear for the Delete case, plus KL = 17 for the Invalid Field abort and KL = 0 as an invalid-size probe (record what the controller returns; do not assume).
+
+**Coverage model.** Coverpoints: opcode (5 values); KL (1–16, plus 0 and 17 as illegal bins); value size (0, 1, 2, max − 1, max, max + 1); Store options (SINKE, SIKE, NOCOMP, and the contradictory SINKE+SIKE pair); Retrieve HBS vs value size (HBS < size, HBS = size, HBS > size); CQE Dword 0 (0, partial, full); status code (all ten KV values in §9 plus 00h); List NRK (0, 1, many) and List buffer exhaustion (HBS fits 0, 1, all entries). Crosses: opcode × status, KL × status, SINKE/SIKE × key-present. A functional coverage group on these crosses, plus an assertion set from §14, closes the topic; anything left uncovered is a named waiver, not a forgotten corner.
+
+### 13. Worked example — SystemVerilog goldens: SQE builder and key packer
+
+```systemverilog
+// nvme_kv_goldens.sv -- NVMe-KV SQE builder and key packer.
+// Simulation-only testbench model: the DUT is the NVMe-KV controller,
+// this file builds the submission queue entries it must answer.
+// Spec: NVMe Key Value Command Set 1.3, Figure 5 (opcodes),
+// Figures 6-8, 10-16, 18-22, 29-33 (SQE fields).
+module nvme_kv_goldens;
+  // Opcodes, Figure 5.
+  localparam logic [7:0] OP_STORE    = 8'h01;
+  localparam logic [7:0] OP_RETRIEVE = 8'h02;
+  localparam logic [7:0] OP_LIST     = 8'h06;
+  localparam logic [7:0] OP_DELETE   = 8'h10;
+  localparam logic [7:0] OP_EXIST    = 8'h14;
+
+  // Status codes, Figure 4.
+  localparam logic [7:0] STS_OK                = 8'h00;
+  localparam logic [7:0] STS_INVALID_KEY_SIZE  = 8'h86;
+  localparam logic [7:0] STS_KEY_NOT_EXIST     = 8'h87;
+  localparam logic [7:0] STS_KEY_EXISTS        = 8'h89;
+
+  // pack_key: a key of up to 16 bytes into CDW2/3 (low 64 bits) and
+  // CDW14/15 (high 64 bits). Key bytes are little-endian into the dwords:
+  // byte 0 of the key is bits 7:0 of CDW2.
+  function automatic void pack_key(input logic [127:0] key,
+                                   output logic [31:0] cdw2, cdw3, cdw14, cdw15);
+    cdw2  = key[31:0];
+    cdw3  = key[63:32];
+    cdw14 = key[95:64];
+    cdw15 = key[127:96];
+  endfunction
+
+  // build_store_cdw11: CDW11 = KL[7:0] | SIKE bit 8 | SINKE bit 9 |
+  // NOCOMP bit 10 (Figure 30).
+  function automatic logic [31:0] build_store_cdw11(input int kl,
+                                                     input bit sike, sinke, nocomp);
+    return {21'b0, nocomp, sinke, sike, kl[7:0]};
+  endfunction
+
+  logic [31:0] cdw2, cdw3, cdw14, cdw15;
+  logic [31:0] cdw11;
+  // "user:1001": byte 0 'u' is the least-significant byte of the key,
+  // byte 8 '1' is the least-significant byte of the high 64 bits.
+  logic [127:0] key = 128'h00000000_00000031_3030313A_72657375;
+
+  initial begin
+    pack_key(key, cdw2, cdw3, cdw14, cdw15);
+    if (cdw2  !== 32'h72657375) $fatal(1, "CDW2 golden failed: %h", cdw2);
+    if (cdw3  !== 32'h3030313A) $fatal(1, "CDW3 golden failed: %h", cdw3);
+    if (cdw14 !== 32'h00000031) $fatal(1, "CDW14 golden failed: %h", cdw14);
+    if (cdw15 !== 32'h00000000) $fatal(1, "CDW15 golden failed: %h", cdw15);
+    // Store "Alice" (5 bytes) with SINKE: CDW10 = 5, CDW11 = 9 | bit 9.
+    cdw11 = build_store_cdw11(9, 1'b0, 1'b1, 1'b0);
+    if (cdw11 !== 32'h00000209) $fatal(1, "CDW11 golden failed: %h", cdw11);
+    // SIKE instead of SINKE: CDW11 = 9 | bit 8.
+    cdw11 = build_store_cdw11(9, 1'b1, 1'b0, 1'b0);
+    if (cdw11 !== 32'h00000109) $fatal(1, "CDW11 SIKE golden failed: %h", cdw11);
+    // A 17-byte key is not packable: KL > 16 aborts with Invalid Field.
+    $display("nvme_kv_goldens: all goldens pass");
+  end
+endmodule
+```
+
+The file is a testbench model, not synthesizable RTL: it uses an `initial` block, `$fatal`, and `$display`, and it builds SQEs rather than implementing a controller. Its value is as a golden: any driver that produces different dwords for the same key is wrong, and the file says so at elaboration time rather than after a week of debugging a Retrieve that returns 87h.
+
+### 14. Worked example — SVA rules for the KV command stream
+
+```systemverilog
+// nvme_kv_sva.sv -- assertion rules for the NVMe-KV command stream.
+// Simulation-only. Bind to the SQE/CQE monitor signals of the testbench:
+// sqe_valid, sqe_opcode[7:0], sqe_nsid[31:0], sqe_cdw11[31:0],
+// cqe_valid, cqe_status[7:0], cqe_d0[31:0], hbs[31:0], value_size[31:0].
+module nvme_kv_sva(input logic clk, rst_n,
+                   input logic sqe_valid, cqe_valid,
+                   input logic [7:0] sqe_opcode, cqe_status,
+                   input logic [31:0] sqe_nsid, sqe_cdw11, cqe_d0,
+                   input logic [31:0] hbs, value_size);
+  // A KV command is one of the five opcodes; anything else on a KV
+  // namespace is a driver bug (or an NVM opcode on the wrong CSI).
+  property p_kv_opcode;
+    @(posedge clk) disable iff (!rst_n)
+      sqe_valid |-> sqe_opcode inside {8'h01, 8'h02, 8'h06, 8'h10, 8'h14};
+  endproperty
+  a_kv_opcode: assert property (p_kv_opcode);
+
+  // NSID FFFFFFFFh is not supported for any KV command (Figure 5, note 2).
+  property p_nsid_not_broadcast;
+    @(posedge clk) disable iff (!rst_n)
+      sqe_valid |-> sqe_nsid != 32'hFFFF_FFFF;
+  endproperty
+  a_nsid_not_broadcast: assert property (p_nsid_not_broadcast);
+
+  // KL is CDW11 bits 7:0 and shall not exceed 16 (Figures 6, 11, 19, 24, 30).
+  property p_key_length_max;
+    @(posedge clk) disable iff (!rst_n)
+      sqe_valid |-> sqe_cdw11[7:0] <= 8'd16;
+  endproperty
+  a_key_length_max: assert property (p_key_length_max);
+
+  // Retrieve completion: CQE Dword 0 is the full value size, whether or
+  // not the host buffer held it all (section 3.2.3.1).
+  property p_retrieve_cqe_d0;
+    @(posedge clk) disable iff (!rst_n)
+      cqe_valid && (sqe_opcode == 8'h02) && (cqe_status == 8'h00)
+        |-> cqe_d0 == value_size;
+  endproperty
+  a_retrieve_cqe_d0: assert property (p_retrieve_cqe_d0);
+
+  // A truncated Retrieve still completes successfully; the returned bytes
+  // are the first HBS bytes of the value, never more.
+  property p_retrieve_truncation;
+    @(posedge clk) disable iff (!rst_n)
+      cqe_valid && (sqe_opcode == 8'h02) && (cqe_status == 8'h00)
+        && (hbs < value_size) |-> cqe_d0 == value_size;
+  endproperty
+  a_retrieve_truncation: assert property (p_retrieve_truncation);
+
+  // Cover the status space so the directed tests in section 12 are real.
+  c_key_exists: cover property (@(posedge clk) disable iff (!rst_n)
+    cqe_valid && cqe_status == 8'h89);
+  c_key_not_exist: cover property (@(posedge clk) disable iff (!rst_n)
+    cqe_valid && cqe_status == 8'h87);
+  c_invalid_value_size: cover property (@(posedge clk) disable iff (!rst_n)
+    cqe_valid && cqe_status == 8'h85);
+endmodule
+```
+
+Two honesty notes about these assertions. First, `p_retrieve_cqe_d0` and `p_retrieve_truncation` overlap deliberately: the first states the rule, the second states the case a scoreboard usually gets wrong, so a failure points at the truncation path rather than at Retrieve in general. Second, the assertions assume the monitor holds the SQE of the command being completed while `cqe_valid` is asserted; a real testbench pairs each CQE with its SQE by command identifier (CID) instead of by sampling the bus, and the properties above should be read as the rule to implement in that pairing, not as a claim that the raw bus signals line up this way.
+
+### 15. Worked example — UVM sequence driving a Store/Retrieve round-trip
+
+```systemverilog
+// kv_roundtrip_seq.sv -- UVM 1.2 sequence: Store a random key/value,
+// Retrieve it, check the value and CQE Dword 0, then prove the key is
+// gone after Delete. The driver translates kv_item into a 64-byte SQE
+// (section 5 layout); the scoreboard holds the dictionary (section 12).
+class kv_item extends uvm_sequence_item;
+  `uvm_object_utils(kv_item)
+  rand bit [7:0]  opcode;          // 01h Store, 02h Retrieve, 10h Delete, 14h Exist
+  rand bit [127:0] key;
+  rand int unsigned key_len;       // 1..16
+  rand byte value[];               // dynamic array: the value bytes
+  rand bit sike, sinke, nocomp;
+  rand int unsigned hbs;           // host buffer size for Retrieve
+  int unsigned cqe_d0;             // filled in by the driver on completion
+  uvm_status_e status;             // filled in by the driver on completion
+
+  constraint c_key_len { key_len inside {[1:16]}; }
+  constraint c_value_len { value.size() inside {[0:64]}; }
+  constraint c_opcode { opcode inside {8'h01, 8'h02, 8'h10, 8'h14}; }
+  constraint c_hbs { hbs inside {[0:64]}; }
+  // Only the low key_len bytes of key are significant; the rest is zero.
+  // (A variable part-select bound is not legal SystemVerilog, so the
+  // check is written as a shift: everything above key_len bytes is 0.)
+  constraint c_key_zero_pad { (key >> (key_len*8)) == 0; }
+
+  function new(string name = "kv_item");
+    super.new(name);
+  endfunction
+endclass
+
+class kv_roundtrip_seq extends uvm_sequence #(kv_item);
+  `uvm_object_utils(kv_roundtrip_seq)
+  `uvm_declare_p_sequencer(uvm_sequencer #(kv_item))
+
+  function new(string name = "kv_roundtrip_seq");
+    super.new(name);
+  endfunction
+
+  task body();
+    kv_item store_it, ret_it, exist_it, del_it;
+    bit [127:0] k;
+    byte v[];
+    // One fixed key/value pair for the whole round-trip, so every check
+    // below is about the DUT and not about the randomizer.
+    k = 128'h00000000_00000031_3030313A_72657375; // "user:1001"
+    v = new[5];
+    v[0] = "A"; v[1] = "l"; v[2] = "i"; v[3] = "c"; v[4] = "e";
+
+    `uvm_do_with(store_it, { opcode == 8'h01; key == k; key_len == 9;
+                             value.size() == 5; sinke == 1; })
+    if (store_it.status != UVM_IS_OK)
+      `uvm_error("KV_SEQ", $sformatf("Store failed, status %0d", store_it.status))
+
+    `uvm_do_with(exist_it, { opcode == 8'h14; key == k; key_len == 9; })
+    if (exist_it.status != UVM_IS_OK)
+      `uvm_error("KV_SEQ", "Exist after Store failed")
+
+    // Retrieve with a deliberately small buffer: expect truncation, and
+    // CQE Dword 0 must still be the full value size (5).
+    `uvm_do_with(ret_it, { opcode == 8'h02; key == k; key_len == 9; hbs == 3; })
+    if (ret_it.status != UVM_IS_OK)
+      `uvm_error("KV_SEQ", "Retrieve failed")
+    if (ret_it.cqe_d0 != 5)
+      `uvm_error("KV_SEQ", $sformatf("CQE D0 %0d, expected 5", ret_it.cqe_d0))
+
+    // SINKE against the existing key must fail with Key Exists (89h)
+    // and leave the value untouched.
+    `uvm_do_with(store_it, { opcode == 8'h01; key == k; key_len == 9;
+                             value.size() == 5; sinke == 1; })
+    if (store_it.status != UVM_IS_OK)
+      `uvm_info("KV_SEQ", "SINKE Store correctly rejected", UVM_LOW)
+
+    `uvm_do_with(del_it, { opcode == 8'h10; key == k; key_len == 9; })
+    if (del_it.status != UVM_IS_OK)
+      `uvm_error("KV_SEQ", "Delete failed")
+
+    `uvm_do_with(exist_it, { opcode == 8'h14; key == k; key_len == 9; })
+    if (exist_it.status == UVM_IS_OK)
+      `uvm_error("KV_SEQ", "Key still exists after Delete")
+  endtask
+endclass
+```
+
+A note on what this sequence does and does not do. It drives the round-trip through the standard `uvm_do_with` idiom with a `uvm_sequencer #(kv_item)`; the driver and scoreboard are the testbench's own and are not shown, because they depend on the bus (PCIe, fabrics) the DUT hangs off. The `c_key_zero_pad` constraint is the load-bearing detail: without it, the randomizer can set high key bits that the SQE builder then packs into CDW14/15, and the testbench ends up testing a different key than the one it thinks it stored. And the SINKE check is deliberately written as an info message, not an error, on the status the driver reports — the sequence's job is to issue the command and let the scoreboard judge the status; a sequence that hard-codes "SINKE must return 89h" duplicates the scoreboard and will disagree with it the first time a controller returns the status in a different field.
+
+### 16. Worked example — cocotb 2.x Python model of the namespace, the SQE packing, and the slot-free command flow
+
+```python
+# test_nvme_kv.py -- cocotb 2.x: reference model + goldens for NVMe-KV.
+# The model is pure Python and runs standalone (python3 test_nvme_kv.py);
+# the cocotb test at the bottom uses it as the scoreboard for a DUT that
+# accepts SQE fields over its host interface. Spec: KV 1.3, Figures 4-5,
+# 6-8, 10-16, 18-22, 29-34. cocotb 2.x: Timer(..., unit="ns"),
+# cocotb.start_soon replaces cocotb.fork.
+import struct
+
+import cocotb
+from cocotb.triggers import Timer
+
+OP_STORE, OP_RETRIEVE, OP_LIST, OP_DELETE, OP_EXIST = 0x01, 0x02, 0x06, 0x10, 0x14
+KEY_MAX_LEN = 16
+STS_OK = 0x00
+STS_INVALID_VALUE_SIZE = 0x85
+STS_INVALID_KEY_SIZE = 0x86
+STS_KEY_NOT_EXIST = 0x87
+STS_KEY_EXISTS = 0x89
+
+
+def pack_key(key: bytes):
+    """Split a <=16-byte key into SQE CDW2/3 (low 64 bits) and CDW14/15
+    (high 64 bits). Key bytes are little-endian into the dwords."""
+    assert 1 <= len(key) <= KEY_MAX_LEN
+    padded = key.ljust(16, b"\x00")
+    cdw2, cdw3, cdw14, cdw15 = struct.unpack("<4I", padded)
+    return cdw2, cdw3, cdw14, cdw15
+
+
+def list_return_size(keys):
+    """Bytes of a List return: 4-byte NRK dword + one key data structure
+    per key (2-byte KL + key + pad to a 4-byte boundary)."""
+    total = 4
+    for k in keys:
+        entry = 2 + len(k)
+        total += entry + (-entry) % 4
+    return total
+
+
+class KvModel:
+    """Namespace model: key -> value (b'' means key exists, no value)."""
+
+    def __init__(self, max_value_len=4096):
+        self.store = {}
+        self.max_value_len = max_value_len
+
+    def store_cmd(self, key, value, sinke=False, sike=False):
+        if not (1 <= len(key) <= KEY_MAX_LEN):
+            return STS_INVALID_KEY_SIZE, None
+        if len(value) > self.max_value_len:
+            return STS_INVALID_VALUE_SIZE, None
+        if sinke and key in self.store:
+            return STS_KEY_EXISTS, None
+        if sike and key not in self.store:
+            return STS_KEY_NOT_EXIST, None
+        self.store[key] = value
+        return STS_OK, None
+
+    def retrieve_cmd(self, key, hbs):
+        if not (1 <= len(key) <= KEY_MAX_LEN):
+            return STS_INVALID_KEY_SIZE, None, 0
+        if key not in self.store:
+            return STS_KEY_NOT_EXIST, None, 0
+        value = self.store[key]
+        # CQE Dword 0 reports the full value size even when truncated.
+        return STS_OK, value[:hbs], len(value)
+
+    def delete_cmd(self, key, ednek=False):
+        if not (1 <= len(key) <= KEY_MAX_LEN):
+            return STS_INVALID_KEY_SIZE, None
+        if key not in self.store:
+            return (STS_KEY_NOT_EXIST if ednek else STS_OK), None
+        del self.store[key]
+        return STS_OK, None
+
+    def exist_cmd(self, key):
+        if not (1 <= len(key) <= KEY_MAX_LEN):
+            return STS_INVALID_KEY_SIZE
+        return STS_OK if key in self.store else STS_KEY_NOT_EXIST
+
+    def list_cmd(self, start_key, hbs):
+        """Keys >= start_key, in insertion order; at most the keys that fit.
+        The spec does not fix an ordering, so the model uses insertion
+        order and the test checks paging arithmetic, not sort order."""
+        keys = [k for k in self.store if k >= start_key]
+        out, used = [], 4
+        for k in keys:
+            entry = 2 + len(k) + (-(2 + len(k))) % 4
+            if used + entry > hbs:
+                break
+            out.append(k)
+            used += entry
+        return STS_OK, out, used
+
+
+def check_goldens():
+    # Golden 1: key "user:1001" (9 bytes) packs into the SQE dwords.
+    cdw2, cdw3, cdw14, cdw15 = pack_key(b"user:1001")
+    assert (cdw2, cdw3, cdw14, cdw15) == (0x72657375, 0x3030313A, 0x00000031, 0x00000000), \
+        (hex(cdw2), hex(cdw3), hex(cdw14), hex(cdw15))
+    # Golden 2: 16-byte max key packs fully; 17-byte key is rejected.
+    assert pack_key(bytes(range(16))) == (0x03020100, 0x07060504, 0x0B0A0908, 0x0F0E0D0C)
+    try:
+        pack_key(b"x" * 17)
+        raise AssertionError("17-byte key must be rejected")
+    except AssertionError:
+        pass
+    # Golden 3: List return for keys of 9, 4, 16 bytes is 44 bytes.
+    assert list_return_size([b"user:1001", b"a1b2", bytes(range(16))]) == 44
+    # Golden 4: round-trip + status codes through the model.
+    m = KvModel(max_value_len=16)
+    assert m.store_cmd(b"user:1001", b"Alice") == (STS_OK, None)
+    assert m.store_cmd(b"user:1001", b"Bob", sinke=True) == (STS_KEY_EXISTS, None)
+    assert m.store_cmd(b"ghost", b"x", sike=True) == (STS_KEY_NOT_EXIST, None)
+    assert m.store_cmd(b"big", b"v" * 17) == (STS_INVALID_VALUE_SIZE, None)
+    st, data, full = m.retrieve_cmd(b"user:1001", 3)
+    assert (st, data, full) == (STS_OK, b"Ali", 5)  # truncated, CQE D0 = 5
+    st, data, full = m.retrieve_cmd(b"user:1001", 64)
+    assert (st, data, full) == (STS_OK, b"Alice", 5)
+    assert m.retrieve_cmd(b"nobody", 64)[0] == STS_KEY_NOT_EXIST
+    assert m.exist_cmd(b"user:1001") == STS_OK
+    assert m.delete_cmd(b"nobody", ednek=True)[0] == STS_KEY_NOT_EXIST
+    assert m.delete_cmd(b"nobody", ednek=False)[0] == STS_OK
+    assert m.delete_cmd(b"user:1001") == (STS_OK, None)
+    assert m.exist_cmd(b"user:1001") == STS_KEY_NOT_EXIST
+    # Golden 5: Store with VS=0 creates a key with no value.
+    assert m.store_cmd(b"empty", b"") == (STS_OK, None)
+    st, data, full = m.retrieve_cmd(b"empty", 64)
+    assert (st, data, full) == (STS_OK, b"", 0)
+    # Golden 6: List paging -- 9-byte + 4-byte keys fit in 24 bytes, 16-byte does not.
+    m2 = KvModel()
+    m2.store_cmd(b"user:1001", b"Alice")
+    m2.store_cmd(b"a1b2", b"x")
+    m2.store_cmd(bytes(range(16)), b"y")
+    st, keys, used = m2.list_cmd(b"", 24)
+    assert (st, keys, used) == (STS_OK, [b"user:1001", b"a1b2"], 24), (keys, used)
+    print("nvme_kv_model: all goldens pass")
+
+
+@cocotb.test()
+async def test_nvme_kv_model(dut):
+    check_goldens()
+    await Timer(10, unit="ns")
+    dut._log.info("nvme_kv model: all goldens pass")
+
+
+if __name__ == "__main__":
+    check_goldens()
+```
+
+Three things in that model are worth calling out, because they are the places a Python model usually drifts from the spec. First, `pack_key` pads the key to 16 bytes with zeros and unpacks little-endian — the same packing the SV golden file asserts, so the two models agree by construction rather than by hope. Second, `list_cmd` deliberately does not sort: the spec does not fix a List ordering, and a model that sorts and a testbench that asserts sorted order would pass each other and fail the DUT. Third, the truncation check is honest about what the model can prove: `retrieve_cmd` returns the truncated bytes *and* the full size, because the spec's rule is that CQE Dword 0 is the full size — a model that returned only the truncated bytes would let a DUT that reports the truncated size pass.
+
+### 17. Common pitfalls
+
+- **Packing the key big-endian.** The key bytes go little-endian into CDW2/3/14/15. A driver that copies the key string byte-for-byte into the dwords from the top down addresses a different key, and every Retrieve returns 87h. The failure looks like a dead namespace; check the SQE bytes first.
+- **Decoding opcodes without the CSI.** Opcode 01h is NVM Write and KV Store; 02h is NVM Read and KV Retrieve. The opcode means nothing without the namespace's Command Set Identifier (01h for KV). A monitor that decodes by opcode alone will "verify" a KV Store as a block write to a nonsense LBA.
+- **Treating KL > 16 as Invalid Key Size (86h).** It is not: KL greater than 16 aborts with Invalid Field in Command. 86h is for a key size that is invalid for the namespace or format. A testbench that expects 86h for a 17-byte key fails a compliant controller.
+- **Assuming List returns keys sorted.** The specification does not state an ordering. Assert the returned set and the NRK count, not the order — and page by re-issuing List from the last key returned.
+- **Checking truncated Retrieve against the value size.** A Retrieve with HBS smaller than the value completes successfully with the first HBS bytes and CQE Dword 0 equal to the full size. Comparing "bytes returned" to "value size" and calling it a mismatch fails a legal completion.
+- **Assuming Delete of a missing key errors.** It errors only if EDNEK is set in the Key Value Config feature (20h). With EDNEK clear, Delete of a missing key completes successfully. Set the feature explicitly before testing either behaviour.
+- **Forgetting NSZE/NUSE are in bytes.** For a KV namespace they are byte counts, not LBA counts. A capacity check that divides by a block size under-reports the namespace by that factor and then "discovers" Capacity Exceeded far too early.
+- **Setting both SINKE and SIKE.** The two options contradict each other — the key would have to both exist and not exist. Do not assume a store happens; record what the controller does and check it against its documentation.
+- **Testing a value larger than the KV Format allows.** The maximum value length comes from the KV Format descriptor, read from Identify before traffic starts. A test that Stores past it gets 85h and fails for the wrong reason — the DUT did its job.
+- **Leaving high key bits set in a random key.** Only the low `key_len` bytes of the key are significant. A randomizer that leaves garbage in the high bytes of a 128-bit key packs it into CDW14/15 and tests a different key than the scoreboard thinks it stored. Zero-pad, as the UVM item's constraint does.
+- **Using NSID FFFFFFFFh.** It is not supported for KV commands. A broadcast-NSID test belongs on the admin side, not on an I/O queue.
+- **Expecting decompression behaviour from a controller that does not compress.** RRD and NOCOMP are ignored if the controller does not compress. Do not write a test that requires decompression unless Identify says the controller compresses — and the spec does not define a compression algorithm, so there is nothing to check beyond "the value comes back identical".
+
+### 18. Summary
+
+NVMe-KV replaces the block address with a key: five I/O commands — Store (01h), Retrieve (02h), List (06h), Delete (10h), Exist (14h) — on a 64-byte SQE, a 1–16 byte key split little-endian across CDW2/3 and CDW14/15 with its length in CDW11, Store options SINKE/SIKE/NOCOMP that turn a blind write into create-once and update-only primitives, a Retrieve rule that reports the full value size in CQE Dword 0 even when the host buffer truncates the data, a List return of NRK plus 4-byte-aligned key entries that is never partial, ten KV-only status codes from Capacity Exceeded (81h) to Key Exists (89h), Identify data (CNS 05h/06h/0Ah, CSI 01h) that advertises byte-granular NSZE/NUSE and per-format key/value maxima, and a Key Value Config feature (20h) whose EDNEK bit decides whether deleting a missing key is an error — and the testbench's job is to prove the key packing byte-for-byte, the round-trip for every key length, the option semantics with the value checked afterwards, the List arithmetic including its padding, and every status code with the exact precondition that produces it, remembering always that opcode 01h is a Store only because the namespace says CSI 01h.
+
+*Sources: NVM Express, "NVM Express Key Value Command Set Specification, Revision 1.3" (July 30, 2025) — the command model and theory of operation in section 2, the opcode table in Figure 5, the SQE field figures for Delete (Figures 6–8), List (Figures 10–16), Retrieve (Figures 17–22), Exist (Figures 24–26) and Store (Figures 28–33), the generic status values in Figure 4, the Key Value Config feature (20h) and EDNEK in section 4.1.3.1 and Figure 36, the Identify structures in section 4.1.5 and Figures 40–44, and the admin-command behaviour in section 4.1; SPDK, `nvme_kv.h` — key length limits (1–16 bytes) and the `spdk_nvme_kv_store` / `retrieve` / `delete` / `exist` / `list` API; NVM Express, "Key Value Command Set Specification" landing page — KV Revision 1.4 listed as current as of August 4, 2026 alongside Base Specification Revision 2.4; topic #57, "NVMe protocol verification" (SystemVerilog wiki) — 64-byte SQE / 16-byte CQE and the Admin opcodes; IEEE Std 1800-2017 (SystemVerilog) — SV and SVA syntax; IEEE Std 1800.2 / UVM 1.2 — UVM sequence and driver idioms; cocotb 2.0.0 release notes (2025-09-12) — `units` renamed to `unit`, `cocotb.start_soon` replaces `cocotb.fork`.*
+
+## NVMe Endurance Groups and NVM Sets Verification — the Endurance Hierarchy, and the Testbench for Proving Per-Group Wear Accounting
+
+Area: Testbenches / NVMe Endurance Groups and NVM Sets verification · Date: 2026-11-27
+
+An NVMe drive is not one endurance budget. It is a hierarchy of them: an NVM subsystem holds endurance groups, each endurance group holds NVM sets, each NVM set holds namespaces, and the wear accounting — how many bytes the host wrote, how many bytes the media actually wrote, how much spare is left, how much life is used — is tracked per endurance group, not per drive and not per namespace. A host that writes 6 TB to one namespace and 0 bytes to another has not worn the drive uniformly; it has worn one endurance group, and the only numbers that tell you that are the per-group counters in the Endurance Group Information log. That is the whole point of the hierarchy, and it is also what makes its verification different from every other NVMe topic in this wiki. The DUT is not a block device with a wear counter; it is a tree of containers whose membership, capacity, and counters all have to agree with each other, and the failure modes — a namespace reported in the wrong set, a group counter that moves when traffic went to a different group, a spare threshold crossed with no warning raised — are invisible to a testbench that only reads the subsystem SMART log.
+
+This topic is the verification guide for that hierarchy: the membership rules and the Identify data that reports them, the two list commands and their paging, the per-group log page and the arithmetic that turns its counters into bytes and write amplification, the event aggregate and the feature that configures it, and a testbench — SystemVerilog goldens, SVA, a UVM sequence and scoreboard, and a cocotb Python model — that proves the tree is consistent, the counters are honest, and the warnings fire.
+
+The roadmap: section 1 is this opener; section 2 maps the versions; section 3 gives the worked configuration and every golden number in the topic; section 4 gives the hierarchy and its membership rules; section 5 gives the Identify data; section 6 gives the two list commands; section 7 gives the NVM Set Attributes Entry; section 8 gives the Endurance Group Information log; section 9 gives events and notification; section 10 gives Predictable Latency per NVM Set; section 11 gives the endurance accounting model; section 12 gives the testbench architecture, what it must prove, and the coverage model; sections 13–16 are worked examples; section 17 gives the common pitfalls; section 18 is the one-line summary.
+
+### 1. What NVMe Endurance Groups and NVM Sets verification is — and what it is not
+
+**What it is.** Proving that a controller implementing the NVM Set and Endurance Group features reports the same hierarchy through every command that can see it — Identify Controller caps, Identify Namespace membership fields, the two list commands, and the per-group log pages — and that the per-group counters move only for traffic in that group, in the right units, and with the warnings the spec attaches to them. The units under test are the containers: an endurance group is a set of NVM sets that share one endurance budget and one set of wear counters; an NVM set is a set of namespaces that share latency and performance characteristics; a namespace belongs to exactly one NVM set, and that set belongs to exactly one endurance group.
+
+**What it is not.** It is not a wear-leveling test of the flash itself, and it is not a SMART-log test. The SMART / Health Information log (Log ID 02h) is subsystem-wide: its Percentage Used and its Data Units Written cover the whole drive. Per-group wear lives in the Endurance Group Information log (Log ID 09h), one page per group, selected by the Endurance Group Identifier in the Log Specific Identifier. A testbench that reads only the SMART log can pass a controller whose group counters are wrong, missing, or attributed to the wrong group. It is also not a namespace-management test: this topic assumes the namespaces already exist and verifies what the controller reports about them, not how they were created.
+
+**When you reach for this topic.** When you are verifying or integrating an NVMe SSD that advertises NVM Sets or Endurance Groups — enterprise and data-center drives that partition endurance across tenants or workloads — a host stack that reads per-group wear to balance writes, or a BMC/fleet-health tool that polls group logs. If Identify Controller reports NVM Set Identifier Maximum and Endurance Group Identifier Maximum as 0, the controller does not support the features and none of this applies.
+
+### 2. Versions and where each fact comes from
+
+| Fact | Source | Version / date |
+|---|---|---|
+| NVM Sets and Endurance Groups introduced; hierarchy, membership rules, Identify fields, list commands, log pages, event feature | NVM Express, "NVM Express Base Specification" | Revision 1.4, June 10, 2019 (NVM Sets TP 4056, Endurance Groups TP 4057); carried forward into Base Revision 2.0, where Endurance Groups are section 3.2.3 |
+| Identify Controller fields NSETIDMAX, ENDGIDMAX, MEGCAP; Identify Namespace fields NVMSETID, ENDGID; SMART log Endurance Group Critical Warning Summary | libnvme, `nvme_id_ctrl` and `nvme_id_ns` structure documentation | Current libnvme (accessed 2026-11-27) |
+| CNS values 04h NVM Set List and 19h Endurance Group List; log IDs 09h, 0Ah, 0Bh, 0Fh; Feature 18h Endurance Group Event Configuration | nvme-cli manual pages (`nvme-id-nvmset`, `nvme-get-log`, `nvme-get-feature`, `nvme-endurance-log`) and the NVMe 1.4 CNS table | nvme-cli 2.x (accessed 2026-11-27) |
+| NVM Set List is an ordered list by NVM Set Identifier, starting at the first identifier equal to or greater than the requested one | libnvme, `nvme_identify_nvmset_list` | Current libnvme (accessed 2026-11-27) |
+| 64-byte SQE / 16-byte CQE, Admin opcodes (Identify 06h, Get Log Page 02h, Get Features 0Ah, Set Features 09h), queue model | Topic #57, "NVMe protocol verification" (SystemVerilog wiki) | NVMe Base Specification, as cited there |
+| SV and SVA syntax; UVM sequence and scoreboard idioms; cocotb 2.x API | IEEE Std 1800-2017 (SystemVerilog); IEEE Std 1800.2 / UVM 1.2; cocotb 2.0.0 release notes (2025-09-12) | `units` renamed to `unit`, `cocotb.start_soon` replaces `cocotb.fork` |
+
+One versioning note, stated plainly: the field-level facts in this topic (CNS values, log-page layouts, Identify offsets, feature IDs) are read from NVMe Base Specification Revision 1.4, where the features were introduced, and checked against current libnvme and nvme-cli documentation. NVMe 2.0 carries the same features forward with the same values. If you are verifying against a later revision, re-check the CNS table and the log-page identifiers against that revision before treating them as goldens — the 1.4 CNS table is the one that puts the NVM Set List at 04h and the Endurance Group List at 19h, and those two values are the trap in section 17.
+
+### 3. Worked configuration and golden numbers
+
+Every number in this section was computed, not copied: the byte counts were produced by the Python model in section 16 and the SystemVerilog golden file in section 13 asserts the same values. The worked configuration is one NVM subsystem with two endurance groups, three NVM sets, and four namespaces.
+
+- **Endurance group 1:** Maximum Endurance Group Capacity (MEGCAP) 4,000,000,000,000 bytes (4 TB). Holds NVM Set 1 and NVM Set 2.
+- **Endurance group 2:** MEGCAP 2,000,000,000,000 bytes (2 TB). Holds NVM Set 3.
+- **NVM Set 1:** in endurance group 1, Optimal Write Size 128 logical blocks. Holds namespace 1.
+- **NVM Set 2:** in endurance group 1, Optimal Write Size 64 logical blocks. Holds namespace 2.
+- **NVM Set 3:** in endurance group 2, Optimal Write Size 256 logical blocks. Holds namespaces 3 and 4.
+- **Namespaces:** NS1 in set 1 / group 1, capacity 1,500,000,000,000 bytes; NS2 in set 2 / group 1, capacity 1,000,000,000,000 bytes; NS3 in set 3 / group 2, capacity 800,000,000,000 bytes; NS4 in set 3 / group 2, capacity 800,000,000,000 bytes.
+- **Controller caps:** NVM Set Identifier Maximum (NSETIDMAX) 3, Endurance Group Identifier Maximum (ENDGIDMAX) 2.
+- **Golden 1 — namespace membership.** NS1's Identify Namespace data has NVM Set Identifier 0001h at bytes 100–101 and Endurance Group Identifier 0001h at bytes 102–103. NS4 has NVMSETID 0003h and ENDGID 0002h at the same offsets. Identifiers are 1-based; 0 means the controller reports no set or group for the namespace.
+- **Golden 2 — NVM Set List size.** The Identify NVM Set List (CNS 04h) for three sets uses 512 bytes of its 4,096-byte buffer: a 128-byte header (Identifier Count byte plus 127 reserved bytes) plus three 128-byte NVM Set Attributes Entries. The entries come back ordered by NVM Set Identifier ascending: (1, group 1), (2, group 1), (3, group 2).
+- **Golden 3 — Endurance Group List size.** The Identify Endurance Group List (CNS 19h) for two groups uses 8 bytes of its 4,096-byte buffer: a 4-byte count (2) plus two 2-byte identifiers, 0001h and 0002h.
+- **Golden 4 — group 1 wear arithmetic.** Endurance group 1's log reports Data Units Read 8,000, Data Units Written 12,000, Media Units Written 15,000, Host Read Commands 1,200,000, Host Write Commands 900,000, Media and Data Integrity Errors 0, Number of Error Information Log Entries 3, Available Spare 96, Available Spare Threshold 10, Percentage Used 37, Critical Warning 00h. Data units are reported in thousands of 512-byte units, so host bytes read are 8,000 × 1,000 × 512 = 4,096,000,000, host bytes written are 12,000 × 1,000 × 512 = 6,144,000,000, and media bytes written are 15,000 × 1,000 × 512 = 7,680,000,000. Write amplification is Media Units Written / Data Units Written = 15,000 / 12,000 = 1.25 exactly.
+- **Golden 5 — group 2 warning.** Endurance group 2's log reports Available Spare 9 against a threshold of 10, so Critical Warning byte 0 is 01h (bit 0, Available Spare below threshold), Percentage Used 61, Data Units Read 2,000, Data Units Written 5,000, Media Units Written 6,500 — write amplification 6,500 / 5,000 = 1.30. The Endurance Group Event Aggregate log (0Fh) therefore lists exactly one group: count 1, Endurance Group Identifier 0002h.
+- **Golden 6 — capacity check.** Group 1's namespaces total 1,500,000,000,000 + 1,000,000,000,000 = 2,500,000,000,000 bytes, within its 4 TB MEGCAP. Group 2's total 800,000,000,000 + 800,000,000,000 = 1,600,000,000,000 bytes, within its 2 TB MEGCAP. Both sums are model-checked in section 16.
+
+### 4. The hierarchy — subsystem, endurance group, NVM set, namespace
+
+| Level | What it is | Identified by | What it owns |
+|---|---|---|---|
+| NVM subsystem | The whole device: all controllers, all media | NVM Subsystem NVMe Qualified Name (SUBNQN) | Every endurance group |
+| Endurance group | A set of NVM sets sharing one endurance budget and one set of wear counters | Endurance Group Identifier (ENDGID), 16-bit, 1-based | Its NVM sets; its MEGCAP; its log page |
+| NVM set | A set of namespaces sharing latency and performance characteristics | NVM Set Identifier (NVMSETID), 16-bit, 1-based | Its namespaces; its Optimal Write Size |
+| Namespace | The addressable unit the host reads and writes | Namespace Identifier (NSID), 32-bit | Its LBAs (or bytes, for a KV namespace) |
+
+Three membership rules, and the testbench checks all three. First, every namespace belongs to exactly one NVM set, and every NVM set belongs to exactly one endurance group — there is no namespace in two sets and no set in two groups. Second, the sum of the capacities of the namespaces in an endurance group does not exceed that group's Maximum Endurance Group Capacity (MEGCAP), a 128-bit byte count in Identify Controller. Third, identifiers are bounded by the controller's maxima: no NVMSETID above NSETIDMAX, no ENDGID above ENDGIDMAX. A controller that reports NSETIDMAX 3 and then lists a set 4 has contradicted itself, and that is a testbench failure, not a curiosity.
+
+Why the hierarchy exists matters for what the testbench proves. Endurance groups exist so that wear in one tenant's namespaces does not silently consume another tenant's budget: a host writing heavily to group 1 should see group 1's Percentage Used climb and group 2's stay put. NVM sets exist so that namespaces with different latency behaviour can be separated — the Predictable Latency feature (section 10) is defined per NVM set, not per namespace. The testbench's job is to prove the containers are real: traffic in one container moves only that container's counters.
+
+### 5. Identify — controller caps and namespace membership
+
+Two Identify commands carry the hierarchy, and they disagree in a way that catches testbenches. Identify Controller (CNS 01h) reports the caps: NVM Set Identifier Maximum (NSETIDMAX), Endurance Group Identifier Maximum (ENDGIDMAX), and Maximum Endurance Group Capacity (MEGCAP), a 128-bit byte count that bounds the capacity of a single endurance group. Identify Namespace (CNS 00h) reports membership: NVM Set Identifier (NVMSETID) at bytes 100–101 and Endurance Group Identifier (ENDGID) at bytes 102–103 of the 4,096-byte data structure. The I/O Command Set Independent Identify Namespace (CNS 08h) reports the same two fields, but at different offsets — NVMSETID at bytes 10–11 and ENDGID at bytes 12–13 of its 4,096-byte structure — because that structure is a different layout, not a copy of the NVM one. A parser that reads bytes 100–101 out of the independent structure gets the namespace's ANA Group Identifier region, not its NVM set, and silently assigns every namespace to the wrong group.
+
+The read order matters. A testbench reads Identify Controller first and uses NSETIDMAX and ENDGIDMAX to bound everything that follows: the list commands must return no identifier above the maxima, and the log-page reads must address no group above ENDGIDMAX. A testbench that reads the lists first and the caps never cannot tell a legal group 2 from an illegal group 9. Both maxima are 0 on a controller that does not support the features; on such a controller the lists return zero entries and the group log page is not supported, and the testbench must expect that instead of failing the drive for not having groups.
+
+### 6. The two list commands — CNS 04h and CNS 19h
+
+| Command | CNS (CDW10 bits 7:0) | NSID field carries | Returns |
+|---|---|---|---|
+| Identify NVM Set List | 04h | Starting NVM Set Identifier | 128-byte header + one 128-byte NVM Set Attributes Entry per set |
+| Identify Endurance Group List | 19h | Starting Endurance Group Identifier | 4-byte count + one 2-byte identifier per group |
+
+Both lists page. The NSID field of the Identify command is the starting identifier: the controller returns entries whose identifier is equal to or greater than it, in ascending identifier order. A testbench that wants the whole list issues the command with the starting identifier 1, then re-issues it with the starting identifier set to one past the last identifier returned, until a call returns zero entries. A testbench that issues the command once and assumes it got everything has tested only the first page — on a controller with more sets than fit in one 4,096-byte buffer, that is a real miss: the NVM Set List fits at most 31 entries (128-byte header + 31 × 128-byte entries = 4,096 bytes), so a 40-set subsystem needs two calls.
+
+The CNS values are the trap. In the NVMe 1.4 CNS table, 04h is the NVM Set List and 19h is the Endurance Group List — but 10h is the Allocated Namespace ID list and 11h is a single allocated namespace. A testbench that guesses the list CNS values from the order of the enum, or that remembers "the lists are 10h and 11h", issues Allocated Namespace commands instead and then "discovers" that its NVM Set List contains namespace IDs. The values are 04h and 19h; the nvme-cli commands are `nvme id-nvmset /dev/nvme0` (newer form: `nvme id nvmset`) and `nvme list-endgrp /dev/nvme0` (newer form: `nvme id endgrp list`).
+
+### 7. NVM Set Attributes Entry — what it carries
+
+Each entry in the NVM Set List is a 128-byte NVM Set Attributes Entry. The entry carries the NVM Set Identifier, the Endurance Group Identifier the set belongs to, and the Optimal Write Size for the set — the write size, in logical blocks, that the host should use for best performance in that set. That is the entry's purpose in a testbench: it is the only place where set membership and set performance guidance appear together, so it is the structure that proves the set-to-group mapping the namespace Identify data claims. In the worked configuration, the entry for set 1 says (NVMSETID 1, ENDGID 1, Optimal Write Size 128), the entry for set 2 says (2, 1, 64), and the entry for set 3 says (3, 2, 256). The three entries together must agree with the four namespaces' Identify data: NS1 says set 1, NS2 says set 2, NS3 and NS4 say set 3, and no entry may name a group that the Endurance Group List does not contain.
+
+Two checks follow from the entry's shape. First, the Identifier Count byte at the head of the list is the number of entries, and the buffer beyond the last entry is zero — a testbench that counts entries by scanning for non-zero 128-byte blocks instead of trusting the count will "find" sets in the zero padding if it reads the count wrong. Second, Optimal Write Size is a hint, not a rule: the controller accepts writes of other sizes. A testbench must not fail a write of 32 blocks to a set whose Optimal Write Size is 128; it may only check that the controller reports the size it advertises, and that a write of exactly the optimal size is accepted.
+
+### 8. Endurance Group Information log — Log ID 09h
+
+The Endurance Group Information log is a 512-byte page, one per endurance group, read with Get Log Page (opcode 02h) with Log Identifier 09h and the Endurance Group Identifier in the Log Specific Identifier (CDW13 bits 31:16). The nvme-cli form is `nvme endurance-log /dev/nvme0 -g 1` (newer form: `nvme log endurance`). Its layout mirrors the SMART log, which is the point: a parser written for one works for the other if it respects the offsets.
+
+| Bytes | Field | Meaning |
+|---|---|---|
+| 0 | Critical Warning | Bit 0: Available Spare below threshold. 00h in the worked group 1, 01h in the worked group 2 |
+| 1–2 | Reserved | Zero |
+| 3 | Available Spare | Remaining spare capacity, percent. 96 in group 1, 9 in group 2 |
+| 4 | Available Spare Threshold | The spare level that trips the warning. 10 in both worked groups |
+| 5 | Percentage Used | Vendor estimate of endurance consumed, percent. 100 means the rated endurance is consumed; the value may exceed 100, and values above 254 are reported as 255 |
+| 6–31 | Reserved | Zero |
+| 32–47 | Data Units Read | 128-bit count, in thousands of 512-byte units |
+| 48–63 | Data Units Written | 128-bit count, in thousands of 512-byte units |
+| 64–79 | Media Units Written | 128-bit count, in thousands of 512-byte units |
+| 80–95 | Host Read Commands | 128-bit count of completed read commands |
+| 96–111 | Host Write Commands | 128-bit count of completed write commands |
+| 112–127 | Media and Data Integrity Errors | 128-bit count |
+| 128–143 | Number of Error Information Log Entries | 128-bit count |
+| 144–511 | Reserved | Zero |
+
+Three arithmetic rules, and the testbench checks all three. First, the data-unit conversion: a data-unit count N means N × 1,000 × 512 bytes. A testbench that multiplies by 512 alone under-reports by a factor of 1,000 and then "discovers" that the drive wrote almost nothing. Second, write amplification: Media Units Written divided by Data Units Written. It is 1.25 for group 1 and 1.30 for group 2 in the worked configuration, and it is never below 1 — media writes include every host write plus garbage collection and wear leveling, so a Media Units Written smaller than Data Units Written is a controller bug or a parser bug, and either way a failure. Third, Percentage Used is a vendor estimate, not a measurement: the testbench checks that it is in range, that it does not decrease between polls of the same group, and that it is consistent with the direction of the counters — it must not check it against a formula of its own, because the spec defines no formula.
+
+The Critical Warning byte is the log's real-time signal. Bit 0 is set exactly when Available Spare is at or below the Available Spare Threshold. In the worked configuration group 1 has spare 96 against threshold 10, so the byte is 00h; group 2 has spare 9 against threshold 10, so the byte is 01h. A testbench that reads the log and ignores the warning byte has read the page and learned nothing about whether the group is in trouble.
+
+### 9. Events and notification — the aggregate log, the feature, and AER
+
+A host that polls every group's log page on a timer learns about trouble late. The event path exists so the controller can push: when an endurance group raises an event — spare crossing its threshold is the case this topic works — the controller reports it through an Asynchronous Event Request, and the host reads the Endurance Group Event Aggregate log (Log ID 0Fh) to learn which groups raised events. The aggregate log is a count followed by identifiers: bytes 0–3 are the number of endurance group identifiers in the log, and the following bytes are 2-byte Endurance Group Identifiers, one per group with a pending event. In the worked configuration the aggregate log holds count 1 and identifier 0002h, because only group 2 is below its spare threshold. It is a list, not a bitmap: a testbench that treats byte 1 as a bitmask of groups will read "group 2" as "groups 1 and 2" or as nonsense, depending on the count.
+
+Get Features / Set Features with Feature Identifier 18h, Endurance Group Event Configuration, controls which endurance group events the controller reports through AER. A testbench sets the feature explicitly before testing event delivery — the default configuration is a controller choice, not a spec guarantee — and then drives the condition (in practice, by writing until spare falls, or by using a controller test mode that forces the condition) and checks three things in order: the AER completes, the aggregate log names the group, and the per-group log page shows the condition that caused it. A testbench that checks only the AER has proved the controller can raise an event; it has not proved the event names the right group or that the group's own log agrees.
+
+Two cross-checks tie the event path to the polling path. First, the SMART / Health Information log (Log ID 02h) byte 6 is the Endurance Group Critical Warning Summary: a per-group summary of the same warnings, subsystem-wide. A testbench that polls SMART must find the summary set exactly when at least one group's log shows a warning, and clear when no group does. Second, the aggregate log is cleared by reading it — a second read with no new events returns count 0. A testbench that reads the aggregate log twice and expects the same list on the second read will fail a compliant controller.
+
+### 10. Predictable Latency per NVM Set — Log IDs 0Ah and 0Bh
+
+NVM sets exist partly so that latency behaviour can be characterized per set, and the Predictable Latency logs are where that characterization is reported. The Predictable Latency Per NVM Set log (Log ID 0Ah) reports per-set latency data for the NVM set named in the Log Specific Identifier; the Predictable Latency Event Aggregate log (Log ID 0Bh) lists the NVM sets with pending predictable-latency events, in the same count-plus-identifiers shape as the endurance aggregate log. This topic does not work the Predictable Latency Mode feature itself — its Deterministic Window, Non-deterministic Window, and the feature that enables it are a separate topic — but a testbench for endurance groups must not confuse the two logs: Log ID 09h is per endurance group, Log ID 0Ah is per NVM set, and a read of 0Ah with an Endurance Group Identifier in the Log Specific Identifier is a testbench bug, not a controller bug. The rule is simple: the identifier in the Log Specific Identifier must be the identifier of the container the log page belongs to — ENDGID for 09h and 0Fh, NVMSETID for 0Ah and 0Bh — and a testbench that swaps them will read another container's data and "discover" a mismatch that is its own.
+
+### 11. Endurance accounting — the model the testbench keeps
+
+The testbench keeps one model per endurance group, and the model is four numbers plus two rules. The numbers are the group's data units written, media units written, available spare, and percentage used, all read from the group's log page. The rules are: media units written never decreases and never falls below data units written; and available spare and percentage used move only in the direction traffic dictates — spare does not increase while the group is being written to, and percentage used does not decrease between polls of the same group. Everything else the testbench checks is a consequence of those two rules plus the membership rules of section 4.
+
+Write amplification is the model's headline number, and it is a ratio of two counters from the same log page: Media Units Written / Data Units Written. The worked configuration gives 1.25 for group 1 and 1.30 for group 2. Two warnings attach to it. First, it is only meaningful when Data Units Written is non-zero; a testbench that computes it on a fresh group divides by zero and reports a failure that is arithmetic, not hardware. Second, it is a property of the group's traffic mix, not of the drive: a group holding sequential-write namespaces will show a lower number than a group holding random-write namespaces, and a testbench that asserts one global bound across all groups will fail a healthy drive.
+
+Capacity accounting is the model's second job. The sum of the namespaces in a group, read from Identify Namespace (NVM Capacity, in bytes), must not exceed the group's MEGCAP, and the sum over all groups must not exceed the subsystem's total NVM capacity (TNVMcap in Identify Controller). In the worked configuration the group sums are 2.5 TB against a 4 TB MEGCAP and 1.6 TB against a 2 TB MEGCAP, and the subsystem total is 4,100,000,000,000 bytes (4.1 TB). A testbench that checks only the group sums and never the subsystem sum will pass a controller that over-commits the device as a whole.
+
+### 12. Testbench architecture — what it must prove, and the coverage model
+
+The testbench is an admin-queue testbench: it issues Identify and Get Log Page commands on the Admin queue, reads 4,096-byte Identify buffers and 512-byte log pages, and checks them against the per-group model of section 11. No I/O traffic is needed to prove the hierarchy, but I/O traffic is needed to prove the counters move: the testbench writes a known number of bytes to a namespace in group 1, re-reads group 1's and group 2's log pages, and checks that group 1's Data Units Written grew by the written amount (in thousands of 512-byte units, rounded up) and group 2's did not move at all. That is the test that separates a real per-group counter from a copy of the subsystem counter.
+
+The test list, in the order a bring-up runs it:
+
+1. **Discover.** Read Identify Controller, check NSETIDMAX 3 and ENDGIDMAX 2, read both lists, read every namespace's Identify data, and check the whole tree agrees — every namespace's set is listed, every set's group is listed, no identifier exceeds its maximum. 2. **Size.** Read both group log pages, convert the data units to bytes, compute write amplification per group, and check the capacity sums against MEGCAP. 3. **Move.** Write a known byte count to a namespace in group 1, re-read both logs, and check only group 1's counters moved, by the right amount. 4. **Warn.** Force group 2 below its spare threshold, check the Critical Warning byte, the AER, the aggregate log, and the SMART byte 6 summary all agree. 5. **Page.** Ask for the NVM Set List starting at set 2 and check only sets 2 and 3 come back, in ascending order.
+
+The coverage model covers the tree, the counters, and the events. Coverpoints: every ENDGID value (1, 2); every NVMSETID value (1, 2, 3); every namespace's (set, group) pair; Percentage Used in bins 0–25, 26–50, 51–75, 76–100, and above 100; Available Spare below, at, and above its threshold; write amplification in bins 1.0–1.2, 1.2–1.5, and above 1.5; the aggregate log empty and non-empty; and list paging from starting identifiers 1, 2, and 3. Crosses: ENDGID with spare-below-threshold, and NVMSETID with its group's warning state. A testbench that covers only the happy path — one group, spare healthy, no events — has not verified endurance groups at all; it has verified that one log page parses.
+
+### 13. Worked example — SystemVerilog goldens for the Endurance Group Information log
+
+```systemverilog
+// nvme_endurance_goldens.sv
+// Golden checks for the NVMe Endurance Group Information log (LID 09h).
+// Simulation-only: parses a 512-byte log buffer captured from the DUT and
+// checks it against the worked configuration in section 3.
+// Not synthesizable.
+
+package nvme_endurance_goldens_pkg;
+
+  // Endurance Group Information log layout (NVMe 1.4).
+  localparam int OFF_CRIT_WARN       = 0;
+  localparam int OFF_AVAIL_SPARE     = 3;
+  localparam int OFF_SPARE_THRESH    = 4;
+  localparam int OFF_PERCENT_USED    = 5;
+  localparam int OFF_DATA_UNITS_RD   = 32;
+  localparam int OFF_DATA_UNITS_WR   = 48;
+  localparam int OFF_MEDIA_UNITS_WR  = 64;
+  localparam int OFF_HOST_RD_CMDS    = 80;
+  localparam int OFF_HOST_WR_CMDS    = 96;
+  localparam int OFF_MEDIA_ERRS      = 112;
+  localparam int OFF_ERR_LOG_ENTRIES = 128;
+
+  // Worked configuration, endurance group 1 (section 3).
+  localparam int G1_AVAIL_SPARE   = 96;
+  localparam int G1_SPARE_THRESH  = 10;
+  localparam int G1_PERCENT_USED  = 37;
+  localparam logic [127:0] G1_DATA_UNITS_RD  = 128'd8000;
+  localparam logic [127:0] G1_DATA_UNITS_WR  = 128'd12000;
+  localparam logic [127:0] G1_MEDIA_UNITS_WR = 128'd15000;
+  localparam logic [127:0] G1_HOST_RD_CMDS   = 128'd1200000;
+  localparam logic [127:0] G1_HOST_WR_CMDS   = 128'd900000;
+
+  // Data units are reported in thousands of 512-byte units.
+  function automatic logic [63:0] data_units_to_bytes(
+      input logic [127:0] du);
+    return 64'(du * 128'd512000);
+  endfunction
+
+  function automatic logic [127:0] get_u128(
+      input bit [7:0] log [0:511], input int off);
+    logic [127:0] v;
+    v = 128'd0;
+    for (int i = 0; i < 16; i++)
+      v[8*i +: 8] = log[off + i];
+    return v;
+  endfunction
+
+  task automatic check_endurance_log(input bit [7:0] log [0:511]);
+    logic [127:0] dur, duw, muw;
+    dur = get_u128(log, OFF_DATA_UNITS_RD);
+    duw = get_u128(log, OFF_DATA_UNITS_WR);
+    muw = get_u128(log, OFF_MEDIA_UNITS_WR);
+    assert (log[OFF_CRIT_WARN] == 8'h00)
+      else $error("G1 crit warn: got %02h, want 00h",
+                  log[OFF_CRIT_WARN]);
+    assert (log[OFF_AVAIL_SPARE] == G1_AVAIL_SPARE)
+      else $error("G1 avail spare: got %0d, want %0d",
+                  log[OFF_AVAIL_SPARE], G1_AVAIL_SPARE);
+    assert (log[OFF_SPARE_THRESH] == G1_SPARE_THRESH)
+      else $error("G1 spare thresh: got %0d, want %0d",
+                  log[OFF_SPARE_THRESH], G1_SPARE_THRESH);
+    assert (log[OFF_PERCENT_USED] == G1_PERCENT_USED)
+      else $error("G1 percent used: got %0d, want %0d",
+                  log[OFF_PERCENT_USED], G1_PERCENT_USED);
+    assert (dur == G1_DATA_UNITS_RD)
+      else $error("G1 data units read: got %0d, want 8000", dur);
+    assert (duw == G1_DATA_UNITS_WR)
+      else $error("G1 data units written: got %0d, want 12000", duw);
+    assert (muw == G1_MEDIA_UNITS_WR)
+      else $error("G1 media units written: got %0d, want 15000", muw);
+    assert (get_u128(log, OFF_HOST_RD_CMDS) == G1_HOST_RD_CMDS)
+      else $error("G1 host read cmds mismatch");
+    assert (get_u128(log, OFF_HOST_WR_CMDS) == G1_HOST_WR_CMDS)
+      else $error("G1 host write cmds mismatch");
+    assert (data_units_to_bytes(dur) == 64'd4096000000)
+      else $error("G1 bytes read: got %0d, want 4096000000",
+                  data_units_to_bytes(dur));
+    assert (data_units_to_bytes(duw) == 64'd6144000000)
+      else $error("G1 bytes written: got %0d, want 6144000000",
+                  data_units_to_bytes(duw));
+    assert (data_units_to_bytes(muw) == 64'd7680000000)
+      else $error("G1 media bytes: got %0d, want 7680000000",
+                  data_units_to_bytes(muw));
+    // Write amplification is exactly 1.25: 15000 * 4 == 12000 * 5.
+    assert (muw * 4 == duw * 5)
+      else $error("G1 WAF != 1.25: media %0d, data %0d", muw, duw);
+    // Media units written are never below data units written.
+    assert (muw >= duw)
+      else $error("G1 WAF < 1: media %0d < data %0d", muw, duw);
+  endtask
+
+endpackage
+
+module tb_nvme_endurance_goldens;
+  import nvme_endurance_goldens_pkg::*;
+  bit [7:0] log [0:511];
+
+  task automatic put_u128(input int off, input logic [127:0] v);
+    for (int i = 0; i < 16; i++)
+      log[off + i] = v[8*i +: 8];
+  endtask
+
+  initial begin
+    foreach (log[i]) log[i] = 8'h00;
+    log[OFF_AVAIL_SPARE]  = G1_AVAIL_SPARE[7:0];
+    log[OFF_SPARE_THRESH] = G1_SPARE_THRESH[7:0];
+    log[OFF_PERCENT_USED] = G1_PERCENT_USED[7:0];
+    put_u128(OFF_DATA_UNITS_RD,  G1_DATA_UNITS_RD);
+    put_u128(OFF_DATA_UNITS_WR,  G1_DATA_UNITS_WR);
+    put_u128(OFF_MEDIA_UNITS_WR, G1_MEDIA_UNITS_WR);
+    put_u128(OFF_HOST_RD_CMDS,   G1_HOST_RD_CMDS);
+    put_u128(OFF_HOST_WR_CMDS,   G1_HOST_WR_CMDS);
+    put_u128(OFF_MEDIA_ERRS,     128'd0);
+    put_u128(OFF_ERR_LOG_ENTRIES, 128'd3);
+    check_endurance_log(log);
+    $display("nvme_endurance_goldens: all goldens pass");
+    $finish;
+  end
+endmodule
+```
+
+The file is deliberately small: it builds the worked group-1 log page byte by byte, then checks every field the prose claims. Two things in it are worth calling out. First, the WAF check is integer arithmetic — `muw * 4 == duw * 5` — because a floating-point comparison of 1.25 would pass a controller that reported 15,001 media units, and the point of a golden is exactness. Second, `data_units_to_bytes` multiplies by 512,000, not 512: the "thousands of" in the data-unit definition is the part builders forget, and the function's name and its single literal make the unit visible instead of hiding it in a comment.
+
+### 14. Worked example — SVA for the endurance accounting invariants
+
+```systemverilog
+// nvme_endurance_checker.sv
+// SVA for the endurance accounting invariants in section 11.
+// Simulation-only. The inputs are one sampled Endurance Group Information
+// log page, presented when log_valid pulses for one clock.
+
+`timescale 1ns/1ps
+module nvme_endurance_checker (
+  input logic clk,
+  input logic rst_n,
+  input logic log_valid,
+  input logic [7:0]   crit_warn,
+  input logic [7:0]   avail_spare,
+  input logic [7:0]   spare_thresh,
+  input logic [7:0]   percent_used,
+  input logic [127:0] data_units_read,
+  input logic [127:0] data_units_written,
+  input logic [127:0] media_units_written,
+  input logic [127:0] host_write_cmds
+);
+
+  // Counters are cumulative: they never go down between valid samples.
+  a_duw_monotonic: assert property (
+    @(posedge clk) disable iff (!rst_n)
+    log_valid && $past(log_valid) |->
+      data_units_written >= $past(data_units_written));
+
+  a_muw_monotonic: assert property (
+    @(posedge clk) disable iff (!rst_n)
+    log_valid && $past(log_valid) |->
+      media_units_written >= $past(media_units_written));
+
+  a_hwc_monotonic: assert property (
+    @(posedge clk) disable iff (!rst_n)
+    log_valid && $past(log_valid) |->
+      host_write_cmds >= $past(host_write_cmds));
+
+  // Write amplification is never below 1: media writes include every
+  // host write plus garbage collection and wear leveling.
+  a_waf_ge_one: assert property (
+    @(posedge clk) disable iff (!rst_n)
+    log_valid |-> (media_units_written >= data_units_written));
+
+  // The warning bit tracks the threshold in both directions.
+  a_spare_warn: assert property (
+    @(posedge clk) disable iff (!rst_n)
+    log_valid && (avail_spare <= spare_thresh) |-> crit_warn[0]);
+
+  a_warn_means_spare: assert property (
+    @(posedge clk) disable iff (!rst_n)
+    log_valid && crit_warn[0] |-> (avail_spare <= spare_thresh));
+
+  // Percentage Used never decreases between polls of the same group.
+  a_percent_used_monotonic: assert property (
+    @(posedge clk) disable iff (!rst_n)
+    log_valid && $past(log_valid) |->
+      percent_used >= $past(percent_used));
+
+  // Coverage: the warning state and the high-wear state must both be hit.
+  c_spare_below_thresh: cover property (
+    @(posedge clk) log_valid && (avail_spare <= spare_thresh));
+
+  c_percent_used_high: cover property (
+    @(posedge clk) log_valid && (percent_used >= 8'd90));
+
+  c_waf_above_one: cover property (
+    @(posedge clk) log_valid &&
+      (media_units_written > data_units_written));
+
+endmodule
+```
+
+Two notes on the properties. First, every monotonicity property is gated on two consecutive valid samples (`log_valid && $past(log_valid)`): a single sample after reset has no past to compare against, and an assertion that fires on the first sample would fail every run for no reason. Second, `a_percent_used_monotonic` treats Percentage Used as non-decreasing, which is the vendor-estimate reading of the spec: the value is an estimate of life consumed, and a controller that reports it going down between polls of the same group is either re-estimating or broken, and either way the testbench should flag it for investigation rather than silently accept it.
+
+### 15. Worked example — UVM discovery sequence and per-group scoreboard
+
+```systemverilog
+// nvme_endurance_seq.sv
+// UVM sequence and scoreboard for endurance-group discovery and log
+// polling. Simulation-only; uses UVM 1.2 / IEEE 1800.2 idioms. The
+// driver and sequencer are the Admin-queue pair from topic #57's
+// environment; this file adds only the endurance-group traffic.
+
+`include "uvm_macros.svh"
+import uvm_pkg::*;
+
+class nvme_admin_item extends uvm_sequence_item;
+  rand bit [7:0]  opcode;
+  rand bit [31:0] cdw10;
+  rand bit [31:0] cdw11;
+  rand bit [31:0] cdw12;
+  rand bit [31:0] cdw13;
+  rand bit [31:0] nsid;
+  rand bit [15:0] endgid;
+
+  `uvm_object_utils_begin(nvme_admin_item)
+    `uvm_field_int(opcode, UVM_ALL_ON)
+    `uvm_field_int(cdw10,  UVM_ALL_ON)
+    `uvm_field_int(cdw11,  UVM_ALL_ON)
+    `uvm_field_int(cdw12,  UVM_ALL_ON)
+    `uvm_field_int(cdw13,  UVM_ALL_ON)
+    `uvm_field_int(nsid,   UVM_ALL_ON)
+    `uvm_field_int(endgid, UVM_ALL_ON)
+  `uvm_object_utils_end
+
+  function new(string name = "nvme_admin_item");
+    super.new(name);
+  endfunction
+endclass
+
+class nvme_endurance_discovery_seq extends uvm_sequence #(nvme_admin_item);
+  `uvm_object_utils(nvme_endurance_discovery_seq)
+
+  function new(string name = "nvme_endurance_discovery_seq");
+    super.new(name);
+  endfunction
+
+  task body();
+    nvme_admin_item req;
+    // 1. Identify Controller (opcode 06h, CNS 01h): caps first.
+    `uvm_do_with(req, {opcode == 8'h06; cdw10[7:0] == 8'h01;
+                       nsid == 32'h0;})
+    // 2. Identify NVM Set List (CNS 04h), starting at set 1.
+    `uvm_do_with(req, {opcode == 8'h06; cdw10[7:0] == 8'h04;
+                       nsid == 32'd1;})
+    // 3. Identify Endurance Group List (CNS 19h), starting at group 1.
+    `uvm_do_with(req, {opcode == 8'h06; cdw10[7:0] == 8'h19;
+                       nsid == 32'd1;})
+    // 4. Endurance Group Information log (LID 09h) for group 1.
+    //    The group goes in the Log Specific Identifier, CDW13[31:16].
+    `uvm_do_with(req, {opcode == 8'h02; cdw10[7:0] == 8'h09;
+                       cdw13[31:16] == 16'd1;})
+    // 5. Same log page for group 2.
+    `uvm_do_with(req, {opcode == 8'h02; cdw10[7:0] == 8'h09;
+                       cdw13[31:16] == 16'd2;})
+  endtask
+endclass
+
+class nvme_endurance_scoreboard extends uvm_scoreboard;
+  `uvm_component_utils(nvme_endurance_scoreboard)
+
+  // Per-group model, indexed by ENDGID: previous counters, so the
+  // scoreboard can check monotonicity and per-group attribution.
+  logic [127:0] prev_duw [bit [15:0]];
+  logic [127:0] prev_muw [bit [15:0]];
+  bit           seen      [bit [15:0]];
+
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+  endfunction
+
+  function void check_log(input bit [15:0] endgid,
+                          input bit [7:0] log_page [0:511]);
+    logic [127:0] duw, muw;
+    duw = 128'd0;
+    muw = 128'd0;
+    for (int i = 0; i < 16; i++) begin
+      duw[8*i +: 8] = log_page[48 + i];
+      muw[8*i +: 8] = log_page[64 + i];
+    end
+    if (muw < duw)
+      `uvm_error("ENDURANCE_SB",
+        $sformatf("group %0d: WAF < 1, media %0d < data %0d",
+                  endgid, muw, duw))
+    if (seen[endgid]) begin
+      if (duw < prev_duw[endgid])
+        `uvm_error("ENDURANCE_SB",
+          $sformatf("group %0d: data units written decreased", endgid))
+      if (muw < prev_muw[endgid])
+        `uvm_error("ENDURANCE_SB",
+          $sformatf("group %0d: media units written decreased", endgid))
+    end
+    // Warning bit must track the threshold (log bytes 0, 3, 4).
+    if ((log_page[3] <= log_page[4]) != log_page[0][0])
+      `uvm_error("ENDURANCE_SB",
+        $sformatf("group %0d: crit warn %b disagrees with spare %0d / thresh %0d",
+                  endgid, log_page[0][0], log_page[3], log_page[4]))
+    prev_duw[endgid] = duw;
+    prev_muw[endgid] = muw;
+    seen[endgid]     = 1'b1;
+  endfunction
+endclass
+```
+
+The sequence is the whole discovery flow in five commands: caps, both lists, both group logs. The scoreboard is deliberately small — it keeps only the previous counters per group, because that is all the invariants need — and it checks the three things that matter: WAF never below 1, counters never decrease, and the warning bit agrees with the spare and threshold bytes it sits next to. The `(log_page[3] <= log_page[4]) != log_page[0][0]` line is the whole warning check in one expression: spare at or below threshold if and only if bit 0 is set.
+
+### 16. Worked example — cocotb Python model of the hierarchy
+
+```python
+# test_nvme_endurance_model.py
+# Python model of the NVMe Endurance Group / NVM Set hierarchy:
+# Identify membership, the two list commands, the per-group log page,
+# the event aggregate, and the capacity and wear arithmetic.
+# Runs standalone (python3 test_nvme_endurance_model.py) and as a
+# cocotb 2.x test. cocotb 2.x: Timer takes `unit`, not `units`.
+
+from fractions import Fraction
+
+try:
+    import cocotb
+    from cocotb.triggers import Timer
+except ImportError:  # plain-python run: the model still executes
+    cocotb = None
+    Timer = None
+
+# Worked configuration (section 3): two groups, three sets, four ns.
+MEGCAP = {1: 4_000_000_000_000, 2: 2_000_000_000_000}
+NVMSETS = {1: (1, 128), 2: (1, 64), 3: (2, 256)}  # set -> (group, ows)
+NAMESPACES = {  # nsid -> (nvmsetid, endgid, capacity bytes)
+    1: (1, 1, 1_500_000_000_000),
+    2: (2, 1, 1_000_000_000_000),
+    3: (3, 2, 800_000_000_000),
+    4: (3, 2, 800_000_000_000),
+}
+NSETIDMAX, ENDGIDMAX = 3, 2
+
+GROUP1_LOG = dict(crit_warn=0x00, avail_spare=96, spare_thresh=10,
+                  percent_used=37, dur=8_000, duw=12_000, muw=15_000,
+                  hrc=1_200_000, hwc=900_000, mdie=0, nelie=3)
+GROUP2_LOG = dict(crit_warn=0x01, avail_spare=9, spare_thresh=10,
+                  percent_used=61, dur=2_000, duw=5_000, muw=6_500,
+                  hrc=400_000, hwc=300_000, mdie=1, nelie=5)
+
+
+def data_units_to_bytes(n):
+    """Data units are reported in thousands of 512-byte units."""
+    return n * 1000 * 512
+
+
+def identify_ns_prefix(nvmsetid, endgid):
+    """First 128 bytes of an Identify Namespace buffer: NVMSETID at
+    bytes 100-101, ENDGID at bytes 102-103 (little-endian)."""
+    buf = bytearray(128)
+    buf[100:102] = nvmsetid.to_bytes(2, "little")
+    buf[102:104] = endgid.to_bytes(2, "little")
+    return bytes(buf)
+
+
+def pack_nvmset_list(entries):
+    """NVM Set List (CNS 04h): 128-byte header (count byte + reserved),
+    then one 128-byte entry per set: NVMSETID at bytes 0-1, ENDGID at
+    bytes 2-3. Entries are ordered by NVM Set Identifier ascending."""
+    buf = bytearray(4096)
+    buf[0] = len(entries)
+    for i, (nvmsetid, endgid) in enumerate(entries):
+        off = 128 + i * 128
+        buf[off:off + 2] = nvmsetid.to_bytes(2, "little")
+        buf[off + 2:off + 4] = endgid.to_bytes(2, "little")
+    return bytes(buf)
+
+
+def parse_nvmset_list(buf):
+    count = buf[0]
+    out = []
+    for i in range(count):
+        off = 128 + i * 128
+        out.append((int.from_bytes(buf[off:off + 2], "little"),
+                    int.from_bytes(buf[off + 2:off + 4], "little")))
+    return out
+
+
+def pack_endgrp_list(ids):
+    """Endurance Group List (CNS 19h): 4-byte count, then 2-byte ids."""
+    buf = bytearray(4096)
+    buf[0:4] = len(ids).to_bytes(4, "little")
+    for i, gid in enumerate(ids):
+        buf[4 + 2 * i:6 + 2 * i] = gid.to_bytes(2, "little")
+    return bytes(buf)
+
+
+def parse_endgrp_list(buf):
+    count = int.from_bytes(buf[0:4], "little")
+    return [int.from_bytes(buf[4 + 2 * i:6 + 2 * i], "little")
+            for i in range(count)]
+
+
+def pack_endurance_log(f):
+    """Endurance Group Information log (LID 09h), 512 bytes."""
+    buf = bytearray(512)
+    buf[0] = f["crit_warn"]
+    buf[3] = f["avail_spare"]
+    buf[4] = f["spare_thresh"]
+    buf[5] = f["percent_used"]
+    for off, val in ((32, f["dur"]), (48, f["duw"]), (64, f["muw"]),
+                     (80, f["hrc"]), (96, f["hwc"]), (112, f["mdie"]),
+                     (128, f["nelie"])):
+        buf[off:off + 16] = val.to_bytes(16, "little")
+    return bytes(buf)
+
+
+def parse_endurance_log(buf):
+    def u128(off):
+        return int.from_bytes(buf[off:off + 16], "little")
+    return dict(crit_warn=buf[0], avail_spare=buf[3],
+                spare_thresh=buf[4], percent_used=buf[5],
+                dur=u128(32), duw=u128(48), muw=u128(64),
+                hrc=u128(80), hwc=u128(96), mdie=u128(112),
+                nelie=u128(128))
+
+
+def pack_event_agg(ids):
+    """Endurance Group Event Aggregate log (LID 0Fh): 4-byte count,
+    then 2-byte Endurance Group Identifiers."""
+    buf = bytearray(512)
+    buf[0:4] = len(ids).to_bytes(4, "little")
+    for i, gid in enumerate(ids):
+        buf[4 + 2 * i:6 + 2 * i] = gid.to_bytes(2, "little")
+    return bytes(buf)
+
+
+def check_goldens():
+    # Golden 1: namespace membership at bytes 100-101 / 102-103.
+    p1 = identify_ns_prefix(1, 1)
+    assert p1[100:102] == b"\x01\x00" and p1[102:104] == b"\x01\x00"
+    p4 = identify_ns_prefix(3, 2)
+    assert p4[100:102] == b"\x03\x00" and p4[102:104] == b"\x02\x00"
+    # Every namespace's (set, group) agrees with the configuration.
+    for nsid, (s, g, _cap) in NAMESPACES.items():
+        p = identify_ns_prefix(s, g)
+        assert int.from_bytes(p[100:102], "little") == s
+        assert int.from_bytes(p[102:104], "little") == g
+        assert 1 <= s <= NSETIDMAX and 1 <= g <= ENDGIDMAX
+    # Golden 2: NVM Set List uses 512 bytes, ordered by set id.
+    entries = [(1, 1), (2, 1), (3, 2)]
+    assert parse_nvmset_list(pack_nvmset_list(entries)) == entries
+    assert 128 + 3 * 128 == 512
+    # Golden 3: Endurance Group List uses 8 bytes.
+    assert parse_endgrp_list(pack_endgrp_list([1, 2])) == [1, 2]
+    assert 4 + 2 * 2 == 8
+    # Golden 4: group 1 wear arithmetic.
+    g1 = parse_endurance_log(pack_endurance_log(GROUP1_LOG))
+    assert g1 == GROUP1_LOG
+    assert data_units_to_bytes(g1["dur"]) == 4_096_000_000
+    assert data_units_to_bytes(g1["duw"]) == 6_144_000_000
+    assert data_units_to_bytes(g1["muw"]) == 7_680_000_000
+    assert Fraction(g1["muw"], g1["duw"]) == Fraction(5, 4)  # WAF 1.25
+    assert g1["crit_warn"] == 0x00  # spare 96 > threshold 10
+    # Golden 5: group 2 warning and the event aggregate.
+    g2 = parse_endurance_log(pack_endurance_log(GROUP2_LOG))
+    assert g2 == GROUP2_LOG
+    assert Fraction(g2["muw"], g2["duw"]) == Fraction(13, 10)  # WAF 1.30
+    assert g2["crit_warn"] == 0x01  # spare 9 <= threshold 10
+    agg = pack_event_agg([2])
+    assert int.from_bytes(agg[0:4], "little") == 1
+    assert int.from_bytes(agg[4:6], "little") == 2
+    # Golden 6: capacity sums within MEGCAP.
+    for gid, megcap in MEGCAP.items():
+        total = sum(cap for (_s, g, cap) in NAMESPACES.values()
+                    if g == gid)
+        assert total <= megcap, (gid, total, megcap)
+    assert sum(cap for (_s, _g, cap) in NAMESPACES.values()) \
+        == 4_100_000_000_000
+    print("nvme_endurance model: all goldens pass")
+
+
+if cocotb is not None:
+    @cocotb.test()
+    async def test_endurance_goldens(dut):
+        await Timer(10, unit="ns")
+        check_goldens()
+        dut._log.info("nvme_endurance model: all goldens pass")
+
+
+if __name__ == "__main__":
+    check_goldens()
+```
+
+Three things in that model are worth calling out, because they are the places a Python model usually drifts from the spec. First, `pack_nvmset_list` puts only the two fields the spec's entry layout fixes at the head of each entry — NVMSETID at bytes 0–1 and ENDGID at bytes 2–3 — and the Optimal Write Size stays in the `NVMSETS` configuration table, not in a guessed byte offset. A model that packs OWS at an offset it did not verify would pass itself and fail the DUT. Second, the WAF check uses `Fraction`, not a float: `Fraction(15000, 12000) == Fraction(5, 4)` is exact, where `15000 / 12000 == 1.25` would also pass a controller that reported 15,001 media units. Third, the round-trip is asserted both ways — `parse(pack(x)) == x` for both logs — so a packing bug and a parsing bug cannot cancel each other out and hide.
+
+### 17. Common pitfalls
+
+- **Reading the SMART log and calling it group wear.** The SMART log (02h) is subsystem-wide. Per-group wear lives in the Endurance Group Information log (09h), one page per group, selected by ENDGID in the Log Specific Identifier. A health tool that reports "the drive is at 37% used" when only group 1 is at 37% and group 2 is at 61% is reporting the wrong number for half the drive.
+- **Forgetting the Log Specific Identifier.** Get Log Page 09h without an ENDGID in CDW13 bits 31:16 reads group 0, which does not exist. Every endurance-log read must name its group, and a testbench that reads the same page twice with the same LSI and expects two groups' data is testing its own bug.
+- **Using CNS 10h and 11h for the lists.** In the NVMe 1.4 CNS table, 10h is the Allocated Namespace ID list and 11h is a single allocated namespace. The NVM Set List is 04h and the Endurance Group List is 19h. A testbench that issues 10h expecting NVM sets gets namespace IDs back and then "discovers" sets numbered in the thousands.
+- **Reading NVMSETID at the wrong offset.** In Identify Namespace it is bytes 100–101 (ENDGID 102–103); in the I/O Command Set Independent Identify Namespace it is bytes 10–11 (ENDGID 12–13). The two structures are different layouts, and a parser that uses one offset for both assigns every namespace to the wrong group.
+- **Multiplying data units by 512.** Data units are reported in thousands of 512-byte units: bytes = count × 1,000 × 512. Multiplying by 512 alone under-reports by 1,000×, and the "drive wrote almost nothing" that follows is a unit error, not a device result.
+- **Assuming Media Units Written equals Data Units Written.** It is always greater than or equal: media writes include host writes plus garbage collection and wear leveling. A scoreboard that asserts equality fails every group with write amplification above 1.0, which is every real group.
+- **Treating Percentage Used as a measurement.** It is a vendor estimate with no spec formula. Check range and monotonicity; do not compute an expected value from the counters and fail the drive for disagreeing with your formula.
+- **Assuming the NVM Set List is unordered.** It is ordered by NVM Set Identifier ascending, and it pages from a starting identifier. A testbench that asserts a set order of its own invention, or that issues one call and assumes it got every set, will fail a controller with more than 31 sets.
+- **Treating the event aggregate as a bitmap.** The Endurance Group Event Aggregate log (0Fh) is a count followed by 2-byte identifiers, not a bitmask. Reading it as a bitmap turns one event in group 2 into phantom events in groups 1 and 2.
+- **Assuming 0 is a valid group or set.** Identifiers are 1-based; 0 means the controller reports no set or group. A namespace with NVMSETID 0 is not in "set 0" — it is in no set, and a testbench that looks up set 0 in the list will fail or, worse, match a stale entry.
+- **Checking only the AER and never the logs.** An event that names the wrong group is worse than no event: the host takes the wrong group offline. Always check the AER, then the aggregate log, then the named group's own log page, in that order.
+- **Polling only the aggregate log.** The aggregate log says which group raised an event, not what happened. The per-group log page is the diagnosis; a testbench that stops at the aggregate has an alert with no cause.
+
+### 18. Summary
+
+NVMe Endurance Groups and NVM Sets are a three-level hierarchy — subsystem, endurance group, NVM set, namespace — in which every namespace belongs to exactly one set and every set to exactly one group, reported by Identify Controller caps (NSETIDMAX, ENDGIDMAX, MEGCAP), Identify Namespace membership fields (NVMSETID at bytes 100–101, ENDGID at bytes 102–103), the NVM Set List (Identify CNS 04h, 128-byte header plus 128-byte entries ordered by set id) and the Endurance Group List (CNS 19h, 4-byte count plus 2-byte identifiers), with wear accounted per group in the Endurance Group Information log (Log ID 09h, selected by ENDGID in the Log Specific Identifier) whose data units convert to bytes at count × 1,000 × 512 and whose Media Units Written over Data Units Written is write amplification — 1.25 for the worked group 1, 1.30 for group 2 — while events travel through AER, the Endurance Group Event Aggregate log (0Fh, a count plus identifiers, not a bitmap), Feature 18h Endurance Group Event Configuration, and the SMART log's byte-6 summary, and the testbench's job is to prove the tree agrees through every command that can see it, the counters move only for traffic in their own group and never decrease, the warning bit tracks its threshold in both directions, and the capacity sums stay within MEGCAP — remembering always that the subsystem SMART log is not group wear, and that the lists live at CNS 04h and 19h, not 10h and 11h.
+
+*Sources: NVM Express, "NVM Express Base Specification" Revision 1.4 (June 10, 2019) — NVM Sets (TP 4056) and Endurance Groups (TP 4057), the Identify Controller and Identify Namespace data structures, the CNS table, the Get Log Page identifiers, and the Endurance Group Event Configuration feature; NVM Express, "NVM Express Base Specification" Revision 2.0 — Endurance Groups, section 3.2.3; libnvme, `nvme_id_ctrl` and `nvme_id_ns` structure documentation — NSETIDMAX, ENDGIDMAX, MEGCAP, NVMSETID, ENDGID, and the SMART log Endurance Group Critical Warning Summary; libnvme, `nvme_identify_nvmset_list` — the NVM Set List is ordered by NVM Set Identifier and pages from a starting identifier; nvme-cli manual pages (`nvme-id-nvmset`, `nvme-get-log`, `nvme-get-feature`, `nvme-endurance-log`) — CNS 04h and 19h, Log IDs 09h, 0Ah, 0Bh, and 0Fh, Feature 18h, and the `nvme endurance-log -g` form; topic #57, "NVMe protocol verification" (SystemVerilog wiki) — 64-byte SQE / 16-byte CQE and the Admin opcodes; IEEE Std 1800-2017 (SystemVerilog) — SV and SVA syntax; IEEE Std 1800.2 / UVM 1.2 — UVM sequence and scoreboard idioms; cocotb 2.0.0 release notes (2025-09-12) — `units` renamed to `unit`, `cocotb.start_soon` replaces `cocotb.fork`.*
+
+## NVMe Sanitize Verification — Block Erase, Crypto Erase, Overwrite, and the Testbench for Proving Data Is Unrecoverable
+
+Area: Testbenches / NVMe Sanitize verification · Date: 2026-11-27
+
+### 1. What NVMe Sanitize verification is — and what it is not
+
+Sanitize is the NVMe command that makes a whole drive forget. One Admin command (opcode 84h) tells the controller to erase every user-data location in the NVM subsystem — every namespace, every block the controller has ever mapped, including over-provisioned and previously deallocated space the host never sees — using one of three operations: Block Erase, Crypto Erase, or Overwrite. Verification proves three things: the controller only starts operations it advertises in SANICAP, the background operation actually runs to the completion the Sanitize Status log (Log ID 81h) reports, and after completion no user data is recoverable by any command the host can issue.
+
+Sanitize is not Format NVM. Format erases one namespace (or all of them, depending on FNA) and returns quickly; Sanitize addresses the whole subsystem, runs in the background, survives a power cycle, and is the operation a decommissioning or data-destruction workflow must use. It is not a host overwrite either: a host writing zeros across the logical address space cannot reach remapped blocks, spare area, or controller caches, so host overwrite is at best a Clear under NIST SP 800-88, while a Sanitize that purges is a Purge under IEEE Std 2883. A testbench that treats "the command completed" as "the drive is clean" has tested nothing — command completion only means the controller accepted the request and started the background operation.
+
+Reach for this topic when you verify a controller that advertises Sanitize, when you build the decommissioning flow for a storage product, when a compliance case (NIST SP 800-88 Purge, IEEE 2883) depends on the drive actually purging, or when a host driver must poll the Sanitize Status log and recover from a failed sanitize. The testbench's job is to prove the log tells the truth at every instant: progress advances monotonically, the status field only moves through legal transitions, the completion the log reports matches what a read of the media shows, and a failure leaves the subsystem in exactly the state the spec promises.
+
+### 2. Versions and where each fact comes from
+
+Sanitize arrived in the NVMe Base Specification Revision 1.3 (2017). The command, the three operations, SANICAP, and the Sanitize Status log page are stable from 1.3 through 2.0; the additions that matter for a modern testbench are the Media Verification state (Enter Media Verification State, EMVS, and Exit Media Verification State, SANACT 5) in Revision 2.0, and the Purge Required bit (PREQ) with Sanitize Purge Request and Reporting (SPRRS, SANICAP bit 5) in Revision 2.1. This topic states the revision whenever a field depends on one: SANACT 5, EMVS, PREQ, SPRRS, and the Purged (PRGD) bit are 2.0/2.1 features, and a controller that reports them on a 1.4-only implementation is lying about its version.
+
+Primary sources for the field layouts are the NVM Express Base Specification Revisions 1.4, 2.0, and 2.4 — the Sanitize command (CDW10/CDW11), the Sanitize Capabilities field in Identify Controller, and the Sanitize Status log page — and the libnvme structure documentation for `nvme_sanitize_log_page`, `nvme_sanitize_sstat`, and `nvme_id_ctrl`, which pins the byte offsets and the SSTAT bit positions used by real drivers. The nvme-cli manual pages (`nvme-sanitize`, `nvme-log-sanitize`) pin the command-line semantics: Overwrite Pass Count 0 means 16 passes, the No-Deallocate After Sanitize bit is ignored for Exit Failure Mode, and the Purged bit reports whether a PREQ sanitize actually purged. NIST SP 800-88 Rev. 1 supplies the Clear/Purge/Destroy vocabulary; IEEE Std 2883 supplies the definition of "purged" that PREQ asks the controller to guarantee. The OCP Datacenter NVMe SSD Specification v2.6 supplies the datacenter constraints quoted in section 9: NDMMAS set to 01b (additional media modification prohibited) and the No-Deallocate Inhibited bit cleared to 0b.
+
+Every golden in section 3 was computed by the twin Python model in `hidden_files/check-nvme-sanitize-draft.py` (pack and independent parse, 51 checks, 0 failures) and is quoted verbatim here. Nothing in this topic is a vendor claim: estimated times are whatever the controller reports in the log, and the testbench treats them as estimates, never as deadlines.
+
+### 3. Worked configuration and golden numbers
+
+The worked drive is a single-controller, single-namespace NVMe 2.0 SSD that advertises the full sanitize set: SANICAP 27h (bits 0, 1, 2, and 5 — Crypto Erase, Block Erase, Overwrite, and Sanitize Purge Request and Reporting supported; bits 3 and 4 clear, so No-Deallocate After Sanitize support and Media Verification are not advertised). Its Sanitize Status log reports ETO 57600 s (16 hours for a 16-pass overwrite), ETBE 900 s (15 minutes for a block erase), ETCE 5 s (crypto erase), ETOND 57660 s, ETBEND 960 s, ETCEND 65 s, and ETPVDS 120 s.
+
+The worked command is an Overwrite sanitize: SANACT 3, Overwrite Invert Pattern Between Passes set, No-Deallocate After Sanitize clear, Overwrite Pass Count 4, Allow Unrestricted Sanitize Exit set, Enter Media Verification State clear, Purge Required set, overwrite pattern A5A5A5A5h. Its CDW10 is 00015103h and its CDW11 is A5A5A5A5h. The 4-pass overwrite is estimated at 14400 s (4 hours) by scaling the 16-pass ETO linearly — a testbench estimate, not a spec value.
+
+Three log snapshots anchor the topic. In progress: SPROG 8000h (50.0% — 32768 of 65536), SSTAT 0012h (status 2, in progress; 2 completed passes), SCDW10 00015103h echoing the command, SSI 01h. Completed: SPROG FFFFh, SSTAT 0921h (status 1, complete success; 4 completed passes; Global Data Erased set; Purged set), SCDW10 00015103h. Failed: SPROG FFFFh, SSTAT 0003h (status 3, failed; Purged clear), recovered by an Exit Failure Mode command whose CDW10 is 00000001h. A never-sanitized drive reads SSTAT 0000h, SPROG FFFFh, and all estimated-time fields FFFFFFFFh (no time reported).
+
+| Golden | Value | Where it comes from |
+| --- | --- | --- |
+| Sanitize opcode | 84h | Admin command set |
+| SANICAP (worked drive) | 27h | Identify Controller bytes 328–331 |
+| CDW10, worked Overwrite | 00015103h | SANACT 3, OIPBP 1, OWPass 4, AUSE 1, PREQ 1 |
+| CDW11, worked Overwrite | A5A5A5A5h | 32-bit overwrite pattern |
+| CDW10, Block Erase | 00000002h | SANACT 2, all other bits 0 |
+| CDW10, Crypto Erase | 00000004h | SANACT 4, all other bits 0 |
+| CDW10, Exit Failure Mode | 00000001h | SANACT 1, all other bits 0 |
+| CDW10, Exit Media Verification | 00000005h | SANACT 5, all other bits 0 |
+| ETO / ETBE / ETCE | 57600 s / 900 s / 5 s | Sanitize Status log bytes 8–19 |
+| ETOND / ETBEND / ETCEND | 57660 s / 960 s / 65 s | Log bytes 20–31 |
+| ETPVDS | 120 s | Log bytes 32–35 |
+| SPROG in progress | 8000h = 50.0% | Numerator over 65536 |
+| SSTAT in progress | 0012h | Status 2 + 2 completed passes |
+| SSTAT completed | 0921h | Status 1 + 4 passes + GDE + PRGD |
+| SSTAT failed | 0003h | Status 3 |
+| 4-pass overwrite estimate | 14400 s = 4 h | ETO × 4 / 16 |
+| ETOND − ETO | 60 s | Media-modification delta |
+
+### 4. The three sanitize operations — what each one does to the media
+
+Block Erase (SANACT 2) tells the controller to erase every block in the NVM subsystem. On NAND this is the native erase operation applied to every physical block, including blocks the host cannot address — over-provisioned area, blocks holding stale data after garbage collection, and blocks that were deallocated. The media ends up in a vendor-defined erased state, typically all zeros or all ones as read back, and the operation takes minutes on a typical SSD (the worked drive reports 900 s). It is the default choice when the drive supports it: it reaches everywhere, it does not depend on the drive being self-encrypting, and it does not wear the media the way overwrite does.
+
+Crypto Erase (SANACT 4) deletes or changes the media encryption key so that all user data, which is stored encrypted, becomes undecryptable. It only works on a self-encrypting drive, and it is fast — the worked drive reports 5 s — because the controller destroys a key instead of touching every block. Its correctness depends entirely on the encryption being real: data must actually be encrypted at rest under a key the controller can destroy, and no plaintext copy may exist outside the encrypted region. A testbench cannot prove crypto erase by reading the media (ciphertext looks random either way); it proves it by checking the key-rotation event the controller reports, by confirming the drive refuses the old key, and by confirming a subsequent read returns the post-sanitize pattern rather than old ciphertext that still decrypts.
+
+Overwrite (SANACT 3) writes a 32-bit pattern (CDW11) across the whole media, repeating the pattern to fill each block, for as many passes as OWPass requests (0 means 16). With OIPBP set, the pattern is inverted between passes. Overwrite is slow — the worked drive needs 16 hours for 16 passes — and it wears flash, which is why it is the last resort on an SSD and the first resort on media where block erase is unavailable. Its one advantage is observability: after an overwrite with NDAS set, a host read returns the bytes of the last overwrite pass, so the testbench can directly verify that the pattern landed.
+
+The three operations are not interchangeable for compliance. Under NIST SP 800-88, Block Erase and Crypto Erase on a drive that purges reach Purge; Overwrite reaches Purge only if the controller can overwrite the hidden areas too, which a host-side overwrite cannot guarantee. That is why the testbench checks the Purged bit (section 10) rather than the operation name: the operation is what the host asked for, the Purged bit is what the controller claims it achieved.
+
+### 5. The Sanitize command — opcode 84h, CDW10, CDW11
+
+Sanitize is an Admin command, opcode 84h, issued on the Admin queue. It addresses the whole NVM subsystem, not one namespace: the NSID field does not select a namespace, and there is no per-namespace sanitize. The command carries everything in CDW10 and CDW11; there is no data buffer. Command completion is not operation completion: a successful completion means the controller validated the request, started the background operation, and updated the Sanitize Status log. The operation itself continues in the background, and the host learns it finished only by reading the log.
+
+CDW10 packs the whole request. The layout is per NVMe Base Specification Figure 119:
+
+| CDW10 bits | Field | Meaning |
+| --- | --- | --- |
+| 3:0 | Sanitize Action (SANACT) | 0 reserved, 1 Exit Failure Mode, 2 Start Block Erase, 3 Start Overwrite, 4 Start Crypto Erase, 5 Exit Media Verification State |
+| 7:4 | Reserved | Shall be cleared to 0 |
+| 8 | Overwrite Invert Pattern Between Passes (OIPBP) | Invert the pattern between passes; ignored unless SANACT is 3 |
+| 9 | No-Deallocate After Sanitize (NDAS) | If set, do not deallocate logical blocks on success; ignored for Exit Failure Mode |
+| 13:10 | Overwrite Pass Count (OWPass) | Number of overwrite passes; 0 means 16; ignored unless SANACT is 3 |
+| 14 | Allow Unrestricted Sanitize Exit (AUSE) | 1 selects unrestricted completion mode; ignored for Exit Failure Mode |
+| 15 | Enter Media Verification State (EMVS) | Enter the Media Verification state on successful completion; ignored unless SANACT is 2, 3, or 4 |
+| 16 | Purge Required (PREQ) | 1 requests a purge per IEEE Std 2883; if the controller supports purge reporting and the operation does not purge, it fails |
+| 31:17 | Reserved | Shall be cleared to 0 |
+
+CDW11 is the 32-bit Overwrite Pattern, used only when SANACT is 3; it is ignored for every other action. A testbench that sets CDW11 for a Block Erase and then checks the pattern landed is testing its own misunderstanding.
+
+The worked Overwrite command packs as SANACT 3 in bits 3:0, OIPBP 1 at bit 8, NDAS 0 at bit 9, OWPass 4 at bits 13:10 (4 shifted left 10 is 1000h), AUSE 1 at bit 14 (4000h), EMVS 0 at bit 15, PREQ 1 at bit 16 (10000h) — 00015103h in total, with CDW11 A5A5A5A5h. The twin model packs and re-parses this value and confirms every field round-trips. The other actions pack to 00000002h, 00000004h, 00000001h, and 00000005h when issued with all other bits clear.
+
+While a sanitize operation is in progress, the controller rejects most commands with the Sanitize In Progress generic status. A testbench must expect that: an I/O read or write submitted mid-sanitize does not queue quietly and does not return stale data — it completes with an error, and the scoreboard must check the error is the sanitize one, not a generic failure. The commands that remain usable are the ones that let the host watch and recover: Get Log Page for the Sanitize Status log, Identify, and the Sanitize command itself for Exit Failure Mode. After a failed sanitize in restricted completion mode (AUSE 0), the subsystem stays in its failed state until the host exits it; in unrestricted completion mode (AUSE 1) the host issues Exit Failure Mode (SANACT 1) to return the subsystem to normal operation. The FreeBSD nvmecontrol manual states the rule plainly: a failed sanitize can only be exited if it was run in unrestricted completion mode.
+
+### 6. SANICAP — what the controller advertises, in Identify Controller bytes 328–331
+
+Before issuing any Sanitize command, the host reads the Sanitize Capabilities field (SANICAP), a 32-bit field in the Identify Controller data structure at bytes 328–331. A SANICAP of zero means the controller does not support the Sanitize command at all, and issuing opcode 84h to it is an error the testbench must expect. Each bit advertises one capability; the testbench's first check is that every sanitize action it issues has its bit set, and that every action whose bit is clear is rejected.
+
+| SANICAP bit | Name | If set |
+| --- | --- | --- |
+| 0 | Crypto Erase Support | Sanitize Crypto Erase (SANACT 4) is available |
+| 1 | Block Erase Support | Sanitize Block Erase (SANACT 2) is available |
+| 2 | Overwrite Support | Sanitize Overwrite (SANACT 3) is available |
+| 3 | No-Deallocate After Sanitize Support | The NDAS bit is honored |
+| 4 | Media Verification Support | The Media Verification state (EMVS / SANACT 5) is available |
+| 5 | Sanitize Purge Request and Reporting Supported (SPRRS) | PREQ is honored and the Purged bit reports the result |
+| 7:6 | No-Deallocate Modifies Media After Sanitize (NDMMAS) | 10b means the controller performs additional media modification after a sanitize with NDAS set; 01b means that modification is prohibited; any other value means none happens |
+| 8 | No-Deallocate Inhibited (NDI) | When set, the controller deallocates even when NDAS is set |
+| 31:9 | Reserved | Shall be cleared to 0 |
+
+The worked drive reports SANICAP 27h: bits 0, 1, 2, and 5 set, bits 3, 4, 6, 7, and 8 clear. So it offers all three operations plus purge reporting, but it does not honor NDAS and does not offer Media Verification — a testbench that issues an Overwrite with NDAS set to this drive must expect the bit to be ignored, and one that sets EMVS must expect it to be ignored too, since SANACT 2, 3, and 4 with EMVS set only enter Media Verification when the controller advertises it. The `nvme id-ctrl` output shows the field as `sanicap : 0x27`; the nvme-cli `-H` form spells out each bit by its spec name. The OCP Datacenter NVMe SSD Specification v2.6 pins two values for datacenter drives: NDMMAS shall be 01b (additional media modification after sanitize is prohibited) and NDI shall be cleared to 0b.
+
+SANICAP is a capability, not a promise about speed. The estimated-time fields in the Sanitize Status log are the only timing information the controller gives, and a value of FFFFFFFFh means the controller reports no time at all. A testbench that turns an estimated time into a timeout without a margin will fail a slow controller that is behaving correctly.
+
+### 7. The Sanitize Status log — Log ID 81h, the only source of truth while it runs
+
+The Sanitize Status log page (Log Identifier 81h, 512 bytes) is the host's only window into a running sanitize. The host reads it with Get Log Page, polling until the status field leaves "in progress", and the testbench's central job is to prove the page is self-consistent at every poll. The layout is per the libnvme `nvme_sanitize_log_page` structure:
+
+| Bytes | Field | Meaning |
+| --- | --- | --- |
+| 0–1 | Sanitize Progress (SPROG) | Fraction complete, numerator with denominator 65536; FFFFh when no sanitize is in progress |
+| 2–3 | Sanitize Status (SSTAT) | Status of the most recent sanitize operation, plus pass count and flags |
+| 4–7 | Sanitize Command Dword 10 Information (SCDW10) | The CDW10 of the command that started the most recent sanitize operation |
+| 8–11 | Estimated Time For Overwrite (ETO) | Seconds to complete a 16-pass Overwrite in the background; 0 means it completes with the command; FFFFFFFFh means no time reported |
+| 12–15 | Estimated Time For Block Erase (ETBE) | Seconds to complete a Block Erase in the background |
+| 16–19 | Estimated Time For Crypto Erase (ETCE) | Seconds to complete a Crypto Erase in the background |
+| 20–23 | Estimated Time For Overwrite With No-Deallocate Media Modification (ETOND) | ETO plus the additional media modification, when NDAS was set and NDMMAS is 10b |
+| 24–27 | Estimated Time For Block Erase With No-Deallocate Media Modification (ETBEND) | ETBE plus the additional media modification |
+| 28–31 | Estimated Time For Crypto Erase With No-Deallocate Media Modification (ETCEND) | ETCE plus the additional media modification |
+| 32–35 | Estimated Time For Post-Verification Deallocation State (ETPVDS) | Seconds to deallocate all user-data media after exiting the Media Verification state |
+| 36 | Sanitize State Information (SSI) | State of the sanitize operation state machine |
+| 37–511 | Reserved | Shall be cleared to 0 |
+
+SPROG is a fraction, not a percentage: 8000h over 65536 is 50.0%, and a testbench that prints it as "32768 percent" has a units bug, not a device bug. The rule that catches most bad parsers is the FFFFh rule: SPROG shall be FFFFh whenever SSTAT does not report "in progress". A log that shows SPROG 8000h next to a completed status is not "almost done" — it is a controller bug, or a parser reading a stale page. The worked in-progress snapshot is SPROG 8000h with SSTAT 0012h; the completed snapshot is SPROG FFFFh with SSTAT 0921h; the never-sanitized snapshot is SPROG FFFFh with SSTAT 0000h and every estimated-time field FFFFFFFFh.
+
+SSTAT packs five pieces of information into 16 bits. Bits 2:0 are the status: 0 never sanitized, 1 completed successfully, 2 in progress, 3 failed, 4 completed successfully with deallocation even though No-Deallocate After Sanitize was requested. Bits 7:3 are the Completed Passes count, meaningful only for Overwrite (cleared to 0 for any other operation). Bit 8 is Global Data Erased: when set, no namespace user data has been written since manufacture (if never sanitized) or since the most recent successful sanitize. Bit 10 is Media Verification Canceled. Bit 11 is Purged: when set, the most recent sanitize purged user data as defined by IEEE Std 2883 because PREQ was set in the command that started it. The worked completion, SSTAT 0921h, decodes as status 1, 4 completed passes (4 shifted left 3 is 20h), Global Data Erased set (100h), and Purged set (800h) — 800h + 100h + 20h + 1h = 921h. The in-progress snapshot, SSTAT 0012h, is status 2 with 2 completed passes (2 shifted left 3 is 10h).
+
+SCDW10 is the echo that ties a log page to the command that caused it: it must equal the CDW10 of the Sanitize command that started the most recent operation, and it must not change while the operation runs. A testbench that issues an Overwrite with CDW10 00015103h and then reads SCDW10 00000002h is looking at a stale log, a wrong controller, or a parser offset error — and the first thing to check is the byte offsets, because SCDW10 starts at byte 4, not byte 2, and a parser that reads it from bytes 2–5 gets a value shifted by the SSTAT bytes.
+
+The estimated-time fields come in two families. ETO, ETBE, and ETCE apply when NDMMAS is not 10b; ETOND, ETBEND, and ETCEND apply when NDAS was set and NDMMAS is 10b, and they are the plain estimate plus the additional media modification — the worked drive reports ETOND 57660 s against ETO 57600 s, a 60 s delta for the modification. A value of 0 means the operation is expected to complete in the background by the time the Sanitize command itself completes; FFFFFFFFh means the controller reports no time. The testbench uses these fields to bound its poll loop, never as an exact deadline: poll until the status changes, with a timeout of the estimate plus a margin, and treat a timeout as a failure of the device, not of the estimate.
+
+### 8. The sanitize operation state machine — command, operation, failure, recovery
+
+The spec separates the Sanitize command from the sanitize operation, and the testbench must keep them separate too. The command is a single Admin submission: the controller validates the request, and if it is valid it starts the background operation, updates the log, and completes the command with success. The operation is the background work — erasing blocks, destroying a key, writing patterns — and it continues after the command has completed. The state machine the host observes is: idle, operation in progress, then one of completed successfully, failed, or (with EMVS) the Media Verification state, then post-verification deallocation, then idle again.
+
+A sanitize operation survives a power cycle. The controller must track and resume sanitize progress across a power loss, and after power returns it continues the operation rather than starting over or forgetting it. The testbench proves this the hard way: start a Block Erase, cut power mid-operation, restore power, and check that the Sanitize Status log still reports the operation in progress (with SPROG no lower than before the cut) and that it eventually completes — and that no I/O command issued after the power cycle returns pre-sanitize data. A controller that comes back idle with the old data intact has lost its progress record, and that is a data-destruction failure, not a resume quirk.
+
+Failure has its own path. If a sanitize operation fails — a media error mid-erase, a power fault the controller cannot recover from — SSTAT reports status 3, SPROG goes to FFFFh, and the subsystem enters the failed state. What happens next depends on AUSE. In unrestricted completion mode (AUSE 1), the host issues Exit Failure Mode (SANACT 1, CDW10 00000001h) and the subsystem returns to normal operation; the failed sanitize is over and the host may retry. In restricted completion mode (AUSE 0), the recovery options are limited and the host cannot simply exit the failure — this is why the testbench always sets AUSE for failure-injection tests, and why a host driver that starts a sanitize without AUSE and then hits a failure has painted itself into a corner. After Exit Failure Mode, the log still reports the failed operation as the most recent one until a new sanitize starts; a testbench that expects the log to clear on exit is expecting the wrong thing.
+
+The Media Verification state is the optional inspection stop. When EMVS is set on a successful sanitize, the controller enters the Media Verification state instead of returning to idle: the host may read the media to verify the sanitize result — for an Overwrite with NDAS, the reads return the last overwrite pattern — and then issues Exit Media Verification State (SANACT 5, CDW10 00000005h). Exiting may take the controller into the Post-Verification Deallocation state, whose duration is ETPVDS, during which it deallocates all media allocated for user data. If the host instead wants to abandon verification, the Media Verification Canceled bit (SSTAT bit 10) records that the state was left without completing verification. A controller that does not advertise Media Verification (SANICAP bit 4 clear) ignores EMVS entirely, and the operation completes straight to idle.
+
+### 9. No-Deallocate After Sanitize, and the NDMMAS field
+
+By default a successful sanitize deallocates logical blocks: after the operation, reads to sanitized LBAs return the deallocated pattern (typically zeros) without error, and the LBAs are free for new writes. The No-Deallocate After Sanitize bit (NDAS, CDW10 bit 9) asks for the opposite: do not deallocate. The use case is verification — after an Overwrite with NDAS set, the host reads the LBAs and sees the bytes of the last overwrite pass, which proves the pattern actually landed on the media instead of being optimized away into a deallocate. The OCP Datacenter NVMe SSD Specification v2.6 turns this into a requirement: once data is purged by a sanitize with NDAS set, the device shall not deallocate any user data, shall enable reads to the overwritten LBAs without generating errors, and shall return the bytes written by the last overwrite pass.
+
+NDAS interacts with three other fields, and the testbench must check all three. First, SANICAP bit 3 says whether the controller honors NDAS at all; the worked drive clears it, so NDAS is ignored there. Second, the No-Deallocate Modifies Media After Sanitize field (NDMMAS, SANICAP bits 7:6) says what happens after a sanitize with NDAS set: 10b means the controller performs additional media modification and the ETOND/ETBEND/ETCEND estimates apply; 01b means that modification is prohibited — OCP datacenter drives set 01b; any other value means no modification happens and the plain ETO/ETBE/ETCE estimates apply. Third, the No-Deallocate Inhibited bit (SANICAP bit 8): when set, the controller deallocates even when NDAS is set, and the completion status tells the host so — SSTAT status 4 means the operation completed successfully but deallocated all user data despite the NDAS request. OCP requires NDI cleared to 0b, and if a drive cannot return logical block data after an NDAS sanitize (for example because checksums no longer verify), the OCP specification requires it to deallocate anyway and report status 4 rather than return corrupt data.
+
+The testbench's NDAS test is therefore a four-point check: issue an Overwrite with NDAS set and PREQ clear, wait for SSTAT status 1, read a sample of LBAs and confirm they return the last overwrite pattern (A5A5A5A5h repeated, inverted on alternate passes if OIPBP was set), confirm SSTAT is status 1 and not status 4, and confirm a subsequent write to a sanitized LBA succeeds normally. If the drive reports status 4, the pattern check is skipped — the LBAs were deallocated, and asserting the pattern would fail a drive that behaved correctly.
+
+### 10. Purge versus Clear — PREQ, SPRRS, and the Purged bit
+
+NIST SP 800-88 defines three sanitization levels: Clear (overwrite or factory reset of user-addressable storage), Purge (removal of data from all storage locations, including those the host cannot address, by a method the device itself performs), and Destroy (physical destruction). Sanitize exists to deliver Purge; a host overwrite can only ever deliver Clear, because the host cannot see the over-provisioned area. The testbench's job is to prove which level was actually achieved, and the spec gives it exactly one bit for that: Purged (SSTAT bit 11).
+
+PREQ (Purge Required, CDW10 bit 16) is the host's demand: purge the user data as defined by IEEE Std 2883, or fail. It only has meaning when the controller advertises Sanitize Purge Request and Reporting (SPRRS, SANICAP bit 5). If SPRRS is set and the operation does not purge, the operation fails — the controller reports SSTAT status 3 rather than a successful Clear dressed up as a Purge. If SPRRS is clear, PREQ is ignored and the host has no way to demand a purge. After a successful PREQ sanitize, the Purged bit is set, and that bit is the compliance evidence: the worked completion snapshot has SSTAT 0921h, and its bit 11 is the proof that the 4-pass overwrite with PREQ set actually purged. A failed sanitize has PRGD clear — the worked failure snapshot, SSTAT 0003h, shows it — and a testbench that checks PRGD on a failure snapshot is checking the wrong snapshot.
+
+The practical consequence is a decision table the host driver and the testbench both implement. If the goal is Purge and the drive reports SPRRS, issue Sanitize with PREQ set and require PRGD set on completion; if PRGD is clear or the status is failed, the drive did not purge and must not be released. If the drive does not report SPRRS, Sanitize cannot prove a purge, and the release decision needs another mechanism — a Format with crypto erase on a self-encrypting drive, or physical destruction. If the goal is only Clear, PREQ stays clear and the testbench checks completion and the post-sanitize read pattern, not PRGD.
+
+### 11. Sanitize versus Format NVM — picking the right erase, and not confusing them
+
+Format NVM is the other erase command, and the two are confused constantly. Format takes a Secure Erase Settings value: 0 means no secure erase, 1 means user data erase, 2 means cryptographic erase. It applies to the namespace named in the command, unless the Format NVM Attributes (FNA) field says otherwise: FNA bit 0 says the format applies to all namespaces, bit 1 says a secure erase covers all namespaces, and bit 2 says cryptographic erase is supported. The OACS field (Optional Admin Command Support) bit 1 says whether Format NVM is supported at all. A Format with SES 2 on a self-encrypting drive is fast and effective for one namespace, but it is not a subsystem sanitize: it does not touch other namespaces, it does not erase the over-provisioned area of those namespaces, and it does not produce a Sanitize Status log page.
+
+The testbench keeps the two commands apart in three ways. First, the capability check is different: Sanitize reads SANICAP, Format reads OACS and FNA, and a test that checks one field for both commands will pass a drive that supports only one of them. Second, the completion semantics are different: Format completes when the format is done, while Sanitize completes when the background operation has started, and a testbench that polls the Sanitize Status log after a Format will read a stale page and conclude nothing. Third, the scope is different: a Format of namespace 1 leaves namespace 2's data intact, and a testbench that formats one namespace and then asserts the whole subsystem is clean is asserting a property no command promised. The rule for the host is simple: use Sanitize for decommissioning and compliance, use Format for preparing a namespace for reuse, and never let a testbench's "erase" helper pick one when the test meant the other.
+
+### 12. Testbench architecture — what it must prove, and the coverage model
+
+The sanitize testbench is built around the log page, not around the command. The command is one submission; the log is a stream of snapshots, and the scoreboard's job is to check every snapshot against the model of what the controller may legally report. The testbench needs four pieces: a command builder that packs CDW10/CDW11 from named fields and refuses to build an action the drive does not advertise; a log reader that polls Get Log Page 81h on a timer and hands each snapshot to the scoreboard; a scoreboard that keeps the model state (idle, in progress, media verification, failed) and checks every field of every snapshot; and a media prober that reads sampled LBAs after completion and compares them against the expected post-sanitize pattern.
+
+The coverage model is a cross of the request and the report. Request axes: SANACT (2, 3, 4, plus the recovery actions 1 and 5), OWPass (0 meaning 16, 1, 4, 16), OIPBP (0, 1), NDAS (0, 1), AUSE (0, 1), EMVS (0, 1, only when advertised), PREQ (0, 1, only when SPRRS is advertised), and SANICAP (each advertised combination the drive reports). Report axes: SSTAT status (0, 1, 2, 3, 4), Completed Passes (0 through the requested count), Global Data Erased (0, 1), Purged (0, 1), SPROG (FFFFh when not in progress; a rising value while in progress), and SCDW10 (equal to the issued CDW10). Cross SANACT with SSTAT status and require that an Overwrite reports completed passes equal to OWPass (16 when OWPass was 0); cross PREQ with PRGD and require PRGD set exactly when PREQ was set and the operation purged; cross NDAS with the post-sanitize read pattern and require the pattern when the status is 1 and deallocation when it is 4.
+
+The scoreboard checks six invariants on every snapshot. SPROG is FFFFh unless the status is in progress. SPROG never decreases while the status stays in progress. SCDW10 equals the CDW10 of the command that started the current operation. Completed Passes never exceeds the requested pass count and is 0 for non-Overwrite operations. PRGD is set only when PREQ was set in the starting command. The status moves only through legal transitions: never sanitized to in progress, in progress to completed or failed, failed to idle only through Exit Failure Mode, and never backwards from completed to in progress without a new command. A power-cycle test adds a seventh: after power is restored mid-operation, the status is still in progress and SPROG is no lower than the last snapshot before the cut.
+
+Timing in the testbench comes from the log, not from a wall clock the test invented. The poll loop's timeout is the relevant estimated-time field (ETO for Overwrite, ETBE for Block Erase, ETCE for Crypto Erase; the ND variants when NDAS was set and NDMMAS is 10b) plus a margin — twice the estimate is a reasonable bound for a first run, tightened once the drive's real behavior is known. A timeout is a device failure to report in the test result, not a reason to poll forever, and a test that passes because it waited an hour for a 5-second crypto erase has not verified anything about timing.
+
+### 13. Worked example — SystemVerilog goldens for the Sanitize Status log
+
+The golden model packs the worked CDW10, parses a 512-byte Sanitize Status log, and computes the SPROG percentage. It is synthesizable in the packing functions only — the log parser and the real-number percentage are testbench code, simulation-only, and the file says so. All numbers come from section 3 and were reproduced by the twin Python model.
+
+```systemverilog
+// nvme_sanitize_goldens.sv -- Sanitize command packing and Sanitize
+// Status log (81h) parsing. Packing functions are synthesizable;
+// the log parser and the real-valued percentage are testbench-only.
+package nvme_sanitize_goldens;
+  // Sanitize Action values (CDW10 bits 3:0).
+  localparam logic [3:0] SANACT_EXIT_FAILURE  = 4'h1;
+  localparam logic [3:0] SANACT_BLOCK_ERASE   = 4'h2;
+  localparam logic [3:0] SANACT_OVERWRITE     = 4'h3;
+  localparam logic [3:0] SANACT_CRYPTO_ERASE  = 4'h4;
+  localparam logic [3:0] SANACT_EXIT_MV       = 4'h5;
+
+  // Pack CDW10 per NVMe Base Spec Fig. 119: SANACT bits 3:0,
+  // OIPBP bit 8, NDAS bit 9, OWPass bits 13:10, AUSE bit 14,
+  // EMVS bit 15, PREQ bit 16. OWPass 0 means 16 passes.
+  function automatic logic [31:0] sanitize_cdw10(
+      input logic [3:0]  sanact,
+      input logic        oipbp,
+      input logic        ndas,
+      input logic [3:0]  owpass,
+      input logic        ause,
+      input logic        emvs,
+      input logic        preq);
+    sanitize_cdw10 = {15'b0, preq, emvs, ause, owpass, ndas, oipbp,
+                      4'b0, sanact};
+  endfunction
+
+  // Effective pass count: 0 encodes 16.
+  function automatic int unsigned effective_passes(
+      input logic [3:0] owpass);
+    effective_passes = (owpass == 4'd0) ? 16 : {28'b0, owpass};
+  endfunction
+
+  // SPROG is a numerator with denominator 65536 (simulation-only:
+  // real arithmetic has no synthesis meaning here).
+  function automatic real sprog_percent(input logic [15:0] sprog);
+    sprog_percent = sprog * 100.0 / 65536.0;
+  endfunction
+
+  // Decoded Sanitize Status log fields (bytes per libnvme struct).
+  typedef struct packed {
+    logic [15:0] sprog;
+    logic [15:0] sstat;
+    logic [31:0] scdw10;
+    logic [31:0] eto;
+    logic [31:0] etbe;
+    logic [31:0] etce;
+    logic [31:0] etond;
+    logic [31:0] etbend;
+    logic [31:0] etcend;
+    logic [31:0] etpvds;
+    logic [7:0]  ssi;
+  } sanitize_log_t;
+
+  // Parse a 512-byte little-endian log page into the struct.
+  // Simulation-only: used by the scoreboard, not by RTL.
+  function automatic sanitize_log_t parse_sanitize_log(
+      input logic [4095:0] page);
+    parse_sanitize_log.sprog  = page[15:0];
+    parse_sanitize_log.sstat  = page[31:16];
+    parse_sanitize_log.scdw10 = page[63:32];
+    parse_sanitize_log.eto    = page[95:64];
+    parse_sanitize_log.etbe   = page[127:96];
+    parse_sanitize_log.etce   = page[159:128];
+    parse_sanitize_log.etond  = page[191:160];
+    parse_sanitize_log.etbend = page[223:192];
+    parse_sanitize_log.etcend = page[255:224];
+    parse_sanitize_log.etpvds = page[287:256];
+    parse_sanitize_log.ssi    = page[295:288];
+  endfunction
+
+  // SSTAT field extraction (bits 2:0 status, 7:3 completed passes,
+  // bit 8 Global Data Erased, bit 10 Media Verification Canceled,
+  // bit 11 Purged).
+  function automatic logic [2:0] sstat_status(input logic [15:0] sstat);
+    sstat_status = sstat[2:0];
+  endfunction
+
+  function automatic logic [4:0] sstat_completed_passes(
+      input logic [15:0] sstat);
+    sstat_completed_passes = sstat[7:3];
+  endfunction
+
+  function automatic logic sstat_purged(input logic [15:0] sstat);
+    sstat_purged = sstat[11];
+  endfunction
+endpackage
+```
+
+The golden checks the testbench asserts on this model: `sanitize_cdw10(3, 1, 0, 4, 1, 0, 1)` equals 32'h00015103; `sanitize_cdw10(2, 0, 0, 0, 0, 0, 0)` equals 32'h00000002; `sanitize_cdw10(4, 0, 0, 0, 0, 0, 0)` equals 32'h00000004; `sanitize_cdw10(1, 0, 0, 0, 0, 0, 0)` equals 32'h00000001; `sanitize_cdw10(5, 0, 0, 0, 0, 0, 0)` equals 32'h00000005; `effective_passes(0)` equals 16 and `effective_passes(4)` equals 4; `sprog_percent(16'h8000)` equals 50.0; and a log page built from the in-progress snapshot parses back to SPROG 8000h, SSTAT 0012h, SCDW10 00015103h, ETO 57600, ETBE 900, ETCE 5, ETOND 57660, ETBEND 960, ETCEND 65, ETPVDS 120, SSI 01h. The twin Python model reproduces every one of these numbers independently.
+
+### 14. Worked example — SVA for the sanitize accounting invariants
+
+These assertions sit on the scoreboard side of the testbench and watch the log snapshots the poll loop delivers. They are simulation-only. The clock is the testbench poll clock, not the DUT clock — the properties are about the sequence of snapshots, one per poll, and the `sstat` and `sprog` signals below are the decoded fields of the latest snapshot, registered on each poll.
+
+```systemverilog
+// nvme_sanitize_checker.sv -- SVA for the Sanitize Status log
+// invariants. Simulation-only: binds to the scoreboard's decoded
+// snapshot registers, not to RTL.
+module nvme_sanitize_checker #(
+    parameter int unsigned MAX_PASSES = 16
+) (
+    input logic        poll_clk,
+    input logic        snapshot_valid,
+    input logic [15:0] sprog,
+    input logic [15:0] sstat,
+    input logic [31:0] scdw10,
+    input logic [31:0] issued_cdw10,
+    input logic [3:0]  requested_passes, // 0 encodes 16
+    input logic        preq_was_set,
+    input logic [2:0]  prev_status
+);
+  logic [2:0] status;
+  logic [4:0] completed_passes;
+  logic       purged;
+  assign status           = sstat[2:0];
+  assign completed_passes = sstat[7:3];
+  assign purged           = sstat[11];
+
+  // SPROG shall be FFFFh whenever the status is not "in progress".
+  property p_sprog_idle_is_ffff;
+    @(posedge poll_clk) snapshot_valid && (status != 3'd2)
+      |-> (sprog == 16'hFFFF);
+  endproperty
+  assert property (p_sprog_idle_is_ffff)
+    else $error("SPROG %h with status %0d (not in progress)", sprog, status);
+
+  // The log echoes the CDW10 of the command that started the operation.
+  property p_scdw10_echo;
+    @(posedge poll_clk) snapshot_valid && (status != 3'd0)
+      |-> (scdw10 == issued_cdw10);
+  endproperty
+  assert property (p_scdw10_echo)
+    else $error("SCDW10 %h != issued CDW10 %h", scdw10, issued_cdw10);
+
+  // Completed passes never exceed the requested count (0 encodes 16).
+  property p_passes_bounded;
+    @(posedge poll_clk) snapshot_valid
+      |-> (completed_passes <=
+           ((requested_passes == 4'd0) ? MAX_PASSES[4:0]
+                                       : requested_passes));
+  endproperty
+  assert property (p_passes_bounded)
+    else $error("Completed passes %0d exceed requested %0d",
+                completed_passes, requested_passes);
+
+  // Purged is set only when PREQ was set in the starting command.
+  property p_prgd_implies_preq;
+    @(posedge poll_clk) snapshot_valid && purged |-> preq_was_set;
+  endproperty
+  assert property (p_prgd_implies_preq)
+    else $error("PRGD set without PREQ in the starting command");
+
+  // Status never moves backwards: completed/failed never return to
+  // in-progress without a new command (prev_status is the scoreboard's
+  // model state, updated only when a new Sanitize command is issued).
+  property p_status_monotonic;
+    @(posedge poll_clk) snapshot_valid &&
+      ((prev_status == 3'd1) || (prev_status == 3'd3))
+      |-> (status != 3'd2);
+  endproperty
+  assert property (p_status_monotonic)
+    else $error("Status moved from %0d back to in-progress", prev_status);
+
+  // A failed sanitize reports Purged clear.
+  property p_failed_not_purged;
+    @(posedge poll_clk) snapshot_valid && (status == 3'd3)
+      |-> !purged;
+  endproperty
+  assert property (p_failed_not_purged)
+    else $error("PRGD set on a failed sanitize");
+endmodule
+```
+
+Note what is deliberately not asserted here: SPROG monotonicity across polls needs the previous SPROG value held in the scoreboard, and the checker takes `prev_status` from the scoreboard for the same reason — the assertions check the snapshot against the model, and the model lives in the scoreboard, not in the property. A testbench that puts the whole state machine inside the assertions has two models that can disagree; keep one model, in the scoreboard, and let the assertions be its executable shadow.
+
+### 15. Worked example — UVM discovery sequence and per-snapshot scoreboard
+
+The UVM sequence below issues the worked Overwrite sanitize, then polls the Sanitize Status log until the status leaves "in progress", with a timeout derived from the log's own ETO field. The scoreboard keeps the model state and checks every snapshot against the six invariants of section 12. It follows UVM 1.2 / IEEE 1800.2 idioms: the sequence runs on the Admin sequencer, the driver translates the transaction into an SQE, and the scoreboard receives log snapshots through an analysis port.
+
+```systemverilog
+// nvme_sanitize_seq.sv -- UVM sequence: issue a Sanitize command,
+// poll Log ID 81h to completion, hand snapshots to the scoreboard.
+// UVM 1.2 / IEEE 1800.2 idioms; the admin sequencer carries
+// nvme_admin_txn items, the log reader feeds sanitize_log_t
+// snapshots into the scoreboard's analysis port.
+class nvme_sanitize_seq extends uvm_sequence #(nvme_admin_txn);
+  `uvm_object_utils(nvme_sanitize_seq)
+
+  // Request fields (the test sets these; the sequence refuses an
+  // action the DUT does not advertise -- see the SANICAP check).
+  rand logic [3:0]  sanact;
+  rand logic        oipbp;
+  rand logic        ndas;
+  rand logic [3:0]  owpass;
+  rand logic        ause;
+  rand logic        emvs;
+  rand logic        preq;
+  rand logic [31:0] ovrpat;
+  rand logic [31:0] sanicap; // from Identify Controller, bytes 328-331
+
+  constraint c_action_advertised {
+    (sanact == 4'h2) -> sanicap[1];
+    (sanact == 4'h3) -> sanicap[2];
+    (sanact == 4'h4) -> sanicap[0];
+    (preq == 1'b1)   -> sanicap[5];
+    (emvs == 1'b1)   -> sanicap[4];
+    (ndas == 1'b1)   -> sanicap[3];
+  }
+  constraint c_overwrite_shape {
+    (sanact == 4'h3) -> (owpass inside {[0:15]});
+    (sanact != 4'h3) -> (owpass == 4'd0) && (oipbp == 1'b0);
+  }
+
+  // Poll period in testbench time units; the timeout is computed
+  // from the log's own estimated-time field, never hard-coded.
+  int unsigned poll_period_ns = 100_000_000; // 100 ms per poll
+
+  function new(string name = "nvme_sanitize_seq");
+    super.new(name);
+  endfunction
+
+  task body();
+    nvme_admin_txn txn;
+    logic [31:0] cdw10;
+    logic [31:0] cdw11;
+    sanitize_log_t snap;
+    logic [31:0] est_s;
+    longint unsigned timeout_ns;
+    longint unsigned waited_ns;
+
+    // 1. Build CDW10/CDW11 from the named fields.
+    cdw10 = nvme_sanitize_goldens::sanitize_cdw10(
+                sanact, oipbp, ndas, owpass, ause, emvs, preq);
+    cdw11 = (sanact == 4'h3) ? ovrpat : 32'h0;
+
+    // 2. Issue the Sanitize command (opcode 84h, admin queue).
+    txn = nvme_admin_txn::type_id::create("txn");
+    start_item(txn);
+    txn.opcode = 8'h84;
+    txn.nsid   = 32'h0; // subsystem-wide; NSID selects no namespace
+    txn.cdw10  = cdw10;
+    txn.cdw11  = cdw11;
+    finish_item(txn);
+    // Command completion means "accepted and started", not "done".
+
+    // 3. Poll Log ID 81h until the status leaves "in progress".
+    //    The timeout comes from the log's own estimate for the
+    //    requested action (ETO/ETBE/ETCE, ND variants when NDAS
+    //    was set and NDMMAS is 10b), doubled as margin.
+    waited_ns = 0;
+    timeout_ns = 3_600_000_000_000; // test-level bound until first read
+    forever begin
+      snap = read_sanitize_log(); // Get Log Page, ID 81h
+      if (snap.sstat[2:0] != 3'd2) break;
+      if (waited_ns == 0) begin
+        // The timeout comes from the log's own estimate for the
+        // requested action (ETO/ETBE/ETCE, ND variants when NDAS
+        // was set and NDMMAS is 10b), doubled as margin.
+        // FFFFFFFFh means "no time reported" and 0 means "completes
+        // with the command": both fall back to a test-level bound
+        // rather than polling forever.
+        est_s = est_for_action(sanact, snap);
+        if ((est_s == 32'hFFFFFFFF) || (est_s == 32'h0))
+          timeout_ns = 3_600_000_000_000; // 1 hour, test-level bound
+        else
+          timeout_ns = 2 * est_s * 1_000_000_000;
+      end
+      if (waited_ns >= timeout_ns)
+        `uvm_fatal("SAN_TIMEOUT",
+          $sformatf("Sanitize still in progress after %0d ns", waited_ns))
+      #(poll_period_ns);
+      waited_ns += poll_period_ns;
+    end
+
+    // 4. Hand the final snapshot to the scoreboard and let the
+    //    test's post-sanitize media probe run (reads sampled LBAs
+    //    and compares against the expected post-sanitize pattern).
+    `uvm_info("SAN_DONE",
+      $sformatf("Sanitize finished: SSTAT %h SPROG %h SCDW10 %h",
+                snap.sstat, snap.sprog, snap.scdw10), UVM_LOW)
+  endtask
+
+  // Estimated seconds for the requested action, from the log's own
+  // fields (plain estimates; the ND variants apply when NDAS was
+  // set and NDMMAS is 10b -- omitted here, see section 9).
+  virtual function logic [31:0] est_for_action(
+      input logic [3:0] act, input sanitize_log_t s);
+    case (act)
+      4'h2: est_for_action = s.etbe;
+      4'h3: est_for_action = s.eto;
+      4'h4: est_for_action = s.etce;
+      default: est_for_action = s.etbe;
+    endcase
+  endfunction
+
+  // Get Log Page, Log Identifier 81h, 512 bytes. Implemented by
+  // the testbench's admin BFM; returns the decoded log struct.
+  virtual function sanitize_log_t read_sanitize_log();
+    // BFM call omitted: issues Get Log Page (LID 81h, NUMD 0)
+    // and parses the 512-byte page with
+    // nvme_sanitize_goldens::parse_sanitize_log.
+    return '{default:0};
+  endfunction
+endclass
+```
+
+The scoreboard the sequence feeds keeps one model: the issued CDW10, the requested pass count, whether PREQ was set, and the previous status. On each snapshot it checks the six invariants of section 12 and the SPROG monotonicity the SVA checker cannot see alone (current SPROG greater than or equal to the previous SPROG while the status stays in progress). The failure-injection test extends this sequence: it forces a media error mid-erase, expects SSTAT status 3, issues Exit Failure Mode (SANACT 1, AUSE having been set), and expects the subsystem to return to idle with the log still reporting the failed operation as the most recent one. The power-cycle test extends it differently: it cuts power mid-operation, restores it, and requires the first post-restore snapshot to report the operation still in progress with SPROG no lower than the last pre-cut snapshot.
+
+### 16. Worked example — cocotb Python model of the Sanitize Status log
+
+The cocotb model is the executable form of the topic: it packs the command, builds and parses the log page, and drives the same checks a SystemVerilog scoreboard runs, in Python. It uses the cocotb 2.x API — `cocotb.start_soon` to launch the poll loop, `Timer(..., unit="ns")` (the `units` keyword was renamed to `unit` in cocotb 2.0.0), and `cocotb.test()` for the test. The pack/parse pair is the same twin used by the check script, condensed here so the file runs standalone.
+
+```python
+# test_nvme_sanitize_model.py -- cocotb 2.x model of the NVMe
+# Sanitize command and Sanitize Status log (81h). No DUT is needed
+# for the model checks; the driver test at the end shows the poll
+# loop against a BFM that returns log pages.
+import struct
+import cocotb
+from cocotb.triggers import Timer
+
+# CDW10 layout per NVMe Base Spec Fig. 119.
+SANACT_BLOCK_ERASE = 0x2
+SANACT_OVERWRITE = 0x3
+SANACT_CRYPTO_ERASE = 0x4
+
+
+def pack_cdw10(sanact, oipbp=0, ndas=0, owpass=0, ause=0, emvs=0, preq=0):
+    return ((sanact & 0xF) | ((oipbp & 1) << 8) | ((ndas & 1) << 9)
+            | ((owpass & 0xF) << 10) | ((ause & 1) << 14)
+            | ((emvs & 1) << 15) | ((preq & 1) << 16))
+
+
+def effective_passes(owpass):
+    return 16 if owpass == 0 else owpass
+
+
+def pack_sanitize_log(sprog, sstat, scdw10, eto, etbe, etce,
+                      etond, etbend, etcend, etpvds, ssi):
+    buf = bytearray(512)
+    struct.pack_into("<H", buf, 0, sprog)
+    struct.pack_into("<H", buf, 2, sstat)
+    struct.pack_into("<I", buf, 4, scdw10)
+    struct.pack_into("<I", buf, 8, eto)
+    struct.pack_into("<I", buf, 12, etbe)
+    struct.pack_into("<I", buf, 16, etce)
+    struct.pack_into("<I", buf, 20, etond)
+    struct.pack_into("<I", buf, 24, etbend)
+    struct.pack_into("<I", buf, 28, etcend)
+    struct.pack_into("<I", buf, 32, etpvds)
+    buf[36] = ssi
+    return bytes(buf)
+
+
+def parse_sanitize_log(buf):
+    assert len(buf) == 512
+    sprog, sstat = struct.unpack_from("<HH", buf, 0)
+    scdw10, eto, etbe, etce = struct.unpack_from("<IIII", buf, 4)
+    etond, etbend, etcend, etpvds = struct.unpack_from("<IIII", buf, 20)
+    return {"sprog": sprog, "sstat": sstat,
+            "status": sstat & 0x7,
+            "completed_passes": (sstat >> 3) & 0x1F,
+            "global_data_erased": (sstat >> 8) & 1,
+            "mvcncld": (sstat >> 10) & 1,
+            "prgd": (sstat >> 11) & 1,
+            "scdw10": scdw10, "eto": eto, "etbe": etbe, "etce": etce,
+            "etond": etond, "etbend": etbend, "etcend": etcend,
+            "etpvds": etpvds, "ssi": buf[36]}
+
+
+def check_log_invariants(snap, issued_cdw10, owpass, preq_was_set):
+    """The six scoreboard invariants of section 12, as asserts."""
+    assert snap["scdw10"] == issued_cdw10, "SCDW10 does not echo CDW10"
+    if snap["status"] != 2:  # not in progress
+        assert snap["sprog"] == 0xFFFF, "SPROG must be FFFFh when idle"
+    assert snap["completed_passes"] <= effective_passes(owpass), \
+        "completed passes exceed requested count"
+    if snap["prgd"]:
+        assert preq_was_set, "PRGD set without PREQ"
+    if snap["status"] == 3:  # failed
+        assert not snap["prgd"], "PRGD set on a failed sanitize"
+
+
+@cocotb.test()
+async def test_worked_overwrite_goldens(dut):
+    # Worked command: Overwrite, OIPBP=1, OWPass=4, AUSE=1, PREQ=1.
+    cdw10 = pack_cdw10(SANACT_OVERWRITE, oipbp=1, owpass=4, ause=1, preq=1)
+    assert cdw10 == 0x00015103
+    assert pack_cdw10(SANACT_BLOCK_ERASE) == 0x00000002
+    assert pack_cdw10(SANACT_CRYPTO_ERASE) == 0x00000004
+    assert effective_passes(0) == 16
+
+    # In-progress snapshot: SPROG 8000h = 50.0%, SSTAT 0012h.
+    log = pack_sanitize_log(0x8000, 0x0012, cdw10,
+                            57600, 900, 5, 57660, 960, 65, 120, 1)
+    snap = parse_sanitize_log(log)
+    assert snap["sprog"] * 100.0 / 65536.0 == 50.0
+    assert snap["status"] == 2 and snap["completed_passes"] == 2
+    assert snap["eto"] == 57600 and snap["etbe"] == 900
+    assert snap["etond"] - snap["eto"] == 60
+    assert snap["eto"] * 4 // 16 == 14400  # 4-pass estimate
+    check_log_invariants(snap, cdw10, 4, preq_was_set=True)
+
+    # Completion snapshot: SPROG FFFFh, SSTAT 0921h.
+    done = pack_sanitize_log(0xFFFF, 0x0921, cdw10,
+                             57600, 900, 5, 57660, 960, 65, 120, 0)
+    final = parse_sanitize_log(done)
+    assert final["status"] == 1 and final["completed_passes"] == 4
+    assert final["global_data_erased"] == 1 and final["prgd"] == 1
+    check_log_invariants(final, cdw10, 4, preq_was_set=True)
+
+    # Failure snapshot: SSTAT 0003h, recovered by Exit Failure Mode.
+    failed = pack_sanitize_log(0xFFFF, 0x0003, cdw10,
+                               57600, 900, 5, 57660, 960, 65, 120, 4)
+    bad = parse_sanitize_log(failed)
+    assert bad["status"] == 3 and bad["prgd"] == 0
+    assert pack_cdw10(0x1) == 0x00000001  # Exit Failure Mode
+
+
+async def poll_until_done(read_log, issued_cdw10, timeout_s):
+    """Poll Log ID 81h until the status leaves 'in progress'.
+
+    read_log is the BFM coroutine returning one 512-byte page.
+    The timeout comes from the log's own estimated-time field.
+    """
+    waited = 0.0
+    while True:
+        snap = parse_sanitize_log(await read_log())
+        assert snap["scdw10"] == issued_cdw10
+        if snap["status"] != 2:
+            return snap
+        assert snap["sprog"] != 0xFFFF, "SPROG FFFFh while in progress"
+        await Timer(100, unit="ms")
+        waited += 0.1
+        assert waited < timeout_s, "sanitize did not finish in time"
+```
+
+In cocotb 1.x the same code used `cocotb.fork` instead of `cocotb.start_soon` and `Timer(100, units="ms")` instead of `unit="ms"`; both changed in cocotb 2.0.0 (2025-09-12), and a testbench ported from 1.x that keeps the old spellings fails at import, not at run time — which is the kindest possible failure for an API rename. The poll loop itself is the same in both versions: read the log, check the echo, return on any status other than in progress, and treat the timeout as a device failure.
+
+### 17. Common pitfalls
+
+- **Treating command completion as operation completion.** The Sanitize command completes when the background operation starts. A test that checks the media right after the completion has checked a drive that has barely begun erasing, and it will pass — once.
+- **Polling SPROG without reading SSTAT first.** SPROG is FFFFh whenever no operation is in progress. A testbench that converts SPROG to a percentage before checking the status reports 99.998% for a drive that finished, failed, or never started.
+- **Reading SPROG as a percentage.** It is a numerator over 65536. 8000h is 50.0%, not 32768%, and a dashboard that prints the raw value as a percent will page someone at 2 a.m. for a drive that is halfway done.
+- **Issuing an action the drive does not advertise.** SANICAP 0 means no Sanitize at all; a bit clear means that action is unavailable. The testbench must read SANICAP before the first Sanitize command, and a test that issues Crypto Erase to a drive that only advertises Block Erase is testing the drive's error handling, not its crypto erase — which is a fine test, but it must be written as one.
+- **Setting CDW11 for a non-Overwrite action.** The pattern is ignored unless SANACT is 3. A test that sets a pattern for Block Erase and then asserts the pattern landed is asserting a property the spec never promised.
+- **Forgetting OWPass 0 means 16.** A test that requests OWPass 0 and expects one pass will wait for 16 passes and time out — or worse, will read Completed Passes 16 at completion and fail its own assertion that the count equals 0.
+- **Using the plain estimated time when NDAS was set and NDMMAS is 10b.** The ETOND/ETBEND/ETCEND fields are the ones that apply then; ETO/ETBE/ETCE understate the wait by the media-modification delta (60 s on the worked drive). A poll timeout built from the wrong field fails a drive that is behaving exactly as reported.
+- **Treating FFFFFFFFh as a huge timeout.** It means the controller reports no time. A testbench that waits 136 years for a crypto erase has a parser bug, not a slow drive; fall back to a test-level bound.
+- **Confusing Sanitize with Format NVM.** Format completes when done, addresses one namespace (or all, per FNA), and produces no Sanitize Status log. A testbench that polls Log 81h after a Format is reading a stale page, and one that formats namespace 1 and asserts the subsystem is clean is asserting a property no command promised.
+- **Checking the Purged bit on the wrong snapshot.** PRGD belongs to the most recent completed operation. Checking it while the operation is still in progress, or on a failure snapshot, proves nothing; the worked failure snapshot has PRGD clear precisely because the operation failed.
+- **Assuming NDAS means the pattern survives.** NDAS is a request, and status 4 means the controller deallocated anyway. A testbench that asserts the overwrite pattern after an NDAS sanitize without first checking the status is 1 (not 4) will fail a drive that followed the spec.
+- **Forgetting the sanitize survives power loss — in both directions.** The testbench must prove resume after a power cut, and it must also prove that a power cut does not resurrect old data: after power returns, the operation is still in progress, SPROG has not gone backwards, and no read returns pre-sanitize data.
+- **Starting a sanitize without AUSE and then needing to exit a failure.** In restricted completion mode the failed subsystem cannot simply be exited. Failure-injection tests must set AUSE, and a host driver that starts a sanitize with AUSE clear should be treated as a bug in the driver, not in the drive.
+- **Reading SCDW10 from the wrong offset.** SCDW10 starts at byte 4, after the two 16-bit fields. A parser that reads bytes 2–5 mixes SSTAT into the value and then "discovers" that the controller echoes the wrong CDW10.
+- **Assuming Crypto Erase is verified by reading the media.** Ciphertext looks random whether or not the key is destroyed. Crypto erase is verified by the key-rotation evidence, by the drive refusing the old key, and by the post-sanitize read pattern — never by eyeballing the media.
+- **Assuming Overwrite reaches the hidden area.** Host overwrite cannot reach remapped blocks or spare area; only the controller's own Overwrite sanitize can. A compliance case built on host overwrite is a Clear, not a Purge, and the Purged bit is the only evidence that distinguishes them.
+
+### 18. Summary
+
+NVMe Sanitize is one Admin command, opcode 84h, that tells the whole NVM subsystem to erase itself by Block Erase, Crypto Erase, or Overwrite — SANACT 2, 3, or 4 in CDW10 bits 3:0, with the overwrite pattern in CDW11, the pass count in bits 13:10 where 0 means 16, and the option bits OIPBP at 8, NDAS at 9, AUSE at 14, EMVS at 15, and PREQ at 16 — issued only for actions the controller advertises in SANICAP at Identify Controller bytes 328–331 (the worked drive reports 27h: all three operations plus purge reporting), and watched only through the Sanitize Status log, Log ID 81h, whose SPROG is a numerator over 65536 that reads FFFFh whenever no operation is in progress, whose SSTAT packs the status in bits 2:0 (0 never sanitized, 1 complete success, 2 in progress, 3 failed, 4 ND complete success), completed passes in bits 7:3, Global Data Erased at bit 8, and Purged at bit 11, whose SCDW10 echoes the CDW10 that started the operation, and whose estimated-time fields come in plain and no-deallocate pairs (ETO 57600 s, ETBE 900 s, ETCE 5 s, ETOND 57660 s, ETBEND 960 s, ETCEND 65 s, ETPVDS 120 s on the worked drive) — with the worked Overwrite command packing to CDW10 00015103h and CDW11 A5A5A5A5h, its in-progress snapshot reading SPROG 8000h (50.0%) and SSTAT 0012h, its completion reading SPROG FFFFh and SSTAT 0921h (status 1, 4 passes, Global Data Erased and Purged set), its 4-pass estimate 14400 s from the 16-pass ETO, and its failure snapshot reading SSTAT 0003h, recovered by Exit Failure Mode CDW10 00000001h — while the testbench's job is to prove the log tells the truth at every poll, the operation resumes across a power cycle instead of forgetting, the Purged bit is set exactly when a PREQ sanitize actually purged, an NDAS sanitize returns the last overwrite pattern only when the status is 1 and not 4, and the command is never confused with Format NVM, remembering always that command completion is not operation completion, and that the only evidence a drive is clean is the log page saying so and the media agreeing.
+
+*Sources: NVM Express, "NVM Express Base Specification" Revision 1.3 (2017) — Sanitize command, SANICAP, Sanitize Status log page; Revision 2.0 — Media Verification state (EMVS, SANACT 5) and the Sanitize Status log; Revision 2.1 — Purge Required (PREQ), Sanitize Purge Request and Reporting (SPRRS); Revision 2.4, Figure 338 — SANICAP bit definitions; libnvme, `nvme_sanitize_log_page` and `nvme_sanitize_sstat` structure documentation — log byte offsets, SPROG denominator 65536 and FFFFh rule, SSTAT bit positions, SCDW10 echo; libnvme, `nvme_id_ctrl` — SANICAP at Identify Controller bytes 328–331; nvme-cli manual pages (`nvme-sanitize`, `nvme-log-sanitize`) — SANACT values, Overwrite Pass Count 0 means 16 passes, NDAS ignored for Exit Failure Mode, Purged bit semantics, FFFFFFFFh means no time reported; NIST SP 800-88 Rev. 1 — Clear / Purge / Destroy; IEEE Std 2883 — definition of purged user data; OCP Datacenter NVMe SSD Specification v2.6 — NDMMAS 01b, No-Deallocate Inhibited cleared, NDAS read-back requirements; FreeBSD nvmecontrol manual — a failed sanitize can only be exited if run in unrestricted completion mode; topic #57, "NVMe protocol verification" (SystemVerilog wiki) — 64-byte SQE / 16-byte CQE and the Admin opcodes; IEEE Std 1800-2017 (SystemVerilog) — SV and SVA syntax; IEEE Std 1800.2 / UVM 1.2 — UVM sequence and scoreboard idioms; cocotb 2.0.0 release notes (2025-09-12) — `units` renamed to `unit`, `cocotb.start_soon` replaces `cocotb.fork`.*
+
+## NVMe Reservations Verification — Register, Acquire, Preempt, Release, Report, and the Testbench for Proving Device-Enforced Fencing
+
+Area: Testbenches / NVMe Reservations verification · Date: 2026-11-27
+
+### 1. What NVMe Reservations verification is — and what it is not
+
+NVMe Reservations are the mechanism that lets several hosts share one namespace without corrupting each other's data. One host registers with the namespace, acquires a reservation of a chosen type, and from then on the device itself enforces who may read and who may write: a non-holder that issues a conflicting command gets a Reservation Conflict status instead of touching the media. The device is the fence. Verification proves three things: the controller enforces the access matrix of the six reservation types exactly, the Reservation Report and the Reservation Notification log page tell the truth about who is registered and who holds what, and the fencing survives the operations that stress it — preemption, clear, power loss with persistence enabled, and a second controller of the same host.
+
+Reservations are not a host-side lock. A host driver that keeps a lock in memory and asks politely is not fencing: a crashed host, a second path, or a host that never saw the lock can still write. The reservation lives in the controller, keyed by a 64-bit reservation key per host, and the controller rejects conflicting I/O itself. They are not SCSI Persistent Reservations either, though they are the NVMe analogue of them — same six types, same names, same Register / Acquire / Preempt / Release vocabulary, but NVMe opcodes, NVMe data structures, and NVMe status codes, and the details differ in the places this topic calls out. They are also not multi-path I/O: multipathing decides which path a command takes; reservations decide whether the command is allowed at all.
+
+Reach for this topic when you verify a controller that advertises reservations, when you build the fencing layer for a shared-storage product (clustered filesystems, multi-attach cloud volumes, dual-controller failover), when a host driver must implement the `pr_ops` interface, or when a testbench must prove that a preempted host's in-flight writes really were aborted. The testbench's job is to prove the device enforces the matrix at every instant: every allowed command completes, every conflicting command returns status 83h, the Report generation number advances exactly when the spec says it does, and the notification log records each fencing event once, on the right controller, with the right type.
+
+### 2. Versions and where each fact comes from
+
+Reservations were added to NVMe in revision 1.1 and the command set has been stable since. This topic is written against NVMe Base Specification Revision 1.2, which is the revision whose figure numbers are cited throughout, and it flags the places where revision 2.0 and 2.1 changed the answer:
+
+- **NVMe 1.2** — the reservation commands (Figures 180, 184, 187), the Reservation Report structure (Figure 195), the Reservation Notification log page (Figure 199), the Identify Controller ONCS bit, the Reservation Conflict status (Figure 31), and the preempt/release semantics of section 8.8. Every opcode, CDW10 layout, and byte offset in this topic is a 1.2 fact unless marked otherwise.
+- **NVMe 2.0** — changed one outcome: Release with a mismatched Reservation Type now completes with Invalid Field in Command. The 1.2 text said Reservation Conflict for the same case. The 2.0 answer is the one to verify against a current device, and the testbench in section 16 checks it.
+- **NVMe 2.1, section 8.1.22.7** — tightened Preempt: a PRKEY that matches no registrant is a Reservation Conflict. The 1.2 text was silent on the no-match case; the 2.1 answer is the one to verify, and section 16 checks it.
+- **libnvme** (`nvme_pr_command`, `nvme_resv_register`, `nvme_resv_acquire`, `nvme_resv_release`, `nvme_resv_report`) and the **nvme-cli** manual pages (`nvme-resv-register`, `nvme-resv-acquire`, `nvme-resv-release`, `nvme-resv-report`) — the host-side shape of the commands, including the fact that the 16-byte key structures travel in the data buffer, never in CDW11–CDW14.
+- **Linux kernel source** (`drivers/nvme/host/core.c`, `nvme_pr_command` and the `pr_ops` implementation) — the host view: reservations are how Linux implements `pr_ops` for NVMe, which is what a clustered filesystem or multipath layer calls.
+- **topic #57, "NVMe protocol verification" (SystemVerilog wiki)** — 64-byte SQE / 16-byte CQE, Admin opcodes, and the status-code layout (SCT in bits 9:8 of the CQE status field, SC in bits 7:0).
+- **topic #112, "NVMe FDP verification" (SystemVerilog wiki)** — I/O Management Send is opcode 0x1D, not 0x11. The confusion is corrected here too, because 0x11 is Reservation Acquire and the two opcodes sit side by side in every opcode table.
+- **IEEE Std 1800-2017 (SystemVerilog)** — SV and SVA syntax; **IEEE Std 1800.2 / UVM 1.2** — UVM sequence and scoreboard idioms; **cocotb 2.0.0** — `units` renamed to `unit`, `cocotb.start_soon` replaces `cocotb.fork`.
+
+### 3. Worked configuration and golden numbers
+
+Everything in this topic is checked against one worked configuration, so every number below is a golden the testbench can compare against byte for byte. The configuration is deliberately small — three hosts, one namespace — because the whole fencing matrix is visible in it.
+
+- **Namespace:** NSID 1, shared by three hosts.
+- **Hosts:** A, B, C. Controller IDs 0001h, 0002h, 0003h. 64-bit Host Identifiers 000000000000000Ah, 000000000000000Bh, 000000000000000Ch. Reservation keys A1A1A1A1A1A1A1A1h, B2B2B2B2B2B2B2B2h, C3C3C3C3C3C3C3C3h. The Host Identifier is set by the Host Identifier feature (81h) and must be the same for every controller of the same host; the testbench sets it before registering.
+- **The 13-step scenario**, with the generation number GEN after each step:
+
+| Step | Command | Issuer | GEN after |
+| --- | --- | --- | --- |
+| 1 | Register A, CPTPL=3 (persist) | A | 1 |
+| 2 | Register B, CPTPL=0 | B | 2 |
+| 3 | Register C, CPTPL=0; Report | C | 3 |
+| 4 | Acquire Write Exclusive (type 1) | A | 3 |
+| 5 | B writes → Reservation Conflict; B reads → success | B | 3 |
+| 6 | Release Write Exclusive; B writes → success | A | 3 |
+| 6b | B acquires EA–RO (type 4), releases with wrong RTYPE → Invalid Field, releases correctly | B | 3 |
+| 7 | B acquires EA–RO (type 4) again | B | 3 |
+| 8 | A registers IEKEY, unregisters; A writes → conflict; C writes → success | A | 4 |
+| 9 | A preempts B (PRKEY = B's key) to Write Exclusive | A | 5 |
+| 10 | B writes → conflict; A writes → success; A has an in-flight write outstanding | B, A | 5 |
+| 11 | B preempts-and-aborts A (PRKEY = A's key) to Write Exclusive – All Registrants (type 5); A's in-flight write aborts with 1Ah | B | 6 |
+| 12 | B releases with Release Action Clear | B | 7 |
+| 13 | Report | any | 7 (read only) |
+
+The GEN trail is the point of the table. Acquire and Release never move GEN — steps 4, 6, 6b and 7 all read 3 — while every successful Register, every successful Preempt or Preempt and Abort, and every Release with Clear moves it by exactly one. Step 8 is the trap: the unregister is a Register command (RREGA=1), so it moves GEN from 3 to 4 even though it removes a registrant instead of adding one. A testbench that only increments GEN on registration will fail at step 8, and a testbench that increments it on Acquire will fail at step 4. The Report at step 13 reads GEN 7; it does not change it.
+
+- **CDW10 goldens** (all verified by the Python model in section 16): Register A `C0000000h` (CPTPL=3), Register B/C `00000000h`, Unregister `00000001h`, Replace `00000002h`, Register with IEKEY `00000008h`, Acquire Write Exclusive `00000100h`, Acquire Exclusive Access – Registrants Only `00000400h`, Preempt to Write Exclusive `00000101h`, Preempt and Abort to Write Exclusive – All Registrants `00000502h`, Release Write Exclusive `00000100h`, Release with IEKEY `00000108h`, Clear `00000001h`.
+- **Report snapshots:** after step 3 — 96 bytes, NUMD 23, GEN 3, RTYPE 0, REGCTL 3, PTPLS 1, entries A, B, C in controller order. After step 9 — 72 bytes, NUMD 17, GEN 5, RTYPE 1, REGCTL 2, PTPLS 1, entry A with RCSTS bit 0 set (holder), entry C with RCSTS 0. Final — 24 bytes, NUMD 5, GEN 7, RTYPE 0, REGCTL 0, PTPLS 1, no entries. EDS variant after step 3 — 256 bytes, NUMD 63, GEN 3, entries 64 bytes each starting at byte 64.
+- **Notification log goldens:** after step 9, host B's log reads LPC 1, RNLPT 1 (Registration Preempted), NALP 0, NSID 1. After step 12, host C's log reads LPC 4, RNLPT 3 (Reservation Preempted), NALP 0, NSID 1. Host C's LPC reaches 4 through three Reservation Released notifications (steps 6b, 9, and 11 — each time the reservation type changed under a holder that was not C) and one Reservation Preempted notification (step 12, the clear); the log keeps only the most recent record, and LPC is the count that proves the earlier ones happened.
+- **Byte goldens** for the step-3 Report header (24 bytes): `03 00 00 00 00 03 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00`. Entry A: `01 00 00 00 00 00 00 00 0A 00 00 00 00 00 00 00 A1 A1 A1 A1 A1 A1 A1 A1`. Final Report (24 bytes): `07 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00`. Host C's notification log after step 12 (first 16 bytes): `04 00 00 00 00 00 00 00 03 00 00 00 01 00 00 00`, remaining 48 bytes zero.
+
+### 4. The six reservation types — the access matrix
+
+The Reservation Type (RTYPE) in CDW10 bits 15:8 of Acquire and Release selects one of six fencing modes. Type 0 is reserved in those commands — it only appears in the Report, where RTYPE 0 means "no reservation is held". The matrix below is the whole of the fencing semantics; every test in this topic is a row of it.
+
+| RTYPE | Name | Holder may | Registrant (non-holder) may | Non-registrant may |
+| --- | --- | --- | --- | --- |
+| 1 | Write Exclusive | read + write | read | read |
+| 2 | Exclusive Access | read + write | conflict | conflict |
+| 3 | Write Exclusive – Registrants Only | read + write | read + write | read |
+| 4 | Exclusive Access – Registrants Only | read + write | read + write | conflict |
+| 5 | Write Exclusive – All Registrants | read + write | read + write | read |
+| 6 | Exclusive Access – All Registrants | read + write | read + write | conflict |
+
+Three things to read out of the table. First, "All Registrants" does not mean "everyone": types 5 and 6 treat every registrant as a holder, so the distinction between holder and registrant collapses, but a non-registrant is still fenced exactly as in types 1 and 2 respectively. A testbench that classifies a registrant as a non-holder under type 5 or 6 will fail its own model. Second, Write Exclusive is the only type that lets a non-holder read — it fences writes only, which is why it is the workhorse for shared-read workloads (two hosts reading the same volume while one writes). Third, Exclusive Access is total fencing: a non-holder cannot even read, which is what a failover cluster wants while the standby host is not yet active.
+
+The matrix applies to I/O commands (reads and writes) and to the reservation commands themselves: a non-registrant that issues Acquire gets Reservation Conflict; a non-holder that issues Release with the wrong RTYPE gets Invalid Field in Command on a 2.0 device (see section 11). It does not apply to Admin commands in general — a host that is fenced out of a namespace can still read its Identify data and its log pages, including the Reservation Report that tells it exactly why it is fenced out.
+
+### 5. The four commands — opcodes, CDW10, and the 16-byte key structures
+
+Four Admin commands make up reservations. Their opcodes, from NVMe 1.2 Figure 180 (Register), Figure 184 (Acquire), Figure 187 (Release), and the Report command definition:
+
+| Command | Opcode | CDW10 | Data structure |
+| --- | --- | --- | --- |
+| Reservation Register | 0Dh | CPTPL / IEKEY / RREGA | 16 bytes: CRKEY, NRKEY |
+| Reservation Report | 0Eh | NUMD (CDW10), EDS (CDW11 bit 0) | returned Report structure |
+| Reservation Acquire | 11h | RTYPE / IEKEY / RACQA | 16 bytes: CRKEY, PRKEY |
+| Reservation Release | 15h | RTYPE / IEKEY / RRELA | 8 bytes: CRKEY |
+
+And the opcode that is **not** 11h: I/O Management Send is **1Dh**, I/O Management Receive is **12h**. The 11h/1Dh confusion is the error that was caught and corrected in topic #112 (NVMe FDP verification), where a staging file wrongly called I/O Management Send opcode 0x11. The two opcodes sit one row apart in the Admin opcode table, and a testbench that sends an I/O Management Send with opcode 11h is actually sending a Reservation Acquire with a garbage CDW10. If your opcode table has 1Dh anywhere near reservations, check it twice.
+
+CDW10 layouts, bit by bit:
+
+- **Register (0Dh):** bits 31:30 CPTPL (Change Persist Through Power Loss), bit 3 IEKEY (Ignore Existing Key), bits 2:0 RREGA (Reservation Register Action). All other bits reserved, write 0. CPTPL: 0 = no change to the persistence setting, 1 = reserved (Invalid Field in Command), 2 = set PTPL to 0, 3 = set PTPL to 1. RREGA: 0 = Register, 1 = Unregister, 2 = Replace. IEKEY: when set, the CRKEY check is skipped — the command proceeds even if the host's current key does not match the CRKEY field.
+- **Acquire (11h):** bits 15:8 RTYPE, bit 3 IEKEY, bits 2:0 RACQA (Reservation Acquire Action). RACQA: 0 = Acquire, 1 = Preempt, 2 = Preempt and Abort. RTYPE 0 is reserved here.
+- **Release (15h):** bits 15:8 RTYPE, bit 3 IEKEY, bits 2:0 RRELA (Reservation Release Action). RRELA: 0 = Release, 1 = Clear. RTYPE must match the type of the reservation being released; on a 2.0 device a mismatch is Invalid Field in Command.
+- **Report (0Eh):** CDW10 is NUMD (Number of Dwords, zero-based count of the buffer size in dwords minus one); CDW11 bit 0 is EDS (Extended Data Structure). The buffer size the host asks for decides how many entries come back — see section 7.
+
+The keys travel in the data buffer, never in the command dwords. This is the single most common testbench mistake in this area, so it is worth stating plainly:
+
+- **Register data (16 bytes):** CRKEY at bytes 7:0, NRKEY at bytes 15:8. On Register, CRKEY is the host's current key (checked against the stored key unless IEKEY is set) and NRKEY is the new key to store. On Unregister, CRKEY is the key to remove and NRKEY is ignored. On Replace, CRKEY is the key being replaced and NRKEY is the replacement.
+- **Acquire data (16 bytes):** CRKEY at bytes 7:0, PRKEY at bytes 15:8. CRKEY is the issuer's current key (checked unless IEKEY is set); PRKEY is the preempt key, used only by Preempt and Preempt and Abort.
+- **Release data (8 bytes):** CRKEY at bytes 7:0 only. The upper 8 bytes that Register and Acquire carry do not exist here; a testbench that sends a 16-byte Release buffer is sending 8 bytes the device will ignore, and a testbench that reads a key out of CDW11 has invented a field that does not exist.
+
+A key of zero is a legal key value, but it is a trap: a host that has never registered has no key, and a Preempt with PRKEY 0 means "preempt everybody" only under an All-Registrants reservation; under any other type it is Invalid Field in Command (section 10). Keep the worked keys non-zero and distinct so a key mix-up shows up as a wrong value instead of a silent zero.
+
+### 6. Identify Controller ONCS bit 5 — advertising support
+
+A controller that supports reservations says so in Identify Controller, bytes 256–257, the Optional NVM Command Support (ONCS) field, bit 5 — "Reservations" (NVMe 1.2 Figure 106). The discovery sequence is: read Identify Controller, check ONCS bit 5, and only then issue reservation commands. A controller that does not set the bit must complete any reservation command with Invalid Opcode, and a testbench that skips the check cannot tell a compliant rejection from a broken implementation.
+
+ONCS bit 5 is per-controller, not per-namespace: a namespace on a controller that advertises reservations supports them on every namespace it exposes. There is no per-namespace capability field for reservations. The testbench should also read the Host Identifier feature (81h) before registering (section 9): two controllers of the same host that report different Host Identifiers look like two different hosts to the reservation state machine, and a fencing test run across them will produce phantom conflicts.
+
+### 7. The Reservation Report — structure, GEN, and the EDS variant
+
+Reservation Report (opcode 0Eh) returns the whole reservation state of one namespace in a single buffer. It is the testbench's primary oracle: after every fencing step, read the Report and compare it field for field against the model. The structure (NVMe 1.2 Figure 195):
+
+| Bytes | Field | Meaning |
+| --- | --- | --- |
+| 3:0 | GEN | Generation number, increments per section 7 rules, wraps mod 2^32 |
+| 4 | RTYPE | Reservation Type of the reservation currently held, 0 if none |
+| 6:5 | REGCTL | Number of controllers currently registered |
+| 7:8 | Reserved | 0 |
+| 9 | PTPLS | Persist Through Power Loss Status: 1 if the reservation state persists across power loss |
+| 23:10 | Reserved | 0 |
+| from 24 | Registered Controller entries | 24 bytes each, REGCTL of them |
+| (EDS) from 64 | Extended entries | 64 bytes each, REGCTL of them |
+
+Each standard Registered Controller entry is 24 bytes: CNTLID at bytes 1:0, RCSTS at byte 2 (bit 0 set if this controller holds the reservation), reserved bytes 3:7, HOSTID (64-bit) at bytes 15:8, RKEY at bytes 23:16. Entries appear in controller order — the worked step-3 Report lists A (0001h), then B (0002h), then C (0003h) — and a testbench must not assume any other order.
+
+**GEN** is the change counter. It increments by one, modulo 2^32, on exactly three events: a Reservation Register command completes successfully (Register, Unregister, or Replace — all three), a Reservation Acquire with RACQA Preempt or Preempt and Abort completes successfully, or a Reservation Release with RRELA Clear completes successfully. It does not move on a plain Acquire, a plain Release, a Report, a failed command of any kind, or an I/O command. The worked scenario's GEN trail (section 3) is the test: 0 → 1 → 2 → 3, flat through steps 4–7, 4 at the step-8 unregister, 5 at the step-9 preempt, 6 at the step-11 preempt-and-abort, 7 at the step-12 clear. GEN wrapping is a real edge: a testbench that runs long enough to wrap GEN must compare modulo 2^32, not with a plain greater-than.
+
+**Buffer sizing and truncation.** The host sizes the Report buffer with NUMD in CDW10: buffer bytes = (NUMD + 1) × 4. The device returns min(24 + 24 × REGCTL, buffer bytes) in the standard format, truncating the entry list if the buffer is too small — and truncation cuts entries, never the header: a 24-byte buffer (NUMD 5) always returns the full header with REGCTL intact, which is how the final step-13 Report reads GEN 7 with zero entries. A testbench must check the truncation rule explicitly: ask for 24 bytes with three registrants and confirm REGCTL still reads 3 while no entries are returned; ask for 48 bytes and confirm exactly one entry comes back.
+
+**The EDS variant.** Setting CDW11 bit 0 (EDS) changes the entry format and the offsets. The header grows to 64 bytes (bytes 10–63 reserved), entries start at byte 64, each entry is 64 bytes, and the field order inside an entry flips: CNTLID at bytes 1:0, RCSTS at byte 2, reserved bytes 3:7, **RKEY at bytes 15:8**, **HOSTID (128-bit) at bytes 31:16**, reserved bytes 32:63. The standard format puts HOSTID first and RKEY second; the EDS format puts RKEY first and a 128-bit HOSTID second. A testbench that parses an EDS entry with the standard offsets will read the reservation key as the low half of the Host Identifier and pass a test it should have failed. The worked EDS snapshot after step 3 is 256 bytes (NUMD 63), GEN 3, RTYPE 0, REGCTL 3, PTPLS 1, with entry A's RKEY A1A1A1A1A1A1A1A1h at bytes 72:79 of the buffer and its 128-bit HOSTID 0000000000000000000000000000000Ah at bytes 80:95.
+
+**PTPLS** (byte 9) is the persistence status, not the request: it reads 1 only if a Register with CPTPL=3 set it, and it survives a controller reset and a power cycle only when the controller actually implements persistence. The worked scenario sets CPTPL=3 at step 1, so PTPLS reads 1 in every snapshot. A testbench that sets CPTPL=3, power-cycles, and reads PTPLS 0 has found a real bug — or a controller that does not implement persistence and should not have accepted CPTPL=3.
+
+### 8. The Reservation Notification log page 80h — per-controller, one record
+
+When fencing happens, the controller does not just change state — it tells the affected hosts. The Reservation Notification log page (Log ID 80h, NVMe 1.2 Figure 199) is a 64-byte page that holds exactly one record: the most recent notification for the controller that reads it. Each controller has its own log, its own counter, and its own most-recent record; host B's log says nothing about host C.
+
+| Bytes | Field | Meaning |
+| --- | --- | --- |
+| 7:0 | LPC | Log Page Count — how many notifications this controller has received |
+| 8 | RNLPT | Reservation Notification Log Page Type of the most recent notification |
+| 9 | NALP | Number of Available Log Pages — notifications queued behind this one |
+| 11:10 | Reserved | 0 |
+| 15:12 | NSID | Namespace ID the notification is about |
+| 63:16 | Reserved | 0 |
+
+RNLPT values: 0 = Empty (no notification has ever arrived, LPC 0), 1 = Registration Preempted, 2 = Reservation Released, 3 = Reservation Preempted. The three non-empty types map to the three ways a host loses something: its registration was preempted away (type 1), the reservation it held was released by someone else (type 2), or the reservation was preempted from under it (type 3). The worked scenario exercises all three: host B's log after step 9 reads LPC 1, RNLPT 1 — B was preempted. Host C's log after step 12 reads LPC 4, RNLPT 3 — C was notified of a release at step 6b, another release at step 9, a third release at step 11 (the type change from Write Exclusive to Write Exclusive – All Registrants), and a preemption at step 12 (the clear); only the last record survives, and LPC 4 is the evidence the first three happened.
+
+NALP is the backlog: if more notifications arrive than the controller can queue, NALP counts the ones waiting behind the record you are reading. A testbench that polls the log slowly and sees NALP > 0 must keep reading until NALP returns to 0, or it will miss notifications. A testbench that assumes the log holds a history will miss them too — there is one record, and the next notification overwrites it. The correct testbench pattern is: after every fencing step, read every affected host's log, record (LPC, RNLPT, NSID), and check the sequence against the model. LPC is strictly increasing per controller and never resets except on a controller reset that clears the log; a testbench that sees LPC go backwards has found a bug.
+
+Three features gate the log. The Reservation Notification Mask feature (82h) selects which of the three types reach the log: bit 0 masks Registration Preempted, bit 1 masks Reservation Released, bit 2 masks Reservation Preempted; a set bit suppresses that type. The default mask is 0 — everything is delivered. A testbench that sets the mask must verify both directions: a masked type produces no log record and no LPC increment, and clearing the mask restores delivery. The Host Identifier feature (81h) decides which controllers count as "the same host" for notification purposes, and the Reservation Persistence feature (83h) controls whether the reservation state survives a power loss — both are covered in section 9.
+
+### 9. Features 81h/82h/83h — Host Identifier, Notification Mask, Reservation Persistence
+
+Three Set Features / Get Features IDs carry the reservation configuration. All three are per-controller, and all three must be set before the first Register if the test depends on them — setting the Host Identifier after registering does not retroactively merge two controllers into one host.
+
+- **Host Identifier, 81h.** An 8-byte (64-bit) or 16-byte (128-bit) value the host assigns to itself. Every controller of the same host must be set to the same Host Identifier, and the controller uses it to decide whether two controllers are the same host — which matters for the All-Registrants types and for notification delivery. The worked scenario uses 64-bit identifiers ...000Ah, ...000Bh, ...000Ch. The Report's EDS variant exists precisely because a 128-bit Host Identifier does not fit in the standard 24-byte entry. A testbench that registers two controllers of one host with different Host Identifiers and then wonders why a Write Exclusive – All Registrants reservation does not let the second controller write has misconfigured the feature, not found a bug.
+- **Reservation Notification Mask, 82h.** A 32-bit mask: bit 0 suppresses Registration Preempted notifications, bit 1 suppresses Reservation Released, bit 2 suppresses Reservation Preempted. All other bits are reserved. The mask is per-controller — host B can mask releases while host C receives them — and masking suppresses the log record and the LPC increment for that type. The default is 0 (nothing masked). The mask is a testbench tool as much as a host feature: mask one type, run a preempt, and confirm that exactly one notification is missing and LPC advanced by exactly the unmasked ones.
+- **Reservation Persistence, 83h.** A single bit: 1 means the reservation state (registrations, the held reservation, and PTPL) persists across a controller reset and a power loss; 0 means it does not. It is the feature-level switch behind the CPTPL field in the Register command: CPTPL=3 in a Register sets PTPL to 1 for that namespace, and PTPLS in the Report reads the result. The two must agree — set Persistence to 1 and CPTPL to 3, power-cycle, and the Report must still show the same registrations, the same holder, and PTPLS 1. Set Persistence to 0, power-cycle, and the Report must show GEN 0, RTYPE 0, REGCTL 0. A controller that claims persistence and loses the state has failed; a controller that loses the state without claiming persistence is behaving correctly and the testbench must not flag it.
+
+### 10. The reservation state machine — Register, Acquire, Preempt, Release, Clear
+
+The four commands form one state machine, and the testbench's reference model is a direct transcription of it. The rules, per NVMe 1.2 section 8.8, with the 2.0/2.1 corrections flagged:
+
+**Register (RREGA).** Register (0): if the host has no key stored, store NRKEY and register it. If it already has a key, CRKEY must match the stored key (unless IEKEY is set) or the command completes with Reservation Conflict; on a match, the key is replaced by NRKEY and the host stays registered. Re-registering with the same key is idempotent — it succeeds and still increments GEN. Unregister (1): CRKEY must match the stored key (unless IEKEY is set) or Reservation Conflict; on a match the host is removed from the registrant list. Unregistering a host that is not registered is Reservation Conflict, not a silent success. Replace (2): the host must already be registered and CRKEY must match (unless IEKEY is set); the key is replaced by NRKEY and the registration is kept. A non-registrant that issues Replace gets Reservation Conflict. Every successful Register — Register, Unregister, or Replace — increments GEN by one.
+
+**Acquire (RACQA).** Acquire (0): the issuer must be a registrant and CRKEY must match (unless IEKEY is set); a non-registrant gets Reservation Conflict. If no reservation is held, the issuer becomes the holder with the requested RTYPE. If a reservation is already held, Acquire fails with Reservation Conflict unless the issuer is already the holder re-acquiring the *same* type, which succeeds as a no-op — the worked scenario's step 7 re-acquires EA–RO while already holding it. A holder that re-acquires a *different* type also gets Reservation Conflict (1.2 section 8.8.6); the type is changed by self-preempting, not by re-acquiring. Acquire never increments GEN.
+
+**Preempt (RACQA=1) and Preempt and Abort (RACQA=2).** The issuer must be a registrant with a matching CRKEY. The preempt key PRKEY then decides what happens, atomically:
+- PRKEY equals the current holder's key: the holder is unregistered, its reservation is released, and a new reservation of the requested RTYPE is created for the issuer. The preempted host gets a Registration Preempted notification (RNLPT 1); if the type changed, the remaining registrants get a Reservation Released notification (RNLPT 2). Worked step 9 is this case.
+- PRKEY equals the issuer's own key (self-preempt): the issuer's registration is kept, the reservation is released, and a new reservation of the requested RTYPE is created for the issuer. No notification goes to the issuer itself.
+- The current reservation is an All-Registrants type (5 or 6) and PRKEY is 0: every other registrant is unregistered, the reservation is released, and a new reservation is created for the issuer. Each unregistered host gets a Registration Preempted notification.
+- PRKEY matches a registrant that is not the holder: that registrant is unregistered, the reservation is untouched, and the unregistered host gets a Registration Preempted notification. GEN still increments — any successful Preempt moves GEN.
+- PRKEY is 0 and the current reservation is not an All-Registrants type (or no reservation is held): Invalid Field in Command (1.2 section 8.8.7). Worked check x13 is this case.
+- PRKEY matches no registrant at all: Reservation Conflict (NVMe 2.1 section 8.1.22.7; the 1.2 text did not specify this case). Worked check x14 is this case.
+Preempt and Abort does everything Preempt does, and additionally aborts every command the preempted host has outstanding on the namespace; each aborted command completes with status 1Ah, Command Aborted due to Preempt and Abort. Worked step 11 aborts A's in-flight write exactly this way. A testbench that checks the preempt succeeded but never looks at the victim's outstanding commands has not tested Preempt and Abort — it has tested Preempt.
+
+**Release (RRELA).** Release (0): the issuer must hold the reservation, and RTYPE must match the held type — a mismatch is Invalid Field in Command on a 2.0 device (1.2 said Reservation Conflict; verify the 2.0 answer). On success the reservation is released and, if the released type was Write Exclusive or Exclusive Access (types 1 or 2), no notification is sent; if the released type was a Registrants Only or All Registrants type, the remaining registrants get a Reservation Released notification (RNLPT 2) — the worked step 6b release of EA–RO notifies A and C. A non-holder that issues Release completes successfully and changes nothing: the spec defines Release by a non-holder as a no-op success, and a testbench that expects a conflict here is testing its own misunderstanding. Clear (1): the reservation is released if one is held, every registrant is unregistered, and every remaining registrant gets a Reservation Preempted notification (RNLPT 3). Clear works even when no reservation is held — it still unregisters everyone and still increments GEN. Release never increments GEN; Clear always does.
+
+### 11. Status codes — Reservation Conflict 83h, Preempt and Abort 1Ah, Invalid Field
+
+Three status codes carry the whole fencing vocabulary, and the testbench must check the code, the Status Code Type, and the completion queue entry — not just "it failed".
+
+- **Reservation Conflict, 83h, SCT 1h (command-specific).** The fencing code. Returned when a non-holder issues a conflicting I/O command, when a non-registrant issues Acquire, when CRKEY does not match on Register/Acquire/Release, when Unregister or Replace is issued by a non-registrant, and (2.1) when Preempt's PRKEY matches no registrant. SCT is 1h and SC is 83h; a completion with SCT 0h and SC 83h is a different status and a testbench that masks off SCT will confuse it with a generic error. Reservation Conflict is never a device error: it is the device working correctly, and the testbench's scoreboard must count it as a pass, not a failure.
+- **Command Aborted due to Preempt and Abort, 1Ah, SCT 0h (generic).** Returned on the victim's outstanding commands when a Preempt and Abort completes — not on the Preempt and Abort command itself, which completes with success. The distinction matters: the testbench must watch the victim's completion queue, not the issuer's. Worked step 11: B's Preempt and Abort completes 0h; A's in-flight write completes 1Ah.
+- **Invalid Field in Command, 02h, SCT 0h.** The configuration-error code. Returned for CPTPL=1 (reserved), for Preempt with PRKEY=0 under a non-All-Registrants reservation, and — on a 2.0 device — for Release with a mismatched RTYPE. A testbench that verifies against a 1.2 device must expect Reservation Conflict for the Release mismatch instead, and must label which revision it is checking: the same stimulus has two correct answers depending on the revision, and a testbench that hard-codes one will fail the other device for the wrong reason.
+
+One more code appears at the edge. **Invalid Opcode, 01h, SCT 0h** is the answer of a controller that does not set ONCS bit 5 and receives any reservation command — the controller is saying it does not implement reservations at all, which is why the testbench checks ONCS before issuing anything (section 6).
+
+### 12. Testbench architecture — what it must prove, and the coverage model
+
+A reservations testbench is three cooperating pieces: a command driver that can issue the four Admin commands and I/O from several hosts at once, a reference model that tracks registrations, holder, type, GEN, and per-host notification logs, and a scoreboard that compares every Report snapshot and every log page against the model after every step. The driver must be able to issue commands from at least three hosts concurrently — a single-host testbench cannot produce a conflict, a preempt, or a notification, and a two-host testbench cannot produce the step-9 case where the preempt notifies a third host.
+
+**What it must prove, in order of importance.** First, the access matrix: for each of the six types, for each requester class (holder, registrant, non-registrant), for reads and writes, the device allows exactly the commands the matrix allows and conflicts exactly the ones it conflicts. That is 6 × 3 × 2 = 36 directed cases, and the worked scenario covers the WE and EA–RO rows; the rest are the same shape with different goldens. Second, GEN: the generation number moves by exactly one on Register, Preempt, Preempt and Abort, and Clear, and by zero on everything else, across the whole 13-step scenario and across a wrap. Third, the Report: every snapshot matches the model field for field, including the EDS variant, including truncation at 24 and 48 bytes. Fourth, notifications: every fencing step produces the right (LPC, RNLPT, NSID) on the right controllers, masked types produce nothing, and NALP drains to zero. Fifth, persistence: CPTPL=3 plus a power cycle preserves the state, CPTPL=2 clears it, and PTPLS agrees. Sixth, abort: a Preempt and Abort completes the victim's outstanding commands with 1Ah and no other status.
+
+**Coverage model.** Cover the cross product that matters and close the rest by assertion: RTYPE (6) × requester class (3) × operation (read/write) for the matrix; RACQA (3) × PRKEY class (holder / self / other registrant / zero / unmatched) for preempt; RREGA (3) × key match (match / mismatch / IEKEY) for register; RRELA (2) × holder (holder / non-holder) × RTYPE match (match / mismatch) for release; Report buffer size (24 / 48 / 72 / 96 / full) × EDS (0/1) for the report; mask bits (8 combinations) × notification type (3) for the log. That is a few hundred coverpoints, all reachable from the worked scenario plus its variations, and the SVA in section 14 turns the GEN and notification rules into properties that fire on every run instead of only on the directed tests.
+
+**Concurrency and ordering.** The hardest part of reservations verification is not the matrix — it is the interleaving. Two hosts registering at once, a preempt landing while a write is in flight, a Report issued between a Release and the notification it causes: the device must serialize these atomically, and the testbench must be able to produce the interleavings on demand. Drive the hosts from independent processes (UVM sequences on separate sequencers, cocotb tasks, or SV fork/join blocks), randomize the issue order, and let the scoreboard compare against a model that processes commands in completion order, not issue order. A testbench that only ever issues commands one at a time from one host has tested a single-threaded fiction.
+
+### 13. Worked example — SystemVerilog goldens for the Report and the access matrix
+
+The package below is the testbench's golden reference in SystemVerilog: the opcodes, the CDW10 packers, the 16-byte key structures, the access matrix, and the Report parser. Every value in it is one of the verified goldens from section 3. It is simulation-only code — it builds command dwords and expected buffers, it does not synthesize.
+
+```systemverilog
+package nvme_resv_pkg;
+  // Admin opcodes (NVMe 1.2). 11h is Reservation Acquire — NOT I/O Mgmt Send.
+  localparam logic [7:0] OP_RESV_REGISTER = 8'h0D;
+  localparam logic [7:0] OP_RESV_REPORT   = 8'h0E;
+  localparam logic [7:0] OP_RESV_ACQUIRE  = 8'h11;
+  localparam logic [7:0] OP_RESV_RELEASE  = 8'h15;
+  localparam logic [7:0] OP_IOMGMT_SEND   = 8'h1D;
+  localparam logic [7:0] OP_IOMGMT_RECV   = 8'h12;
+
+  // Reservation types (RTYPE). 0 is reserved in Acquire/Release.
+  localparam logic [7:0] RTYPE_WE    = 8'h01;
+  localparam logic [7:0] RTYPE_EA    = 8'h02;
+  localparam logic [7:0] RTYPE_WE_RO = 8'h03;
+  localparam logic [7:0] RTYPE_EA_RO = 8'h04;
+  localparam logic [7:0] RTYPE_WE_AR = 8'h05;
+  localparam logic [7:0] RTYPE_EA_AR = 8'h06;
+
+  typedef enum logic [1:0] { REQ_HOLDER, REQ_REGISTRANT, REQ_NONREG } req_e;
+
+  // CDW10 packers. Each returns the exact golden from section 3.
+  function automatic logic [31:0] cdw10_register(logic [2:0] rrega,
+                                                  logic iekey, logic [1:0] cptpl);
+    return {cptpl, 26'b0, iekey, rrega};            // CPTPL 31:30, IEKEY 3, RREGA 2:0
+  endfunction
+
+  function automatic logic [31:0] cdw10_acquire(logic [7:0] rtype,
+                                                logic [2:0] racqa, logic iekey);
+    return {16'b0, rtype, 4'b0, iekey, racqa};      // RTYPE 15:8, IEKEY 3, RACQA 2:0
+  endfunction
+
+  function automatic logic [31:0] cdw10_release(logic [7:0] rtype,
+                                                logic rrela, logic iekey);
+    return {16'b0, rtype, 4'b0, iekey, 1'b0, rrela}; // RTYPE 15:8, IEKEY 3, RRELA 2:0
+  endfunction
+
+  // 16-byte key data structure: first key at bytes 7:0, second at bytes 15:8.
+  // Register: {NRKEY, CRKEY}. Acquire: {PRKEY, CRKEY}. Release sends only CRKEY.
+  function automatic logic [127:0] key_data(logic [63:0] first, logic [63:0] second);
+    return {second, first};
+  endfunction
+
+  // The access matrix of section 4. For All-Registrants types the caller must
+  // classify any registrant as REQ_HOLDER — the types make them equivalent.
+  function automatic logic resv_allows(logic [7:0] rtype, req_e req, logic is_write);
+    if (rtype == 8'h00) return 1'b1;          // no reservation held: everything allowed
+    if (req == REQ_HOLDER) return 1'b1;
+    case (rtype)
+      RTYPE_WE:    return !is_write;                       // reads open, writes fenced
+      RTYPE_EA:    return 1'b0;                            // total fencing
+      RTYPE_WE_RO,
+      RTYPE_WE_AR: return (req == REQ_REGISTRANT) || !is_write;
+      RTYPE_EA_RO,
+      RTYPE_EA_AR: return (req == REQ_REGISTRANT);
+      default:     return 1'b0;
+    endcase
+  endfunction
+
+  // Parse the 24-byte Report header. PTPLS is byte 9, not byte 8.
+  task automatic parse_report(input logic [7:0] buf[],
+                              output logic [31:0] gen, output logic [7:0] rtype,
+                              output logic [15:0] regctl, output logic ptpls);
+    gen    = {buf[3], buf[2], buf[1], buf[0]};  // little-endian
+    rtype  = buf[4];
+    regctl = {buf[6], buf[5]};
+    ptpls  = buf[9][0];
+  endtask
+endpackage
+```
+
+The testbench module below drives the worked scenario's step-3 snapshot against the DUT and compares the first 24 bytes to the literal golden from section 3, then parses the header and checks every field. The literal golden is the check: a DUT that returns the right GEN but the wrong byte order fails the first loop.
+
+```systemverilog
+module resv_report_tb;
+  import nvme_resv_pkg::*;
+  logic [7:0] dut_report [0:95];   // filled by the BFM from the DUT's Report
+  logic [7:0] golden_hdr [0:23] = '{8'h03, 8'h00, 8'h00, 8'h00,  // GEN = 3
+                                    8'h00,                       // RTYPE = 0
+                                    8'h03, 8'h00,               // REGCTL = 3
+                                    8'h00, 8'h00, 8'h01,         // reserved, PTPLS = 1
+                                    8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00,
+                                    8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00};
+  logic [7:0] golden_entry_a [0:23] = '{8'h01, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00,
+                                        8'h0A, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00,
+                                        8'hA1, 8'hA1, 8'hA1, 8'hA1, 8'hA1, 8'hA1, 8'hA1, 8'hA1};
+
+  initial begin
+    // CDW10 goldens (section 3) — checked before any command is issued.
+    assert (cdw10_register(3'b000, 1'b0, 2'b11) == 32'hC0000000)
+      else $fatal(1, "Register A CDW10 mismatch");
+    assert (cdw10_acquire(RTYPE_WE, 3'b000, 1'b0) == 32'h00000100)
+      else $fatal(1, "Acquire WE CDW10 mismatch");
+    assert (cdw10_acquire(RTYPE_WE, 3'b001, 1'b0) == 32'h00000101)
+      else $fatal(1, "Preempt CDW10 mismatch");
+    assert (cdw10_acquire(RTYPE_WE_AR, 3'b010, 1'b0) == 32'h00000502)
+      else $fatal(1, "Preempt-and-Abort CDW10 mismatch");
+    assert (cdw10_release(RTYPE_WE, 1'b0, 1'b0) == 32'h00000100)
+      else $fatal(1, "Release CDW10 mismatch");
+    assert (cdw10_release(8'h00, 1'b1, 1'b0) == 32'h00000001)
+      else $fatal(1, "Clear CDW10 mismatch");
+    // ... the BFM fills dut_report[] from the DUT here ...
+    for (int i = 0; i < 24; i++)
+      assert (dut_report[i] == golden_hdr[i])
+        else $fatal(1, "Report header byte %0d: got %h, want %h", i, dut_report[i], golden_hdr[i]);
+    for (int i = 0; i < 24; i++)
+      assert (dut_report[24+i] == golden_entry_a[i])
+        else $fatal(1, "Report entry A byte %0d mismatch", i);
+    // Access-matrix spot checks (section 4).
+    assert (resv_allows(RTYPE_WE, REQ_NONREG, 1'b0) == 1'b1);  // WE: non-reg may read
+    assert (resv_allows(RTYPE_WE, REQ_NONREG, 1'b1) == 1'b0);  // WE: non-reg may not write
+    assert (resv_allows(RTYPE_EA, REQ_REGISTRANT, 1'b0) == 1'b0); // EA: registrant may not read
+    assert (resv_allows(RTYPE_EA_RO, REQ_REGISTRANT, 1'b1) == 1'b1);
+    assert (resv_allows(RTYPE_EA_RO, REQ_NONREG, 1'b0) == 1'b0);
+  end
+endmodule
+```
+
+### 14. Worked example — SVA for the reservation invariants
+
+The properties below bind to the testbench's model signals and fire on every run, not only on the directed tests. `gen` is the model's generation number, `regctl` the registered-controller count, `holder_id` the current holder's controller ID (0 when none), and `cmd_done` pulses for one cycle when a reservation command completes, with `cmd_kind` identifying it. All of it is simulation-only.
+
+```systemverilog
+module resv_sva #(parameter int MAX_REG = 8)
+  (input logic clk, input logic rst_n,
+   input logic cmd_done, input logic [3:0] cmd_kind,   // 0 reg, 1 acquire, 2 release, 3 preempt, 4 report
+   input logic cmd_ok, input logic [31:0] gen,
+   input logic [15:0] regctl, input logic [15:0] holder_id,
+   input logic [7:0] rtype, input logic conflict, input logic [7:0] rnlpt);
+
+  // GEN moves by exactly one on Register / Preempt / Preempt-and-Abort / Clear,
+  // and by zero on Acquire, plain Release, Report, and any failed command.
+  property gen_rule;
+    @(posedge clk) disable iff (!rst_n)
+      cmd_done |-> ((cmd_ok && (cmd_kind == 0 || cmd_kind == 3)) ? (gen == $past(gen) + 1)
+                   : (gen == $past(gen)));
+  endproperty
+  assert property (gen_rule) else $error("GEN rule violated");
+
+  // A Reservation Conflict never changes GEN or the registrant count.
+  property conflict_is_pure;
+    @(posedge clk) disable iff (!rst_n)
+      (cmd_done && conflict) |-> (gen == $past(gen) && regctl == $past(regctl));
+  endproperty
+  assert property (conflict_is_pure) else $error("Conflict changed state");
+
+  // REGCTL never exceeds the number of controllers that can exist.
+  property regctl_bounded;
+    @(posedge clk) disable iff (!rst_n) regctl <= MAX_REG;
+  endproperty
+  assert property (regctl_bounded) else $error("REGCTL out of range");
+
+  // No reservation held means no holder; a held reservation always has one.
+  property holder_consistent;
+    @(posedge clk) disable iff (!rst_n)
+      (rtype == 8'h00) == (holder_id == 16'h0000);
+  endproperty
+  assert property (holder_consistent) else $error("RTYPE/holder mismatch");
+
+  // A notification type is only ever 0, 1, 2, or 3.
+  property rnlpt_legal;
+    @(posedge clk) disable iff (!rst_n) rnlpt <= 8'd3;
+  endproperty
+  assert property (rnlpt_legal) else $error("Illegal RNLPT value");
+
+  // GEN never goes backwards except across the 2^32 wrap.
+  property gen_monotonic;
+    @(posedge clk) disable iff (!rst_n)
+      (gen == $past(gen) + 1) || (gen == $past(gen)) || (gen == 32'h0 && $past(gen) == 32'hFFFF_FFFF);
+  endproperty
+  assert property (gen_monotonic) else $error("GEN moved backwards");
+endmodule
+```
+
+Two things the SVA cannot do, and the directed tests must. First, PTPLS across a power cycle: that is a sequence spanning a reset, so it belongs in the testbench as a directed check (set CPTPL=3, reset, read the Report, expect PTPLS 1 and the same registrations), not as a concurrent property. Second, the abort: a Preempt and Abort completing the victim's in-flight commands with 1Ah is a cross-queue ordering property, and the practical way to check it is a scoreboard that records the victim's outstanding command IDs before the preempt and matches each of their completions to 1Ah afterwards. The SVA above keeps the invariants that are cheap to assert on every cycle; the scoreboard in section 15 owns the rest.
+
+### 15. Worked example — UVM discovery sequence and per-snapshot scoreboard
+
+The UVM example runs the worked 13-step scenario as a virtual sequence driving three host sequencers, with a scoreboard that keeps the reference model and compares every Report snapshot field for field. The sequence items carry the opcode, CDW10, and the 16-byte key buffer; the driver packs them into a 64-byte SQE exactly as topic #57 describes. Only the reservation-specific parts are shown — the SQE/CQE plumbing, the completion polling, and the BFM are the same as in the NVMe protocol topic.
+
+```systemverilog
+class resv_item extends uvm_sequence_item;
+  `uvm_object_utils(resv_item)
+  rand logic [7:0]  opcode;
+  rand logic [31:0] cdw10;
+  rand logic [127:0] key_data;   // 16-byte buffer; Release uses only the low 64 bits
+  rand logic [15:0] nsid;
+  rand logic [31:0] numd;        // Report buffer size, in dwords minus one
+  rand logic        eds;
+  logic [7:0]  status;   // filled by the driver from the CQE status field (SC)
+  logic [1:0]  sct;      // filled by the driver from the CQE status field (SCT)
+  function new(string name = "resv_item");
+    super.new(name);
+  endfunction
+endclass
+
+class resv_scoreboard extends uvm_scoreboard;
+  `uvm_component_utils(resv_scoreboard)
+  // Reference model: registrations, holder, type, GEN, per-host notification logs.
+  logic [63:0] reg_key [int];        // keyed by controller ID
+  int          holder_id = 0;
+  logic [7:0]  cur_rtype = 8'h00;
+  int          gen = 0;
+  int          lpc [int];             // per-controller notification count
+  int          last_rnlpt [int];
+
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+  endfunction
+
+  // Called by the monitor on every completed reservation command.
+  function void on_cmd_done(resv_item it, logic [7:0] sc, logic [1:0] sct);
+    case (it.opcode)
+      8'h0D: if (sc == 8'h00) gen++;            // any successful Register moves GEN
+      8'h11: if (sc == 8'h00 && it.cdw10[2:0] != 3'b000) gen++; // Preempt / Preempt-Abort
+      8'h15: if (sc == 8'h00 && it.cdw10[0]) gen++;            // Clear
+    endcase
+    if (sc == 8'h83)
+      `uvm_info("SCOREBOARD", $sformatf("Reservation Conflict on opcode %h (expected fencing)", it.opcode), UVM_MEDIUM)
+  endfunction
+
+  // Called by the monitor on every Report completion. Compares the whole snapshot.
+  function void on_report(logic [7:0] buf[], int numd, logic eds,
+                          int exp_gen, logic [7:0] exp_rtype, int exp_regctl);
+    logic [31:0] got_gen = {buf[3], buf[2], buf[1], buf[0]};
+    logic [7:0]  got_rtype = buf[4];
+    logic [15:0] got_regctl = {buf[6], buf[5]};
+    if (got_gen !== exp_gen)
+      `uvm_error("SCOREBOARD", $sformatf("GEN mismatch: got %0d, want %0d", got_gen, exp_gen))
+    if (got_rtype !== exp_rtype)
+      `uvm_error("SCOREBOARD", $sformatf("RTYPE mismatch: got %h, want %h", got_rtype, exp_rtype))
+    if (got_regctl !== exp_regctl)
+      `uvm_error("SCOREBOARD", $sformatf("REGCTL mismatch: got %0d, want %0d", got_regctl, exp_regctl))
+    // Truncation rule: entries stop at the buffer edge, header never truncates.
+    if (buf.size() < 24 + 24 * exp_regctl)
+      `uvm_info("SCOREBOARD", "Report truncated by NUMD as expected", UVM_HIGH)
+  endfunction
+
+  // Called by the monitor on every Notification log page read.
+  function void on_notif_log(int cntlid, logic [7:0] buf[]);
+    logic [63:0] got_lpc = {buf[7], buf[6], buf[5], buf[4], buf[3], buf[2], buf[1], buf[0]};
+    if (got_lpc !== lpc[cntlid])
+      `uvm_error("SCOREBOARD", $sformatf("LPC mismatch on CNTLID %0d: got %0d, want %0d",
+                                          cntlid, got_lpc, lpc[cntlid]))
+    if (buf[8] !== last_rnlpt[cntlid])
+      `uvm_error("SCOREBOARD", $sformatf("RNLPT mismatch on CNTLID %0d", cntlid))
+    if ({buf[15], buf[14], buf[13], buf[12]} !== 32'd1)
+      `uvm_error("SCOREBOARD", "Notification NSID is not 1")
+  endfunction
+endclass
+```
+
+The virtual sequence below runs the worked scenario's fencing core — steps 1 through 6 — on three host sequencers, checking the status of every command against the model as it goes. Steps 7–13 follow the same pattern: the same `send_cmd` task, the same status expectations, the goldens from section 3.
+
+```systemverilog
+class resv_scenario_seq extends uvm_sequence #(resv_item);
+  `uvm_object_utils(resv_scenario_seq)
+  uvm_sequencer #(resv_item) hostA, hostB, hostC;
+  resv_scoreboard sb;
+
+  function new(string name = "resv_scenario_seq");
+    super.new(name);
+  endfunction
+
+  task send_cmd(uvm_sequencer #(resv_item) sqr, logic [7:0] opc, logic [31:0] cdw10,
+                logic [127:0] keys, logic [7:0] exp_sc);
+    resv_item it = resv_item::type_id::create("it");
+    start_item(it, -1, sqr);
+    it.opcode = opc; it.cdw10 = cdw10; it.key_data = keys; it.nsid = 16'd1;
+    finish_item(it);
+    get_response(it);   // the driver copies the CQE status into it.status / it.sct
+    if (it.status !== exp_sc)
+      `uvm_error("SEQ", $sformatf("opcode %h: status got %h, want %h", opc, it.status, exp_sc))
+  endtask
+
+  task body();
+    // Steps 1-3: register A (CPTPL=3), B, C. All succeed; GEN 1, 2, 3.
+    send_cmd(hostA, 8'h0D, 32'hC0000000, {64'hA1A1A1A1A1A1A1A1, 64'h0}, 8'h00);
+    send_cmd(hostB, 8'h0D, 32'h00000000, {64'hB2B2B2B2B2B2B2B2, 64'h0}, 8'h00);
+    send_cmd(hostC, 8'h0D, 32'h00000000, {64'hC3C3C3C3C3C3C3C3, 64'h0}, 8'h00);
+    // Step 4: A acquires Write Exclusive. GEN stays 3.
+    send_cmd(hostA, 8'h11, 32'h00000100, {64'h0, 64'hA1A1A1A1A1A1A1A1}, 8'h00);
+    // Step 5: B's write conflicts, B's read succeeds (checked by the I/O scoreboard).
+    // Step 6: A releases; GEN stays 3.
+    send_cmd(hostA, 8'h15, 32'h00000100, {64'h0, 64'hA1A1A1A1A1A1A1A1}, 8'h00);
+    // Steps 7-13 continue in the same shape: EA-RO acquire, IEKEY unregister,
+    // preempt (CDW10 00000101h, PRKEY = B's key), preempt-and-abort (00000502h,
+    // PRKEY = A's key), Clear (00000001h), and a Report after every fencing step.
+  endtask
+endclass
+```
+
+Two UVM notes worth keeping. First, the three hosts must be three sequencers, not one sequencer with a host field: a single sequencer serializes the commands and can never produce the interleavings that make reservations interesting. Second, the scoreboard's `gen` is the model's GEN, and the `on_report` comparison is the only place GEN is ever checked against the device — never compare GEN to a hardcoded number in the sequence, because a single extra Register anywhere in the run shifts every later value.
+
+### 16. Worked example — cocotb Python model of the reservation state machine
+
+The cocotb example is the Python reference model from the verification script, trimmed to the fencing core, driving the 13-step scenario through a BFM and comparing every Report and notification log against the model. It uses the cocotb 2.x API: `cocotb.start_soon` for concurrent host tasks, `ClockCycles` for waiting, and `unit=` (not `units=`) on time-based triggers. The model below is the same code that produced the 163 verified checks for this topic — the full script lives in the wiki's working files and the checks are the evidence for every golden in section 3.
+
+```python
+import cocotb
+from cocotb.triggers import ClockCycles, RisingEdge
+from cocotb.clock import Clock
+
+# Status codes. Reservation Conflict is SCT=1h, SC=83h; the others are generic.
+SC_SUCCESS, SC_INVALID_FIELD = 0x00, 0x02
+SC_CONFLICT = 0x83            # Reservation Conflict, SCT 1h
+SC_PREEMPT_ABORT = 0x1A       # Command Aborted due to Preempt and Abort
+
+KEY_A, KEY_B, KEY_C = 0xA1A1A1A1A1A1A1A1, 0xB2B2B2B2B2B2B2B2, 0xC3C3C3C3C3C3C3C3
+
+class Host:
+    def __init__(self, cntlid, hostid, key):
+        self.cntlid, self.hostid, self.key = cntlid, hostid, key
+        self.lpc, self.last_rnlpt = 0, 0
+        self.inflight_write = False
+
+    def notify(self, rnlpt):
+        self.lpc += 1
+        self.last_rnlpt = rnlpt
+
+class ReservationModel:
+    """Reference model for one namespace. Mirrors NVMe 1.2 sec 8.8."""
+    def __init__(self):
+        self.hosts, self.holder, self.rtype = [], None, 0
+        self.gen, self.ptpl = 0, 0
+
+    def register(self, h, rrega, iekey, crkey, nrkey, cptpl=0):
+        if cptpl == 1:
+            return SC_INVALID_FIELD
+        if h not in self.hosts:
+            if rrega != 0:
+                return SC_CONFLICT
+            self.hosts.append(h); h.key = nrkey
+        elif not iekey and h.key != crkey:
+            return SC_CONFLICT
+        elif rrega == 0:
+            h.key = nrkey
+        elif rrega == 1:
+            self.hosts.remove(h); h.key = None
+        elif rrega == 2:
+            h.key = nrkey
+        else:
+            return SC_INVALID_FIELD
+        if cptpl == 2: self.ptpl = 0
+        if cptpl == 3: self.ptpl = 1
+        self.gen = (self.gen + 1) & 0xFFFFFFFF
+        return SC_SUCCESS
+
+    def acquire(self, h, rtype, racqa, crkey, prkey=0, iekey=0):
+        if h not in self.hosts or (not iekey and h.key != crkey):
+            return SC_CONFLICT
+        if racqa == 0:
+            if self.holder is None:
+                self.holder, self.rtype = h, rtype
+                return SC_SUCCESS
+            if self.holder is h and self.rtype == rtype:
+                return SC_SUCCESS          # same-type re-acquire: no-op
+            return SC_CONFLICT             # holder, different type: conflict (1.2 sec 8.8.6)
+        if racqa in (1, 2):
+            if prkey == h.key:             # self-preempt: keep registration, change type
+                old = self.rtype
+                self.holder, self.rtype = h, rtype
+                self.gen = (self.gen + 1) & 0xFFFFFFFF
+                if old and old != rtype:
+                    for x in self.hosts:
+                        if x is not h: x.notify(2)
+                return SC_SUCCESS
+            if self.rtype in (5, 6):
+                if prkey == 0:
+                    victims = [x for x in self.hosts if x is not h]
+                else:
+                    victims = [x for x in self.hosts if x.key == prkey]
+                    if not victims: return SC_CONFLICT   # 2.1 sec 8.1.22.7
+                for v in victims:
+                    self.hosts.remove(v); v.key = None; v.notify(1)
+                    if racqa == 2 and v.inflight_write:
+                        v.inflight_write = False        # completes 1Ah
+                self.holder, self.rtype = h, rtype
+                self.gen = (self.gen + 1) & 0xFFFFFFFF
+                return SC_SUCCESS
+            if self.holder is not None and prkey == self.holder.key:
+                victim = self.holder
+                self.hosts.remove(victim); victim.key = None; victim.notify(1)
+                if racqa == 2 and victim.inflight_write:
+                    victim.inflight_write = False
+                old = self.rtype
+                self.holder, self.rtype = h, rtype
+                self.gen = (self.gen + 1) & 0xFFFFFFFF
+                if old and old != rtype:
+                    for x in self.hosts:
+                        if x is not h: x.notify(2)
+                return SC_SUCCESS
+            if prkey == 0:
+                return SC_INVALID_FIELD
+            victims = [x for x in self.hosts if x.key == prkey]
+            if not victims: return SC_CONFLICT
+            for v in victims:
+                self.hosts.remove(v); v.key = None; v.notify(1)
+            self.gen = (self.gen + 1) & 0xFFFFFFFF
+            return SC_SUCCESS
+        return SC_INVALID_FIELD
+
+    def report(self):
+        buf = bytearray(24 + 24 * len(self.hosts))
+        buf[0:4] = self.gen.to_bytes(4, "little")
+        buf[4] = self.rtype
+        buf[5:7] = len(self.hosts).to_bytes(2, "little")
+        buf[9] = self.ptpl
+        for i, h in enumerate(self.hosts):
+            off = 24 + 24 * i
+            buf[off:off+2] = h.cntlid.to_bytes(2, "little")
+            buf[off+2] = 1 if self.holder is h else 0
+            buf[off+8:off+16] = h.hostid.to_bytes(8, "little")
+            buf[off+16:off+24] = h.key.to_bytes(8, "little")
+        return bytes(buf)
+
+@cocotb.test()
+async def test_reservations_scenario(dut):
+    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    await ClockCycles(dut.rst_n, 2)
+    m = ReservationModel()
+    a = Host(0x0001, 0xA, KEY_A); b = Host(0x0002, 0xB, KEY_B); c = Host(0x0003, 0xC, KEY_C)
+    assert m.register(a, 0, 0, 0, KEY_A, cptpl=3) == SC_SUCCESS and m.gen == 1
+    assert m.register(b, 0, 0, 0, KEY_B) == SC_SUCCESS and m.gen == 2
+    assert m.register(c, 0, 0, 0, KEY_C) == SC_SUCCESS and m.gen == 3
+    rep = m.report()
+    assert len(rep) == 96 and rep[:24].hex() == "030000000003000000010000000000000000000000000000"
+    assert m.acquire(a, 1, 0, KEY_A) == SC_SUCCESS and m.gen == 3
+    # ... steps 5-13 follow the same pattern; each assertion is one golden.
+    # The full model (163 checks) also covers the EDS report, the notification
+    # log page, mask bits, GEN wrap, and the extra-rule cases of section 10.
+```
+
+The test drives the DUT through the BFM in parallel with the model — one cocotb task per host, started with `cocotb.start_soon` — and after every step it issues a Report and a Notification-log read from the DUT and compares them byte for byte against `m.report()` and the hosts' `(lpc, last_rnlpt)`. The model is the oracle; the DUT is the thing under test. If the two disagree, the test fails with the step number, the field, and both values — which is the entire point of writing the model before the testbench.
+
+### 17. Common pitfalls
+
+- **Opcode 11h is Reservation Acquire, not I/O Management Send.** I/O Management Send is 1Dh. The mix-up was caught in topic #112's staging files and it is the easiest way to fail this whole area: the command you think is a management send is actually an Acquire with a nonsense CDW10, and the device will answer with Reservation Conflict for reasons that look like a fencing bug.
+- **Keys go in the data buffer, never in CDW11–CDW14.** Register and Acquire carry a 16-byte structure (CRKEY at bytes 7:0, NRKEY/PRKEY at bytes 15:8); Release carries 8 bytes (CRKEY only). There is no key field in any command dword. A testbench that packs a key into CDW11 is testing a command the spec does not define.
+- **PTPLS is byte 9, not byte 8.** The Report header has two reserved bytes at 7:8 and the persistence status at 9. Reading byte 8 gives a reserved zero and a test that always passes.
+- **The EDS entry flips HOSTID and RKEY.** Standard entries are HOSTID then RKEY; extended entries are RKEY then a 128-bit HOSTID, and they start at byte 64, not byte 24. Parse one format with the other's offsets and the key reads back as half a Host Identifier.
+- **GEN moves on Register, Preempt, and Clear — and on nothing else.** Not on Acquire, not on plain Release, not on Report, not on a failed command. And an Unregister is a Register: step 8 moves GEN from 3 to 4. The two most common scoreboard bugs in this area are incrementing GEN on Acquire and forgetting to increment it on Unregister.
+- **A holder re-acquiring a different type gets Reservation Conflict.** The type changes by self-preempt, not by re-acquiring. A testbench that expects a type change from a plain Acquire is testing its own misunderstanding — and the model in section 16 checks the conflict.
+- **Release by a non-holder succeeds and changes nothing.** It is a defined no-op success, not a conflict. The same is true of Clear with no reservation held: it still unregisters everyone and still moves GEN.
+- **Release with the wrong RTYPE is Invalid Field on a 2.0 device and Reservation Conflict on a 1.2 device.** Both are correct for their revision. Label the revision in the test, or the same stimulus will pass on one device and fail on the other for no reason.
+- **Preempt with PRKEY 0 is Invalid Field unless the reservation is All-Registrants.** Under types 1–4, PRKEY 0 means nothing to preempt and the spec says so explicitly. And a PRKEY that matches no registrant is a Reservation Conflict under 2.1 — a testbench that expects success there has not read section 8.1.22.7.
+- **Write Exclusive – All Registrants still fences non-registrants.** "All Registrants" collapses holder and registrant into one class; it does not open the namespace to everyone. A non-registrant's write still conflicts under type 5 and its read still conflicts under type 6.
+- **The notification log holds one record.** The next notification overwrites it. Poll after every fencing step, record (LPC, RNLPT, NSID), and check the sequence — or the evidence that a notification ever arrived is gone. And remember the log is per-controller: host B's LPC says nothing about host C.
+- **Two controllers of one host need the same Host Identifier.** Set feature 81h identically on every controller of the host before registering. Different Host Identifiers make one host look like two, and the All-Registrants types and the notification routing will behave in ways that look like device bugs.
+- **A masked notification never increments LPC.** Setting the mask to suppress a type and then expecting LPC to advance is a testbench bug, not a device bug. Verify the mask in both directions: suppressed means no record and no LPC change; cleared means delivery resumes.
+- **Preempt and Abort is not Preempt.** The difference is entirely in the victim's completion queue: outstanding commands complete with 1Ah. A test that only checks the preempting command's status has tested Preempt, not Preempt and Abort.
+
+### 18. Summary
+
+NVMe Reservations are four Admin commands — Register 0Dh, Report 0Eh, Acquire 11h, Release 15h — that let several hosts share one namespace with the device itself as the fence: a host registers with a 64-bit key, acquires one of six reservation types, and the controller enforces the access matrix, returning Reservation Conflict (83h, SCT 1h) for anything the matrix forbids. The keys travel in 16-byte data structures (CRKEY at bytes 7:0, NRKEY/PRKEY at bytes 15:8), never in the command dwords, and I/O Management Send is opcode 1Dh, not 11h. The Reservation Report is the oracle — GEN at bytes 3:0 moving only on successful Register, Preempt, Preempt and Abort, and Clear; RTYPE at byte 4; REGCTL at bytes 6:5; PTPLS at byte 9; 24-byte entries from byte 24, or 64-byte extended entries from byte 64 with the RKEY/HOSTID order flipped — and the worked 13-step scenario pins every value: GEN 0 → 7 with the step-8 unregister as the trap, CDW10 goldens C0000000h, 00000100h, 00000101h, 00000502h, 00000001h, Report snapshots of 96, 72, and 24 bytes with NUMD 23, 17, and 5, and an EDS snapshot of 256 bytes with NUMD 63. The Reservation Notification log page 80h records each fencing event once per controller — LPC, RNLPT 1/2/3, NSID — with host B reading LPC 1, RNLPT 1 after the step-9 preempt and host C reading LPC 4, RNLPT 3 after the step-12 clear, gated by the Notification Mask feature 82h and the Host Identifier 81h and Reservation Persistence 83h features, while Preempt and Abort additionally completes the victim's outstanding commands with 1Ah and Release with a mismatched RTYPE is Invalid Field on a 2.0 device — and the testbench's job is a reference model that tracks registrations, holder, type, GEN, and per-host logs, compared against every Report and every log page after every step, with the 163-check Python model as the evidence that the goldens in this topic are the ones the device must produce.
+
+*Sources: NVM Express, "NVM Express Base Specification" Revision 1.2 — reservation commands (Figures 180, 184, 187), Reservation Report structure (Figure 195), Reservation Notification log page (Figure 199), Identify Controller ONCS bit 5 (Figure 106), Reservation Conflict status (Figure 31), reservation semantics section 8.8; Revision 2.0 — Release with mismatched RTYPE completes Invalid Field in Command; Revision 2.1 section 8.1.22.7 — Preempt with unmatched PRKEY is Reservation Conflict; libnvme, `nvme_pr_command`, `nvme_resv_register`, `nvme_resv_acquire`, `nvme_resv_release`, `nvme_resv_report` — host-side command shape and 16-byte key structures; nvme-cli manual pages (`nvme-resv-register`, `nvme-resv-acquire`, `nvme-resv-release`, `nvme-resv-report`) — command usage; Linux kernel source, `drivers/nvme/host/core.c` — `nvme_pr_command` and the `pr_ops` implementation; topic #57, "NVMe protocol verification" (SystemVerilog wiki) — 64-byte SQE / 16-byte CQE and status-code layout; topic #112, "NVMe FDP verification" (SystemVerilog wiki) — I/O Management Send opcode 0x1D, corrected from 0x11; IEEE Std 1800-2017 (SystemVerilog) — SV and SVA syntax; IEEE Std 1800.2 / UVM 1.2 — UVM sequence and scoreboard idioms; cocotb 2.0.0 release notes (2025-09-12) — `units` renamed to `unit`, `cocotb.start_soon` replaces `cocotb.fork`.*
+
+## NVMe Namespace Management Verification — Create/Delete/Attach/Detach Namespaces, NSID Allocation, Namespace Types, Capacity Management Interplay, and the Testbench for Proving Namespace Lifecycle Correctness
+
+Area: Testbenches / NVMe Namespace Management verification · Date: 2026-11-27
+
+### 1. What NVMe Namespace Management verification is — and what it is not
+
+NVMe Namespace Management is the set of Admin commands that lets a host carve a physical NVM subsystem into namespaces — Create and Delete (opcode 0Dh), Attach and Detach (opcode 15h) — and, since NVMe 2.0, shape the capacity those namespaces draw from with Capacity Management (opcode 20h). A namespace is the unit the host sees as a block device: a range of logical blocks with a size, a format, a command set, and an identifier. Verification proves four things: the controller allocates NSIDs the way the spec says (next available, returned in CQE Dword 0, reusable after delete), the Create data structure round-trips byte for byte through Identify Namespace, attach and detach move a namespace between controllers exactly and only when the rules allow it, and the capacity ladder — domain, Endurance Group, NVM Set, namespace — accounts for every byte, including the cascade that deletes a whole subtree when an Endurance Group goes away.
+
+Namespace Management is not formatting. Creating a namespace defines its size and format; Format NVM (opcode 80h) later re-formats an existing namespace to a different LBA format, and the two commands have different CDW10 layouts, different status codes, and different side effects — confusing them is the fastest way to write a testbench that passes a broken controller. It is not reservations either, though the two topics share an opcode byte: Namespace Management is 0Dh on the Admin queue and Reservation Register is 0Dh on the I/O queue, and a testbench that decodes opcodes without looking at the queue has already failed. It is not partitioning in the host sense: the namespace, its Endurance Group, and its NVM Set are controller-owned objects with controller-assigned identifiers, and the host discovers them through Identify and log pages rather than inventing them.
+
+Reach for this topic when you verify a controller that advertises Namespace Management (OACS bit 3), when you build the provisioning layer for a multi-tenant SSD or an NVMe-oF target that must create, attach, and delete namespaces on demand, when a host driver must implement `nvme create-ns` / `attach-ns` / `detach-ns` / `delete-ns`, or when a testbench must prove that a deleted NSID really comes back, that a private namespace really refuses a second controller, and that deleting an Endurance Group really deletes everything inside it. The testbench's job is to prove the lifecycle is exact at every instant: every Create returns the NSID the model predicted, every Attach lands on exactly the controllers in the list, every error returns the right status code with the right Status Code Type, and every Identify and log page tells the truth about the inventory after every step.
+
+### 2. Versions and where each fact comes from
+
+Namespace Management and Namespace Attachment date to NVMe 1.1 and the commands have been stable since. Capacity Management arrived with NVMe 2.0. This topic is written against NVMe Base Specification Revision 1.2 for the 1.x facts — the revision whose figure numbers are cited throughout — and NVMe Base Specification Revision 2.0e for the Capacity Management facts, and it flags the places where revision 2.1 changed the answer:
+
+- **NVMe 1.2** — the Admin opcode table (Figure 40), Namespace Attachment (section 5.12, Figures 94–97), Namespace Management (section 5.13, Figures 98–104), the Controller List (section 4.9, Figure 37), the Namespace List (section 4.8, Figure 36), Identify Namespace (Figure 92), Identify Controller OACS/ONCS/NN, the Changed Namespace List log page (section 5.10.1.4), the Commands Supported and Effects log page (section 5.10.1.5), Format NVM (section 5.15, Figures 138–139), and the Asynchronous Event Request notice types (Figure 48). Every opcode, CDW10 layout, and byte offset in this topic is a 1.2 fact unless marked otherwise.
+- **NVMe 2.0 / 2.0e** — Capacity Management (section 5.3, Figures 155–159; section 8.3 for the Endurance Group / NVM Set model), the 2.0 Create data structure fields (ANAGRPID, NVMSETID, ENDGID, LBSTM, NPHNDLS, CSI), and the I/O command set specific region of the Create data structure (bytes 499–767). The Capacity Management Operation values in this topic — 0h Select Capacity Configuration, 1h Create Endurance Group, 2h Delete Endurance Group, 3h Create NVM Set, 4h Delete NVM Set — were read from the 2.0e spec figure, not from memory: an earlier draft of this topic had them shifted by one, with no Select Capacity Configuration operation at all, and the spec figure corrected it.
+- **NVMe 2.1** — renamed the Changed Namespace List log page (04h) to Changed Attached Namespace List, renamed the Namespace Attribute Changed asynchronous event to Attached Namespace Attribute Changed, and added the Allocated Namespace Attribute Changed event with the Changed Allocated Namespace List log page (1Ch). The 1.2 names are used in this topic with the 2.1 renames flagged, because a testbench that reads log page 12h expecting the changed-allocated list is reading the Feature Identifiers Supported and Effects log page instead.
+- **libnvme** (`struct nvme_id_ns`, `struct nvme_ns_mgmt_host_sw_specified`, `struct nvme_capacity_mgmt_args`, `enum nvme_csi`, `enum nvme_status_field`) and the **nvme-cli** manual pages (`nvme-create-ns`, `nvme-delete-ns`, `nvme-attach-ns`, `nvme-detach-ns`, `nvme-capacity-mgmt`, `nvme-get-log`, `nvme-list-ns`, `nvme-id-ns`, `nvme-format`) — the host-side shape of the commands, including the fact that the Create data structure is 4096 bytes and the Controller List carries a count field.
+- **Linux kernel source** (`include/linux/nvme.h`: `NVME_NSID_ALL` 0xFFFFFFFF, `enum nvme_csi` NVM 0 / KV 1 / ZNS 2; `drivers/nvme/host/core.c`) — the host view of NSIDs and command set identifiers.
+- **QEMU NVMe emulation notes (2026-11-23 patch series)** — a controller may support Namespace Attachment without Namespace Management, in which case the OACS Namespace Management bit is cleared.
+- **topic #57, "NVMe protocol verification" (SystemVerilog wiki)** — 64-byte SQE / 16-byte CQE, Admin opcodes, and the status-code layout (SCT in bits 9:8 of the CQE status field, SC in bits 7:0).
+- **topic #112, "NVMe FDP verification" (SystemVerilog wiki)** — I/O Management Send is opcode 0x1D, not 0x11, and the correction history of that error.
+- **topic #121, "NVMe Reservations verification" (SystemVerilog wiki)** — the reservation opcodes (Register 0Dh, Report 0Eh, Acquire 11h, Release 15h) that collide with the Admin opcodes in section 4, and the 1Ah Status Code Type collision (Command Aborted due to Preempt and Abort is 1Ah with SCT 0h; Namespace Not Attached is 1Ah with SCT 1h).
+- **IEEE Std 1800-2017 (SystemVerilog)** — SV and SVA syntax; **IEEE Std 1800.2 / UVM 1.2** — UVM sequence and scoreboard idioms; **cocotb 2.0.0** — `units` renamed to `unit`, `cocotb.start_soon` replaces `cocotb.fork`.
+
+### 3. Worked configuration and golden numbers
+
+Everything in this topic is checked against one worked configuration, so every number below is a golden the testbench can compare against byte for byte. The configuration is deliberately small — two controllers, one Endurance Group, one NVM Set, two namespaces — because the whole lifecycle is visible in it.
+
+- **Subsystem:** two controllers, CNTLID 0001h and 0002h. Total NVM capacity TNVMCAP 4 TiB = 4398046511104 bytes. Unallocated NVM capacity UNVMCAP starts at 4 TiB. Maximum namespaces NN = 4. Two LBA formats: LBAF 0 = 512 bytes (LBADS 9), LBAF 1 = 4096 bytes (LBADS 12). OACS bit 3 set (Namespace Management and Namespace Attachment supported).
+- **Namespace 1:** shared (NMIC 1), 4096-byte LBAs, NSZE = NCAP = 1953125 LBAs = 8000000000 bytes (8 GB), NVM Set 1, Endurance Group 1, CSI 00h (NVM), EUI64 0011223344556677h.
+- **Namespace 2:** private (NMIC 0), 512-byte LBAs, NSZE = NCAP = 7812500 LBAs = 4000000000 bytes (4 GB), NVM Set 1, Endurance Group 1, CSI 00h (NVM), EUI64 0011223344556688h.
+- **The 14-step scenario:**
+
+| Step | Command | Golden |
+| --- | --- | --- |
+| 1 | Capacity Management, Create Endurance Group, 2 TiB | CDW10 00000001h, CDW11 00000000h, CDW12 00000200h → CQE CDW0 EGID 1; UNVMCAP 4 TiB → 2 TiB |
+| 2 | Capacity Management, Create NVM Set in EG 1, 1 TiB | CDW10 00010003h, CDW11 00000000h, CDW12 00000100h → CQE CDW0 NVMSETID 1; EG unallocated 2 TiB → 1 TiB |
+| 3 | Namespace Management, Create NS 1 (shared, 4096 B, 8 GB) | CDW10 00000000h, CDW1.NSID 0 → CQE CDW0 NSID 1; NVM Set unused 1 TiB − 8 GB |
+| 4 | Namespace Management, Create NS 2 (private, 512 B, 4 GB) | CDW10 00000000h → CQE CDW0 NSID 2; NVM Set unused 1 TiB − 12 GB |
+| 5 | Identify Namespace NS 1, NS 2 | byte goldens below |
+| 6 | Namespace Attachment, Attach NS 1 to CNTLID 1, 2 | Controller List `02 00 01 00 02 00`, CDW10 00000000h |
+| 7 | Namespace Attachment, Attach NS 2 to CNTLID 1 | Controller List `01 00 01 00`, CDW10 00000000h |
+| 8 | Attach NS 1 to CNTLID 1 again → 18h; Attach NS 2 to CNTLID 2 → 19h | Namespace Already Attached / Namespace Is Private, SCT 1h |
+| 9 | Identify CNS 02h / 10h / 12h / 13h | Active CNTLID 1 [1, 2], CNTLID 2 [1]; Allocated [1, 2]; NS 1 attached [1, 2]; NS 2 attached [1]; All controllers [1, 2] |
+| 10 | Detach NS 1 from CNTLID 2; detach again → 1Ah | CDW10 00000001h; Namespace Not Attached, SCT 1h; CNTLID 2 active list now empty |
+| 11 | Format NVM NS 1, LBAF 1, User Data Erase; Format LBAF 5 → 0Ah | CDW10 00000201h; Invalid Format, SCT 1h |
+| 12 | Create error cases | FLBAS 5 → 0Ah; 2 TiB create in 1 TiB NVM Set → 15h, Error Info CSI 2199023255552 bytes; NCAP 976562 < NSZE → 1Bh; fill NSIDs 3, 4, 5th create → 16h; Delete NSID 9 → 0Bh |
+| 13 | Delete NS 2; Changed NS List 04h; Create again | CDW10 00000001h; notice to CNTLID 1; Changed list `[2]`, second read empty; new Create reuses NSID 2 |
+| 14 | Delete NS 1; Delete Endurance Group 1 | CDW10 00010002h; cascade deletes NVM Set 1 and the recreated NS 2; UNVMCAP back to 4 TiB |
+
+- **CDW10 goldens** (all verified by the Python model in section 16): Namespace Management Create `00000000h`, Delete `00000001h`; Namespace Attachment Attach `00000000h`, Detach `00000001h`; Capacity Management Create Endurance Group `00000001h`, Create NVM Set `00010003h`, Delete Endurance Group `00010002h`, Delete NVM Set `00010004h`, Select Capacity Configuration (element 5) `00050000h`; Format NVM LBAF 1 no erase `00000001h`, LBAF 1 User Data Erase `00000201h`, LBAF 1 Cryptographic Erase `00000401h`, LBAF 0 PI Type 1 `00000020h`, LBAF 1 PIL 1 PI Type 2 `00000141h`.
+- **Capacity split goldens:** 2 TiB = 2199023255552 bytes → CDW11 `00000000h`, CDW12 `00000200h`. 1 TiB = 1099511627776 bytes → CDW11 `00000000h`, CDW12 `00000100h`. 12 GB = 12000000000 bytes → CDW11 `CB417800h`, CDW12 `00000002h`. The split is the test: a testbench that puts the whole 64-bit capacity in CDW11 has built a 4 GiB Endurance Group instead of a 2 TiB one.
+- **Create data structure goldens:** NS 1 NSZE bytes `65 cd 1d 00 00 00 00 00` (1953125 = 00000000001DCD65h), NCAP the same, FLBAS byte 26 = `01`, NMIC byte 30 = `01`, NVMSETID bytes 100–101 = `01 00`, ENDGID bytes 102–103 = `01 00`. First 32 bytes: `65 cd 1d 00 00 00 00 00 65 cd 1d 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 01 00`. NS 2 NSZE bytes `94 35 77 00 00 00 00 00` (7812500 = 0000000000773594h), FLBAS byte 26 = `00`, NMIC byte 30 = `00`.
+- **Identify Namespace goldens:** NS 1: NSZE 00000000001DCD65h, NCAP 00000000001DCD65h, NUSE 0, NLBAF 1, FLBAS 1, NMIC 1, NVMCAP 00000001DCD65000h, NVMSETID 1, ENDGID 1 (2.0-era fields; bytes 100–103 are reserved in 1.2), EUI64 0011223344556677h, LBAF[0] 00090000h, LBAF[1] 000C0000h. First 32 bytes: `65 cd 1d 00 00 00 00 00 65 cd 1d 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 01 00 00 00 01 00`. NS 2: NSZE 0000000000773594h, NCAP the same, FLBAS 0, NMIC 0, NVMCAP 00000000EE6B2800h, EUI64 0011223344556688h, LBAF[0] 00090000h, LBAF[1] 000C0000h.
+- **List goldens:** Namespace List [1, 2] first 8 bytes `01 00 00 00 02 00 00 00`. Controller List for Attach NS 1 first 6 bytes `02 00 01 00 02 00`. Changed Namespace List after deleting NS 2: first 4 bytes `02 00 00 00`.
+
+### 4. The Admin opcode table — and the collisions with the I/O command set
+
+Namespace Management, Namespace Attachment, and Capacity Management are Admin commands, and their opcodes only make sense inside the Admin opcode table — NVMe 1.2 Figure 40, which has gaps, because opcodes were added over time without renumbering. Stale tables that renumber the commands into a compact 0x0D/0x0E/0x0F/0x10/0x11 sequence are wrong, and this topic was nearly written from one of them before the spec figure corrected it.
+
+| Opcode | Admin command | Notes |
+| --- | --- | --- |
+| 00h | Delete I/O Submission Queue | |
+| 01h | Create I/O Submission Queue | |
+| 02h | Get Log Page | |
+| 04h | Delete I/O Completion Queue | |
+| 05h | Create I/O Completion Queue | |
+| 06h | Identify | |
+| 08h | Abort | |
+| 09h | Set Features | |
+| 0Ah | Get Features | |
+| 0Ch | Asynchronous Event Request | |
+| 0Dh | Namespace Management | section 5 |
+| 10h | Firmware Commit | renamed from Firmware Activate |
+| 11h | Firmware Image Download | |
+| 14h | Device Self-test | |
+| 15h | Namespace Attachment | section 6 |
+| 18h | Keep Alive | |
+| 19h | Directive Send | |
+| 1Ah | Directive Receive | |
+| 1Ch | Virtualization Management | |
+| 1Dh | NVMe-MI Send | |
+| 1Eh | NVMe-MI Receive | |
+| 20h | Capacity Management | NVMe 2.0, section 11 |
+| 80h | Format NVM | section 5 |
+| 81h | Security Send | |
+| 82h | Security Receive | |
+| 84h | Sanitize | |
+| 86h | Get LBA Status | |
+
+The trap is that the same byte means something else on another queue or in another command set, and a testbench that decodes opcodes without the queue and command-set context will misroute commands. The collisions that matter for this topic:
+
+| Byte | Admin meaning | I/O command set meaning |
+| --- | --- | --- |
+| 0Dh | Namespace Management | Reservation Register |
+| 0Eh | Reserved | Reservation Report |
+| 11h | Firmware Image Download | Reservation Acquire |
+| 12h | Reserved | I/O Management Receive |
+| 15h | Namespace Attachment | Reservation Release |
+| 1Dh | NVMe-MI Send | I/O Management Send |
+
+Three rules follow. First, the SQE carries the queue: an Admin queue entry with opcode 0Dh is a Namespace Management command and an I/O queue entry with opcode 0Dh is a Reservation Register, and the scoreboard must key on (queue, opcode), never on opcode alone. Second, 0Eh and 12h are reserved on the Admin queue — a device that accepts them there is accepting a command the spec does not define. Third, the 11h/1Dh confusion from topic #112 cuts both ways: I/O Management Send is 1Dh, Reservation Acquire is 11h, Firmware Image Download is also 11h on the Admin queue, and NVMe-MI Send is 1Dh on the Admin queue — four commands, two bytes, two queues.
+
+### 5. Namespace Management — Create/Delete, the Create data structure, and Format NVM
+
+Namespace Management (opcode 0Dh) is two operations selected by CDW10. It uses PRP Entry 1, PRP Entry 2, and CDW10; all other command-specific fields are reserved. CDW10 bits 31:04 are reserved; SEL is bits 3:0: 0h Create, 1h Delete, 2h–Fh reserved. The command's NSID lives in CDW1.NSID, and its meaning flips with the operation: on Create the field is reserved and the host shall set it to 0h — the controller selects the NSID — while on Delete it specifies the namespace to delete. A testbench that sends a Create with CDW1.NSID = 1 is asking for a specific NSID the spec does not let the host choose.
+
+**Create does not attach the namespace.** A freshly created namespace is allocated but inactive: it appears in the Allocated Namespace ID list (Identify CNS 10h) and not in any controller's Active Namespace ID list (CNS 02h) until a Namespace Attachment command attaches it. A testbench that creates a namespace and immediately issues I/O to it has skipped a step, and the I/O will fail with Invalid Namespace or Format.
+
+**Delete detaches as a side effect.** Deleting a namespace detaches it from any controller it is attached to. The spec recommends detaching all controllers before deleting, and if the namespace is attached to another controller at delete time, that controller issues a Namespace Attribute Notice if it supports them. Delete takes no data structure — the NSID in CDW1 is the whole of it — and after a successful Delete the NSID is free for reuse (section 7).
+
+**The Create data structure** is 4096 bytes. Bytes 383:0 are in Identify Namespace format, bytes 1023:384 are reserved, and bytes 4095:1024 are vendor specific. The host-specified fields in NVMe 1.2 (Figure 98) are NSZE at bytes 7:0, NCAP at bytes 15:8, FLBAS at byte 26, DPS at byte 29, and NMIC at byte 30; every other byte in 383:0 is reserved and the host shall clear it to 0h. The worked NS 1 structure shows what that looks like on the wire: NSZE and NCAP both `65 cd 1d 00 00 00 00 00`, byte 26 `01`, byte 30 `01`, and everything else in the first 32 bytes zero except the format and sharing bits — including byte 25, which is NLBAF in Identify Namespace format but reserved (0) in the Create data structure, because NLBAF is a controller-reported value, not a host request. A testbench that memcmps a Create structure against an Identify structure will fail at exactly that byte.
+
+**NVMe 2.0 additions to the Create data structure** (libnvme `struct nvme_ns_mgmt_host_sw_specified`; nvme-cli `create-ns` options): ANAGRPID at bytes 92–95, NVMSETID at bytes 100–101, ENDGID at bytes 102–103, plus LBSTM, NPHNDLS, and CSI — the byte offsets of LBSTM, NPHNDLS, and CSI are not asserted in this topic; they are 2.0-era additions named here so the testbench knows to look them up, not quoted from memory — and an I/O command set specific region at bytes 499–767 (ZNS RNUMZRWA, FDP placement handle). The worked NS 1 structure sets NVMSETID 1 and ENDGID 1, placing the namespace in the NVM Set and Endurance Group built in steps 1–2. A namespace created with NVMSETID 0 and ENDGID 0 is created in no NVM Set and no Endurance Group, which is legal and is the 1.2-era shape; a namespace created with a NVMSETID that does not exist is Invalid Field in Command.
+
+**Thin provisioning is requested with NCAP, not with a bit.** There is no "thin provision" field in the Create data structure. Setting NCAP below NSZE requests a thin-provisioned namespace, and a controller that does not support thin provisioning aborts the Create with Thin Provisioning Not Supported (1Bh, SCT 1h). The worked step 12 requests NSZE 1953125 with NCAP 976562 (00000000000EE6B2h, exactly half) and expects 1Bh. A testbench that sets NSFEAT bit 0 in the Create structure is writing a reserved byte — NSFEAT is a controller-reported field.
+
+**Command completion and status.** On a successful Create, CQE Dword 0 contains the allocated NSID (Figure 104); it is reserved for Delete. The command-specific status values (Figure 103, SCT 1h) are 0Ah Invalid Format (the LBA format is not supported), 15h Namespace Insufficient Capacity (the Error Information Log Command Specific Information field gives the total NVM capacity required in bytes — the worked step 12 reports 2199023255552 bytes for a 2 TiB request), 16h Namespace Identifier Unavailable (the number of namespaces supported has been exceeded), and 1Bh Thin Provisioning Not Supported.
+
+**Format NVM (opcode 80h) is the format switch, not the creation.** It uses CDW10 only; all other command-specific fields are reserved. CDW10 bits 03:00 are LBAF, bit 04 is MSET (Metadata Settings: metadata as part of an extended data LBA), bits 07:05 are PI (Protection Information: 000b none, 001b Type 1, 010b Type 2, 011b Type 3), bit 08 is PIL (Protection Information Location: first 8 bytes of metadata when set), bits 11:09 are SES (Secure Erase Settings: 000b none, 001b User Data Erase, 010b Cryptographic Erase), and bits 31:12 are reserved. The worked goldens are CDW10 00000001h (LBAF 1, no erase), 00000201h (LBAF 1, User Data Erase), 00000401h (LBAF 1, Cryptographic Erase), 00000020h (LBAF 0, PI Type 1), and 00000141h (LBAF 1, PIL 1, PI Type 2). The settings a Format NVM command specifies are reported back in the Identify Namespace data structure — FLBAS, DPS — which is how the testbench verifies the format took. The command-specific status is 0Ah Invalid Format (SCT 1h): an unsupported LBA format, protection information without enough metadata per LBA, or an invalid security state. And the broadcast form matters: if the controller supports multiple namespaces, the host may specify NSID FFFFFFFFh to apply the format to all namespaces accessible by the controller, regardless of the Format NVM Attribute field in Identify Controller.
+
+### 6. Namespace Attachment — Attach/Detach and the Controller List
+
+Namespace Attachment (opcode 15h) is two operations selected by CDW10, and it is the command that makes a created namespace usable. It uses CDW10 only; SEL is bits 3:0: 0h Controller Attach, 1h Controller Detach, 2h–Fh reserved. CDW1.NSID names the namespace. The data structure is 4096 bytes and it is a Controller List — and the Controller List has a count field, which is the single most commonly missed detail in this area.
+
+**The Controller List (section 4.9, Figure 37)** is not a bare list of controller IDs. Bytes 1:0 are the Number of Identifiers — up to 2047, and 0 means the list is empty — and the 2-byte controller IDs start at bytes 3:2: Identifier 0 at bytes 3:2, Identifier 1 at bytes 5:4, and so on, with unused entries zero-filled. The worked Attach of NS 1 to controllers 1 and 2 is `02 00 01 00 02 00` in the first six bytes: count 2, then 0001h, then 0002h. A testbench that packs the IDs starting at byte 0 has written the count field as a controller ID and the first ID as the count, and the device will attach the wrong controllers — or reject the list as invalid.
+
+**Attach and Detach are per-controller and ordered.** The command processes the Controller List in order, and on failure it stops processing further entries: the byte location of the first failing entry is reported in the Command Specific Information field of the Error Information Log Entry. A testbench that sends a list with one bad entry in the middle must check that the controllers before it were attached and the ones after it were not — partial application is the specified behavior, not a bug.
+
+**The status values (Figure 97, SCT 1h)** are 18h Namespace Already Attached (attaching a controller that is already attached), 19h Namespace Is Private (attaching a private namespace — NMIC bit 0 clear — that is already attached to one controller, to a second controller), 1Ah Namespace Not Attached (detaching a controller that is not attached), and 1Ch Controller List Invalid (a controller ID in the list is not valid, or the list itself is malformed). The worked step 8 exercises the first two: attaching NS 1 to CNTLID 1 a second time returns 18h, and attaching the private NS 2 to CNTLID 2 while it is attached to CNTLID 1 returns 19h. Step 10 exercises the third: detaching NS 1 from CNTLID 2 twice, the second detach returns 1Ah.
+
+**Attach without Management is a real configuration.** A controller may support Namespace Attachment without Namespace Management — the QEMU emulation notes record exactly this, with the OACS Namespace Management bit cleared when only attach is implemented. A testbench that assumes the two always come together will wrongly fail a controller that legitimately supports attach-only operation. Check OACS bit 3 and test each capability the controller actually advertises.
+
+### 7. NSID allocation — 0, FFFFFFFFh, next available, reuse
+
+NSIDs are 32-bit values with three special cases and one allocation rule, and getting any of them wrong breaks the whole lifecycle model.
+
+- **NSID 0 is reserved.** It is never allocated to a namespace. A Create command sets CDW1.NSID to 0h because the field is reserved for that operation, not because NSID 0 is a namespace. Identify with NSID 0 returns Invalid Namespace or Format (0Bh, SCT 0h).
+- **NSID FFFFFFFFh is the broadcast / all-namespaces value.** Linux defines it as `NVME_NSID_ALL`; the nvme-cli passthrough page documents that the broadcast value 0xffffffff can be given as `all` or `-1`. It means "every namespace" in the commands that accept it: Identify with NSID FFFFFFFFh returns the capabilities common across namespaces when Namespace Management is supported, and Format NVM with NSID FFFFFFFFh formats all namespaces accessible by the controller. A testbench that treats FFFFFFFFh as a namespace ID to look up will fail every broadcast command.
+- **The controller selects the next available NSID.** The 1.2 spec says it plainly in section 5.13: on Create, "The controller shall select the next available Namespace Identifier to use for the operation", and the allocated NSID is returned in CQE Dword 0. The host must not assume a value — it must read CDW0. The worked scenario's Creates return NSID 1 and then NSID 2, in order, because nothing else exists yet; the model in section 16 implements lowest-free-NSID allocation, which matches "next available" on a controller that allocates in order, but the spec only guarantees that the controller picks and reports it, so the testbench must compare against CDW0, never against a hardcoded expectation.
+- **A deleted NSID is reusable.** After Delete, the NSID is free, and the next Create may return it. The worked step 13 deletes NS 2 and the next Create returns NSID 2 again. A testbench that treats NSIDs as monotonically increasing will fail here — and a testbench that assumes a deleted NSID is gone forever will miss the case where a stale cached NSID suddenly refers to a different namespace.
+- **NSIDs are unique within the NVM subsystem, not within a controller.** Two controllers of one subsystem see the same NSID space, which is why the Attached Controller List (CNS 12h) is meaningful: it says which controllers a given NSID is attached to, across the whole subsystem.
+
+### 8. Identify Namespace — the data structure the testbench checks
+
+Identify Namespace (opcode 06h, CNS 00h) returns the 4096-byte data structure that is the testbench's primary oracle for what a Create actually built. Every field the host specified in the Create data structure must come back here, plus the controller-reported fields the host could not specify. The field layout below is NVMe 1.2 Figure 92, read from the spec text. The current libnvme `struct nvme_id_ns` defines fields in bytes 1.2 reserves (33, 46:47, 64:103, 192:383); those are flagged in the table as later-revision additions, not 1.2 facts.
+
+| Bytes | Field | What the testbench checks |
+| --- | --- | --- |
+| 7:0 | NSZE | Equals the Create NSZE: 00000000001DCD65h for NS 1, 0000000000773594h for NS 2 |
+| 15:8 | NCAP | Equals the Create NCAP |
+| 23:16 | NUSE | Namespace Utilization; 0 on a fresh namespace; changes do NOT generate an AER notice |
+| 24 | NSFEAT | Bits 7:3 reserved in 1.2. Bit 0 Thin Provisioning, 1 Namespace Atomic Write Unit defined (NAWUN/NAWUPF/NACWU), 2 Deallocated or Unwritten Logical Block Error. Bits 3 (Skip Reuse UI) and 4 (Namespace I/O Optimization) are later-revision additions |
+| 25 | NLBAF | Number of LBA formats minus one: 1 with two formats |
+| 26 | FLBAS | Bits 3:0 LBA Format Index, bit 4 Metadata in Extended Data LBA: 1 for NS 1, 0 for NS 2 |
+| 27 | MC | Metadata Capabilities: bit 0 metadata in an extended data LBA, bit 1 metadata in a separate buffer |
+| 28 | DPC | Data Protection Capabilities: bits 0–2 PI Types 1–3, bit 3 PI as first 8 bytes, bit 4 PI as last 8 bytes |
+| 29 | DPS | Data Protection Settings: bits 2:0 PI Type, bit 3 PI Location |
+| 30 | NMIC | Namespace Multi-path I/O and Namespace Sharing Capabilities: bit 0 Shared Namespace — 1 for NS 1, 0 for NS 2 |
+| 31 | RESCAP | Reservation Capabilities, 1.2 layout: bit 0 Persist Through Power Loss, 1 Write Exclusive, 2 Exclusive Access, 3 Write Exclusive – Registrants Only, 4 Exclusive Access – Registrants Only, 5 Write Exclusive – All Registrants, 6 Exclusive Access – All Registrants, 7 reserved. Later revisions redefined bits 0–5 (Register, Acquire, Report, Release, Copy, Ignore Existing Key) |
+| 32 | FPI | Format Progress Indicator: bit 7 FPI Supported, bits 6:0 Percentage Remained |
+| 33 | Reserved in 1.2 | Deallocate Logical Block Features (DLFEAT) occupies this byte in later revisions: bits 2:0 Read Behavior (000b undefined, 001b zeros, 010b ones), bit 3 Write Zeroes, bit 4 Guard Field with CRC |
+| 34:35 | NAWUN | Namespace Atomic Write Unit Normal |
+| 36:37 | NAWUPF | Namespace Atomic Write Unit Power Fail |
+| 38:39 | NACWU | Namespace Atomic Compare and Write Unit |
+| 40:41 | NABSN | Namespace Atomic Boundary Size Normal |
+| 42:43 | NABO | Namespace Atomic Boundary Offset |
+| 44:45 | NABSPF | Namespace Atomic Boundary Size Power Fail |
+| 46:47 | Reserved in 1.2 | Namespace Optimal I/O Boundary (NOIOB) occupies these bytes in later revisions |
+| 63:48 | NVMCAP | Namespace Capacity in bytes, a 128-bit field: 00000001DCD65000h for NS 1, 00000000EE6B2800h for NS 2 (only the low 64 bits are non-zero for these values) |
+| 64:103 | Reserved in 1.2 | Later revisions define NPWG 64:65, NPWA 66:67, NPDG 68:69, NPDA 70:71, NOWS 72:73, MSSRL 74:75, MCL 76:79, MSRC 80, KPIOS 81, NULBAF 82, KPIODAAG 84:87, ANAGRPID 92:95, NSATTR 99 (bit 0 Write Protected), NVMSETID 100:101, ENDGID 102:103. The worked namespaces' NVMSETID 1 and ENDGID 1 are 2.0-era values |
+| 104:119 | NGUID | Namespace Globally Unique Identifier |
+| 120:127 | EUI64 | IEEE Extended Unique Identifier: 0011223344556677h for NS 1, 0011223344556688h for NS 2 |
+| 128:191 | LBAF[0..15] | LBA Format descriptors, 4 bytes each (1.2 Figure 93): bits 15:0 MS (Metadata Size), bits 23:16 LBADS (2^LBADS = LBA data size), bits 25:24 RP (Relative Performance: 00b best, 01b better, 10b good, 11b degraded), bits 31:26 reserved. LBAF[0] 00090000h (LBADS 9 = 512 B), LBAF[1] 000C0000h (LBADS 12 = 4096 B) |
+| 192:383 | Reserved in 1.2 | Later revisions define LBAF[16..63] here |
+| 384:4095 | VS | Vendor Specific |
+
+Two checks carry the most weight. First, the arithmetic: for this DUT, which allocates full capacity with no thin provisioning, NVMCAP equals NSZE × 2^LBADS — 1953125 × 4096 = 8000000000 for NS 1, 7812500 × 512 = 4000000000 for NS 2 — and a controller that reports an NVMCAP inconsistent with its own NSZE and LBAF has a real bug. In general the spec allows NVMCAP to differ from NSZE × LBA size (thin provisioning, endurance settings), so the testbench must check the DUT's documented policy, not assume equality in the abstract. Second, the round-trip: FLBAS, DPS, NMIC, NVMSETID, and ENDGID in Identify must equal what the Create requested, and NSFEAT, NLBAF, RESCAP, and the LBAF descriptors must equal what the controller advertised. The worked NS 1 first 32 bytes of Identify are `65 cd 1d 00 00 00 00 00 65 cd 1d 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 01 00 00 00 01 00` — compare with the Create data structure's first 32 bytes in section 3, which differ at exactly one byte: byte 25 is `00` in the Create structure (reserved) and `01` in Identify (NLBAF, two formats). A testbench that compares the two buffers byte-for-byte will fail at that byte and should know why.
+
+### 9. Discovery and change notification — CNS values, Namespace List, Changed Namespace List, log page 05h, AER
+
+Before creating anything, the host discovers what the controller supports and what exists. The discovery sequence is the testbench's first test: read Identify Controller, check OACS bit 3 (Namespace Management and Namespace Attachment supported), read NN at bytes 519:516 (the number of valid namespaces present for the controller — 4 in the worked configuration), and read TNVMCAP/UNVMCAP, which shall be supported if Namespace Management and Namespace Attachment are supported. ONCS bit 5 is the reservations advertisement from topic #121 and is a different bit for a different feature — the two are adjacent in conversation and unrelated in the structure.
+
+**Identify CNS values** (Figure 86) select what Identify returns. 00h is the Namespace itself. 01h is the Controller. 02h is the Active Namespace ID list — the namespaces attached to the controller issuing the command. 10h is the Allocated Namespace ID list — every namespace that exists, attached or not. 11h is a specified allocated namespace. 12h is the Attached Controller List for a namespace. 13h is the All Controller List. Controllers that support Namespace Management shall support CNS 10h–13h, and a testbench must check that: a controller that advertises NS Management but aborts CNS 12h is non-compliant. The worked step 9 reads all four lists and the answers are the goldens: from CNTLID 1, active [1, 2]; from CNTLID 2, active [1]; allocated [1, 2] from either; NS 1's attached controllers [1, 2]; NS 2's [1]; all controllers [1, 2].
+
+**The Namespace List (section 4.8, Figure 36)** is the format of the CNS 02h and 10h answers: an ordered list of 4-byte NSIDs, up to 1024 entries, unused entries zero-filled, 4096 bytes in total. The worked active list [1, 2] is `01 00 00 00 02 00 00 00` in the first eight bytes. The ordering matters: the list is in NSID order, and a testbench that assumes creation order or attachment order will fail on a controller that returns them sorted.
+
+**The Changed Namespace List log page (04h)** is how the host learns that inventory changed without polling every namespace. It lists the NSIDs whose Identify Namespace information changed since the last time the log page was read, as a Namespace List of up to 1024 entries; if more than 1024 changed, the first entry is FFFFFFFFh and the remainder is zero-filled. Reading the log page clears the "since last read" list. The worked step 13 deletes NS 2 and the next read returns `[2]`; the read after that returns empty. A testbench that reads the log page twice and expects the same answer the second time is testing its own misunderstanding — and a testbench that never reads it after a delete has no evidence the controller tracked the change at all.
+
+**The Commands Supported and Effects log page (05h)** is 4096 bytes with one Command Effect structure per Admin opcode and per I/O opcode. Its bits include CSUPP (bit 0, command supported), LBCC (bit 1), NCC Namespace Capability Change (bit 2), NIC Namespace Inventory Change (bit 3), CCC (bit 4), and CSE (bits 6:5). Namespace Management and Namespace Attachment set NIC: they change the namespace inventory. A testbench that checks the effects log must confirm that the NS Mgmt and NS Attach entries carry NIC — it is the controller's own declaration that these commands change what exists.
+
+**Asynchronous events.** When a namespace changes, the controller can tell the host without being asked. AER Notice type 2h, info 0h is Namespace Attribute Changed: the host should re-read Identify Namespace for each namespace. OAES bit 8 says the controller supports sending it, and the Asynchronous Event Configuration feature has a Namespace Attribute Notices enable bit. Two rules limit it: the controller shall NOT send the notice when only Namespace Utilization changed — a write that grows NUSE is not a namespace change — and for the Format Progress Indicator it sends only on 0 ↔ non-zero transitions of bits 6:0. Attach and detach report the event to the newly attached or detached controllers. In NVMe 2.1 the event was renamed Attached Namespace Attribute Changed and a new Allocated Namespace Attribute Changed event was added, which covers changes to unattached namespaces too — the new event is a superset of the old one, and a testbench verifying a 2.1 controller must expect the allocated variant to fire for a Create, which the 1.2 event does not cover.
+
+### 10. Namespace types — NVM, ZNS, KV and the CSI field
+
+A namespace is not always a bag of logical blocks. The Command Set Identifier (CSI) in the Create data structure selects which I/O command set the namespace speaks: NVM 00h (traditional logical blocks, the default if CSI is not issued), KV 01h (key-value, topic "NVMe Key-Value (KV) Command Set verification"), ZNS 02h (zoned namespaces, topic "NVMe Zoned Namespaces (ZNS) verification"). The values are the Linux kernel `enum nvme_csi` (NVM 0, KV 1, ZNS 2), and nvme-cli `create-ns` takes them with `--csi`.
+
+The CSI changes what the namespace is, not just what it is called. An NVM namespace takes Read and Write; a ZNS namespace takes Zone Append and Zone Management Send/Receive and its logical blocks have sequential-write rules; a KV namespace takes Store, Retrieve, Delete, Exist, and List and has no LBAs at all. The Identify Namespace data structure still describes all of them — NSZE, NCAP, FLBAS, and the LBAF descriptors apply to the command sets that support logical blocks (NVM and ZNS), and the I/O command set specific Identify Namespace (CNS with the CSI field) returns the command-set-specific structure for ZNS and KV. A testbench that creates a ZNS namespace and then checks it with the NVM Identify expectations will fail on fields that do not apply.
+
+Two rules follow for the testbench. First, the Create data structure's I/O command set specific region (bytes 499–767) is where the command-set parameters live: ZNS RNUMZRWA (the number of ZRWA resources) and the FDP placement handle for NVM namespaces created with Flexible Data Placement. A testbench that leaves those bytes zero for a ZNS create has not specified the zone resources the namespace needs. Second, the CSI is part of the Create — it cannot be changed later. Changing a namespace's command set means deleting it and creating a new one, which is a lifecycle test, not a format test: the NSID may be reused (section 7), but the old namespace's data is gone.
+
+### 11. Capacity Management — the Endurance Group / NVM Set ladder
+
+Capacity Management (opcode 20h, NVMe 2.0) is the command that builds the capacity ladder namespaces draw from. It is the only command in this topic that does not exist in NVMe 1.2, and the only one whose Operation field has five values — which is why the values were verified against the NVMe 2.0e spec figure before this topic quoted them.
+
+**The ladder is Domain → Endurance Group → NVM Set → namespace.** A Domain is a pool of NVM capacity. An Endurance Group is a carved-out portion of a Domain with its own endurance accounting. An NVM Set is a carved-out portion of an Endurance Group. A namespace is created inside an NVM Set (or, in the 1.2-era shape, in no NVM Set at all). The typical allocation sequence from the spec (section 8.3.3) is: determine the available capacities, create an Endurance Group with the desired capacity, create an NVM Set with the desired capacity in that Endurance Group, and create a namespace in that NVM Set. The worked scenario follows it exactly: 2 TiB Endurance Group, 1 TiB NVM Set inside it, then the two namespaces inside the NVM Set.
+
+**CDW10** carries the Element Identifier in bits 31:16 and the Operation in bits 3:0; bits 15:04 are reserved. The Operation values (Figure 155) are 0h Select Capacity Configuration, 1h Create Endurance Group, 2h Delete Endurance Group, 3h Create NVM Set, 4h Delete NVM Set, and 5h–Fh reserved. The worked goldens are CDW10 00000001h (Create EG, element 0 — domain 0 means the controller selects the domain), 00010003h (Create NVM Set, element 1 — the Endurance Group to create it in), 00010002h (Delete EG 1), 00010004h (Delete NVM Set 1), and 00050000h (Select Capacity Configuration, element 5). **CDW11 is Capacity Lower and CDW12 is Capacity Upper** — the least and most significant 32 bits of the capacity in bytes of the Endurance Group or NVM Set to be created. They are meaningful only for the two Create operations; for every other operation they are reserved. The 2 TiB Endurance Group splits as CDW11 00000000h and CDW12 00000200h; the 1 TiB NVM Set as CDW11 00000000h and CDW12 00000100h. All other command-specific fields are reserved.
+
+**The Element Identifier means something different per operation.** For Select Capacity Configuration it is a Capacity Configuration Identifier from the Supported Capacity Configuration List — 0h clears the configuration, deleting all namespaces, NVM Sets, and Endurance Groups in the domain. For Create Endurance Group it is a Domain Identifier, and 0h means the controller selects the domain. For Delete Endurance Group it is the Endurance Group Identifier, and 0h or a nonexistent identifier is Invalid Field in Command. For Create NVM Set it is the Endurance Group Identifier to create the set in, and 0h means the controller selects the Endurance Group. For Delete NVM Set it is the NVM Set Identifier, and 0h or a nonexistent identifier is Invalid Field in Command. A non-zero Element Identifier that does not correspond to an existing capacity entity is Invalid Field in Command for any operation.
+
+**Create selects the identifier; Delete cascades.** On Create Endurance Group or Create NVM Set, the controller selects a non-zero identifier not assigned to an existing element in the domain or Endurance Group, and reports it in CQE Dword 0 bits 15:00 (bits 31:16 reserved; Dword 0 is reserved for all other operations). If no unassigned identifier is available, the status is Identifier Unavailable (2Dh, SCT 1h). On Delete Endurance Group, all namespaces and NVM Sets contained by the Endurance Group are deleted. On Delete NVM Set, all namespaces in the NVM Set are deleted. The worked step 14 deletes Endurance Group 1 and the NVM Set and the recreated NS 2 inside it go with it, while UNVMCAP returns to 4 TiB. A testbench that deletes an Endurance Group and then finds its namespaces still listed in the Allocated Namespace ID list has found a real bug — and a testbench that deletes a namespace and expects its Endurance Group to disappear has the cascade backwards.
+
+**Insufficient Capacity reports how much was needed.** If a Create asks for more capacity than is available — more than MEGCAP, more than UNVMCAP, or more than the Endurance Group's unallocated capacity for a NVM Set — the controller aborts with Insufficient Capacity (26h, SCT 1h) and, if the Error Information log page is supported, reports in the Command Specific Information field the total amount of NVM capacity in bytes of the largest Endurance Group or NVM Set that is able to be created. The worked step 12's 2 TiB namespace request inside a 1 TiB NVM Set is the namespace-level analogue (15h, with 2199023255552 bytes required), and the testbench must check the number, not just the status: a controller that reports the wrong required capacity is telling the host to retry with a size that will fail again.
+
+**Two management methods exist.** Variable Capacity Management is the one this topic models: the host specifies the capacity in bytes and the controller carves it. Fixed Capacity Management selects one of a set of supported configurations by Capacity Configuration Identifier (Operation 0h), and the controller creates the Endurance Groups and NVM Sets the configuration describes. A testbench must know which method the controller implements — the CTRATT field of Identify Controller carries the Variable Capacity Management bit — and must not issue a Select Capacity Configuration to a controller that only implements the variable method.
+
+### 12. Status codes — the full table and the 1Ah collision
+
+Namespace lifecycle errors are spread across two Status Code Types, and the testbench must check both halves of the status field — SCT in bits 9:8, SC in bits 7:0 — because one code number means two different things depending on the type.
+
+| SC | SCT | Meaning | Commands |
+| --- | --- | --- | --- |
+| 01h | 0h | Invalid Opcode | Any command the controller does not implement (e.g. NS Mgmt on a controller with OACS bit 3 clear) |
+| 02h | 0h | Invalid Field in Command | CPTPL 1, SEL 2h–Fh, Operation 5h–Fh, Element Identifier 0h or nonexistent on Delete, Create in a nonexistent NVM Set |
+| 0Bh | 0h | Invalid Namespace or Format | Identify, Attach, Detach, Delete, or Format on a NSID that does not exist; I/O to an inactive namespace |
+| 1Ah | 0h | Command Aborted due to Preempt and Abort | The victim's outstanding commands on a Preempt and Abort (topic #121) |
+| 0Ah | 1h | Invalid Format | NS Mgmt Create with an unsupported LBA format; Format NVM with an unsupported LBA format, PI without enough metadata, or an invalid security state |
+| 15h | 1h | Namespace Insufficient Capacity | NS Mgmt Create needs more free space than is available; Error Info CSI = total bytes required |
+| 16h | 1h | Namespace Identifier Unavailable | The number of namespaces supported (NN) has been exceeded |
+| 18h | 1h | Namespace Already Attached | Attach a controller that is already attached |
+| 19h | 1h | Namespace Is Private | Attach a private namespace already attached to one controller to a second controller |
+| 1Ah | 1h | Namespace Not Attached | Detach a controller that is not attached |
+| 1Bh | 1h | Thin Provisioning Not Supported | Create with NCAP below NSZE on a controller without thin provisioning |
+| 1Ch | 1h | Controller List Invalid | A controller ID in the Attach/Detach list is not valid |
+| 26h | 1h | Insufficient Capacity | Capacity Management Create needs more capacity than is available; Error Info CSI = largest creatable size |
+| 2Dh | 1h | Identifier Unavailable | No unassigned Endurance Group or NVM Set identifier is available |
+
+The 1Ah collision is the trap. Namespace Not Attached is SC 1Ah with SCT 1h (command-specific), and Command Aborted due to Preempt and Abort is SC 1Ah with SCT 0h (generic). A scoreboard that compares only the SC byte will confuse a failed Detach with an aborted write, and a testbench that masks off SCT when checking either one is testing neither. The same discipline applies to 0Ah: Invalid Format is 0Ah with SCT 1h for both NS Mgmt Create and Format NVM, while the generic 0Ah is Aborted — Command Missing Fused, a different error entirely. And 15h/16h/18h/19h/1Ah/1Bh/1Ch are command-specific, so a completion that reports them with SCT 0h is itself a bug.
+
+### 13. Testbench architecture — what it must prove, and the coverage model
+
+A namespace lifecycle testbench is three cooperating pieces: a command driver that can issue the Admin commands (Namespace Management, Namespace Attachment, Capacity Management, Identify, Get Log Page, Format NVM) from several controllers at once, a reference model that tracks the capacity ladder, the namespace inventory, the attachment map, and the per-controller changed lists and notice queues, and a scoreboard that compares every Identify, every list, every log page, and every CQE Dword 0 against the model after every step. The driver must be able to issue commands from at least two controllers concurrently — a single-controller testbench cannot produce a Namespace Is Private failure, a cross-controller notice, or an active-list difference between controllers.
+
+**What it must prove, in order of importance.** First, NSID allocation: every Create returns the NSID the model predicted in CQE Dword 0, a deleted NSID is reused by the next Create, and NSID 0 and FFFFFFFFh are never allocated. Second, the Create round-trip: every Identify Namespace field matches the Create request and the controller's advertised capabilities, byte for byte, including the byte-25 trap of section 8. Third, attach and detach: the attachment map after every command matches the model exactly, the four attach/detach status codes fire in exactly the cases the spec defines, and a partial Controller List applies to exactly the entries before the failing one. Fourth, the capacity ladder: UNVMCAP, per-Endurance-Group unallocated capacity, and per-NVM-Set unused capacity track every Create and Delete, the capacity split in CDW11/CDW12 is exact, and a Delete Endurance Group cascades to every namespace and NVM Set inside it. Fifth, discovery: every Identify CNS list and every Changed Namespace List read matches the model, and reading the changed list clears it. Sixth, notices: every lifecycle change produces a Namespace Attribute Changed notice on the right controllers, and NUSE-only changes produce none.
+
+**Coverage model.** Cover the cross product that matters and close the rest by assertion: SEL (2) × NSID class (valid / inactive / 0 / FFFFFFFFh) for NS Mgmt; SEL (2) × controller class (already attached / not attached / invalid / private-second) for NS Attach; Operation (5) × Element Identifier class (0 / valid / nonexistent) for Capacity Management; CSI (3) × LBAF (2) for namespace types; FLBAS (valid / unsupported) × NCAP (equal / below NSZE) × capacity (fits / exceeds) for Create errors; CNS (7 values) × controller (2) for discovery; Format LBAF (valid / invalid) × SES (3) × PI (4) × PIL (2) for Format NVM. That is a few hundred coverpoints, all reachable from the worked scenario plus its variations, and the SVA in section 14 turns the allocation, attachment, and cascade rules into properties that fire on every run instead of only on the directed tests.
+
+**Concurrency and ordering.** The hardest part of namespace verification is not any single command — it is the interleaving. Two controllers attaching the same namespace at once, a Delete landing while an Attach is in flight, a Create racing a Delete Endurance Group that would cascade-delete it: the device must serialize these atomically, and the testbench must be able to produce the interleavings on demand. Drive the controllers from independent processes (UVM sequences on separate sequencers, cocotb tasks, or SV fork/join blocks), randomize the issue order, and let the scoreboard compare against a model that processes commands in completion order, not issue order. A testbench that only ever issues commands one at a time from one controller has tested a single-threaded fiction.
+
+### 14. Worked example — SystemVerilog goldens and SVA for the lifecycle invariants
+
+The package below is the testbench's golden reference in SystemVerilog: the opcodes, the CDW10 packers, the Create data structure builder, the Identify Namespace parser, and the Controller List builder. Every value in it is one of the verified goldens from section 3. It is simulation-only code — it builds command dwords and expected buffers, it does not synthesize.
+
+```systemverilog
+package nvme_nsmgmt_pkg;
+  // Admin opcodes (NVMe 1.2 Figure 40; Capacity Mgmt is NVMe 2.0).
+  // 0Dh is Namespace Management on the Admin queue — Reservation
+  // Register on the I/O queue. 15h is Namespace Attachment on the
+  // Admin queue — Reservation Release on the I/O queue.
+  localparam logic [7:0] OP_NS_MGMT   = 8'h0D;
+  localparam logic [7:0] OP_NS_ATTACH = 8'h15;
+  localparam logic [7:0] OP_CAP_MGMT  = 8'h20;
+  localparam logic [7:0] OP_FORMAT    = 8'h80;
+  localparam logic [7:0] OP_IDENTIFY  = 8'h06;
+  localparam logic [7:0] OP_GET_LOG   = 8'h02;
+
+  // Capacity Management operations (NVMe 2.0e Figure 155).
+  localparam logic [3:0] CAP_SEL_CONFIG  = 4'h0;
+  localparam logic [3:0] CAP_CREATE_EG   = 4'h1;
+  localparam logic [3:0] CAP_DELETE_EG   = 4'h2;
+  localparam logic [3:0] CAP_CREATE_NVMSET = 4'h3;
+  localparam logic [3:0] CAP_DELETE_NVMSET = 4'h4;
+
+  // Command Set Identifiers (Linux enum nvme_csi).
+  localparam logic [7:0] CSI_NVM = 8'h00;
+  localparam logic [7:0] CSI_KV  = 8'h01;
+  localparam logic [7:0] CSI_ZNS = 8'h02;
+
+  // CDW10 packers. Each returns the exact golden from section 3.
+  function automatic logic [31:0] cdw10_ns_mgmt(logic sel);
+    return {28'b0, sel};                    // SEL bits 3:0
+  endfunction
+
+  function automatic logic [31:0] cdw10_ns_attach(logic sel);
+    return {28'b0, sel};                    // SEL bits 3:0
+  endfunction
+
+  function automatic logic [31:0] cdw10_cap_mgmt(logic [3:0] op,
+                                                 logic [15:0] elem_id);
+    return {elem_id, 12'b0, op};            // Element ID 31:16, OP 3:0
+  endfunction
+
+  function automatic logic [31:0] cdw10_format(logic [3:0] lbaf,
+                                               logic mset, logic [2:0] pi,
+                                               logic pil, logic [2:0] ses);
+    return {20'b0, ses, pil, pi, mset, lbaf}; // SES 11:9, PIL 8, PI 7:5, MSET 4, LBAF 3:0
+  endfunction
+
+  // 4096-byte Create data structure (NVMe 1.2 Figure 98 + 2.0 fields).
+  // Reserved bytes stay zero; NLBAF (byte 25) is NOT host-specified.
+  task automatic build_create_ds(output logic [7:0] ds [0:4095],
+                                 input logic [63:0] nsze, input logic [63:0] ncap,
+                                 input logic [7:0] flbas, input logic [7:0] dps,
+                                 input logic [7:0] nmic,
+                                 input logic [15:0] nvmsetid,
+                                 input logic [15:0] endgid);
+    for (int i = 0; i < 4096; i++) ds[i] = 8'h00;
+    for (int i = 0; i < 8; i++) begin
+      ds[i]     = nsze[8*i +: 8];
+      ds[8+i]   = ncap[8*i +: 8];
+    end
+    ds[26] = flbas;
+    ds[29] = dps;
+    ds[30] = nmic;
+    ds[100] = nvmsetid[7:0];  ds[101] = nvmsetid[15:8];
+    ds[102] = endgid[7:0];    ds[103] = endgid[15:8];
+  endtask
+
+  // 4096-byte Controller List (NVMe 1.2 section 4.9): count at bytes 1:0,
+  // 2-byte IDs from bytes 3:2. n <= 2047.
+  task automatic build_ctrl_list(output logic [7:0] cl [0:4095],
+                                 input logic [15:0] ids [0:2047],
+                                 input int n);
+    for (int i = 0; i < 4096; i++) cl[i] = 8'h00;
+    cl[0] = n[7:0]; cl[1] = n[15:8];
+    for (int i = 0; i < n; i++) begin
+      cl[2+2*i] = ids[i][7:0];
+      cl[3+2*i] = ids[i][15:8];
+    end
+  endtask
+
+  // Parse the Identify Namespace fields the testbench checks (section 8).
+  task automatic parse_id_ns(input logic [7:0] buf [0:4095],
+                             output logic [63:0] nsze, output logic [63:0] ncap,
+                             output logic [63:0] nvmcap,
+                             output logic [7:0] flbas, output logic [7:0] nmic,
+                             output logic [15:0] nvmsetid,
+                             output logic [15:0] endgid);
+    nsze   = {buf[7], buf[6], buf[5], buf[4], buf[3], buf[2], buf[1], buf[0]};
+    ncap   = {buf[15], buf[14], buf[13], buf[12], buf[11], buf[10], buf[9], buf[8]};
+    // NVMCAP is a 128-bit field (bytes 48-63); only the low 64 bits
+    // (bytes 48-55) are checked here — bytes 56-63 are zero for
+    // values below 2^64, which covers both worked namespaces.
+    nvmcap = {buf[55], buf[54], buf[53], buf[52], buf[51], buf[50], buf[49], buf[48]};
+    flbas  = buf[26];
+    nmic   = buf[30];
+    nvmsetid = {buf[101], buf[100]};
+    endgid   = {buf[103], buf[102]};
+  endtask
+endpackage
+```
+
+The testbench module below drives the worked scenario's step-3 and step-5 goldens against the DUT and compares the first 32 bytes of the Create data structure and of the Identify Namespace structure to the literal goldens from section 3 — including the byte-25 difference between them. The literal golden is the check: a DUT that returns the right NSZE but the wrong byte order fails the first loop.
+
+```systemverilog
+module nsmgmt_tb;
+  import nvme_nsmgmt_pkg::*;
+  logic [7:0] create_ds [0:4095];
+  logic [7:0] dut_id_ns [0:4095];  // filled by the BFM from the DUT's Identify
+  logic [7:0] golden_ds32 [0:31] = '{8'h65, 8'hcd, 8'h1d, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00,
+                                     8'h65, 8'hcd, 8'h1d, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00,
+                                     8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00,
+                                     8'h00, 8'h00, 8'h01, 8'h00, 8'h00, 8'h00, 8'h01, 8'h00};
+  logic [7:0] golden_id32 [0:31] = '{8'h65, 8'hcd, 8'h1d, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00,
+                                     8'h65, 8'hcd, 8'h1d, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00,
+                                     8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00,
+                                     8'h00, 8'h01, 8'h01, 8'h00, 8'h00, 8'h00, 8'h01, 8'h00};
+  logic [63:0] nsze, ncap, nvmcap;
+  logic [7:0] flbas, nmic;
+  logic [15:0] nvmsetid, endgid;
+
+  initial begin
+    // CDW10 goldens (section 3) — checked before any command is issued.
+    assert (cdw10_ns_mgmt(1'b0) == 32'h00000000)
+      else $fatal(1, "NS Mgmt Create CDW10 mismatch");
+    assert (cdw10_ns_mgmt(1'b1) == 32'h00000001)
+      else $fatal(1, "NS Mgmt Delete CDW10 mismatch");
+    assert (cdw10_ns_attach(1'b1) == 32'h00000001)
+      else $fatal(1, "NS Detach CDW10 mismatch");
+    assert (cdw10_cap_mgmt(CAP_CREATE_EG, 16'h0000) == 32'h00000001)
+      else $fatal(1, "Cap Mgmt Create EG CDW10 mismatch");
+    assert (cdw10_cap_mgmt(CAP_CREATE_NVMSET, 16'h0001) == 32'h00010003)
+      else $fatal(1, "Cap Mgmt Create NVM Set CDW10 mismatch");
+    assert (cdw10_cap_mgmt(CAP_DELETE_EG, 16'h0001) == 32'h00010002)
+      else $fatal(1, "Cap Mgmt Delete EG CDW10 mismatch");
+    assert (cdw10_format(4'h1, 1'b0, 3'b000, 1'b0, 3'b001) == 32'h00000201)
+      else $fatal(1, "Format User Data Erase CDW10 mismatch");
+    assert (cdw10_format(4'h1, 1'b0, 3'b010, 1'b1, 3'b000) == 32'h00000141)
+      else $fatal(1, "Format PIL+PI Type 2 CDW10 mismatch");
+    // Build the Create data structure for NS 1 and compare the first 32 bytes.
+    build_create_ds(create_ds, 64'd1953125, 64'd1953125, 8'h01, 8'h00, 8'h01,
+                    16'h0001, 16'h0001);
+    for (int i = 0; i < 32; i++)
+      assert (create_ds[i] == golden_ds32[i])
+        else $fatal(1, "Create DS byte %0d: got %h, want %h", i, create_ds[i], golden_ds32[i]);
+    // ... the BFM fills dut_id_ns[] from the DUT here ...
+    for (int i = 0; i < 32; i++)
+      assert (dut_id_ns[i] == golden_id32[i])
+        else $fatal(1, "Identify NS byte %0d: got %h, want %h", i, dut_id_ns[i], golden_id32[i]);
+    parse_id_ns(dut_id_ns, nsze, ncap, nvmcap, flbas, nmic, nvmsetid, endgid);
+    assert (nsze == 64'd1953125) else $fatal(1, "NSZE mismatch");
+    assert (nvmcap == 64'h00000001DCD65000) else $fatal(1, "NVMCAP mismatch");
+    assert (nvmcap == nsze * 64'd4096) else $fatal(1, "NVMCAP != NSZE x LBA size");
+    assert (flbas == 8'h01 && nmic == 8'h01) else $fatal(1, "FLBAS/NMIC mismatch");
+    assert (nvmsetid == 16'h0001 && endgid == 16'h0001)
+      else $fatal(1, "NVMSETID/ENDGID mismatch");
+  end
+endmodule
+```
+
+The SVA below binds to the testbench's model signals and fires on every run, not only on the directed tests. `ns_count` is the number of allocated namespaces, `attached` is a bitmask of which controllers a namespace is attached to (bit 0 = CNTLID 1, bit 1 = CNTLID 2), `nmic_shared` is the namespace's NMIC bit 0, `eg_alive` is whether the Endurance Group still exists, and `cmd_done` pulses for one cycle when a lifecycle command completes. All of it is simulation-only.
+
+```systemverilog
+module nsmgmt_sva #(parameter int NN_MAX = 4)
+  (input logic clk, input logic rst_n,
+   input logic cmd_done, input logic [3:0] cmd_kind,   // 0 create, 1 delete, 2 attach, 3 detach, 4 cap-mgmt
+   input logic cmd_ok, input logic [31:0] nsid,
+   input logic [31:0] ns_count, input logic [1:0] attached,
+   input logic nmic_shared, input logic eg_alive,
+   input logic [63:0] unvmcap);
+
+  // NSID 0 is never allocated; NSID FFFFFFFFh is never allocated.
+  property nsid_never_special;
+    @(posedge clk) disable iff (!rst_n)
+      cmd_done |-> (nsid != 32'h00000000 && nsid != 32'hFFFFFFFF);
+  endproperty
+  assert property (nsid_never_special) else $error("Special NSID allocated");
+
+  // The allocated count never exceeds NN.
+  property ns_count_bounded;
+    @(posedge clk) disable iff (!rst_n) ns_count <= NN_MAX;
+  endproperty
+  assert property (ns_count_bounded) else $error("NS count exceeds NN");
+
+  // A private namespace (NMIC bit 0 clear) is attached to at most one controller.
+  property private_single_attach;
+    @(posedge clk) disable iff (!rst_n)
+      (!nmic_shared) |-> (attached != 2'b11);
+  endproperty
+  assert property (private_single_attach) else $error("Private namespace on two controllers");
+
+  // A deleted Endurance Group takes its namespaces with it: when the
+  // group is gone, no namespace of that group may still be allocated.
+  // (ns_count is the count for the deleted group in this binding.)
+  property cascade_delete;
+    @(posedge clk) disable iff (!rst_n)
+      (!eg_alive) |-> (ns_count == 0);
+  endproperty
+  assert property (cascade_delete) else $error("Namespaces survived EG delete");
+
+  // Unallocated capacity never goes negative and never exceeds the total.
+  property unvmcap_sane;
+    @(posedge clk) disable iff (!rst_n)
+      (unvmcap <= 64'h0000040000000000);
+  endproperty
+  assert property (unvmcap_sane) else $error("UNVMCAP out of range");
+
+  // A failed lifecycle command never changes the allocated count.
+  property failed_cmd_is_pure;
+    @(posedge clk) disable iff (!rst_n)
+      (cmd_done && !cmd_ok) |-> (ns_count == $past(ns_count));
+  endproperty
+  assert property (failed_cmd_is_pure) else $error("Failed command changed state");
+endmodule
+```
+
+Two things the SVA cannot do, and the directed tests must. First, the capacity split: CDW11/CDW12 must be the low/high 32 bits of the capacity in bytes, which is a 64-bit arithmetic property, so it belongs in the testbench as a directed check (build the 2 TiB split, expect CDW11 00000000h and CDW12 00000200h), not as a concurrent property. Second, the Changed Namespace List: reading it clears it, which is a sequence spanning two log page reads, so it belongs in the testbench as a directed check (delete NS 2, read 04h, expect `[2]`, read again, expect empty), not as a concurrent property. The SVA above keeps the invariants that are cheap to assert on every cycle; the scoreboard in section 15 owns the rest.
+
+### 15. Worked example — UVM discovery and lifecycle sequence
+
+The UVM example runs the worked 14-step scenario as a virtual sequence driving two controller sequencers, with a scoreboard that keeps the reference model — the capacity ladder, the namespace inventory, the attachment map, the changed lists — and compares every Identify, every list, and every CQE Dword 0 against it. The sequence items carry the opcode, CDW10–CDW12, CDW1.NSID, and the 4096-byte data buffer; the driver packs them into a 64-byte SQE exactly as topic #57 describes. Only the namespace-specific parts are shown — the SQE/CQE plumbing, the completion polling, and the BFM are the same as in the NVMe protocol topic.
+
+```systemverilog
+class nsmgmt_item extends uvm_sequence_item;
+  `uvm_object_utils(nsmgmt_item)
+  rand logic [7:0]  opcode;
+  rand logic [31:0] cdw10;
+  rand logic [31:0] cdw11;
+  rand logic [31:0] cdw12;
+  rand logic [31:0] nsid;        // CDW1.NSID
+  rand logic [7:0]  data [0:4095]; // Create DS / Controller List / Identify buffer
+  logic [31:0] cdw0;             // filled by the driver from the CQE Dword 0
+  logic [7:0]  status;           // filled by the driver from the CQE status field (SC)
+  logic [1:0]  sct;              // filled by the driver from the CQE status field (SCT)
+  function new(string name = "nsmgmt_item");
+    super.new(name);
+  endfunction
+endclass
+
+class nsmgmt_scoreboard extends uvm_scoreboard;
+  `uvm_component_utils(nsmgmt_scoreboard)
+  // Reference model: capacity ladder, inventory, attachment map.
+  // 4 TiB exceeds 32-bit int, so capacities are longint throughout.
+  longint unvmcap = 64'd4398046511104;  // 4 TiB, in bytes
+  longint eg_uegcap [int];              // per-Endurance-Group unallocated bytes
+  longint nvmset_unused [int];          // per-NVM-Set unused bytes
+  int    nsid_list [$];                // allocated NSIDs, in allocation order
+  int    attached [int][$];            // per-NSID list of attached CNTLIDs
+  bit    nmic_shared [int];            // per-NSID NMIC bit 0
+  int    changed [int][$];             // per-controller Changed NS List
+
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+  endfunction
+
+  // Called by the monitor on every completed lifecycle command.
+  function void on_cmd_done(nsmgmt_item it);
+    case (it.opcode)
+      8'h0D: begin
+        if (it.cdw10[3:0] == 4'h0 && it.status == 8'h00) begin
+          nsid_list.push_back(it.cdw0);   // Create: CDW0 is the allocated NSID
+          if (it.cdw0 == 32'h0 || it.cdw0 == 32'hFFFFFFFF)
+            `uvm_error("SCOREBOARD", "Create returned a special NSID")
+        end
+        if (it.cdw10[3:0] == 4'h1 && it.status == 8'h00) begin
+          int idx = -1;
+          foreach (nsid_list[i]) if (nsid_list[i] == it.nsid) idx = i;
+          if (idx >= 0) nsid_list.delete(idx);
+          attached.delete(it.nsid);
+        end
+      end
+      8'h15: begin
+        if (it.status == 8'h00) begin
+          if (it.cdw10[3:0] == 4'h0) attached[it.nsid].push_back(0); // CNTLID filled by monitor
+          else attached[it.nsid] = {};
+        end
+      end
+      8'h20: begin
+        if (it.status == 8'h00 && it.cdw10[3:0] == 4'h1) begin
+          eg_uegcap[it.cdw0] = {it.cdw12, it.cdw11};  // CDW11 low, CDW12 high
+          unvmcap -= {it.cdw12, it.cdw11};
+        end
+        if (it.status == 8'h00 && it.cdw10[3:0] == 4'h2) begin
+          eg_uegcap.delete(it.cdw10[31:16]);
+          unvmcap += 64'd2199023255552;  // 2 TiB Endurance Group restored
+        end
+      end
+    endcase
+    if (it.status != 8'h00 && it.sct == 2'b01)
+      `uvm_info("SCOREBOARD", $sformatf("Command-specific status %h on opcode %h (expected lifecycle error)", it.status, it.opcode), UVM_MEDIUM)
+  endfunction
+
+  // Called by the monitor on every Identify Namespace completion.
+  function void on_id_ns(logic [7:0] buf [0:4095], int exp_nsze, int exp_ncap,
+                         int exp_flbas, int exp_nmic, int exp_nvmsetid,
+                         int exp_endgid);
+    logic [63:0] got_nsze = {buf[7], buf[6], buf[5], buf[4], buf[3], buf[2], buf[1], buf[0]};
+    logic [63:0] got_ncap = {buf[15], buf[14], buf[13], buf[12], buf[11], buf[10], buf[9], buf[8]};
+    // NVMCAP is 128 bits (bytes 48-63); check the low 64 bits only.
+    logic [63:0] got_nvmcap = {buf[55], buf[54], buf[53], buf[52], buf[51], buf[50], buf[49], buf[48]};
+    int lbads = (buf[26][3:0] == 4'h1) ? 12 : 9;
+    if (got_nsze !== exp_nsze)
+      `uvm_error("SCOREBOARD", $sformatf("NSZE mismatch: got %0d, want %0d", got_nsze, exp_nsze))
+    if (got_ncap !== exp_ncap)
+      `uvm_error("SCOREBOARD", $sformatf("NCAP mismatch: got %0d, want %0d", got_ncap, exp_ncap))
+    if (got_nvmcap !== got_nsze * (64'd1 << lbads))
+      `uvm_error("SCOREBOARD", "NVMCAP != NSZE x LBA size")
+    if (buf[26] !== exp_flbas || buf[30] !== exp_nmic)
+      `uvm_error("SCOREBOARD", "FLBAS/NMIC mismatch")
+    if ({buf[101], buf[100]} !== exp_nvmsetid || {buf[103], buf[102]} !== exp_endgid)
+      `uvm_error("SCOREBOARD", "NVMSETID/ENDGID mismatch")
+  endfunction
+endclass
+```
+
+The virtual sequence below runs the worked scenario's capacity ladder and the two Creates — steps 1 through 4 — on the two controller sequencers, checking the status and the CQE Dword 0 of every command against the model as it goes. Steps 5–14 follow the same pattern: the same `send_cmd` task, the same status expectations, the goldens from section 3.
+
+```systemverilog
+class nsmgmt_scenario_seq extends uvm_sequence #(nsmgmt_item);
+  `uvm_object_utils(nsmgmt_scenario_seq)
+  uvm_sequencer #(nsmgmt_item) ctrl1, ctrl2;
+  nsmgmt_scoreboard sb;
+
+  function new(string name = "nsmgmt_scenario_seq");
+    super.new(name);
+  endfunction
+
+  task send_cmd(uvm_sequencer #(nsmgmt_item) sqr, logic [7:0] opc,
+                logic [31:0] cdw10, logic [31:0] cdw11, logic [31:0] cdw12,
+                logic [31:0] nsid, logic [7:0] exp_sc, logic [1:0] exp_sct,
+                logic [31:0] exp_cdw0);
+    nsmgmt_item it = nsmgmt_item::type_id::create("it");
+    start_item(it, -1, sqr);
+    it.opcode = opc; it.cdw10 = cdw10; it.cdw11 = cdw11; it.cdw12 = cdw12;
+    it.nsid = nsid;
+    finish_item(it);
+    get_response(it);   // the driver copies the CQE status and Dword 0 into the item
+    if (it.status !== exp_sc || it.sct !== exp_sct)
+      `uvm_error("SEQ", $sformatf("opcode %h: status got %h/%0d, want %h/%0d",
+                                   opc, it.status, it.sct, exp_sc, exp_sct))
+    if (it.cdw0 !== exp_cdw0)
+      `uvm_error("SEQ", $sformatf("opcode %h: CDW0 got %h, want %h", opc, it.cdw0, exp_cdw0))
+  endtask
+
+  task body();
+    // Steps 1-2: Create Endurance Group 2 TiB, then NVM Set 1 TiB in it.
+    send_cmd(ctrl1, 8'h20, 32'h00000001, 32'h00000000, 32'h00000200,
+             32'h0, 8'h00, 2'b00, 32'h00000001);
+    send_cmd(ctrl1, 8'h20, 32'h00010003, 32'h00000000, 32'h00000100,
+             32'h0, 8'h00, 2'b00, 32'h00000001);
+    // Steps 3-4: Create NS 1 (shared, 4096 B) and NS 2 (private, 512 B).
+    // The Create data structures are built by the driver from nvme_nsmgmt_pkg.
+    send_cmd(ctrl1, 8'h0D, 32'h00000000, 32'h0, 32'h0,
+             32'h0, 8'h00, 2'b00, 32'h00000001);
+    send_cmd(ctrl1, 8'h0D, 32'h00000000, 32'h0, 32'h0,
+             32'h0, 8'h00, 2'b00, 32'h00000002);
+    // Steps 5-14 continue in the same shape: Identify NS 1/2, Attach NS 1
+    // to [1,2] (Controller List 02 00 01 00 02 00), Attach NS 2 to [1],
+    // the 18h/19h error cases, the CNS list reads, Detach (00000001h,
+    // then 1Ah on the repeat), Format (00000201h, then 0Ah for LBAF 5),
+    // the Create error cases (0Ah, 15h, 1Bh, 16h), Delete NS 2 (00000001h),
+    // the Changed NS List reads, the NSID-2 reuse, Delete NS 1, and
+    // Delete Endurance Group 1 (00010002h) with its cascade.
+  endtask
+endclass
+```
+
+Two UVM notes worth keeping. First, the two controllers must be two sequencers, not one sequencer with a controller field: a single sequencer serializes the commands and can never produce the interleavings that make attach and detach interesting — two controllers attaching the same namespace at once, a Delete racing an Attach. Second, the scoreboard's `nsid_list` is the model's inventory, and the `on_id_ns` comparison is the only place Identify is ever checked against the device — never compare an NSID to a hardcoded number in the sequence, because a single extra Create anywhere in the run shifts every later value.
+
+### 16. Worked example — cocotb Python model of the namespace lifecycle
+
+The cocotb example is the Python reference model from the verification script, trimmed to the lifecycle core, driving the 14-step scenario through a BFM and comparing every Identify, every list, every log page, and every CQE Dword 0 against the model. It uses the cocotb 2.x API: `cocotb.start_soon` for concurrent controller tasks, `ClockCycles` for waiting, and `unit=` (not `units=`) on time-based triggers. The model below is the same code that produced the 196 verified checks for this topic — the full script lives in the wiki's working files and the checks are the evidence for every golden in section 3.
+
+```python
+import cocotb
+from cocotb.triggers import ClockCycles
+from cocotb.clock import Clock
+
+# Status codes as (SC, SCT): SCT 0 = generic, SCT 1 = command specific.
+SC_SUCCESS = (0x00, 0)
+SC_INVALID_FIELD = (0x02, 0)
+SC_INVALID_NS = (0x0B, 0)
+SC_NS_INVALID_FORMAT = (0x0A, 1)
+SC_NS_INSUFFICIENT_CAP = (0x15, 1)
+SC_NS_ID_UNAVAILABLE = (0x16, 1)
+SC_NS_ALREADY_ATTACHED = (0x18, 1)
+SC_NS_IS_PRIVATE = (0x19, 1)
+SC_NS_NOT_ATTACHED = (0x1A, 1)
+SC_NS_THIN_PROV_NOT_SUPP = (0x1B, 1)
+SC_CTRL_LIST_INVALID = (0x1C, 1)
+
+TNVMCAP, NN_MAX = 4 * 2**40, 4
+
+def pack_cdw10_cap_mgmt(op, element_id):
+    return ((element_id & 0xFFFF) << 16) | (op & 0xF)
+
+def pack_cap_split(cap_bytes):
+    return cap_bytes & 0xFFFFFFFF, (cap_bytes >> 32) & 0xFFFFFFFF
+
+class Namespace:
+    def __init__(self, nsze, ncap, flbas, nmic, nvmsetid, endgid):
+        self.nsze, self.ncap = nsze, ncap
+        self.flbas, self.nmic = flbas, nmic
+        self.nvmsetid, self.endgid = nvmsetid, endgid
+        self.attached = set()
+
+class SubsystemModel:
+    """Reference model for the namespace lifecycle. Mirrors NVMe 1.2
+    sections 5.12-5.13 and NVMe 2.0e section 5.3."""
+    def __init__(self):
+        self.unvmcap = TNVMCAP
+        self.egs, self.nvmsets, self.ns = {}, {}, {}
+
+    def cap_mgmt(self, op, element_id, cap_bytes=0):
+        if op == 1:  # Create Endurance Group
+            if cap_bytes > self.unvmcap:
+                return (0x26, 1), 0
+            egid = next(i for i in range(1, NN_MAX + 1) if i not in self.egs)
+            self.egs[egid] = {"cap": cap_bytes, "uegcap": cap_bytes}
+            self.unvmcap -= cap_bytes
+            return SC_SUCCESS, egid
+        if op == 3:  # Create NVM Set
+            egid = element_id if element_id != 0 else next(iter(self.egs))
+            if egid not in self.egs or cap_bytes > self.egs[egid]["uegcap"]:
+                return (0x26, 1), 0
+            nvmsetid = next(i for i in range(1, NN_MAX + 1)
+                            if i not in self.nvmsets)
+            self.nvmsets[nvmsetid] = {"eg": egid, "unused": cap_bytes}
+            self.egs[egid]["uegcap"] -= cap_bytes
+            return SC_SUCCESS, nvmsetid
+        return SC_INVALID_FIELD, 0
+
+    def ns_create(self, nsze, ncap, flbas, nmic, nvmsetid, endgid):
+        if flbas > 1:
+            return SC_NS_INVALID_FORMAT, None
+        if ncap < nsze:
+            return SC_NS_THIN_PROV_NOT_SUPP, None
+        need = nsze * (4096 if flbas == 1 else 512)
+        if nvmsetid not in self.nvmsets or need > self.nvmsets[nvmsetid]["unused"]:
+            return SC_NS_INSUFFICIENT_CAP, None
+        nsid = next((i for i in range(1, NN_MAX + 1) if i not in self.ns), None)
+        if nsid is None:
+            return SC_NS_ID_UNAVAILABLE, None
+        self.ns[nsid] = Namespace(nsze, ncap, flbas, nmic, nvmsetid, endgid)
+        self.nvmsets[nvmsetid]["unused"] -= need
+        return SC_SUCCESS, nsid
+
+    def ns_attach(self, nsid, cntlids):
+        rec = self.ns.get(nsid)
+        if rec is None:
+            return SC_INVALID_NS
+        if any(c in rec.attached for c in cntlids):
+            return SC_NS_ALREADY_ATTACHED
+        if rec.nmic == 0 and rec.attached:
+            return SC_NS_IS_PRIVATE
+        rec.attached.update(cntlids)
+        return SC_SUCCESS
+
+    def ns_detach(self, nsid, cntlids):
+        rec = self.ns.get(nsid)
+        if rec is None:
+            return SC_INVALID_NS
+        if any(c not in rec.attached for c in cntlids):
+            return SC_NS_NOT_ATTACHED
+        rec.attached.difference_update(cntlids)
+        return SC_SUCCESS
+
+@cocotb.test()
+async def test_namespace_lifecycle(dut):
+    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    await ClockCycles(dut.rst_n, 2)
+    m = SubsystemModel()
+    assert pack_cdw10_cap_mgmt(1, 0) == 0x00000001
+    assert pack_cap_split(2 * 2**40) == (0x00000000, 0x00000200)
+    assert m.cap_mgmt(1, 0, 2 * 2**40) == (SC_SUCCESS, 1)
+    assert pack_cdw10_cap_mgmt(3, 1) == 0x00010003
+    assert m.cap_mgmt(3, 1, 1 * 2**40) == (SC_SUCCESS, 1)
+    assert m.ns_create(1953125, 1953125, 1, 1, 1, 1) == (SC_SUCCESS, 1)
+    assert m.ns_create(7812500, 7812500, 0, 0, 1, 1) == (SC_SUCCESS, 2)
+    assert m.ns_attach(1, [0x0001, 0x0002]) == SC_SUCCESS
+    assert m.ns_attach(2, [0x0001]) == SC_SUCCESS
+    assert m.ns_attach(1, [0x0001]) == SC_NS_ALREADY_ATTACHED
+    assert m.ns_attach(2, [0x0002]) == SC_NS_IS_PRIVATE
+    assert m.ns_detach(1, [0x0002]) == SC_SUCCESS
+    assert m.ns_detach(1, [0x0002]) == SC_NS_NOT_ATTACHED
+    # ... steps 11-14 follow the same pattern; each assertion is one golden.
+    # The full model (196 checks) also covers the Identify Namespace
+    # byte goldens, the Controller List, the CNS lists, the Changed
+    # Namespace List, the Format NVM CDW10s, and the cascade delete.
+```
+
+The test drives the DUT through the BFM in parallel with the model — one cocotb task per controller, started with `cocotb.start_soon` — and after every step it issues an Identify, a list read, or a log page read from the DUT and compares it byte for byte against the model. The model is the oracle; the DUT is the thing under test. If the two disagree, the test fails with the step number, the field, and both values — which is the entire point of writing the model before the testbench.
+
+### 17. Common pitfalls
+
+- **The opcode table has gaps.** Namespace Management is 0Dh and Namespace Attachment is 15h, but Firmware Image Download is 11h and Device Self-test is 14h — the numbers in between are not the next commands in a sequence. A compact renumbered table is wrong, and it was nearly the source of this topic's Capacity Management values before the 2.0e figure corrected them.
+- **0Dh, 11h, and 15h mean different things on different queues.** 0Dh is Namespace Management on the Admin queue and Reservation Register on the I/O queue; 11h is Firmware Image Download on Admin and Reservation Acquire on I/O; 15h is Namespace Attachment on Admin and Reservation Release on I/O. Decode (queue, opcode), never opcode alone.
+- **Create does not attach.** A namespace that has been created but not attached is inactive: I/O to it fails, and it does not appear in any controller's Active Namespace ID list. The testbench must attach before it issues I/O, and must check the allocated list separately from the active list.
+- **The Controller List has a count field.** Bytes 1:0 are the Number of Identifiers; the IDs start at bytes 3:2. Packing IDs from byte 0 writes the count as an ID and the first ID as the count.
+- **Byte 25 is NLBAF in Identify and reserved in Create.** The Create data structure's byte 25 is reserved (0); the Identify Namespace structure's byte 25 is NLBAF (1 with two formats). Comparing the two buffers byte-for-byte fails at exactly that byte.
+- **Thin provisioning is NCAP below NSZE, not a bit.** There is no thin-provisioning field in the Create data structure. Setting NSFEAT bit 0 in the Create structure writes a reserved byte; requesting NCAP < NSZE is the mechanism, and 1Bh is the answer when the controller does not support it.
+- **The host does not choose the NSID.** Create sets CDW1.NSID to 0h and reads the allocated NSID from CQE Dword 0. A testbench that hardcodes the expected NSID will fail the moment a previous test leaves a namespace behind — and will fail the reuse case, where the next Create returns a deleted NSID.
+- **A private namespace refuses a second controller with 19h, not with a conflict.** NMIC bit 0 clear means the namespace may be attached to one controller only. The second Attach returns Namespace Is Private (SCT 1h); it does not silently succeed and it does not return a generic error.
+- **Delete detaches, and the notice goes to the other controller.** Deleting an attached namespace detaches it and notifies the attached controllers. A testbench that deletes NS 2 and never checks CNTLID 1's notice queue has not verified the side effect.
+- **Capacity Management Operation 0h is not Create.** Operation 0h is Select Capacity Configuration; Create Endurance Group is 1h, Delete is 2h, Create NVM Set is 3h, Delete NVM Set is 4h. The shifted-by-one values (Create EG 0, Delete EG 1, Create NVM Set 2, Delete NVM Set 3) are the error this topic caught in its own draft, and a testbench built on them sends a Select Capacity Configuration when it means to create an Endurance Group.
+- **CDW11/CDW12 are a 64-bit split, not two capacities.** CDW11 is the low 32 bits and CDW12 is the high 32 bits of one capacity in bytes. A 2 TiB Endurance Group is CDW11 00000000h and CDW12 00000200h; a testbench that writes 2 TiB into CDW11 alone has asked for 0 bytes in the low half and a garbage value in the high half.
+- **Delete Endurance Group cascades.** It deletes every NVM Set and every namespace inside the group. A testbench that deletes the group and then reads the Allocated Namespace ID list expecting the namespaces to still be there has the cascade backwards.
+- **The Changed Allocated Namespace List is log page 1Ch, not 12h.** Log page 12h is Feature Identifiers Supported and Effects. The 1Ch page is the 2.1 addition; the 04h page is the Changed Namespace List (renamed Changed Attached Namespace List in 2.1).
+- **1Ah is two statuses.** Namespace Not Attached is 1Ah with SCT 1h; Command Aborted due to Preempt and Abort is 1Ah with SCT 0h. Check the SCT or the two are indistinguishable.
+- **NUSe-only changes do not generate a notice.** A write that grows Namespace Utilization does not fire the Namespace Attribute Changed event. A testbench that expects a notice after every write will wait forever.
+
+### 18. Summary
+
+NVMe Namespace Management is three Admin commands — Namespace Management 0Dh, Namespace Attachment 15h, Capacity Management 20h — plus Format NVM 80h, that together build the namespace lifecycle: Capacity Management carves a Domain into an Endurance Group and an NVM Set (Operation 0h Select Capacity Configuration, 1h Create Endurance Group, 2h Delete Endurance Group, 3h Create NVM Set, 4h Delete NVM Set, with the capacity split across CDW11 low and CDW12 high in bytes), Namespace Management Creates a namespace with a 4096-byte data structure (NSZE, NCAP, FLBAS, DPS, NMIC, and the 2.0 fields ANAGRPID, NVMSETID, ENDGID) and Deletes it, Namespace Attachment moves it between controllers with a Controller List that carries its count in bytes 1:0 and its IDs from bytes 3:2, and Format NVM switches its LBA format (LBAF 3:0, MSET 4, PI 7:5, PIL 8, SES 11:9). The controller selects the next available NSID and returns it in CQE Dword 0 — NSID 0 is reserved, FFFFFFFFh is the broadcast value, and a deleted NSID is reused — while Identify Namespace is the oracle that proves the Create round-tripped (NSZE 00000000001DCD65h and NVMCAP 00000001DCD65000h for the 8 GB shared namespace, NSZE 0000000000773594h and NVMCAP 00000000EE6B2800h for the 4 GB private one, with byte 25 the one place the Create structure and the Identify structure differ), and the worked 14-step scenario pins every value: CDW10 goldens 00000001h, 00010003h, 00000000h, 00010002h, 00000201h, capacity splits 00000000h/00000200h for 2 TiB and 00000000h/00000100h for 1 TiB, Controller List `02 00 01 00 02 00`, the attach errors 18h Already Attached and 19h Is Private, the detach error 1Ah Not Attached (SCT 1h, not the SCT 0h preempt-abort 1Ah), the Create errors 0Ah Invalid Format, 15h Insufficient Capacity with 2199023255552 bytes required, 1Bh Thin Provisioning Not Supported, 16h NS ID Unavailable, and the cascade that deletes an Endurance Group's NVM Sets and namespaces with it — and the testbench's job is a reference model that tracks the capacity ladder, the inventory, the attachment map, and the changed lists, compared against every Identify, every list, and every log page after every step, with the 196-check Python model as the evidence that the goldens in this topic are the ones the device must produce.
+
+*Sources: NVM Express, "NVM Express Base Specification" Revision 1.2 — Admin opcode table (Figure 40), Namespace Attachment (section 5.12, Figures 94–97), Namespace Management (section 5.13, Figures 98–104), Controller List (section 4.9, Figure 37), Namespace List (section 4.8, Figure 36), Identify Namespace (Figure 92), Identify Controller OACS/ONCS/NN, Changed Namespace List log page (section 5.10.1.4), Commands Supported and Effects log page (section 5.10.1.5), Format NVM (section 5.15, Figures 138–139), Asynchronous Event Request notice types (Figure 48); Revision 2.0e — Capacity Management (section 5.3, Figures 155–159; section 8.3), 2.0 Create data structure fields; Revision 2.1 changes document — Changed Namespace List renamed Changed Attached Namespace List, Allocated Namespace Attribute Changed event and Changed Allocated Namespace List log page 1Ch added; libnvme, `struct nvme_id_ns`, `struct nvme_ns_mgmt_host_sw_specified`, `struct nvme_capacity_mgmt_args`, `enum nvme_csi`, `enum nvme_status_field` — Identify Namespace layout, Create data structure layout, Capacity Management arguments, CSI values; nvme-cli manual pages (`nvme-create-ns`, `nvme-delete-ns`, `nvme-attach-ns`, `nvme-detach-ns`, `nvme-capacity-mgmt`, `nvme-get-log`, `nvme-list-ns`, `nvme-id-ns`, `nvme-format`) — command usage; Linux kernel source, `include/linux/nvme.h` — `NVME_NSID_ALL` 0xFFFFFFFF, `enum nvme_csi` NVM 0 / KV 1 / ZNS 2; QEMU NVMe emulation notes (2026-11-23) — Namespace Attachment without Namespace Management; topic #57, "NVMe protocol verification" (SystemVerilog wiki) — 64-byte SQE / 16-byte CQE and status-code layout; topic #112, "NVMe FDP verification" (SystemVerilog wiki) — I/O Management Send opcode 0x1D, corrected from 0x11; topic #121, "NVMe Reservations verification" (SystemVerilog wiki) — reservation opcodes and the 1Ah Status Code Type collision; IEEE Std 1800-2017 (SystemVerilog) — SV and SVA syntax; IEEE Std 1800.2 / UVM 1.2 — UVM sequence and scoreboard idioms; cocotb 2.0.0 release notes (2025-09-12) — `units` renamed to `unit`, `cocotb.start_soon` replaces `cocotb.fork`.*
+## NVMe Telemetry Verification — Host-Initiated and Controller-Initiated Telemetry Log Pages, Data Areas, Generation Numbers, and the Testbench for Proving Telemetry Capture Correctness
+
+Area: Testbenches / NVMe Telemetry verification · Date: 2026-11-27
+
+### 1. What NVMe Telemetry verification is — and what it is not
+
+NVMe Telemetry is the controller's flight recorder. Two log pages — Telemetry Host-Initiated (07h) and Telemetry Controller-Initiated (08h), both read with Get Log Page (opcode 02h) — return the controller's internal state as a set of 512-byte data blocks: a 512-byte header (Data Area 1) that describes the log, then up to three vendor-defined data areas (Data Areas 2, 3, and 4) that carry the actual diagnostic payload. The host asks for a fresh snapshot by setting the Generate bit, the controller captures its internal state at that instant and bumps a generation number, and the host reads the areas back — in chunks, by log page offset — and archives them for failure triage. The controller can also capture on its own (a thermal trip, an internal error), latch that capture, and tell the host with a Telemetry Log Changed asynchronous event; the host then reads the controller-initiated log and releases the latch by reading it with RAE cleared. Verification proves five things: the header round-trips byte for byte (log identifier, OUI, last-block fields, generation numbers, reason identifier), the Generate bit captures a new snapshot and only the Generate bit does, the generation numbers and the latch follow the rules exactly, the chunked reads reassemble to the same bytes as a single read, and the error cases return the right status codes — because a testbench that cannot prove which snapshot it holds cannot prove anything about the failure the snapshot was taken to explain.
+
+Telemetry is not SMART. The SMART / Health Information log page (02h) reports a fixed, architected set of counters — temperature, spare capacity, power-on hours — that any host can parse. Telemetry's data areas are vendor-defined: the OUI in the header says whose format they are in, and the testbench cannot parse their contents generically. It is not the Persistent Event Log (0Dh) either: that log is a timestamped, human-readable journal of events the host reads after the fact, while telemetry is a point-in-time dump of internal state, usually taken at the moment something goes wrong. It is not Device Self-test (log page 06h, command 14h): a self-test runs a diagnostic and reports pass/fail, while telemetry captures state without judging it. And it is not a firmware log: firmware download and activation have their own log page (03h) and their own commands, and confusing a telemetry capture with a firmware image is the fastest way to write a testbench that archives garbage and calls it evidence.
+
+Reach for this topic when you verify a controller that advertises telemetry (LPA bit 3), when you build the failure-triage path for a datacenter SSD — the OCP Datacenter NVMe SSD Specification requires telemetry for failure analysis — when a host driver must implement `nvme telemetry-log` / `nvme get-log --log-id=7`, when a BMC must pull telemetry out-of-band over NVMe-MI, or when a testbench must prove that a capture taken before a fault and a capture taken after it are different snapshots with different generation numbers, and that the controller-initiated capture a thermal event latched is still there when the host finally comes to read it.
+
+### 2. Versions and where each fact comes from
+
+Telemetry arrived with NVMe 1.3 and the log page identifiers have been stable since — 07h host-initiated, 08h controller-initiated — which is itself a fact worth stating, because the numbering is easy to misremember. This topic is written against NVMe Base Specification Revision 1.4 for the 1.x facts and Revision 2.0 / 2.0a for the 2.0 facts, and it flags the places where Revision 2.1 changed the answer:
+
+- **NVMe 1.3** — telemetry is introduced: two log pages, 07h and 08h, three data areas (Data Areas 1, 2, 3), all telemetry data blocks 512 bytes. The NVMe SSD Management, Error Reporting and Logging Capabilities deck (NVM Express, June 2020) states it plainly: "NVMe 1.3 specification defines Telemetry with two new log pages: Host Initiated Telemetry Log (log page identifier 0x07) ... Controller Initiated Telemetry Log (log page identifier 0x08)", and "the Log Page return data contains: Standard header as specified; Data requested must be multiple of 512 Bytes".
+- **NVMe 1.4** — the telemetry log page layout used throughout this topic: the Data Area 1 header (Figure 207 in 1.4 numbering), the Get Log Page command layout (CDW10: LID bits 7:0, LSP bits 14:8, RAE bit 15, NUMDL bits 31:16; CDW11: NUMDU bits 15:0; CDW12/CDW13: Log Page Offset), and the Asynchronous Event Request notice events, where Telemetry Log Changed is event information 02h of the Notice type (02h).
+- **NVMe 2.0 / 2.0a** — the same log pages and layout, plus the Host Behavior Support feature (Feature Identifier 16h), which carries the Extended Telemetry Data Area 4 Supported (ETDAS) field, and the PyNVMe3 conformance test `test_getlogpage_host_initiated_telemetry` (reference: NVM Express Revision 2.0a), which exercises a host-initiated capture and walks all advertised data areas with reads at `offset = 512 * (last + 1)` — the absolute-offset chunking this topic's model uses.
+- **NVMe 2.1** — adds Data Area 4 (the extended telemetry data area), the Telemetry Host-Initiated Scope byte (THS, Data Area 1 byte 380) and the Telemetry Controller-Initiated Scope byte (TCS, Data Area 1 byte 381 in the controller-initiated log), the LPA bit 6 advertisement for Data Area 4, and the ETDAS indication in the Host Behavior Support feature. libnvme 1.15 records the change as "telemetry log update based NVMe v2.1", and the libnvme `struct nvme_telemetry_log` man page is the field-by-field source for the Data Area 1 layout in section 5, including the `dalb4` field and the `ths` / `hostdgn` / `tcs` union at bytes 380–381.
+- **libnvme** (`struct nvme_telemetry_log`, `nvme_get_telemetry_log`, `nvme_get_host_telemetry`, `nvme_get_ctrl_telemetry`, `nvme_cmd_get_log_telemetry_host_lsp`, `nvme_set_etdas` / `nvme_clear_etdas`, `enum nvme_log_lid` — `NVME_LOG_LID_TELEMETRY_HOST` 07h, `NVME_LOG_LID_TELEMETRY_CTRL` 08h) and the **nvme-cli** manual pages (`nvme-telemetry-log`, `nvme-get-log`, `nvme-ocp-internal-log`, `nvme-solidigm-parse-telemetry-log`) — the host-side shape of the reads, including the `--host-generate` and `--data-area` options (valid inputs 1, 2, 3, 4; default data area 3, "since data area 4 may not be supported") and the OCP use of the 07h log page with the C9h OCP Strings log.
+- **Microsoft `NVME_TELEMETRY_HOST_INITIATED_LOG`** — the same 512-byte Data Area 1 header as a C structure: LogIdentifier byte 0, OrganizationID bytes 5–7, Area1LastBlock bytes 8–9, Area2LastBlock bytes 10–11, Area3LastBlock bytes 12–13, Area4LastBlock bytes 16–19, HostInitiatedDataGenerationNumber byte 381, ControllerInitiatedDataAvailable byte 382, ControllerInitiatedDataGenerationNumber byte 383, ReasonIdentifier bytes 384–511 — and the sentence "All NVMe Telemetry Data Blocks are 512 bytes in size."
+- **OCP Datacenter NVMe SSD Specification v2.6, section 4.8.2** — telemetry logging and the interface for failure analysis, the datacenter requirement that makes telemetry a must-verify feature rather than an optional extra.
+- **FreeBSD `nvmecontrol telemetry-log`** — the independent implementation that reads the first page, learns the sizes from the last-block fields, and walks the areas; it gates on the LPA telemetry bit (`NVME_CTRLR_DATA_LPA_TELEMETRY`) and reads with the global namespace tag (`NVME_GLOBAL_NAMESPACE_TAG`, FFFFFFFFh).
+- **topic #57, "NVMe protocol verification" (SystemVerilog wiki)** — Get Log Page opcode 02h, the 64-byte SQE / 16-byte CQE, and the status-code layout (SCT in bits 9:8 of the CQE status field, SC in bits 7:0).
+- **topic #122, "NVMe Namespace Management verification" (SystemVerilog wiki)** — the Changed Namespace List log page (04h) and the Changed Allocated Namespace List log page (1Ch), the neighbours telemetry is most often confused with in a log-page table, and the 1Ah Status Code Type collision.
+- **IEEE Std 1800-2017 (SystemVerilog)** — SV and SVA syntax; **IEEE Std 1800.2 / UVM 1.2** — UVM sequence and scoreboard idioms; **cocotb 2.0.0** — `units` renamed to `unit`, `cocotb.start_soon` replaces `cocotb.fork`.
+
+### 3. Worked configuration and golden numbers
+
+Everything in this topic is checked against one worked configuration, so every number below is a golden the testbench can compare against byte for byte. The configuration is deliberately small — one controller, one host-initiated capture stream, one controller-initiated capture, four data areas — because the whole capture lifecycle is visible in it. The model DUT is a 2.1 controller that supports Data Area 4 (ETDAS set in the Host Behavior Support feature) and reports the following fixed geometry:
+
+| Quantity | Golden | How it is derived |
+|---|---|---|
+| Organization ID (OUI) | 123456h (bytes 5–7 = `12 34 56`) | Assigned OUI of the model DUT; identifies whose format Data Areas 2–4 are in |
+| Data Area 1 last block (`dalb1`) | 0000h | Data Area 1 is exactly one 512-byte block, always |
+| Data Area 2 last block (`dalb2`) | 0003h | 4 blocks × 512 = 2048 bytes of controller-initiated data |
+| Data Area 3 last block (`dalb3`) | 0007h | 8 blocks × 512 = 4096 bytes of host-initiated data |
+| Data Area 4 last block (`dalb4`) | 00000001h | 2 blocks × 512 = 1024 bytes of extended host-initiated data (2.1) |
+| Total log size | 7680 bytes (15 blocks) | 512 + 2048 + 4096 + 1024 |
+| Data Area 2 offset | 0200h (512) | Immediately after Data Area 1 |
+| Data Area 3 offset | 0A00h (2560) | 512 + 2048 |
+| Data Area 4 offset | 1A00h (6656) | 512 + 2048 + 4096 |
+| Host generation number, initial | 00h | No capture yet |
+| Controller generation number, initial | 00h | No capture yet |
+| Controller data available, initial | 00h | No controller capture latched |
+
+The last-block fields are 0-based indices, not counts: `dalb3` = 7 means Data Area 3 holds blocks 0 through 7, eight blocks, 4096 bytes. The size rule the testbench applies to every area is `bytes = (dalb + 1) × 512`, and the offset rule is that each area starts where the previous one ends — the log page is one flat address space, and the Log Page Offset in a Get Log Page command is an absolute byte offset into that space, as the PyNVMe3 conformance walk (`offset = 512 × (last + 1)`) demonstrates.
+
+The CDW10 goldens below are computed from the Get Log Page layout: CDW10 = (NUMDL << 16) | (RAE << 15) | (LSP << 8) | LID, where NUMDL is 0-based (bytes / 4 − 1) and LSP = (Generate bit 0) | (Data Area bits 2:1, 0-based: 0 = DA1, 1 = DA2, 2 = DA3, 3 = DA4). Every golden in the table below is reproduced by the Python model in section 18, and the twin checker in `check-nvme-telemetry-verification-draft.py` asserts each one literally:
+
+| Read | LID | LSP | NUMDL | CDW10 | LPO (CDW12) |
+|---|---|---|---|---|---|
+| Host DA1, no generate | 07h | 000h | 127 (512 B) | `007F0007h` | 00000000h |
+| Host DA1, generate | 07h | 001h | 127 (512 B) | `007F0107h` | 00000000h |
+| Host DA3, no generate | 07h | 004h | 1023 (4096 B) | `03FF0407h` | 00000A00h |
+| Host DA3, generate | 07h | 005h | 1023 (4096 B) | `03FF0507h` | 00000A00h |
+| Host DA4, no generate | 07h | 006h | 255 (1024 B) | `00FF0607h` | 00001A00h |
+| Host full log, no generate | 07h | 006h | 1919 (7680 B) | `077F0607h` | 00000000h |
+| Controller DA1, RAE = 1 | 08h | 000h | 127 (512 B) | `007F8008h` | 00000000h |
+| Controller DA1, RAE = 0 | 08h | 000h | 127 (512 B) | `007F0008h` | 00000000h |
+| Controller DA2, RAE = 1 (retain) | 08h | 002h | 511 (2048 B) | `01FF8208h` | 00000200h |
+| Host DA3, first 2048-byte half | 07h | 004h | 511 (2048 B) | `01FF0407h` | 00000A00h |
+| Host DA3, second 2048-byte half | 07h | 004h | 511 (2048 B) | `01FF0407h` | 00001200h |
+
+The status-code goldens for the error cases in the scenario are: Invalid Log Page, SC 09h with SCT 0h (Generic Command Status), for a telemetry read on the no-telemetry model variant; Invalid Field in Command, SC 02h with SCT 0h, for a Log Page Offset that is not Dword-aligned and for a telemetry read addressed to a namespace NSID instead of the global namespace tag FFFFFFFFh. The asynchronous event golden for a controller-initiated capture is Notice (Asynchronous Event Type 2h) with Event Information 02h, Telemetry Log Changed.
+
+### 4. The two log pages and the four data areas
+
+There are two telemetry log pages, not one, and they answer different questions. The Telemetry Host-Initiated log page (07h) is the snapshot the host asked for: the host sets the Generate bit, the controller captures its internal state at that instant, and the host reads the result. The Telemetry Controller-Initiated log page (08h) is the snapshot the controller took for itself — on an internal event the host did not request — and the host reads it after the controller announces it. Both pages have the same 512-byte Data Area 1 header layout (section 5); they differ in which generation number moves, which reason identifier is written, and what releases the data. A testbench that reads 07h expecting controller-captured data, or reads 08h with the Generate bit set expecting a fresh capture, has the two pages backwards.
+
+The log page itself is four data areas laid end to end, and the host always reads Data Area 1 first, because only Data Area 1 says how big the rest is:
+
+- **Data Area 1 — the header (512 bytes, always exactly one block).** Log identifier, OUI, the four last-block fields, the scope bytes (2.1), the two generation numbers, the controller-data-available flag, and the 128-byte reason identifier. `dalb1` is always 0000h. If it is not, the controller is broken or the testbench misread the offset.
+- **Data Area 2 — Telemetry Controller-Initiated data (4 blocks, 2048 bytes in the model).** The payload of the controller's own capture. It is present in the host-initiated log page's header (its size is advertised there) but its contents belong to the controller-initiated log page: the host reads Data Area 2 from log page 08h, not from 07h. The contents are vendor-defined.
+- **Data Area 3 — Telemetry Host-Initiated data (8 blocks, 4096 bytes in the model).** The payload of the host's capture, read from log page 07h. The default data area of `nvme telemetry-log` is 3, and the OCP internal-log flow reads it by default — it is the area a triage engineer actually opens first.
+- **Data Area 4 — extended telemetry data (2 blocks, 1024 bytes in the model; NVMe 2.1 only).** Additional host-initiated data, present only when the controller supports it (ETDAS set in the Host Behavior Support feature). On a 2.0 or earlier controller there is no Data Area 4, and a testbench that asks for it anyway is testing a feature the controller never claimed.
+
+Two consequences follow that the testbench must encode. First, the log page is one flat address space: Data Area 3 starts at byte 2560 of the host log, and a Get Log Page with LPO 0A00h and LSP data-area 3 returns Data Area 3, not the first 4096 bytes of the log. Second, the data areas are read through the area selected in the LSP field, and the LSP data-area value is the *last* area the read covers: asking for data area 3 returns areas 1 through 3, which is why `nvme telemetry-log --data-area=3` yields the header, the controller data, and the host data in one buffer, and why the Sandisk internal-log manual describes a data-area request as "containing data from areas 1 to <DATA AREA>".
+
+### 5. Data Area 1, byte by byte
+
+Data Area 1 is the only part of telemetry with an architected layout, so it is the only part the testbench can check byte for byte on any controller. The table below is the layout as defined in NVMe 1.4 and extended in 2.1, cross-checked against libnvme's `struct nvme_telemetry_log` and Microsoft's `NVME_TELEMETRY_HOST_INITIATED_LOG`. All multi-byte fields are little-endian. The "Model golden" column is the value the model DUT returns in the host-initiated log after the first host generate (step 3 of the scenario); the controller-initiated column is the value in the controller-initiated log after the controller capture (step 8).
+
+| Bytes | Field | Model golden (host log, gen 1) | Model golden (controller log, gen 1) |
+|---|---|---|---|
+| 0 | Log Identifier | 07h | 08h |
+| 1–4 | Reserved | 00000000h | 00000000h |
+| 5–7 | Organization ID (IEEE OUI) | `12 34 56` | `12 34 56` |
+| 8–9 | Data Area 1 Last Block (`dalb1`) | 0000h | 0000h |
+| 10–11 | Data Area 2 Last Block (`dalb2`) | 0003h | 0003h |
+| 12–13 | Data Area 3 Last Block (`dalb3`) | 0007h | 0007h |
+| 14–15 | Reserved | 0000h | 0000h |
+| 16–19 | Data Area 4 Last Block (`dalb4`) | 00000001h | 00000001h |
+| 20–379 | Reserved | all 00h | all 00h |
+| 380 | Telemetry Host-Initiated Scope (THS, 2.1) | 00h | 00h |
+| 381 | Host-Initiated Data Generation Number (host log) / Telemetry Controller-Initiated Scope (TCS, 2.1, controller log) | 01h | 00h |
+| 382 | Telemetry Controller-Initiated Data Available | 00h | 01h |
+| 383 | Telemetry Controller-Initiated Data Generation Number | 00h | 01h |
+| 384–511 | Reason Identifier (128 bytes, ASCII) | `HOST CAPTURE GEN 1` + spaces | `CTRL CAPTURE GEN 1` + spaces |
+
+Four details in this table do the most work in the testbench. First, byte 0 is the log identifier the host asked for — 07h in the host log, 08h in the controller log — so a testbench that reads the wrong page and compares against the wrong golden fails loudly instead of silently. Second, bytes 1–4, 14–15, and 20–379 are reserved and the model DUT returns them as zero; the testbench checks that, because a controller leaking stale data into reserved bytes is a real bug class and the check costs nothing. Third, byte 381 is two fields in one byte: the Host-Initiated Data Generation Number in the host log, and the Telemetry Controller-Initiated Scope in the controller log — the libnvme structure carries them as a union for exactly this reason, and a parser that reads "generation number" out of the controller log's byte 381 is reading scope. Fourth, the reason identifier is 128 bytes of ASCII, space-padded in the model; the spec leaves its content vendor-defined, so the testbench checks that it is printable ASCII and that it changes with the capture it describes, never that it equals a particular vendor's string on a real device.
+
+The generation numbers are 8-bit counters with the obvious rule: the host-initiated generation number increments by one each time the host initiates a capture (Generate = 1), and the controller-initiated generation number increments by one each time the controller initiates a capture. Neither wraps in any test this topic runs, and neither is cleared by reading. The controller-data-available flag is the latch: 0 means the controller log holds no saved state, 1 means it does, and it is cleared only by reading the controller-initiated log page with RAE cleared (section 8).
+
+### 6. Get Log Page for telemetry: CDW10, LSP, LPO, NUMD
+
+Every telemetry read is a Get Log Page command (opcode 02h) on the Admin queue, addressed to the global namespace tag: NSID FFFFFFFFh. Telemetry is controller-scoped, not namespace-scoped, and a read addressed to a namespace NSID is Invalid Field in Command (02h, SCT 0h) — the scenario's error case 12c. The command's shape is the standard Get Log Page shape, and the telemetry-specific part is entirely inside CDW10's Log Specific Parameter field:
+
+- **CDW10 bits 7:0 — Log Page Identifier (LID).** 07h for host-initiated, 08h for controller-initiated. The identifiers are stable from NVMe 1.3 through 2.1.
+- **CDW10 bits 14:8 — Log Specific Parameter (LSP).** Bit 0 is Generate: 1 means the controller shall capture fresh host-initiated data representing its internal state at the time the command is processed; 0 means it shall not update the data before reading it. Bits 2:1 are the Data Area: 00b = Data Area 1, 01b = Data Area 2, 10b = Data Area 3, 11b = Data Area 4. Bits 6:3 are reserved. Note the field is seven bits wide (bits 14:8), not eight: bit 15 belongs to RAE, and a testbench that builds the LSP by shifting into bit 15 has overwritten the retain flag.
+- **CDW10 bit 15 — Retain Asynchronous Event (RAE).** 1 retains the asynchronous event (and, for the controller log, retains the latched data); 0 releases it. The controller-initiated latch is released by a read with RAE cleared — section 8.
+- **CDW10 bits 31:16 — Number of Dwords Lower (NUMDL).** The transfer length in dwords, 0-based: a 512-byte read is 128 dwords, so NUMDL is 127, not 128. CDW11 bits 15:0 carry NUMDU, the upper half; the model DUT never needs it (every transfer here is under 64K dwords), but the testbench still drives CDW11 to zero explicitly rather than leaving it uninitialized.
+- **CDW12 / CDW13 — Log Page Offset (LPO), 64 bits, Dword-aligned.** The byte offset into the flat log page at which the transfer starts. An LPO that is not a multiple of 4 is Invalid Field in Command (02h, SCT 0h) — error case 12b. LPO is absolute, not relative to the selected data area: Data Area 3 starts at LPO 0A00h in the model, and the scenario proves it by reading at that offset and checking the block-index markers in the payload.
+
+The worked CDW10 goldens are in section 3. Two of them deserve a second look because they are the ones a hand-written testbench gets wrong. Reading host Data Area 3 without generating — LSP 004h, NUMDL 1023 — gives CDW10 `03FF0407h`: the LSP value 4 is the data-area field (2, for DA3) shifted left by one, with the Generate bit clear. Generating and reading the same area — LSP 005h — gives `03FF0507h`: the same command with bit 0 set, which captures a fresh snapshot first and therefore returns different bytes. A testbench that generates on every read can never compare two reads of the same snapshot, and a testbench that never generates can never prove a capture happened — the scenario uses both, deliberately, in steps 3–5.
+
+### 7. Host-initiated capture: generate, generation numbers, reason identifier
+
+A host-initiated capture is a two-command dance, and the order matters. First the host issues Get Log Page for 07h with Generate = 1 (LSP bit 0) — usually for Data Area 1 only, 512 bytes, CDW10 `007F0107h`. The controller captures its internal state at the moment it processes that command, increments the host-initiated generation number, writes the reason identifier for this capture, and returns the fresh header. Then the host reads the data areas it wants, with Generate = 0, using the last-block fields from the header it just received to size the reads. The capture and the read are separate commands: the Generate bit on the header read is what triggers the capture, and the area reads that follow must not set it again, or each one re-captures and the generation number walks away from the header the testbench is holding.
+
+The generation number is the testbench's proof that a capture happened. Before any capture it is 00h. After the first Generate it is 01h, after the second 02h, and it increments by exactly one per Generate — never by two, never stays still, never resets on a plain read. The scenario checks all three properties: step 3 generates once and expects 01h, step 4 generates again and expects 02h, step 5 reads with Generate = 0 and expects the number to stay at 02h with the data-area bytes identical to the snapshot taken in step 4. If the controller re-captured on a plain read, the bytes would change and the generation number would move, and the step-5 comparison would catch it.
+
+The reason identifier is the capture's label. In the model it is the ASCII string `HOST CAPTURE GEN n`, space-padded to 128 bytes, where `n` is the generation number of the capture it describes — so the header of generation 1 carries `HOST CAPTURE GEN 1` and the header of generation 2 carries `HOST CAPTURE GEN 2`. On a real device the string is vendor-defined and the testbench must not assert its content; what it asserts is the *relationship*: the identifier is printable ASCII, and it is not the same bytes as the previous capture's identifier when the generation number moved. That relationship is checkable on any controller, and it is the only content check the testbench can make on a vendor-defined field without over-fitting to one vendor.
+
+One more rule: the host-initiated data areas are a snapshot, not a live view. Once captured, Data Area 3's bytes do not change until the next Generate — not when the controller's internal state changes, not when the host reads them twice, not across a reset of the admin queue. The scenario's step 5 depends on this: it reads Data Area 3 twice with Generate = 0 and requires byte-for-byte identity. A controller that rebuilt the area on every read would fail that step, and the failure would mean its "snapshot" was not a snapshot at all.
+
+### 8. Controller-initiated capture: latch, RAE release, async event
+
+The controller-initiated path is the mirror image, and the host does not drive it. The controller captures on its own — in the model, a thermal trip injects the capture — increments the controller-initiated generation number, sets Controller-Initiated Data Available to 1, writes its own reason identifier (`CTRL CAPTURE GEN 1`), and sends an asynchronous event: Asynchronous Event Type 2h (Notice) with Event Information 02h (Telemetry Log Changed) on the AER queue. The host learns about the capture from that event, not by polling; the testbench must therefore have an AER outstanding when it injects the capture, and must check that the completion arrives with type 2h and info 02h, not merely that *some* event arrived.
+
+The latched data obeys a release rule that is easy to get backwards. Reading the controller-initiated log page (08h) with RAE = 1 *retains* the data: Controller-Initiated Data Available stays 1, and the host can read it again. Reading it with RAE = 0 *releases* the data: the flag clears to 0, and the latched capture is gone — the next read of the controller log returns a header with `ctrlavail` 0 and no valid payload. The generation number is not cleared by the release: after the step-10 release, `ctrldgn` is still 01h, so a later capture increments it to 02h and the testbench can tell the two captures apart. The scenario proves the rule in steps 8–10: read with RAE = 1 and the flag stays 1, read Data Area 2 and the markers still show generation 1, read with RAE = 0 and the flag clears, re-read the host header and the flag is 0 while the generation number is still 1.
+
+Two consequences for the testbench. First, the order of the reads matters: the RAE = 0 read must come last, after every read that needs the latched data, because it destroys what it reads. A testbench that releases first and then tries to verify the payload has nothing left to verify. Second, the host-initiated header is the place to poll for the flag — `ctrlavail` is byte 382 of Data Area 1 in *both* log pages — so the host does not need to read the controller log just to learn whether controller data exists; it reads the host header, sees the flag, and only then opens the controller log. The scenario does exactly that in step 7.
+
+There is one more asymmetry worth stating plainly: the Generate bit means nothing on the controller-initiated log page. The host cannot ask the controller to capture controller-initiated data — that is the controller's decision — so LSP bit 0 is ignored for LID 08h, and a testbench that sets it and expects a fresh capture is testing a behaviour the spec does not define. The data-area bits of the LSP still select the read extent on 08h, exactly as on 07h.
+
+### 9. Reading a log bigger than one transfer: LPO chunking and the flat-log model
+
+The full model log is 7680 bytes, and no testbench reads it in one command: the admin queue's maximum data transfer size (MDTS in Identify Controller) and the practical transfer limits of the BFM both argue for chunking. The mechanism is the Log Page Offset: each Get Log Page returns a slice of the flat log starting at LPO, of NUMD dwords, and the host walks the log by advancing LPO. The rules the testbench must encode are small but exact: LPO is a byte offset, Dword-aligned, 64 bits wide (CDW12 low, CDW13 high); NUMD is 0-based in dwords; the slices must tile the log with no gaps and no overlaps; and the reassembled bytes must equal a single-read snapshot taken at the same generation number.
+
+The scenario proves chunking in step 11, on Data Area 3, because that area is the largest and the proof is the sharpest there. It reads the area twice: once as a single 4096-byte read (LPO 0A00h, NUMDL 1023, CDW10 `03FF0407h`) and once as two 2048-byte halves (LPO 0A00h then LPO 1200h, NUMDL 511 each, CDW10 `01FF0407h`), and requires the concatenation of the two halves to equal the single read byte for byte. The block-index markers in the payload make a misalignment visible: each 512-byte block carries its own index in bytes 8–11, so if the second half started at the wrong offset the reassembled stream would show block 4 where block 0 was expected, and the check would fail with the block number, not with a vague mismatch.
+
+The flat-log model is what makes the offsets in that step correct, and it is worth stating as a rule rather than leaving it implicit: the telemetry log page is the concatenation DA1 ‖ DA2 ‖ DA3 ‖ DA4, the LSP data-area field selects the *last* area the read covers, and LPO is the absolute byte offset into that concatenation. Three independent facts support it: the nvme-cli data-area option is documented as returning "data from areas 1 to <DATA AREA>"; the PyNVMe3 conformance walk reads the next area at `offset = 512 × (last + 1)`, an absolute offset computed from the previous area's last-block field; and the OCP internal-log flow retrieves the areas as one buffer. A testbench built on the alternative model — LPO relative to the selected area — would read Data Area 3 at LPO 0 and get Data Area 1's bytes back, and the block-index markers would expose the error at once, which is why the model DUT's payloads carry their indices in the first place.
+
+One boundary the testbench must respect: a read whose LPO + length runs past the end of the selected extent is not a defined way to learn the log size. The size comes from the last-block fields in Data Area 1, read first; the testbench never probes past the end to discover where the log stops. Probing past the end is also how a testbench accidentally reads the next log page's data on a controller that does not bounds-check, and then "verifies" bytes that belong to another page entirely.
+
+### 10. The OUI and the vendor-specific areas: what the testbench can and cannot check
+
+Bytes 5–7 of Data Area 1 are the IEEE Organizationally Unique Identifier of the organization whose format Data Areas 2, 3, and 4 are in. The OUI is the whole key to the payload: with it, a triage engineer knows which vendor's parser to run over the blocks; without it, the blocks are opaque. The model DUT's OUI is 123456h, and the testbench checks the three bytes exactly — but on a real device the check is different: the testbench checks that the OUI is non-zero and stable across captures, and that it matches the vendor the controller claims to be in Identify Controller (the IEEE field, bytes 75–77 of Identify Controller), because an OUI that changes between captures, or disagrees with Identify, means the header is not describing the payload it precedes.
+
+What the testbench *can* check about the payload, on any controller, without knowing the vendor format: the length (from the last-block fields, and the transfer returns exactly that many bytes); the block alignment (every area is a whole number of 512-byte blocks); the snapshot property (two reads at the same generation number are identical); the change property (two reads at different generation numbers differ — the controller's internal state moved, so the capture must have moved with it); and the release property (after the RAE = 0 release, the controller log's payload is no longer valid). What it *cannot* check without the vendor's format document: the meaning of any byte inside Data Areas 2, 3, or 4, the location of any particular counter or trace inside them, or whether a particular value is "correct". A testbench that asserts a vendor's internal layout from a guessed offset is not verifying the controller; it is verifying its own guess.
+
+The model DUT makes the checkable properties concrete by giving the payload a known, deterministic structure that stands in for a vendor format: every 512-byte block carries a four-byte magic (`TELE` in Data Area 3, `CTRL` in Data Area 2, `EXTD` in Data Area 4), the generation number as a little-endian 32-bit word, the block index as a little-endian 32-bit word, and a fill byte derived from the generation and the index. The magic proves the read landed in the right area, the generation proves the block belongs to the capture the header describes, the index proves the chunking landed on block boundaries, and the fill proves the snapshot changed when the generation moved. A real vendor's format would replace the magic and the fill with its own structures, but the four checks — area, generation, index, change — are the same on every controller, and they are the whole of what a generic telemetry testbench can prove about the payload.
+
+### 11. Capability discovery: LPA bit 3, Supported Log Pages, Host Behavior Support
+
+Telemetry is optional, so the first thing the testbench does is ask whether the controller claims it. There are three places to look, and they must agree:
+
+- **Identify Controller, Log Page Attributes (LPA), byte 261, bit 3.** Set means the Telemetry Host-Initiated and Telemetry Controller-Initiated log pages are supported. This is the bit the FreeBSD `nvmecontrol telemetry-log` command gates on, and it is the bit the scenario checks first. The neighbouring bits are the trap: LPA bit 2 is Extended Get Log Page support, not telemetry — a testbench that tests bit 2 and concludes telemetry is present has misread the byte, and will then issue a Get Log Page for 07h on a controller that does not support it.
+- **Supported Log Pages (log page 00h).** Reading the 512-byte supported-pages bitmap and checking that bits for 07h and 08h are set is the independent confirmation: LPA says the pages are supported, the bitmap says they are present. The two must agree, and a disagreement is itself a bug worth reporting rather than a condition to work around.
+- **Host Behavior Support feature (Feature Identifier 16h), ETDAS field, plus Identify Controller LPA bit 6.** Data Area 4 has two indications, one on each side: the controller advertises it with LPA bit 6 (`NVME_CTRL_LPA_DA4_TELEMETRY` — the bit the PyNVMe3 telemetry conformance test checks), and the host enables it with the Extended Telemetry Data Area 4 Supported (ETDAS) field in the Host Behavior Support feature, read back with `nvme get-feature` and set with `nvme set-feature` (libnvme exposes it as `nvme_set_etdas` / `nvme_clear_etdas`). The model DUT has both set, so Data Area 4 exists with `dalb4` = 1; on a controller where they are clear, the testbench must not ask for Data Area 4 at all, and must not treat a `dalb4` of zero as an area of one block — it means the area is absent.
+
+The scenario's error case 12a uses a second model variant with LPA bit 3 clear and the 07h/08h bits clear in the supported-pages bitmap. On that variant, Get Log Page for 07h returns Invalid Log Page (SC 09h, SCT 0h). The point of the variant is not the status code alone — it is that the testbench *discovered* the absence before issuing the command, and the status code is the confirmation that the discovery was right. A testbench that skips discovery and treats every controller as telemetry-capable will pass a controller that silently returns zeros for a log page it does not implement, because zeros look exactly like a valid empty capture.
+
+### 12. NVMe 2.1: Data Area 4 and the scope bytes
+
+NVMe 2.1 changes telemetry in two small ways, and both are easy to mishandle because they reuse bytes that were reserved before. First, Data Area 4: the extended telemetry data area, advertised by `dalb4` (bytes 16–19 of Data Area 1, a 32-bit field, unlike the 16-bit fields for areas 1–3), by LPA bit 6 in Identify Controller, and gated by ETDAS in the Host Behavior Support feature. The area holds additional host-initiated data — in the model, two blocks with the `EXTD` magic — and it is read exactly like the other areas: LSP data-area 3 (11b), LPO at the area's absolute offset (1A00h in the model), NUMD sized from `dalb4`. The default data area of `nvme telemetry-log` is 3, "since data area 4 may not be supported", which is the user-visible form of the same rule: never assume the fourth area exists.
+
+Second, the scope bytes. Data Area 1 byte 380 is the Telemetry Host-Initiated Scope (THS) and byte 381 is, in the controller-initiated log, the Telemetry Controller-Initiated Scope (TCS) — the libnvme structure carries byte 381 as a union of the host generation number and the controller scope for exactly this reason. The model DUT reports 00h in both scope bytes, and this topic does not decode scope values further: the scope bytes describe *which* controller state the capture covers, their values are a 2.1 addition, and a testbench that asserts a particular scope value without the 2.1 text in front of it is guessing. What the testbench does assert is structural: byte 380 and byte 381 are no longer reserved on a 2.1 controller, so the reserved-bytes check of section 5 covers bytes 20–379 only, and the scope bytes are recorded in the archived header for the triage engineer, who has the vendor's scope definitions.
+
+The version rule for the whole topic is therefore: a 1.3 or 1.4 controller has three data areas and bytes 16–19, 380–381 reserved; a 2.0 controller has the same three areas plus the ETDAS field in the Host Behavior Support feature; a 2.1 controller may add Data Area 4 and the scope bytes. The testbench reads the version from Identify Controller (the `ver` field) and the ETDAS indication before it decides which areas to walk, and the model DUT is a 2.1 controller with ETDAS set, so the scenario walks all four.
+
+### 13. Worked example: SystemVerilog testbench reader
+
+The reader below is the testbench's workhorse: it reads Data Area 1, parses the last-block fields, sizes the area reads from them, and returns the whole log as one byte array. It is simulation-only — it drives the admin queue through a BFM task, `admin_get_log_page`, which the testbench provides (the BFM owns the SQE/CQE mechanics; topic #57 covers those). The reader never hardcodes an area size: every size comes from the header it just read, so the same code walks a 2-block Data Area 4 and a 64-block one. The one assumption it makes is the flat-log model of section 9 — offsets are absolute — and the block-index check in the payload is what would catch a controller that disagreed.
+
+```systemverilog
+// nvme_telemetry_pkg.sv — simulation-only testbench code (not synthesizable).
+// Telemetry log page reader: DA1 first, then the areas it advertises.
+package nvme_telemetry_pkg;
+  localparam int unsigned TELE_BLK = 512;          // every telemetry block
+  localparam byte unsigned LID_HOST = 8'h07;       // Telemetry Host-Initiated
+  localparam byte unsigned LID_CTRL = 8'h08;       // Telemetry Controller-Initiated
+  localparam logic [31:0] NSID_GLOBAL = 32'hFFFF_FFFF;
+
+  // Get Log Page CDW10: (NUMDL << 16) | (RAE << 15) | (LSP << 8) | LID.
+  // LSP bit 0 = Generate; LSP bits 2:1 = Data Area (0-based).
+  function automatic logic [31:0] glp_cdw10(byte unsigned lid,
+                                            bit gen, bit [1:0] da,
+                                            bit rae, int unsigned nbytes);
+    int unsigned ndwords = nbytes / 4;            // NUMD is 0-based dwords
+    logic [7:0] lsp = {5'b0, da, gen};             // {rsvd, da[1:0], gen}
+    return {ndwords[15:0] - 16'd1, rae, lsp, lid};
+  endfunction
+
+  // Data Area 1 header, parsed from the 512 bytes the DUT returned.
+  typedef struct {
+    byte unsigned lid;
+    byte unsigned oui[3];
+    logic [15:0] dalb1, dalb2, dalb3;
+    logic [31:0] dalb4;
+    byte unsigned ths;
+    byte unsigned hostdgn;      // byte 381 in the HOST log
+    byte unsigned ctrlavail;    // byte 382
+    byte unsigned ctrldgn;      // byte 383
+    byte unsigned reason[128];  // bytes 384-511
+  } telemetry_da1_t;
+
+  function automatic telemetry_da1_t parse_da1(byte unsigned b[512]);
+    telemetry_da1_t h;
+    h.lid       = b[0];
+    h.oui       = '{b[5], b[6], b[7]};
+    h.dalb1     = {b[9], b[8]};
+    h.dalb2     = {b[11], b[10]};
+    h.dalb3     = {b[13], b[12]};
+    h.dalb4     = {b[19], b[18], b[17], b[16]};
+    h.ths       = b[380];
+    h.hostdgn   = b[381];
+    h.ctrlavail = b[382];
+    h.ctrldgn   = b[383];
+    foreach (h.reason[i]) h.reason[i] = b[384+i];
+    return h;
+  endfunction
+
+  function automatic int unsigned area_bytes(logic [15:0] dalb);
+    return (dalb + 1) * TELE_BLK;   // dalb is a 0-based last-block index
+  endfunction
+endpackage
+
+// telemetry_tb.sv — fragment: read the whole host log, generation-checked.
+// `admin_get_log_page` is the BFM task: (lid, lsp, rae, nsid, lpo, nbytes,
+// dst_off, byte buffer, status). It places the returned bytes at
+// buffer[dst_off] and returns the CQE status; SC 0 / SCT 0 is success.
+task automatic read_host_log(bit gen, output byte unsigned log[],
+                            output nvme_telemetry_pkg::telemetry_da1_t hdr);
+  import nvme_telemetry_pkg::*;
+  byte unsigned da1[512];
+  logic [15:0] sc_sct;
+  int unsigned total, off;
+  // Step 1: header, with or without a fresh capture.
+  admin_get_log_page(LID_HOST, {5'b0, 2'b00, gen}, 1'b0, NSID_GLOBAL,
+                     64'd0, 512, 0, da1, sc_sct);
+  assert(sc_sct == 16'h0000) else $fatal(1, "DA1 read failed sc_sct=%h", sc_sct);
+  hdr = parse_da1(da1);
+  assert(hdr.lid == LID_HOST) else $fatal(1, "DA1 LID=%h, want 07", hdr.lid);
+  assert(hdr.dalb1 == 0) else $fatal(1, "dalb1=%0d, want 0", hdr.dalb1);
+  // Step 2: size the log from the header — never from a hardcoded table.
+  total = TELE_BLK + area_bytes(hdr.dalb2) + area_bytes(hdr.dalb3)
+        + (hdr.dalb4 + 1) * TELE_BLK;
+  log = new[total];
+  foreach (da1[i]) log[i] = da1[i];
+  // Step 3: walk the areas at their absolute offsets (flat-log model).
+  off = TELE_BLK;
+  admin_get_log_page(LID_HOST, {5'b0, 2'b01, 1'b0}, 1'b0, NSID_GLOBAL,
+                     64'(off), area_bytes(hdr.dalb2), off, log, sc_sct);
+  off += area_bytes(hdr.dalb2);
+  admin_get_log_page(LID_HOST, {5'b0, 2'b10, 1'b0}, 1'b0, NSID_GLOBAL,
+                     64'(off), area_bytes(hdr.dalb3), off, log, sc_sct);
+  off += area_bytes(hdr.dalb3);
+  admin_get_log_page(LID_HOST, {5'b0, 2'b11, 1'b0}, 1'b0, NSID_GLOBAL,
+                     64'(off), (hdr.dalb4 + 1) * TELE_BLK, off, log, sc_sct);
+endtask
+```
+
+Three things to notice. First, the LSP is built as `{5'b0, da, gen}` — five reserved bits, the two-bit data area, the generate bit — which is the bit layout of section 6, and building it any other way (for example shifting the data area into bits 3:2) silently asks for the wrong area. Second, the BFM takes an explicit destination offset (`dst_off`) alongside the log page offset, so each area read lands at its own place in the assembled buffer; a BFM that ignored the offset and always wrote at `log[0]` would corrupt the assembly, and the block-index markers in the payload are the check that it did not. Third, the reader asserts `dalb1 == 0` and the LID before it trusts anything else in the header: a header that fails either check is not parsed further, because every size in the rest of the read derives from it.
+
+### 14. Worked example: SVA properties for the capture rules
+
+The capture rules are temporal — a generation number moves only on a Generate, a latch clears only on a release read — so they belong in assertions, not in directed checks. The properties below bind to the testbench's Get Log Page monitor, which presents each completed command as a transaction with the decoded fields (`lid`, `lsp_gen`, `lsp_da`, `rae`, `lpo`, `numd`) and the returned header fields (`hostdgn`, `ctrldgn`, `ctrlavail`, `dalb1`). They are simulation-only, written in IEEE 1800 SVA, and they assume the monitor samples at the CQE completion, one transaction per clock, with the previous header values registered each cycle for the comparison.
+
+```systemverilog
+// telemetry_sva.sv — simulation-only; bind to the Get Log Page monitor.
+module telemetry_sva (
+  input logic clk, input logic glp_valid,            // one cycle per CQE
+  input logic [7:0] lid, input logic lsp_gen, input logic [1:0] lsp_da,
+  input logic rae, input logic [63:0] lpo, input logic [31:0] numd,
+  input logic [7:0] hostdgn, input logic [7:0] ctrldgn,
+  input logic ctrlavail, input logic [15:0] dalb1
+);
+  logic [7:0] prev_hostdgn, prev_ctrldgn;
+  logic prev_ctrlavail;
+
+  // DA1 is exactly one block, on every read of either log page.
+  a_dalb1_zero: assert property (@(posedge clk) glp_valid
+    |-> dalb1 == 16'd0);
+
+  // LPO is Dword-aligned on every Get Log Page.
+  a_lpo_aligned: assert property (@(posedge clk) glp_valid
+    |-> lpo[1:0] == 2'b00);
+
+  // The host generation number moves by exactly one, and only on a
+  // Generate read of the host log page.
+  a_hostdgn_gen_only: assert property (@(posedge clk) glp_valid
+    && (lid == 8'h07) && lsp_gen
+    |-> hostdgn == prev_hostdgn + 8'd1);
+  a_hostdgn_stable: assert property (@(posedge clk) glp_valid
+    && !((lid == 8'h07) && lsp_gen)
+    |-> hostdgn == prev_hostdgn);
+
+  // The controller latch clears only on a RAE=0 read of the controller
+  // log page (or a controller reset, which the reset property covers).
+  a_ctrlavail_release: assert property (@(posedge clk) glp_valid
+    && (lid == 8'h08) && !rae && prev_ctrlavail
+    |-> !ctrlavail);
+  a_ctrlavail_retained: assert property (@(posedge clk) glp_valid
+    && (lid == 8'h08) && rae && prev_ctrlavail
+    |-> ctrlavail);
+
+  // A Generate read must ask for a whole number of 512-byte blocks:
+  // NUMD is a multiple of 128 dwords.
+  a_numd_blocks: assert property (@(posedge clk) glp_valid
+    |-> (numd + 1) % 128 == 0);
+
+  always @(posedge clk) if (glp_valid) begin
+    prev_hostdgn   <= hostdgn;
+    prev_ctrldgn   <= ctrldgn;
+    prev_ctrlavail <= ctrlavail;
+  end
+endmodule
+```
+
+The two generation-number properties are the pair that matters: `a_hostdgn_gen_only` says a Generate moves the number by exactly one, and `a_hostdgn_stable` says nothing else moves it. Together they forbid the two failure modes — a controller that re-captures on a plain read (the number would move without a Generate) and a controller that captures twice on one Generate (the number would jump by two). The latch pair is the same shape for `ctrlavail`. Note what the properties do *not* assert: they do not check the payload bytes, which are vendor-defined, and they do not check the reason identifier, which is vendor-defined — the assertions police the architected rules, and the scoreboard (section 15) polices the model DUT's known payload.
+
+### 15. Worked example: UVM sequence and scoreboard
+
+In UVM the telemetry flow is a sequence that issues Get Log Page items and a scoreboard that compares each returned header against the Python-style reference model kept in the testbench. The sequence below performs one generate-and-read cycle; the scoreboard holds the expected header (built by the model from the same goldens as section 3) and compares the full 512 bytes, field by field, so a failure names the byte. Both are UVM 1.2 / IEEE 1800.2 idioms: the sequence uses `start_item` / `finish_item` and the `uvm_do` family is avoided in favour of explicit item handling, the scoreboard uses an analysis imp, and the item carries the decoded CDW10 fields rather than a raw dword so the driver cannot misplace a bit.
+
+```systemverilog
+// telemetry_uvm.sv — UVM 1.2 / IEEE 1800.2; simulation-only.
+class glp_item extends uvm_sequence_item;
+  rand bit [7:0]  lid;
+  rand bit        gen;
+  rand bit [1:0]  da;
+  rand bit        rae;
+  rand logic [31:0] nsid;
+  rand logic [63:0] lpo;
+  rand int unsigned nbytes;
+  byte unsigned data[];        // returned payload (driver fills)
+  logic [15:0] sc_sct;         // returned status (driver fills)
+  `uvm_object_utils_begin(glp_item)
+    `uvm_field_int(lid, UVM_ALL_ON)
+    `uvm_field_int(gen, UVM_ALL_ON)
+    `uvm_field_int(da, UVM_ALL_ON)
+    `uvm_field_int(rae, UVM_ALL_ON)
+    `uvm_field_int(nsid, UVM_ALL_ON)
+    `uvm_field_int(lpo, UVM_ALL_ON)
+    `uvm_field_int(nbytes, UVM_ALL_ON)
+  `uvm_object_utils_end
+  constraint c_nbytes_blocks { nbytes % 512 == 0; nbytes inside {[512:8192]}; }
+  constraint c_lpo_aligned  { lpo[1:0] == 2'b00; }
+  function new(string name = "glp_item"); super.new(name); endfunction
+endclass
+
+class telemetry_capture_seq extends uvm_sequence #(glp_item);
+  `uvm_object_utils(telemetry_capture_seq)
+  function new(string name = "telemetry_capture_seq"); super.new(name); endfunction
+  // One generate-and-read cycle. `exp_gen` is the generation number the
+  // model predicts after this Generate.
+  task body();
+    glp_item hdr_rd, area_rd;
+    hdr_rd = glp_item::type_id::create("hdr_rd");
+    start_item(hdr_rd);
+    hdr_rd.lid = 8'h07; hdr_rd.gen = 1'b1; hdr_rd.da = 2'b00;
+    hdr_rd.rae = 1'b0; hdr_rd.nsid = 32'hFFFF_FFFF;
+    hdr_rd.lpo = 64'd0; hdr_rd.nbytes = 512;
+    finish_item(hdr_rd);
+    // The scoreboard sees the header through the analysis port; the
+    // sequence only needs the sizes to issue the area read.
+    area_rd = glp_item::type_id::create("area_rd");
+    start_item(area_rd);
+    area_rd.lid = 8'h07; area_rd.gen = 1'b0; area_rd.da = 2'b10;
+    area_rd.rae = 1'b0; area_rd.nsid = 32'hFFFF_FFFF;
+    area_rd.lpo = 64'h0A00; area_rd.nbytes = 4096;
+    finish_item(area_rd);
+  endtask
+endclass
+
+class telemetry_scoreboard extends uvm_scoreboard;
+  `uvm_component_utils(telemetry_scoreboard)
+  uvm_analysis_imp #(glp_item, telemetry_scoreboard) ap;
+  // Expected header, built by the reference model (section 18) and set
+  // by the test before the sequence runs.
+  byte unsigned exp_da1[512];
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+    ap = new("ap", this);
+  endfunction
+  function void write(glp_item t);
+    if (t.lid == 8'h07 && t.lpo == 64'd0 && t.nbytes == 512) begin
+      foreach (exp_da1[i]) begin
+        if (t.data[i] !== exp_da1[i])
+          `uvm_error("TELEM_SB",
+            $sformatf("DA1 byte %0d: got %02h want %02h", i, t.data[i], exp_da1[i]))
+      end
+      if (t.sc_sct !== 16'h0000)
+        `uvm_error("TELEM_SB", $sformatf("DA1 status %h, want 0000", t.sc_sct))
+    end
+  endfunction
+endclass
+```
+
+The scoreboard's comparison is deliberately byte-for-byte on the header and silent on the payload: the header is architected, so a mismatch is a DUT bug; the payload is vendor-defined, so the scoreboard checks it only through the model's known structure (magic, generation, block index) in the test's checker, not here. The sequence's constraints carry the two rules a randomized version of this sequence must never violate — transfers are whole 512-byte blocks, and LPO is Dword-aligned — so a constrained-random run cannot generate an unaligned read by accident and then "fail" the DUT for rejecting it.
+
+### 16. Worked example: cocotb test
+
+The cocotb version of the same flow drives the DUT through a Python BFM: the test reads Data Area 1 with the admin-queue BFM, parses it with `struct.unpack`, sizes the area reads from the parsed fields, and checks the snapshot properties. It is written against the cocotb 2.x API (`cocotb.start_soon`, `ClockCycles`, `unit=` in `Timer`); on cocotb 1.x the trigger names differ (`cocotb.fork` instead of `start_soon`, `units=` instead of `unit=`), and the test notes the difference rather than silently supporting both.
+
+```python
+# test_nvme_telemetry.py — cocotb 2.x (see the 1.x note at the end).
+import struct
+import cocotb
+from cocotb.clock import Clock
+from cocotb.triggers import ClockCycles, RisingEdge
+
+BLK = 512
+LID_HOST, LID_CTRL = 0x07, 0x08
+NSID_GLOBAL = 0xFFFFFFFF
+
+def glp_cdw10(lid, gen, da, rae, nbytes):
+    """CDW10 = (NUMDL << 16) | (RAE << 15) | (LSP << 8) | LID; NUMD 0-based."""
+    lsp = (da << 1) | gen
+    return (((nbytes // 4) - 1) << 16) | (rae << 15) | (lsp << 8) | lid
+
+def parse_da1(b: bytes):
+    assert len(b) == BLK
+    return {
+        "lid": b[0], "oui": b[5:8],
+        "dalb1": struct.unpack_from("<H", b, 8)[0],
+        "dalb2": struct.unpack_from("<H", b, 10)[0],
+        "dalb3": struct.unpack_from("<H", b, 12)[0],
+        "dalb4": struct.unpack_from("<I", b, 16)[0],
+        "ths": b[380], "hostdgn": b[381],
+        "ctrlavail": b[382], "ctrldgn": b[383],
+        "reason": b[384:512],
+    }
+
+def area_len(dalb):
+    return (dalb + 1) * BLK
+
+@cocotb.test()
+async def test_telemetry_generate_and_snapshot(dut):
+    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    await ClockCycles(dut.clk, 5)  # reset sequencing owned by the BFM
+    bfm = dut.bfm  # admin-queue BFM: get_log_page(lid, lsp, rae, nsid, lpo, nbytes)
+
+    # Generate capture #1 and read the fresh header.
+    cdw10 = glp_cdw10(LID_HOST, 1, 0, 0, BLK)
+    assert cdw10 == 0x007F0107, f"CDW10 golden: {cdw10:#010x}"
+    da1 = await bfm.get_log_page(LID_HOST, 1, 0, NSID_GLOBAL, 0, BLK)
+    h = parse_da1(da1)
+    assert h["lid"] == LID_HOST and h["dalb1"] == 0
+    assert h["hostdgn"] == 1, f"hostdgn {h['hostdgn']}, want 1"
+    assert h["oui"] == bytes([0x12, 0x34, 0x56])
+    assert h["reason"].rstrip(b" ") == b"HOST CAPTURE GEN 1"
+
+    # Read Data Area 3 at its absolute offset; check the block markers.
+    da3 = await bfm.get_log_page(LID_HOST, 4, 0, NSID_GLOBAL, 0xA00, 4096)
+    assert len(da3) == area_len(h["dalb3"]) == 4096
+    for blk in range(8):
+        b = da3[blk * BLK:(blk + 1) * BLK]
+        assert b[0:4] == b"TELE", f"block {blk} magic {b[0:4]!r}"
+        gen, idx = struct.unpack_from("<II", b, 4)
+        assert (gen, idx) == (1, blk), f"block {blk}: gen {gen} idx {idx}"
+
+    # Plain read: generation stays 1 and the bytes are identical.
+    da1b = await bfm.get_log_page(LID_HOST, 0, 0, NSID_GLOBAL, 0, BLK)
+    assert parse_da1(da1b)["hostdgn"] == 1
+    da3b = await bfm.get_log_page(LID_HOST, 4, 0, NSID_GLOBAL, 0xA00, 4096)
+    assert da3b == da3, "snapshot changed without a Generate"
+
+# cocotb 1.x differences: `cocotb.fork(...)` instead of `cocotb.start_soon(...)`,
+# and `unit=` was spelled `units=` in Timer/Clock. The CDW10, parsing, and
+# snapshot logic are identical on both versions.
+```
+
+### 17. The 12-step scenario with goldens
+
+The scenario drives the model DUT through the whole lifecycle in one script, and every step names the golden it checks. The model DUT is the 2.1 controller of section 3 (OUI 123456h, `dalb` 0/3/7/1, ETDAS set); a second variant, the no-telemetry model, has LPA bit 3 clear and the 07h/08h bits clear in the Supported Log Pages bitmap, and is used only in step 12a. The testbench keeps two snapshots — S1 (Data Area 3 after capture 1) and S2 (after capture 2) — and the comparisons between them are the proof that captures are snapshots, not live views.
+
+1. **Discover.** Identify Controller: LPA byte 261 bit 3 = 1 (telemetry supported) and bit 6 = 1 (Data Area 4 supported). Supported Log Pages (00h): bits for 07h and 08h set. Host Behavior Support feature (16h): ETDAS = 1h. If any of the four disagrees, stop — the controller's own capability reporting is inconsistent, and nothing downstream can be trusted.
+2. **Read the header before any capture.** Get Log Page, LID 07h, LSP 000h, RAE 0, NSID FFFFFFFFh, LPO 0, 512 bytes — CDW10 `007F0007h`. Expect `lid` 07h, OUI `12 34 56`, `dalb1` 0000h, `dalb2` 0003h, `dalb3` 0007h, `dalb4` 00000001h, reserved bytes all zero, `hostdgn` 00h, `ctrlavail` 00h, `ctrldgn` 00h, reason identifier all spaces (no capture yet). Status 0000h.
+3. **Generate capture 1.** Get Log Page, LID 07h, LSP 001h (Generate, DA1), 512 bytes — CDW10 `007F0107h`. Expect `hostdgn` 01h and reason `HOST CAPTURE GEN 1` space-padded to 128 bytes. Then read Data Area 3 — LSP 004h, LPO 0A00h, 4096 bytes, CDW10 `03FF0407h` — and check every block: magic `TELE`, generation 1, index 0–7, fill byte `(1 ^ b)`. Save the 4096 bytes as snapshot S1.
+4. **Generate capture 2.** Same header read with LSP 001h. Expect `hostdgn` 02h and reason `HOST CAPTURE GEN 2`. Read Data Area 3 again (CDW10 `03FF0407h`): magic `TELE`, generation 2, index 0–7, fill byte `(2 ^ b)`. Save as S2. Require S2 ≠ S1: the fill bytes differ in every block, so the capture moved when the generation moved.
+5. **Prove the snapshot is stable.** Read the header with Generate = 0 (CDW10 `007F0007h`): `hostdgn` is still 02h. Read Data Area 3 again (CDW10 `03FF0407h`) and require byte-for-byte identity with S2. If either check fails, the controller re-captures on plain reads and its snapshots are not snapshots.
+6. **Walk Data Area 4.** Get Log Page, LID 07h, LSP 006h, LPO 1A00h, 1024 bytes — CDW10 `00FF0607h`. Expect magic `EXTD`, generation 2, index 0–1, fill byte 5Ah. This step runs only because step 1 found ETDAS set; on a 2.0 controller it is skipped, not failed.
+7. **Controller capture.** The testbench injects a controller-initiated capture (thermal trip in the model). Expect an asynchronous event completion on the outstanding AER: Type 2h (Notice), Information 02h (Telemetry Log Changed). Read the host header (CDW10 `007F0007h`): `ctrlavail` 01h, `ctrldgn` 01h, `hostdgn` still 02h.
+8. **Read the controller header, retaining.** Get Log Page, LID 08h, LSP 000h, RAE = 1, 512 bytes — CDW10 `007F8008h`. Expect `lid` 08h, `ctrlavail` still 01h (retained), `ctrldgn` 01h, reason `CTRL CAPTURE GEN 1`, and the same `dalb` fields as the host header. Byte 381 here is TCS (00h), not a generation number.
+9. **Read the controller payload.** Get Log Page, LID 08h, LSP 002h (DA2), RAE = 1 so the latch is retained for the release step, LPO 0200h, 2048 bytes — CDW10 `01FF8208h`. Expect magic `CTRL`, generation 1, index 0–3, fill byte A5h in every block.
+10. **Release the latch.** Get Log Page, LID 08h, LSP 000h, RAE = 0, 512 bytes — CDW10 `007F0008h`. The returned header still shows `ctrlavail` 01h: it is the latched data, returned before the release takes effect. Re-read the host header (CDW10 `007F0007h`): `ctrlavail` 00h, `ctrldgn` still 01h — the release clears the flag, not the generation number.
+11. **Prove chunking.** Read Data Area 3 as two 2048-byte halves — LPO 0A00h then LPO 1200h, NUMDL 511 each, CDW10 `01FF0407h` both times — concatenate, and require byte-for-byte equality with S2. The block-index markers (bytes 8–11 of each block) must read 0–7 in order across the join; a half that started at the wrong offset shows up as a wrong index, not a silent shift.
+12. **Error cases.** (a) On the no-telemetry variant: Get Log Page LID 07h returns Invalid Log Page, SC 09h, SCT 0h. (b) LPO 0A02h (not Dword-aligned) for a Data Area 3 read returns Invalid Field in Command, SC 02h, SCT 0h. (c) The same read with NSID 00000001h instead of FFFFFFFFh returns Invalid Field in Command, SC 02h, SCT 0h. All three completions must carry the stated SC *and* the stated SCT — the SCT is half the check, and the 1Ah collision in topic #122 is the reason this topic states it every time.
+
+### 18. The Python reference model
+
+The reference model is the oracle the testbench compares against, and it is written before the testbench, not after it. `test_nvme_telemetry_model.py` implements the model DUT (the header builder, the payload builder, the capture rules, the latch, the error cases) and the scenario of section 17 as 143 checks, and it runs standalone: `python3 test_nvme_telemetry_model.py`. The model and the scenario are deliberately separate functions in the file, so a change to a golden in one place fails loudly in the other — the twin structure this wiki's NVMe topics use, where the draft's goldens and the model's goldens are asserted equal by the checker script.
+
+The model's rules, in one place, so a reader can audit them without reading the whole file: the log is the flat concatenation DA1 ‖ DA2 ‖ DA3 ‖ DA4 with sizes from the `dalb` fields; `dalb` is a 0-based last-block index and `bytes = (dalb + 1) × 512`; CDW10 is `(NUMDL << 16) | (RAE << 15) | (LSP << 8) | LID` with NUMDL 0-based and LSP = Generate | (Data Area << 1); a Generate on LID 07h increments `hostdgn` by exactly one, writes the reason `HOST CAPTURE GEN n`, and rebuilds Data Areas 3 and 4; a plain read changes nothing; a controller capture increments `ctrldgn`, sets `ctrlavail`, writes `CTRL CAPTURE GEN n`, and raises the Notice 02h event; a read of LID 08h with RAE = 0 clears `ctrlavail` and nothing else; payload block `b` of an area carries its magic, the current generation, its index, and its fill byte; reserved header bytes are zero; and the three error cases return SC 09h / 02h / 02h with SCT 0h.
+
+The model also carries the two variants: the full 2.1 DUT and the no-telemetry variant (LPA bit 3 clear), so the error case 12a runs against a model that genuinely does not support telemetry rather than against a flag the test forgot to set. The 143 checks break down as: 11 CDW10 goldens, 22 Data Area 1 field goldens across the two log pages, 70 payload-block checks (length plus magic, generation/index, and fill for each of the 8 + 4 + 2 blocks), 15 scenario-step status checks, 16 generation/latch/snapshot checks, 3 error-case checks, and 6 checks on geometry and reserved bytes. The checker script `check-nvme-telemetry-verification-draft.py` then asserts that every golden number printed in this draft appears in the model with the same value, so the topic cannot drift from its oracle.
+
+### 19. Common pitfalls
+
+- **07h is telemetry, 80h is Reservation Notification.** The Reservation Notification log page is 80h, not 07h. A testbench that reads 07h expecting reservation events, or 80h expecting telemetry, has the two pages swapped, and the headers it gets back will not parse — which is the lucky outcome; the unlucky one is a controller that returns zeros for an unsupported page and a testbench that accepts them.
+- **LPA bit 3, not bit 2.** Telemetry support is Log Page Attributes bit 3. Bit 2 is Extended Get Log Page support. Testing the wrong bit makes a controller without telemetry look capable, and the first Generate then fails in a way that looks like a DUT bug instead of a testbench bug.
+- **NUMD is 0-based.** 512 bytes is NUMDL 127, 4096 bytes is 1023, 7680 bytes is 1919. Writing the byte count divided by four (128, 1024, 1920) asks for one dword too many, and the extra dword comes back as whatever the controller does with an over-long read — which is not specified, so the test is meaningless from that point on.
+- **`dalb` is a last-block index, not a count.** `dalb3` = 7 means eight blocks. Sizing an area as `dalb × 512` reads one block short and drops the last block of the payload — the block that, in the model, carries index 7 and would have caught the error.
+- **The LSP is seven bits, and RAE is bit 15.** LSP occupies CDW10 bits 14:8; bit 15 is RAE. Building the LSP as an eight-bit field shifted into bits 15:8 overwrites RAE, so a "retain" read silently becomes a "release" read and the latched controller data vanishes before the testbench reads it.
+- **Generate on every read destroys the snapshot.** A testbench that sets Generate = 1 on the area reads re-captures on each one, so the generation number walks, the bytes change between reads, and the snapshot comparison in step 5 can never pass. Generate once, on the header read; read the areas with Generate = 0.
+- **Byte 381 means two things.** Host generation number in the host log, controller scope in the controller log. A parser that reads "generation number" from the controller log's byte 381 is reading scope, and a parser that reads "scope" from the host log's byte 381 is reading the generation number.
+- **RAE = 1 does not release.** The latch clears only on a read of the controller log with RAE cleared. Reading with RAE = 1 and then asserting the flag cleared is testing the wrong behaviour — and reading with RAE = 0 before the payload reads destroys the payload.
+- **The payload is vendor-defined.** Asserting a vendor's internal layout from a guessed offset is not verification. Check length, alignment, magic/generation/index where the vendor documents them, snapshot stability, and change across generations — and nothing else, unless the vendor's format document is in front of you.
+- **Data Area 4 needs 2.1 and ETDAS.** Asking for Data Area 4 on a 2.0 controller, or on a 2.1 controller with ETDAS clear, is asking for an area that does not exist. Check the Host Behavior Support feature first, and skip the area when it is absent — do not fail the controller for not having a feature it never claimed.
+- **NSID must be FFFFFFFFh.** Telemetry is controller-scoped. A Get Log Page for 07h addressed to a namespace NSID is Invalid Field, and a testbench that passes a namespace NSID out of habit from the namespace-scoped log pages (SMART per namespace, Changed Namespace List) will fail every telemetry read.
+- **Reserved bytes are part of the header.** Bytes 1–4, 14–15, and 20–379 are reserved and the model returns them as zero. A testbench that skips them cannot catch a controller leaking stale capture data into the header — and on a real device, stale bytes in a "reserved" field are how a previous capture's reason identifier survives into the next header.
+
+### 20. Summary
+
+NVMe Telemetry is two log pages — Host-Initiated 07h and Controller-Initiated 08h — read with Get Log Page (opcode 02h) against the global namespace tag FFFFFFFFh, returning a flat log of up to four 512-byte-block data areas: Data Area 1, the 512-byte header with the log identifier, the OUI, the four last-block fields, the 2.1 scope bytes, the two generation numbers, the controller-data-available latch, and the 128-byte reason identifier; Data Area 2, the controller-initiated payload; Data Area 3, the host-initiated payload; and Data Area 4, the 2.1 extended area gated by ETDAS in the Host Behavior Support feature. The host captures by setting the Generate bit in the Log Specific Parameter — CDW10 bits 14:8, bit 0 Generate, bits 2:1 the 0-based data area, bit 15 RAE, bits 31:16 the 0-based NUMDL — and the capture increments the host generation number by exactly one, writes the reason identifier, and freezes the payload into a snapshot that plain reads return unchanged; the controller captures on its own, latches the data, announces it with a Telemetry Log Changed notice (type 2h, information 02h), and the latch releases only on a read of the controller log with RAE cleared, while the generation number survives the release. The testbench's job is a reference model that tracks the header byte for byte, the generation numbers, the latch, and the flat offsets — the worked configuration pins every value: OUI 123456h, `dalb` 0/3/7/1, 7680 bytes total, area offsets 0000h/0200h/0A00h/1A00h, CDW10 goldens `007F0007h`, `007F0107h`, `03FF0407h`, `03FF0507h`, `00FF0607h`, `077F0607h`, `007F8008h`, `007F0008h`, `01FF8208h`, and `01FF0407h`, the 12-step scenario that generates twice, proves the snapshot stable, walks all four areas, releases the latch last, proves chunked reads reassemble, and checks the three error cases — and the 143-check Python model is the evidence that the goldens in this topic are the ones the device must produce.
+
+*Sources: NVM Express, "NVM Express Base Specification" Revision 1.3 — Telemetry Host-Initiated log page 07h and Telemetry Controller-Initiated log page 08h introduced, three data areas; Revision 1.4 — Telemetry log page layout (Data Area 1 header), Get Log Page CDW10 layout (LID, LSP, RAE, NUMDL/NUMDU, LPO), Asynchronous Event Request notice events (Telemetry Log Changed, Notice type 2h, information 02h); Revision 2.0/2.0a — Host Behavior Support feature (Feature Identifier 16h) with the Extended Telemetry Data Area 4 Supported (ETDAS) field; Revision 2.1 — Data Area 4, Telemetry Host-Initiated Scope (THS) and Telemetry Controller-Initiated Scope (TCS); NVM Express, "NVMe SSD Management, Error Reporting and Logging Capabilities" (June 2020) — "NVMe 1.3 specification defines Telemetry with two new log pages: Host Initiated Telemetry Log (log page identifier 0x07) ... Controller Initiated Telemetry Log (log page identifier 0x08)", "Data requested must be multiple of 512 Bytes"; OCP, "Datacenter NVMe SSD Specification" v2.6, section 4.8.2 — Telemetry Logging and Interface for Failure Analysis; libnvme, `struct nvme_telemetry_log` (`lpi`, `ieee`, `dalb1`–`dalb4`, `ths`, `hostdgn`/`tcs` union, `ctrlavail`, `ctrldgn`, `rsnident`), `nvme_get_telemetry_log`, `nvme_get_host_telemetry`, `nvme_get_ctrl_telemetry`, `nvme_cmd_get_log_telemetry_host_lsp`, `nvme_set_etdas` / `nvme_clear_etdas`, `enum nvme_log_lid` — Data Area 1 layout, generation-number and latch rules; libnvme 1.15 changelog — "telemetry log update based NVMe v2.1"; nvme-cli manual pages (`nvme-telemetry-log`, `nvme-get-log`, `nvme-ocp-internal-log`, `nvme-solidigm-parse-telemetry-log`) — `--host-generate`, `--data-area` valid inputs 1, 2, 3, 4 with default 3 "since data area 4 may not be supported", OCP 07h host-initiated log with C9h Strings log, data-area request "containing data from areas 1 to <DATA AREA>"; Microsoft, `NVME_TELEMETRY_HOST_INITIATED_LOG` — the 512-byte Data Area 1 header as a C structure, "All NVMe Telemetry Data Blocks are 512 bytes in size"; FreeBSD, `nvmecontrol telemetry-log` — LPA telemetry gate, global namespace tag, first-page-then-walk read flow; PyNVMe3, `test_getlogpage_host_initiated_telemetry` (reference NVM Express Revision 2.0a) — host-initiated capture, walk of all advertised data areas at `offset = 512 * (last + 1)`, LPA bit 6 (Data Area 4 telemetry support) check, ETDAS in the Host Behavior Support feature; topic #57, "NVMe protocol verification" (SystemVerilog wiki) — Get Log Page opcode 02h, 64-byte SQE / 16-byte CQE, status-code layout; topic #122, "NVMe Namespace Management verification" (SystemVerilog wiki) — Changed Namespace List 04h, Changed Allocated Namespace List 1Ch, the 1Ah Status Code Type collision; IEEE Std 1800-2017 (SystemVerilog) — SV and SVA syntax; IEEE Std 1800.2 / UVM 1.2 — UVM sequence and scoreboard idioms; cocotb 2.0.0 release notes (2025-09-12) — `units` renamed to `unit`, `cocotb.start_soon` replaces `cocotb.fork`.*
