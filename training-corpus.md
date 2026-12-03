@@ -445666,3 +445666,6155 @@ if __name__ == "__main__":
 One-line summary: `axis_ram_switch` is a store-and-forward AXI-Stream crossbar: each input writes frames into a private virtual FIFO in one shared RAM and commits them, at `tlast`, into a per-input command table; the read side serves each output frame-atomically under round-robin arbitration, routing by the `tdest` select field, forwarding the low `tdest` bits and broadcasting the frame's `tlast`-beat `tuser` on every beat — with exactly one drop case (a frame longer than its whole partition, one overflow pulse, never delivered) and everything else handled by stalling, including a full command table — and the proof is a self-checking testbench and an 8,128-check transaction-level Python model of the same rules.
 
 *Sources: Alex Forencich, verilog-axis project, `rtl/axis_ram_switch.v` and the cocotb tests `tb/axis_ram_switch/test_axis_ram_switch.py`, MIT License — module parameters and ports, the virtual-FIFO partitioning, the command-table commit, the `tdest` select/forward split, the full-write drop, and the status pulses, as printed in the file. The RTL listing in section 3 is the module verbatim except for the disclosed trim (the MIT copyright comment block at the top of the file); the instantiated submodules are `arbiter` instances (see the companion arbiter topic). Companion topics: the axis_arb_mux topic for the cut-through alternative when frames fit the arbitration model, and the skidbuffer topic for the handshake rules every port here obeys. The SystemVerilog testbench in section 5 is original to this wiki and was not executed in this run — no simulator was available — and the Python model in section 6 is the executable check of the same scenarios; it is a transaction-level model of the delivery contract, not a cycle-accurate translation, and the topic says so. Run the testbench under VCS, Questa, or Xcelium to execute the SVA and the scoreboard together. Where the draft states a reading rather than quoting the RTL it says so; nothing here is resolved by guessing.*
+
+## SENT (SAE J2716) verification — Single Edge Nibble Transmission, fast/slow channels, CRC, SPC, and the testbench that proves a sensor talks correctly
+*Area: Testbenches / Protocols · Added: 2026-12-02*
+
+### What it is / when you reach for it
+
+SENT — Single Edge Nibble Transmission, SAE J2716 — is the single-wire protocol a sensor uses to talk to an ECU: throttle and pedal position, pressure, temperature, mass air flow. One wire carries the signal (plus supply and ground), the sensor transmits, the ECU only listens — except for the optional SPC extension, where the ECU can trigger a frame. There is no clock line, no chip select, no acknowledgement. Everything the receiver knows about timing it must measure from the wire itself, because the sensor's clock is allowed to deviate ±20% from nominal and the tick is typically 3 µs but may be anywhere from 3 to 90 µs.
+
+That is what makes SENT a verification problem rather than a wiring problem. The frame format is small enough to fit on one page, and nearly every field failure in the field is a timing failure: a receiver that assumed a fixed 3 µs tick instead of measuring the sync pulse, a CRC computed over the wrong nibbles, an off-by-one in the 12 + value encoding, a slow-channel message accepted after a frame was dropped. Reach for this topic whenever you verify a sensor interface, an ECU input capture block, or a gateway that forwards SENT data — and whenever a sensor "works on the bench and fails on the vehicle", because the bench usually has a perfect 3 µs tick and the vehicle does not.
+
+### 1. The frame and the tick
+
+- A frame is a sequence of pulses on one wire. It opens with a sync/calibration pulse of 56 ticks, then a status & communication nibble, then up to six data nibbles, then a CRC nibble, then an optional pause pulse. Every pulse is driven low for at least 5 ticks (commonly exactly 5), then high for the remainder of its interval.
+- A nibble value v (0–15) is encoded as a falling-edge-to-falling-edge interval of (12 + v) ticks. The value is in the length of the interval, not in the level of the wire — so the receiver must timestamp falling edges, not sample the line.
+- The tick ("unit time") is typically 3 µs; J2716 permits 3–90 µs. The transmitter clock may deviate ±20% from nominal. The receiver measures the 56-tick sync pulse at the start of every frame and derives the actual tick from it — never assume the tick. A frame without a pause pulse is 152–272 ticks long: at the common 3 µs tick that is 456–816 µs.
+- Consecutive frames share an edge: the trailing falling edge of the CRC nibble is the leading falling edge of the next frame's sync pulse. There is no gap to re-arm on. A decoder that waits for an idle period between frames will miss the boundary.
+- The pause pulse, when present, is 12–768 ticks long and carries no data. It pads the frame out to a fixed frame length so the ECU sees a constant update rate. A pause of exactly 56 ticks is indistinguishable from a sync pulse — that ambiguity is inherent to the protocol, and a receiver must have a defined rule for it (Worked example 1 treats a 56-tick interval after the CRC as the next sync).
+
+The golden frame used through this topic — status nibble 5, fast channel 1 = 12'hABC (nibbles A, B, C), fast channel 2 = 12'h123 (nibbles 1, 2, 3), tick 3 µs, no pause — has these pulse widths, computed by the Python reference model (`test_sent_model.py`):
+
+- Sync/calibration: 56 ticks = 168 µs
+- Status & communication (5): 17 ticks = 51 µs
+- Data nibble 1 (0xA): 22 ticks = 66 µs
+- Data nibble 2 (0xB): 23 ticks = 69 µs
+- Data nibble 3 (0xC): 24 ticks = 72 µs
+- Data nibble 4 (0x1): 13 ticks = 39 µs
+- Data nibble 5 (0x2): 14 ticks = 42 µs
+- Data nibble 6 (0x3): 15 ticks = 45 µs
+- CRC (0x8): 20 ticks = 60 µs
+- Total frame length: 204 ticks = 612 µs (no pause pulse)
+- Low time per pulse: 5 ticks = 15 µs
+
+### 2. The CRC — four bits over the data nibbles only
+
+- The CRC nibble is a 4-bit CRC over the six data nibbles ONLY. The status nibble is excluded — including it is the most common SENT CRC bug, and it passes exactly nothing, because a CRC computed over seven nibbles disagrees with the sensor on every frame.
+- Polynomial x^4 + x^3 + x^2 + 1, seed 0101 (5), with a trailing 0 bit padded after the 24 data bits. The CRC is computed MSB-first within each nibble: nibble 1 first, its bit 3 first.
+- For the golden frame (data nibbles A, B, C, 1, 2, 3) the CRC nibble is 0x8. That value is not asserted here — it is computed by two independent implementations in `test_sent_model.py` (a bit-serial shift register and a GF(2) polynomial division), which agree, and the SystemVerilog function in Worked example 1 computes the same value, so the testbench checks the DUT against a model rather than against a hand-typed constant.
+- The CRC protects the measurement, not the frame structure. A short sync pulse, an out-of-range nibble interval, or a wrong nibble count is not a CRC error — it is a framing error, and the receiver must flag it as such (section 6). Checking only the CRC lets malformed frames through whenever the corruption happens to land on a CRC-consistent value.
+- The CRC nibble itself is encoded like any other nibble: 12 + value ticks. For the golden frame that is 12 + 8 = 20 ticks.
+
+### 3. Fast channel formats — what the six nibbles carry
+
+- The fast channel is the six data nibbles: the primary measurement, updated every frame. J2716 defines standard frame formats H.1–H.7, which fix how the 24 bits are split.
+- The most common split is 12 + 12 bits: nibbles 1–3 are fast channel 1 and nibbles 4–6 are fast channel 2 — two 12-bit values per frame, for example two pedal-position sensors or pressure and temperature. The golden frame uses this split: fast channel 1 = 12'hABC (2748 decimal), fast channel 2 = 12'h123 (291 decimal).
+- Other standard formats include 16 + 8 bits with a counter, and a single high-resolution value spanning the nibbles. The format is a property of the sensor, not of the wire: the receiver must be configured with the sensor's format, and the testbench must drive the format the DUT is configured for. A testbench that assumes 12 + 12 against a DUT configured for 16 + 8 passes the CRC and still checks the wrong values.
+- Nibble order is MSB-first: nibble 1 is the most significant nibble of fast channel 1. Reversing the nibble order inside a 12-bit value is a silent bug — the CRC still passes, because the CRC is computed over the nibbles in wire order, and the decoded value is wrong by a permutation.
+- The status nibble's low bits carry slow-channel data (section 4); its remaining bits are sensor-defined flags, for example a diagnostic or error flag. The receiver must not treat the status nibble as part of either fast channel.
+
+### 4. Slow channel — a message spread over many frames
+
+- The slow channel is a low-rate serial message carried in two bits of the status nibble (bits 2 and 3), spread over many frames. It carries data that does not change every frame: sensor ID, temperature, diagnostics, supply voltage.
+- Short serial message: 16 frames, 1 bit per frame, carried on status bit 2. Status bit 3 is 1 on the first frame only (the start flag) and 0 on the other 15. The 16-bit message is a 4-bit message ID, 8 bits of data, and a 4-bit CRC.
+- Enhanced serial message: 18 frames, 2 bits per frame. The message is either an 8-bit ID with 12 bits of data, or a 4-bit ID with 16 bits of data, protected by a 6-bit CRC.
+- A slow message is accepted only if ALL its frames were received without error. One dropped, corrupt, or out-of-tolerance frame invalidates the whole message — the receiver must discard the partially assembled message and wait for the next start flag. Accepting a slow message after a dropped frame is a real failure mode: the assembled ID and data are a mix of two different messages.
+- The slow-message CRC bit algorithm is sensor- and format-specific and is not stated here; the testbench must check the message layout (bit positions, start flag, field widths, all-frames-clean acceptance) and the sensor's own CRC rule from its datasheet, not a generic one.
+- Because the slow channel takes 16–18 frames to deliver one message, its tests are necessarily long: at the golden frame's 612 µs per frame, one short serial message takes about 9.8 ms of simulated time. Budget for that in the testbench, and do not shorten it by driving frames faster than the sensor's tick — the DUT's tick calibration is part of what is being tested.
+
+### 5. SPC and the pause pulse
+
+- SPC (Short PWM Code) is an optional bidirectional extension: the ECU sends a trigger pulse and the sensor answers with one frame, instead of the sensor transmitting continuously. The frame the sensor sends is an ordinary SENT frame; what changes is who starts it.
+- An end pulse can release the bus early instead of a pause pulse: the ECU ends the frame early rather than waiting out the full pause. Whether a sensor supports SPC, and the exact trigger-pulse timings, are sensor-specific — the testbench must parameterize them, not hard-code them. A testbench with hard-coded SPC timings passes for one sensor and fails for the next.
+- The pause pulse is 12–768 ticks and carries no data. Its only job is frame-length padding. Two things follow for verification: the receiver must accept any pause length in that range (a test that only ever drives one pause length proves nothing about the range), and the receiver must never interpret the pause length as a nibble (the classic failure is a state machine that counts seven "nibbles" after the CRC and decodes the pause as data).
+- SPC and pause interact: in SPC mode the trigger pulse replaces the free-running frame start, so the receiver's sync acquisition must work from a cold start on every triggered frame, not just once at reset.
+
+### 6. How verification is organized
+
+- The receiver validity checks, in the order a frame meets them: (a) the sync pulse is within tolerance of 56 ticks, and consecutive sync pulses are consistent — about 1.5% (1/64) per common receiver practice, labelled here as a typical receiver rule, not a J2716 number; (b) every nibble interval is within 12–27 ticks; (c) the expected nibble count arrives — one status, six data, one CRC; (d) the recomputed CRC over the six data nibbles matches the received CRC nibble; (e) a slow message is accepted only if all of its frames were received without error.
+- The scoreboard checks decoded values against an independent model, not against the stimulus. The stimulus generator and the scoreboard must not share a CRC implementation: in this topic the generator's CRC comes from the Python reference model (`test_sent_model.py`, two independent implementations) and the DUT-side check uses the SystemVerilog function in Worked example 1. A generator and a scoreboard that share one CRC function will agree with each other and both be wrong together.
+- Error injection is the test plan, not an afterthought. Inject each of these and prove the DUT flags it: a CRC error (wrong CRC nibble on good data); a short sync pulse (40 ticks instead of 56); an out-of-range nibble (a 30-tick interval, value 18); a pause pulse at both ends of its range (12 and 768 ticks); back-to-back frames with no pause; a sensor clock at both ends of its ±20% deviation (2.4 µs and 3.6 µs ticks against a 3 µs nominal); and a sync-pulse drift larger than 1/64 between consecutive frames.
+- The golden frame is the regression anchor: status 5, fast1 12'hABC, fast2 12'h123, CRC 0x8, 204 ticks, 612 µs at a 3 µs tick, low time 5 ticks (15 µs) per pulse. Every test in Worked examples 2 and 3 starts from that frame and changes one thing, so a failure points at the one thing that changed.
+- Slow-channel tests need a 16- or 18-frame sequence with a known message, plus a corrupted variant (one frame dropped, one frame with a bad CRC) proving the message is discarded. SPC tests need a parameterized trigger pulse and prove the sensor answers with exactly one frame.
+
+### Worked example 1 — synthesizable SystemVerilog `sent_rx` decoder and CRC package
+
+The package holds the CRC and the frame arithmetic; the decoder measures falling-edge intervals in system-clock cycles, calibrates the tick from each frame's 56-tick sync pulse, and emits the decoded nibbles. Both files are synthesizable IEEE 1800 — no delays, no dynamic arrays, no simulation-only constructs. The division by 56 is by a constant, and the 64-bit intermediate in the nominal sync-cycle calculation matters: 56 × 3000 ns × 100 MHz overflows a 32-bit int.
+
+**File: sent_pkg.sv**
+
+```systemverilog
+// sent_pkg.sv -- SENT (SAE J2716) helpers: CRC-4 and frame arithmetic.
+// Synthesizable: pure functions with fixed-width ports only.
+package sent_pkg;
+
+  // CRC-4 over the six data nibbles ONLY (status nibble excluded).
+  // Polynomial x^4+x^3+x^2+1, seed 0101, one trailing zero bit clocked
+  // in after the 24 data bits. Matches the Python reference model
+  // (test_sent_model.py) bit for bit.
+  function automatic logic [3:0] sent_crc4(
+    input logic [3:0] n0, n1, n2, n3, n4, n5
+  );
+    logic [3:0] crc;
+    logic [23:0] bits;
+    logic fb;
+    int i;
+    begin
+      crc  = 4'b0101;
+      bits = {n0, n1, n2, n3, n4, n5};
+      for (i = 23; i >= 0; i--) begin
+        fb  = crc[3] ^ bits[i];
+        crc = {crc[2:0], 1'b0};
+        if (fb) crc ^= 4'b1101;
+      end
+      // Trailing zero bit (padding, not a nibble).
+      fb  = crc[3];
+      crc = {crc[2:0], 1'b0};
+      if (fb) crc ^= 4'b1101;
+      return crc;
+    end
+  endfunction
+
+  // Falling-edge-to-falling-edge interval of one nibble, in ticks.
+  function automatic int unsigned sent_nibble_ticks(input logic [3:0] v);
+    return 12 + v;
+  endfunction
+
+  // Total frame length in ticks, no pause pulse (sync 56 + status +
+  // six data + CRC). Range 152..272 ticks.
+  function automatic int unsigned sent_frame_ticks(
+    input logic [3:0] status,
+    input logic [3:0] n0, n1, n2, n3, n4, n5
+  );
+    return 56 + sent_nibble_ticks(status)
+         + sent_nibble_ticks(n0) + sent_nibble_ticks(n1)
+         + sent_nibble_ticks(n2) + sent_nibble_ticks(n3)
+         + sent_nibble_ticks(n4) + sent_nibble_ticks(n5)
+         + sent_nibble_ticks(sent_crc4(n0, n1, n2, n3, n4, n5));
+  endfunction
+
+endpackage
+```
+
+**File: sent_rx.sv**
+
+```systemverilog
+// sent_rx.sv -- SENT (SAE J2716) receiver / decoder.
+// Synthesizable (IEEE 1800). Measures falling-edge-to-falling-edge
+// intervals in system-clock cycles, calibrates the tick from the
+// 56-tick sync pulse of every frame, and emits the decoded nibbles.
+//
+// Design choices (labelled, not J2716 numbers):
+//   - A sync pulse is accepted when it is within +/-25% of the nominal
+//     56-tick interval. J2716 allows the transmitter clock to deviate
+//     +/-20% from nominal, so the window covers a compliant sensor
+//     with margin; the receiver must know the nominal tick.
+//   - Consecutive sync pulses must agree within 1/64 (~1.5%). That
+//     figure is a typical receiver rule, not a J2716 number.
+//   - A nibble is decoded by nearest-integer rounding of the measured
+//     interval divided by the calibrated tick, and accepted only when
+//     the interval is within half a tick of a 12..27 tick value.
+module sent_rx #(
+  parameter int unsigned CLK_FREQ_HZ     = 100_000_000,
+  parameter int unsigned NOMINAL_TICK_NS = 3000
+) (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        sent_i,        // single SENT wire, active-low pulses
+  output logic [3:0]  status_o,
+  output logic [11:0] fast1_o,       // data nibbles 1-3
+  output logic [11:0] fast2_o,       // data nibbles 4-6
+  output logic [3:0]  crc_o,
+  output logic [31:0] tick_cycles_o, // measured cycles per tick
+  output logic        frame_valid,   // pulses for one clk at end of frame
+  output logic        crc_ok,
+  output logic        err_sync,      // sync out of tolerance / drift
+  output logic        err_nibble,    // nibble interval outside 12-27 ticks
+  output logic        err_crc        // recomputed CRC mismatch
+);
+  import sent_pkg::*;
+
+  typedef enum logic [2:0] {
+    S_IDLE, S_SYNC, S_STATUS, S_DATA, S_CRC, S_AFTER_CRC
+  } state_t;
+
+  // Nominal sync length in clock cycles. The 64-bit intermediate
+  // matters: 56 * 3000 ns * 100 MHz overflows a 32-bit int.
+  localparam longint SYNC_NOM_CYCLES_64 =
+      56 * longint'(NOMINAL_TICK_NS) * longint'(CLK_FREQ_HZ) / 1_000_000_000;
+  localparam int unsigned SYNC_NOM_CYCLES = int'(SYNC_NOM_CYCLES_64);
+  localparam int unsigned SYNC_MIN_CYCLES = SYNC_NOM_CYCLES * 3 / 4;
+  localparam int unsigned SYNC_MAX_CYCLES = SYNC_NOM_CYCLES * 5 / 4;
+
+  state_t      state;
+  logic        sent_r1, sent_r2;
+  logic [31:0] cnt;               // cycles since the last falling edge
+  logic [31:0] tick_cycles;       // calibrated cycles per tick
+  logic [31:0] prev_sync_cycles;
+  logic        prev_sync_valid;
+  logic [3:0]  data_nib [0:5];
+  logic [2:0]  nib_idx;
+
+  wire fall_edge = sent_r2 & ~sent_r1;
+  wire [31:0] interval_now = cnt;
+  wire [31:0] sync_diff = (interval_now > prev_sync_cycles)
+                        ? (interval_now - prev_sync_cycles)
+                        : (prev_sync_cycles - interval_now);
+
+  // Nearest-integer nibble decode: value = round(interval/tick) - 12.
+  // Returns 5 bits so an out-of-range result (16..31, including the
+  // underflow of a too-short interval) is visible to the caller.
+  function automatic logic [4:0] decode_nibble(
+    input logic [31:0] interval_cyc,
+    input logic [31:0] tick_cyc
+  );
+    return (interval_cyc + (tick_cyc >> 1)) / tick_cyc - 5'd12;
+  endfunction
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      state            <= S_IDLE;
+      sent_r1          <= 1'b1;
+      sent_r2          <= 1'b1;
+      cnt              <= 32'd0;
+      tick_cycles      <= 32'd0;
+      tick_cycles_o    <= 32'd0;
+      prev_sync_cycles <= 32'd0;
+      prev_sync_valid  <= 1'b0;
+      status_o         <= 4'd0;
+      fast1_o          <= 12'd0;
+      fast2_o          <= 12'd0;
+      crc_o            <= 4'd0;
+      frame_valid      <= 1'b0;
+      crc_ok           <= 1'b0;
+      err_sync         <= 1'b0;
+      err_nibble       <= 1'b0;
+      err_crc          <= 1'b0;
+      nib_idx          <= 3'd0;
+    end else begin
+      sent_r1 <= sent_i;
+      sent_r2 <= sent_r1;
+      frame_valid <= 1'b0;  // one-clock pulse, set below when a frame ends
+
+      if (fall_edge) begin
+        cnt <= 32'd0;
+        case (state)
+          S_IDLE: begin
+            // First falling edge: sync measurement starts here.
+            // Errors are sticky until the next frame starts.
+            err_sync   <= 1'b0;
+            err_nibble <= 1'b0;
+            err_crc    <= 1'b0;
+            state      <= S_SYNC;
+          end
+
+          S_SYNC: begin
+            if (interval_now < SYNC_MIN_CYCLES ||
+                interval_now > SYNC_MAX_CYCLES) begin
+              err_sync <= 1'b1;
+              state    <= S_IDLE;
+            end else if (prev_sync_valid &&
+                         (sync_diff * 64 > prev_sync_cycles)) begin
+              // Consecutive sync pulses disagree by more than ~1/64.
+              err_sync <= 1'b1;
+              state    <= S_IDLE;
+            end else begin
+              // Round to nearest: the measured interval is the true
+              // sync length to within one clock.
+              tick_cycles      <= (interval_now + 28) / 56;
+              tick_cycles_o    <= (interval_now + 28) / 56;
+              prev_sync_cycles <= interval_now;
+              prev_sync_valid  <= 1'b1;
+              err_sync         <= 1'b0;
+              err_nibble       <= 1'b0;
+              err_crc          <= 1'b0;
+              state            <= S_STATUS;
+            end
+          end
+
+          S_STATUS: begin
+            if (interval_now < (12 * tick_cycles - (tick_cycles >> 1)) ||
+                interval_now > (27 * tick_cycles + (tick_cycles >> 1))) begin
+              err_nibble <= 1'b1;
+              state      <= S_IDLE;
+            end else if (decode_nibble(interval_now, tick_cycles) > 5'd15) begin
+              err_nibble <= 1'b1;
+              state      <= S_IDLE;
+            end else begin
+              status_o <= decode_nibble(interval_now, tick_cycles);
+              nib_idx  <= 3'd0;
+              state    <= S_DATA;
+            end
+          end
+
+          S_DATA: begin
+            if (interval_now < (12 * tick_cycles - (tick_cycles >> 1)) ||
+                interval_now > (27 * tick_cycles + (tick_cycles >> 1))) begin
+              err_nibble <= 1'b1;
+              state      <= S_IDLE;
+            end else if (decode_nibble(interval_now, tick_cycles) > 5'd15) begin
+              err_nibble <= 1'b1;
+              state      <= S_IDLE;
+            end else begin
+              data_nib[nib_idx] <= decode_nibble(interval_now, tick_cycles);
+              if (nib_idx == 3'd5) state <= S_CRC;
+              else nib_idx <= nib_idx + 3'd1;
+            end
+          end
+
+          S_CRC: begin
+            if (interval_now < (12 * tick_cycles - (tick_cycles >> 1)) ||
+                interval_now > (27 * tick_cycles + (tick_cycles >> 1))) begin
+              err_nibble <= 1'b1;
+              state      <= S_IDLE;
+            end else if (decode_nibble(interval_now, tick_cycles) > 5'd15) begin
+              err_nibble <= 1'b1;
+              state      <= S_IDLE;
+            end else begin : crc_finish
+              logic [3:0] rx_crc;
+              logic [3:0] exp_crc;
+              rx_crc  = decode_nibble(interval_now, tick_cycles);
+              exp_crc = sent_crc4(data_nib[0], data_nib[1], data_nib[2],
+                                  data_nib[3], data_nib[4], data_nib[5]);
+              crc_o       <= rx_crc;
+              fast1_o     <= {data_nib[0], data_nib[1], data_nib[2]};
+              fast2_o     <= {data_nib[3], data_nib[4], data_nib[5]};
+              crc_ok      <= (rx_crc == exp_crc);
+              err_crc     <= (rx_crc != exp_crc);
+              frame_valid <= 1'b1;
+              state       <= S_AFTER_CRC;
+            end
+          end
+
+          S_AFTER_CRC: begin
+            // The interval just ended is either the next frame's sync
+            // (56 ticks) or a pause pulse (12..768 ticks). A 56-tick
+            // pause is indistinguishable from a sync and is treated
+            // as a sync; that ambiguity is inherent to the protocol.
+            if (interval_now >= (42 * tick_cycles) &&
+                interval_now <= (70 * tick_cycles)) begin
+              // Next sync: recalibrate, drift-check, start the frame.
+              if (prev_sync_valid &&
+                  (sync_diff * 64 > prev_sync_cycles)) begin
+                err_sync <= 1'b1;
+                state    <= S_IDLE;
+              end else begin
+                // Round to nearest: the measured interval is the true
+                // sync length to within one clock.
+                tick_cycles      <= (interval_now + 28) / 56;
+                tick_cycles_o    <= (interval_now + 28) / 56;
+                prev_sync_cycles <= interval_now;
+                prev_sync_valid  <= 1'b1;
+                err_sync         <= 1'b0;
+                err_nibble       <= 1'b0;
+                err_crc          <= 1'b0;
+                state            <= S_STATUS;
+              end
+            end else if (interval_now >=
+                           (12 * tick_cycles - (tick_cycles >> 1)) &&
+                         interval_now <=
+                           (768 * tick_cycles + (tick_cycles >> 1))) begin
+              state <= S_SYNC;  // pause consumed; sync follows
+            end else begin
+              err_sync <= 1'b1;
+              state    <= S_IDLE;
+            end
+          end
+
+          default: state <= S_IDLE;
+        endcase
+      end else begin
+        cnt <= cnt + 1;
+      end
+    end
+  end
+
+endmodule
+```
+
+Two things the code is doing that are easy to miss: the two-flop synchronizer delays both falling edges by the same two clocks, so the delay cancels out of the interval difference — the measured interval is the true wire interval to within one clock. And `frame_valid` is a one-clock pulse: the CRC interval only completes on the falling edge that starts the next pulse (the next sync, or the pause), so the testbench must drive that edge — see `end_intervals` in Worked example 2. A testbench that drives a frame and then waits for `frame_valid` without driving the next edge waits forever, and that is a testbench bug, not a DUT bug.
+
+### Worked example 2 — self-checking SystemVerilog testbench for `sent_rx`
+
+Simulation-only: delays (`#`), `$display`/`$error`, `fork`/`join_any`, `disable fork`, `string` arguments and realtime measurements do not synthesize. The testbench drives the golden frame (status 5, fast1 12'hABC, fast2 12'h123, CRC 0x8, 204 ticks, 612 µs at a 3 µs tick) and changes one thing per test. The driver and the checker run in parallel forks so the checker is already waiting when the one-clock `frame_valid` pulse arrives.
+
+**File: sent_rx_tb.sv**
+
+```systemverilog
+// sent_rx_tb.sv -- self-checking testbench for sent_rx.
+// SIMULATION-ONLY: delays, $display/$error, fork/join_any, string
+// arguments and realtime measurements do not synthesize.
+`timescale 1ns/1ps
+module sent_rx_tb;
+  import sent_pkg::*;
+
+  logic        clk = 1'b0;
+  logic        rst_n = 1'b0;
+  logic        sent = 1'b1;
+  logic [3:0]  status_o;
+  logic [11:0] fast1_o, fast2_o;
+  logic [3:0]  crc_o;
+  logic [31:0] tick_cycles_o;
+  logic        frame_valid, crc_ok, err_sync, err_nibble, err_crc;
+
+  int unsigned errors = 0;
+  int unsigned frames_seen = 0;
+  realtime     t_frame_start;
+
+  always #5 clk = ~clk;  // 100 MHz
+
+  always @(posedge clk) if (frame_valid) frames_seen++;
+
+  sent_rx #(.CLK_FREQ_HZ(100_000_000), .NOMINAL_TICK_NS(3000)) dut (
+    .clk(clk), .rst_n(rst_n), .sent_i(sent),
+    .status_o(status_o), .fast1_o(fast1_o), .fast2_o(fast2_o),
+    .crc_o(crc_o), .tick_cycles_o(tick_cycles_o),
+    .frame_valid(frame_valid), .crc_ok(crc_ok),
+    .err_sync(err_sync), .err_nibble(err_nibble), .err_crc(err_crc)
+  );
+
+  task automatic reset_dut;
+    begin
+      rst_n = 1'b0;
+      sent  = 1'b1;
+      #100;
+      rst_n = 1'b1;
+      #100;
+    end
+  endtask
+
+  // Drive one pulse interval: low for 5 ticks, high for the rest.
+  // The interval ends at the falling edge that starts the NEXT call,
+  // so the caller must always drive one more edge after the last
+  // interval of a frame (see end_intervals).
+  task automatic drive_interval(
+    input int unsigned ticks,
+    input int unsigned tick_ns
+  );
+    begin
+      sent = 1'b0;
+      #(5 * tick_ns);
+      sent = 1'b1;
+      #((ticks - 5) * tick_ns);
+    end
+  endtask
+
+  // Drive one full frame. bad_idx (1..6) replaces that data nibble's
+  // interval with bad_ticks; 0 means no corruption. crc_to_send is
+  // sent verbatim, so the caller can inject a CRC error.
+  task automatic drive_frame(
+    input logic [3:0]  status,
+    input logic [3:0]  n0, n1, n2, n3, n4, n5,
+    input logic [3:0]  crc_to_send,
+    input int unsigned tick_ns,
+    input int unsigned sync_ticks,
+    input int unsigned pause_ticks,
+    input int unsigned bad_idx,
+    input int unsigned bad_ticks
+  );
+    begin
+      drive_interval(sync_ticks, tick_ns);
+      drive_interval(12 + status, tick_ns);
+      drive_interval((bad_idx == 1) ? bad_ticks : 12 + n0, tick_ns);
+      drive_interval((bad_idx == 2) ? bad_ticks : 12 + n1, tick_ns);
+      drive_interval((bad_idx == 3) ? bad_ticks : 12 + n2, tick_ns);
+      drive_interval((bad_idx == 4) ? bad_ticks : 12 + n3, tick_ns);
+      drive_interval((bad_idx == 5) ? bad_ticks : 12 + n4, tick_ns);
+      drive_interval((bad_idx == 6) ? bad_ticks : 12 + n5, tick_ns);
+      drive_interval(12 + crc_to_send, tick_ns);
+      if (pause_ticks != 0) drive_interval(pause_ticks, tick_ns);
+    end
+  endtask
+
+  // The golden frame: status 5, fast1 12'hABC, fast2 12'h123, CRC 0x8
+  // (from the Python reference model). 204 ticks, 612 us at 3 us tick.
+  task automatic drive_golden(
+    input int unsigned tick_ns,
+    input int unsigned pause_ticks
+  );
+    begin
+      t_frame_start = $realtime;
+      drive_frame(4'd5, 4'hA, 4'hB, 4'hC, 4'h1, 4'h2, 4'h3,
+                  4'h8, tick_ns, 56, pause_ticks, 0, 0);
+    end
+  endtask
+
+  // Pull the line low once to end the final interval (CRC or pause),
+  // then release it. The DUT completes the frame on this edge.
+  task automatic end_intervals(input int unsigned tick_ns);
+    begin
+      sent = 1'b0;
+      #(5 * tick_ns);
+      sent = 1'b1;
+      #1000;  // 1 us for the DUT to settle
+    end
+  endtask
+
+  task automatic expect_frame(
+    input logic [3:0]  exp_status,
+    input logic [11:0] exp_fast1, exp_fast2,
+    input logic [3:0]  exp_crc,
+    input logic        exp_crc_ok,
+    input string       name
+  );
+    bit got;
+    int unsigned errs_before;
+    begin
+      errs_before = errors;
+      got = 0;
+      fork
+        begin
+          @(posedge frame_valid);
+          got = 1;
+        end
+        begin
+          #2_000_000;  // 2 ms timeout
+        end
+      join_any
+      disable fork;
+      if (!got) begin
+        $error("%s: FAIL -- no frame_valid within 2 ms", name);
+        errors++;
+      end else begin
+        if (status_o !== exp_status) begin
+          $error("%s: FAIL -- status %0d, expected %0d",
+                 name, status_o, exp_status);
+          errors++;
+        end
+        if (fast1_o !== exp_fast1) begin
+          $error("%s: FAIL -- fast1 12'h%03h, expected 12'h%03h",
+                 name, fast1_o, exp_fast1);
+          errors++;
+        end
+        if (fast2_o !== exp_fast2) begin
+          $error("%s: FAIL -- fast2 12'h%03h, expected 12'h%03h",
+                 name, fast2_o, exp_fast2);
+          errors++;
+        end
+        if (crc_o !== exp_crc) begin
+          $error("%s: FAIL -- crc 4'h%01h, expected 4'h%01h",
+                 name, crc_o, exp_crc);
+          errors++;
+        end
+        if (crc_ok !== exp_crc_ok) begin
+          $error("%s: FAIL -- crc_ok %0b, expected %0b",
+                 name, crc_ok, exp_crc_ok);
+          errors++;
+        end
+      end
+      if (errors == errs_before) $display("%s: PASS", name);
+    end
+  endtask
+
+  task automatic expect_no_frame(
+    input string name,
+    input int unsigned wait_ns
+  );
+    int unsigned base;
+    begin
+      base = frames_seen;
+      #(wait_ns);
+      if (frames_seen != base) begin
+        $error("%s: FAIL -- unexpected frame_valid", name);
+        errors++;
+      end else begin
+        $display("%s: PASS -- no frame decoded", name);
+      end
+    end
+  endtask
+
+  // The golden frame really took 204 ticks = 612 us on the wire.
+  task automatic check_golden_duration(input string name);
+    realtime dt;
+    begin
+      dt = $realtime - t_frame_start;
+      if (dt < 611_000 || dt > 613_000) begin
+        $error("%s: FAIL -- frame took %0.0f ns, expected 612000 ns",
+               name, dt);
+        errors++;
+      end else begin
+        $display("%s: PASS -- frame duration %0.0f ns (204 ticks at 3 us)",
+                 name, dt);
+      end
+    end
+  endtask
+
+  task automatic check_tick_cycles(
+    input int unsigned exp_cycles,
+    input string name
+  );
+    begin
+      if (tick_cycles_o != exp_cycles) begin
+        $error("%s: FAIL -- tick_cycles_o %0d, expected %0d",
+               name, tick_cycles_o, exp_cycles);
+        errors++;
+      end else begin
+        $display("%s: PASS -- tick_cycles_o %0d", name, tick_cycles_o);
+      end
+    end
+  endtask
+
+  initial begin
+    // Test 1: golden frame, no pause.
+    reset_dut;
+    fork
+      begin
+        drive_golden(3000, 0);
+        end_intervals(3000);
+      end
+      begin
+        expect_frame(4'd5, 12'hABC, 12'h123, 4'h8, 1'b1, "golden frame");
+      end
+    join
+    check_golden_duration("golden frame");
+    check_tick_cycles(300, "golden frame");
+
+    // Test 2: CRC error injection -- same data, wrong CRC nibble.
+    reset_dut;
+    fork
+      begin
+        t_frame_start = $realtime;
+        drive_frame(4'd5, 4'hA, 4'hB, 4'hC, 4'h1, 4'h2, 4'h3,
+                    4'h7, 3000, 56, 0, 0, 0);
+        end_intervals(3000);
+      end
+      begin
+        expect_frame(4'd5, 12'hABC, 12'h123, 4'h7, 1'b0, "CRC error");
+      end
+    join
+    if (!err_crc) begin
+      $error("CRC error: FAIL -- err_crc not set");
+      errors++;
+    end else begin
+      $display("CRC error: PASS -- err_crc set, frame rejected by crc_ok");
+    end
+
+    // Test 3: short sync pulse (40 ticks instead of 56).
+    reset_dut;
+    fork
+      begin
+        drive_frame(4'd5, 4'hA, 4'hB, 4'hC, 4'h1, 4'h2, 4'h3,
+                    4'h8, 3000, 40, 0, 0, 0);
+        end_intervals(3000);
+      end
+      begin
+        expect_no_frame("short sync", 500_000);
+      end
+    join
+    if (!err_sync) begin
+      $error("short sync: FAIL -- err_sync not set");
+      errors++;
+    end else begin
+      $display("short sync: PASS -- err_sync set, no frame decoded");
+    end
+
+    // Test 4: out-of-range nibble -- data nibble 3 sent as 30 ticks
+    // (value 18, outside 12..27).
+    reset_dut;
+    fork
+      begin
+        drive_frame(4'd5, 4'hA, 4'hB, 4'hC, 4'h1, 4'h2, 4'h3,
+                    4'h8, 3000, 56, 0, 3, 30);
+        end_intervals(3000);
+      end
+      begin
+        expect_no_frame("out-of-range nibble", 500_000);
+      end
+    join
+    if (!err_nibble) begin
+      $error("out-of-range nibble: FAIL -- err_nibble not set");
+      errors++;
+    end else begin
+      $display("out-of-range nibble: PASS -- err_nibble set");
+    end
+
+    // Test 5: pause-pulse frame (100-tick pause), then a second frame.
+    reset_dut;
+    fork
+      begin
+        drive_golden(3000, 100);
+        drive_golden(3000, 0);
+        end_intervals(3000);
+      end
+      begin
+        expect_frame(4'd5, 12'hABC, 12'h123, 4'h8, 1'b1,
+                     "pause-pulse frame 1");
+        expect_frame(4'd5, 12'hABC, 12'h123, 4'h8, 1'b1,
+                     "pause-pulse frame 2");
+      end
+    join
+
+    // Test 6: slow sensor clock, +20% (3.6 us tick, 360 cycles/tick).
+    reset_dut;
+    fork
+      begin
+        drive_golden(3600, 0);
+        end_intervals(3600);
+      end
+      begin
+        expect_frame(4'd5, 12'hABC, 12'h123, 4'h8, 1'b1,
+                     "slow clock (+20%)");
+      end
+    join
+    check_tick_cycles(360, "slow clock (+20%)");
+
+    // Test 7: fast sensor clock, -20% (2.4 us tick, 240 cycles/tick).
+    reset_dut;
+    fork
+      begin
+        drive_golden(2400, 0);
+        end_intervals(2400);
+      end
+      begin
+        expect_frame(4'd5, 12'hABC, 12'h123, 4'h8, 1'b1,
+                     "fast clock (-20%)");
+      end
+    join
+    check_tick_cycles(240, "fast clock (-20%)");
+
+    // Test 8: back-to-back frames, no pause, no reset between them.
+    reset_dut;
+    fork
+      begin
+        drive_golden(3000, 0);
+        drive_golden(3000, 0);
+        end_intervals(3000);
+      end
+      begin
+        expect_frame(4'd5, 12'hABC, 12'h123, 4'h8, 1'b1,
+                     "back-to-back frame 1");
+        expect_frame(4'd5, 12'hABC, 12'h123, 4'h8, 1'b1,
+                     "back-to-back frame 2");
+      end
+    join
+
+    // Test 9: sync drift -- second frame 3.3% slower than the first
+    // (3.1 us tick after 3.0 us), past the 1/64 (~1.5%) drift rule.
+    reset_dut;
+    fork
+      begin
+        drive_golden(3000, 0);
+        drive_golden(3100, 0);
+        end_intervals(3100);
+      end
+      begin
+        expect_frame(4'd5, 12'hABC, 12'h123, 4'h8, 1'b1,
+                     "drift test frame 1");
+        expect_no_frame("sync drift rejection", 500_000);
+      end
+    join
+    if (!err_sync) begin
+      $error("sync drift: FAIL -- err_sync not set");
+      errors++;
+    end else begin
+      $display("sync drift: PASS -- err_sync set, drifting frame rejected");
+    end
+
+    if (errors == 0) $display("ALL TESTS PASSED");
+    else $display("FAILED: %0d error(s)", errors);
+    $finish;
+  end
+
+endmodule
+```
+
+Expected results, all from the model and the DUT's own arithmetic: the golden frame decodes to status 5, fast1 12'hABC, fast2 12'h123, CRC 0x8, `crc_ok` 1, `tick_cycles_o` 300, frame duration 612000 ns; the CRC-error frame decodes the same values with `crc_ok` 0 and `err_crc` set; the short-sync and out-of-range-nibble frames decode nothing and set `err_sync` / `err_nibble`; the pause-pulse and back-to-back frames each decode twice; the ±20% clock frames decode with `tick_cycles_o` 360 and 240; the drifting second frame is rejected with `err_sync` set.
+
+### Worked example 3 — cocotb test: drive a frame, check the decode, reject a bad CRC
+
+cocotb 2.x API: `cocotb.start_soon`, `Clock`, `RisingEdge`, `Timer(..., units="ns")`. The test drives the same golden frame through a small edge-timing BFM — one coroutine per interval, low for 5 ticks then high — and a monitor coroutine records every completed frame, because `frame_valid` is a one-clock pulse and a monitor must already be waiting when it arrives. The CRC value 0x8 comes from the Python reference model, not from the DUT.
+
+Version notes: cocotb 2.x renamed the time-unit argument from `units` to `unit` — the `units="ns"` spelling used here still works in 2.x but is deprecated, so new code should use `unit="ns"`. In cocotb 1.x the older idiom for starting a background task is `cocotb.fork(...)` (`start_soon` arrived in 1.6; `fork` is removed in 2.x). Run under Verilator or a commercial simulator: `SIM=verilator TOPLEVEL=sent_rx MODULE=test_sent_rx VERILOG_SOURCES="sent_pkg.sv sent_rx.sv" make`. Icarus Verilog's `-g2012` mode does not support every SystemVerilog construct used in Worked example 2's testbench (`string` arguments, `fork`/`join_any`), so it is not the recommended simulator for this test.
+
+**File: test_sent_rx.py**
+
+```python
+# test_sent_rx.py -- cocotb test for sent_rx (Worked example 3).
+# cocotb 2.x: cocotb.start_soon, Clock, RisingEdge, Timer(units="ns").
+import cocotb
+from cocotb.clock import Clock
+from cocotb.triggers import RisingEdge, Timer
+
+TICK_NS = 3000
+CLK_NS = 10
+
+# Golden frame (Python reference model, test_sent_model.py):
+# status 5, fast1 12'hABC, fast2 12'h123, CRC 0x8, 204 ticks = 612 us.
+
+
+async def drive_interval(dut, ticks, tick_ns=TICK_NS):
+    """One SENT interval: line low for 5 ticks, high for the rest."""
+    dut.sent_i.value = 0
+    await Timer(5 * tick_ns, units="ns")
+    dut.sent_i.value = 1
+    await Timer((ticks - 5) * tick_ns, units="ns")
+
+
+async def drive_frame(dut, status, data, crc, tick_ns=TICK_NS,
+                      sync_ticks=56, pause_ticks=0):
+    """Drive one frame. The CRC nibble is sent verbatim, so the caller
+    can inject a CRC error by passing the wrong value."""
+    await drive_interval(dut, sync_ticks, tick_ns)
+    await drive_interval(dut, 12 + status, tick_ns)
+    for nib in data:
+        await drive_interval(dut, 12 + nib, tick_ns)
+    await drive_interval(dut, 12 + crc, tick_ns)
+    if pause_ticks:
+        await drive_interval(dut, pause_ticks, tick_ns)
+
+
+async def end_intervals(dut, tick_ns=TICK_NS):
+    """Pull the line low once so the final (CRC or pause) interval ends."""
+    dut.sent_i.value = 0
+    await Timer(5 * tick_ns, units="ns")
+    dut.sent_i.value = 1
+
+
+async def frame_monitor(dut, frames):
+    """Record every completed frame. Runs concurrently with the driver:
+    frame_valid is a one-clock pulse, so the monitor must already be
+    waiting when the pulse arrives."""
+    while True:
+        await RisingEdge(dut.frame_valid)
+        frames.append({
+            "status": dut.status_o.value.integer,
+            "fast1": dut.fast1_o.value.integer,
+            "fast2": dut.fast2_o.value.integer,
+            "crc": dut.crc_o.value.integer,
+            "crc_ok": dut.crc_ok.value.integer,
+        })
+
+
+@cocotb.test()
+async def test_sent_rx_golden_and_crc_error(dut):
+    cocotb.start_soon(Clock(dut.clk, CLK_NS, units="ns").start())
+    frames = []
+    cocotb.start_soon(frame_monitor(dut, frames))
+
+    dut.rst_n.value = 0
+    dut.sent_i.value = 1
+    await Timer(100, units="ns")
+    dut.rst_n.value = 1
+    await Timer(100, units="ns")
+
+    # Phase 1: golden frame -- status 5, ABC/123, CRC 0x8.
+    await drive_frame(dut, 5, [0xA, 0xB, 0xC, 0x1, 0x2, 0x3], 0x8)
+    await end_intervals(dut)
+    await Timer(10, units="us")
+    assert len(frames) == 1, f"expected 1 frame, got {len(frames)}"
+    f = frames[0]
+    assert f["status"] == 5, f
+    assert f["fast1"] == 0xABC, f
+    assert f["fast2"] == 0x123, f
+    assert f["crc"] == 0x8, f
+    assert f["crc_ok"] == 1, f
+    assert dut.tick_cycles_o.value.integer == 300
+
+    # Phase 2: CRC error -- same data, wrong CRC nibble (0x7).
+    dut.rst_n.value = 0
+    await Timer(100, units="ns")
+    dut.rst_n.value = 1
+    await Timer(100, units="ns")
+    await drive_frame(dut, 5, [0xA, 0xB, 0xC, 0x1, 0x2, 0x3], 0x7)
+    await end_intervals(dut)
+    await Timer(10, units="us")
+    assert len(frames) == 2, f"expected 2 frames, got {len(frames)}"
+    f = frames[1]
+    assert f["crc_ok"] == 0, f
+    assert dut.err_crc.value.integer == 1
+```
+
+### Common pitfalls
+
+- **Assuming a fixed 3 µs tick instead of measuring the sync pulse.** The sensor's clock may deviate ±20% from nominal, and the tick may be anywhere from 3 to 90 µs. A receiver that decodes nibbles against a hard-coded 300-cycle tick passes at exactly 3.000 µs and fails on every real sensor. Calibrate from the 56-tick sync pulse of every frame.
+- **Including the status nibble in the CRC.** The CRC covers the six data nibbles only. A CRC over seven nibbles disagrees with the sensor on every frame, and the failure looks like a sensor fault rather than a testbench bug, because the frame structure is otherwise perfect.
+- **Off-by-one in 12 + v.** Encoding a nibble as 11 + v or 13 + v shifts every value by one: a 0 decodes as 15 or a 15 decodes as 0, the CRC still passes (it is computed over the intended nibbles in the generator), and the measurement is wrong by one LSB on every nibble. Check the golden frame's pulse widths — 22, 23, 24, 13, 14, 15 ticks — against the model before trusting any decode.
+- **Forgetting the trailing zero bit in the CRC.** The CRC is computed over the 24 data bits plus one extra 0 bit. Omitting it changes the CRC for most data values (the golden frame's CRC is 0x8 with the padding; without it the same shift register gives a different nibble), so the receiver rejects good frames.
+- **Sampling the line instead of timestamping falling edges.** The value is in the interval between falling edges, not in the level at any instant. A receiver that samples the line at a fixed rate measures the low time (5 ticks, the same for every nibble) and learns nothing.
+- **Forgetting the shared edge between the CRC and the next sync.** The trailing falling edge of the CRC nibble is the leading falling edge of the next sync pulse. A decoder that treats the CRC-end edge as the end of the frame and then waits for a fresh start edge either double-counts the sync or drops the first frame after every CRC. The CRC interval only completes when that next edge arrives — a testbench that drives a frame and waits for `frame_valid` without driving the next edge waits forever.
+- **Treating the pause-pulse length as data.** The pause is 12–768 ticks of padding, not a nibble. A state machine that counts seven nibbles after the CRC decodes the pause as a seventh data nibble and either corrupts the next frame or flags a phantom nibble error. Accept any pause length in range and never decode it.
+- **Accepting a slow message after a dropped frame.** A short serial message needs all 16 frames clean, an enhanced message all 18. One corrupt frame in the middle means the assembled ID and data mix two different messages. Discard the partial message and wait for the next start flag.
+- **Hard-coding SPC trigger timing.** Trigger-pulse timings are sensor-specific. A testbench with hard-coded SPC timings passes for one sensor and fails for the next; parameterize the trigger and end-pulse timings and drive them from the sensor datasheet.
+- **Reversing the nibble order inside a fast channel.** Nibble 1 is the most significant nibble of fast channel 1. A receiver that assembles `{nibble3, nibble2, nibble1}` still passes the CRC — the CRC is over the nibbles in wire order — and reports a permuted measurement.
+
+### Summary
+
+SENT is a timing protocol in a one-wire disguise: verify it by proving the receiver measures the tick from every sync pulse, decodes 12 + v intervals by timestamping falling edges, checks the CRC over the six data nibbles only, and rejects short syncs, out-of-range nibbles, drifting clocks and half-assembled slow messages — with the golden frame (status 5, 12'hABC / 12'h123, CRC 0x8, 204 ticks, 612 µs) as the anchor every test starts from.
+
+### Sources
+
+SAE J2716 (SENT — Single Edge Nibble Transmission, frame format, tick and tolerance rules, fast/slow channel formats, SPC); NXP application notes AN4432, AN4852 and AN4856 (SENT receiver implementation, CRC algorithm with polynomial x^4+x^3+x^2+1 and seed 0101, slow-channel message layouts); Microchip SENT documentation (CRC definition including the trailing zero bit, sensor examples); PicoScope SENT decoding guide (frame anatomy and pulse-level decoding practice).
+
+## PSI5 (Peripheral Sensor Interface 5) verification — two-wire current-modulated Manchester sensor bus, sync pulses, time slots, CRC, and the testbench that proves a sensor talks correctly
+*Area: Testbenches / Protocols · Added: 2026-12-03*
+
+### What it is / when you reach for it
+
+PSI5 — Peripheral Sensor Interface 5 — is the two-wire bus an ECU uses to talk to remote automotive sensors: airbag accelerometers and pressure sensors first, and increasingly chassis, braking, steering and powertrain sensors. The same two wires carry the sensor's power and its data. The ECU supplies a regulated voltage; the sensor answers by modulating the current it draws, Manchester-coded, at 125 kbit/s or optionally 189 kbit/s. The ECU can also talk back, by modulating the supply voltage — which is how it synchronizes the sensors and addresses them. There is no separate clock line, no chip select, no acknowledgement. Everything the receiver knows about when a frame starts it learns from the ECU's own sync pulse, and everything it knows about what a bit is it learns from the direction of a current transition in the middle of a bit time.
+
+That is what makes PSI5 a verification problem rather than a wiring problem. The frame is short — two start bits, a data field, one parity bit or three CRC bits — and nearly every field failure is a timing or framing failure: a receiver that sampled the line level instead of the mid-bit edge, a CRC computed over the wrong bits, a frame accepted in the wrong time slot, a daisy-chained sensor that never got its address, a sync pulse that arrived while a frame was still on the wire. Reach for this topic whenever you verify an ECU sensor interface, a PSI5 host controller, or a gateway that forwards PSI5 data — and whenever a sensor "works on the bench and fails on the vehicle", because the bench usually has one sensor, a perfect bit rate, and no other slot to collide with.
+
+### 1. The physical layer — two wires, current, Manchester
+
+- Two wires, one twisted pair, carry both power and data. The ECU provides a pre-regulated voltage to the sensor (through an integrated or a separate PSI5 transceiver); the sensor transmits by modulating the current it draws on those same wires. The relatively high sending current and the Manchester code together give high immunity against radiated emissions, which is why an inexpensive twisted pair is sufficient. The maximum bus length at the maximum bit rate is 12 m (DigiKey's comparison table for common automotive buses).
+- The sensor's current switches between a quiescent level and a top level. In the DigiKey article's example the base level is 10 mA and the top level is 40 mA, a delta of 30 mA; the exact levels are a property of the sensor and transceiver, not of the protocol. The receiver in this topic works on the digitized line — a single bit that is 1 when the current is above a threshold — because the current-to-voltage translation is done by the external transceiver, not by the digital receiver (Infineon AURIX documentation: "there is no on chip phy, i.e. the current to voltage and voltage to sync pulse translation is done externally").
+- Manchester encoding: the value of a bit is the direction of the transition at the middle of the bit time. A rising edge at mid-bit is a logic 0; a falling edge at mid-bit is a logic 1 (Keysight application note 5992-2269, Teledyne LeCroy PSI5 decode guide, DigiKey PSI5 article — all three agree). Transitions at or near bit boundaries carry no data and are ignored by the decoder. The idle level between frames is the sensor's quiescent current, i.e. low.
+- The two fixed bit rates are 125 kbit/s and 189 kbit/s. At 125 kbit/s one bit is 8.000 µs and one half-bit is 4.000 µs; at 189 kbit/s one bit is 5.291 µs and one half-bit is 2.646 µs. The sensor's oscillator may deviate by up to ±5% over its service life (Bosch patent US 2020/0295916, on PSI5 oscillator tolerance): at 125 kbit/s that is a bit time of 7.60–8.40 µs, and a 21-bit frame of 159.6 µs to 176.4 µs. A receiver that samples at fixed positions inside a nominal 8 µs bit still decodes a ±5% sensor, because its samples sit at the quarter points of the bit — see Worked example 1 — but a receiver that assumed an exact bit rate and never re-synchronized to the mid-bit edges would drift out of phase across a long frame.
+- PSI5 is bidirectional, unlike SENT: the ECU communicates with the sensors by voltage modulation on the same two wires, and that voltage modulation is also what synchronizes data transmission. Section 5 covers the downstream direction.
+
+### 2. The frame — start bits, data, parity or CRC
+
+- Every frame opens with two start bits, S1 and S2, always coded as "0". They are the frame's only fixed pattern, and they are what the receiver synchronizes to: a frame that does not open with two rising mid-bit edges is not a PSI5 frame, and the receiver must reject it as a start error rather than decoding whatever follows as data.
+- The data field carries 10 to 28 bits (D0 to D27), sent LSB first — the Keysight decode setup specifies bit order LSB for the data field. The standard data word lengths are 8, 10, 16, 20 and 24 bits (Infineon AURIX PSI5 module, PSI5 V1.3); the total frame length including start bits and check bits is 11 to 33 bits (Infineon: "support of non standard V1.3 frame length: 11…33 bit"). The 10-bit data word is the widespread choice (Bosch patent: "The use of a 10 bit data word length is widespread").
+- The error-check field is mandatory and has two forms: a single even-parity bit P, or three CRC bits C0–C2. The 13-bit frame in the Teledyne LeCroy example — two start bits, 10 data bits, one parity bit — is the parity form; the CRC form replaces the parity bit with three check bits.
+- The frame layout is extensible: the data field is divided into optional segments (DigiKey's table of the PSI5 frame structure). Messaging bits M0–M1 (0 or 2 bits) carry a serial messaging channel; field-control bits F0–F(q−1) (0–4 bits) specify the frame data type, data content, or sensor identification; error-flag bits E0–E(r−1) (0–2 bits) carry an error flag; Region B data (0–12 bits) is a second data payload; Region A data (10–24 bits) is the mandatory payload. A receiver must be configured with the sensor's frame layout — the number of bits in each segment is a property of the sensor, not of the wire — and the testbench must drive the layout the DUT is configured for.
+- Frames are separated by a gap exceeding one bit time. The Keysight decode setup uses 1.5 idle bits as the minimum gap; the worked examples in this topic use a 2-bit gap (16 µs at 125 kbit/s). A receiver must not require a longer gap than the specification's minimum, and must not mistake the gap for a bit: the line sits at the quiescent level through the gap, which is the first half of a 0 bit, so a decoder that counts levels instead of mid-bit edges will invent a phantom 0 bit out of every gap.
+
+The golden frame used through this topic — 125 kbit/s, 16-bit data 16'h5A3C, 3-bit CRC, 21 bits total — has these numbers, computed by the Python reference model (`test_psi5_model.py`):
+
+- Start bits: 0, 0
+- Data bits in wire order (LSB first): 0011110001011010
+- CRC bits (example parameterization, section 3): 101 (C2 first)
+- Wire-order bit list: 000011110001011010101 (21 bits)
+- Manchester half-bit levels: 42 (two per bit); mid-bit transitions: 21 (one per bit); bit-boundary transitions: 9 (they carry no data and are ignored)
+- Bit time at 125 kbit/s: 8.000 µs (half-bit 4.000 µs)
+- Frame duration at 125 kbit/s: 168.000 µs
+- Bit time at 189 kbit/s: 5.291 µs (half-bit 2.646 µs)
+- Frame duration at 189 kbit/s: 111.111 µs
+
+### 3. The CRC-3 and the parity bit — what the check covers, and what is not stated here
+
+- The parity form is fully specified in the public sources: one even-parity bit over the data bits. The parity bit is 1 when the data has an odd number of 1 bits, so the total number of 1 bits including the parity bit is even. The parity variant of the golden frame — 10-bit data 10'h2A5, which has 5 ones — has parity bit 1, a 13-bit frame (2 start + 10 data + 1 parity), and a duration of 104.000 µs at 125 kbit/s. Its wire-order bit list is 0010100101011. Worked example 2 tests this variant on a second receiver instance.
+- The CRC form carries three check bits, C0–C2, computed over the data bits. Which bits the CRC covers, its generator polynomial and its seed are defined in the PSI5 specification — and the specification text is not publicly available: psi5.org publishes the standard to members, and none of the public application notes, datasheets or decoder guides this topic could reach reproduces the polynomial or the seed. So this topic does NOT state them as PSI5 facts.
+- What it does instead: the worked examples use an explicit, labelled EXAMPLE parameterization — generator x^3+x+1 (1011), seed 111, computed over the data bits in transmission order (D0 first), the 3-bit remainder sent MSB first (C2 first). For the golden data 16'h5A3C that parameterization gives CRC 3'b101 (0x5). That value is not asserted here — it is computed by two independent implementations in `test_psi5_model.py` (a bit-serial shift register and a GF(2) polynomial division), which agree, and the SystemVerilog function in Worked example 1 computes the same value, so the testbench checks the DUT against a model rather than against a hand-typed constant.
+- A real receiver takes the polynomial and seed from the sensor datasheet, not from this topic: the SystemVerilog CRC function takes both as inputs, and the receiver is parameterized by them, so swapping in the datasheet values is a parameter change, not a redesign. Hard-coding the example values as "the PSI5 CRC" would be exactly the kind of guess this topic refuses to make — and it would fail against any sensor whose datasheet specifies different values. The mechanism the worked examples teach — a 3-bit CRC over the data bits in wire order, checked by an independent model — is the same whatever the polynomial is.
+- The CRC protects the data, not the frame structure. A frame with wrong start bits, a missing mid-bit transition, or a frame in the wrong time slot is not a CRC error — it is a framing or slot error, and the receiver must flag it as such (section 7). Checking only the CRC lets malformed frames through whenever the corruption happens to land on a CRC-consistent value, and a 3-bit CRC is consistent by accident one time in eight.
+
+### 4. Sync pulses, time slots, and topologies
+
+- In synchronous mode the ECU sends a synchronization pulse — a voltage modulation on the two wires — and each sensor answers with its frame in its assigned time slot after that pulse. The sync pulse is what makes multi-sensor operation deterministic: the ECU controls the timing, and the sensors do not collide, because each one owns a slot.
+- In asynchronous mode there is no sync pulse. A single sensor controls the timing and repetition rate of its own transmissions and sends its frames periodically. The conventional point-to-point connection is used for asynchronous operation. A receiver that only ever sees synchronous traffic has never been tested for the case where the sensor, not the ECU, sets the pace.
+- The worked-example configuration in this topic is 1 ms sync period, 4 slots, 250 µs per slot; the golden sensor answers in slot 1, the window 250–500 µs after the sync pulse. Its 168.000 µs frame starts at 250 µs, ends at 418 µs, and leaves 82 µs of guard to the end of the slot. The slot width, the slot count and the sync period are configuration parameters of the system under test, not specification numbers — the model computes the arithmetic from the stated configuration, and the receiver is parameterized by the same numbers.
+- Topologies (DigiKey, Instrumentation Tools): point-to-point (one sensor, ECU supplies power, sensor transmits periodically); parallel or bus (each sensor across the bus, each transmitting in its assigned slot after the sync pulse); daisy chain (sensors connected in series — the line topology). In daisy-chain operation the sensors have no fixed address: during startup each sensor receives an individual address and then passes the supply voltage to the following sensor. Addressing is done by bidirectional communication from the ECU using a specific sync-signal pattern called the addressing sequence; after the addresses are assigned, the sensors transmit in their time slots in response to ECU sync pulses.
+- How many sensors fit on one bus: the classic description is up to four sensors per bus node (Bosch patent; Instrumentation Tools). Modern host controllers implement up to six sensor slots per channel (Infineon AURIX PSI5 module: "Supports 6 sensor slots per channel"; CAST PSI5-HOST: "up to six timing slots per channel"). The number of slots is a property of the host controller and the system configuration — the testbench must drive the slot count the DUT implements, and must test the empty-slot case (a slot with no frame in it) as well as the populated ones.
+- A slot overrun is a real failure mode: a frame that starts too late in its slot, or a sensor clock slow enough that the frame runs past the end of the slot, collides with the next sensor's slot. The worked examples test a frame that starts 100 µs into its 250 µs slot — it would end at 518 µs, past the slot end at 500 µs — and prove the receiver rejects it with a slot error instead of decoding a frame that straddles two slots.
+
+### 5. Downstream — the ECU talks back
+
+- ECU-to-sensor communication is voltage modulation on the same two wires, and it is how the ECU sends configuration data and diagnostic enquiries as well as sync pulses. The downstream direction is what makes PSI5 bidirectional — the contrast with SENT, which is sensor-to-ECU only, is the reason a system picks PSI5 when the ECU must configure or address its sensors.
+- How downstream data is encoded depends on the specification version (Infineon AURIX documentation): in PSI5 V1.3 downstream data is transmitted by leaving out sync pulses; in PSI5 V2.x it is transmitted by variation of the sync-pulse length — the tooth-gap or pulse-width encoding also named in the AURIX TC4xx documentation. The receiver's sync-pulse handling must therefore be parameterized by version: a V1.3 receiver that treats a missing sync pulse as a fault will reject valid V1.3 downstream traffic, and a V2.x receiver that ignores pulse length will miss the downstream data entirely.
+- Downstream frames carry their own check bits: the AURIX modules generate 3- or 6-bit CRCs for downstream data, with a start-sequence generator and an optional bit-stuffing generator. The downstream CRC width is again a configuration parameter — the testbench must drive the width the DUT implements.
+- The addressing sequence for daisy-chain startup is downstream traffic of a specific pattern (section 4). A testbench that never drives an addressing sequence has never proven that a daisy-chained sensor gets its address — and an unaddressed sensor in a daisy chain never transmits, which looks exactly like a dead sensor.
+
+### 6. Sub-standards and versions — airbag, chassis, powertrain
+
+- PSI5 was developed by Autoliv, Bosch and Continental on the basis of the earlier PAS4 protocol, first published jointly at the Sensor trade fair in Nuremberg in May 2005; Siemens VDO (now part of Continental) joined the standardization in 2006. The current specification is PSI5 version 2.3, released as a base standard common to all sub-standards — airbag, chassis and safety control, and powertrain (DigiKey PSI5 article). An EMC evaluation standard for PSI5 transceivers, IEC 62228-6, is ongoing.
+- The airbag sub-standard is the original application: PSI5 is proven in millions of airbag systems, carrying acceleration and pressure data from satellite sensors to the airbag ECU, which polls a local accelerometer to confirm a crash rather than trusting a single satellite. The Infineon AURIX TC3xx PSI5 module implements PSI5 V1.3; the TC4xx module implements PSI5 V2.1 and also supports the extended powertrain sub-standard.
+- What changes between versions is capability, not the wire: V1.3 defines the data rates (125/189 kbit/s), the frame formats, the 8/10/16/20/24-bit data words, and downstream-by-omitted-sync; V2.x adds downstream by pulse-length variation, and the powertrain sub-standard extends the downstream communication further. The receiver in Worked example 1 is written against the V1.3 upstream frame, and its sync handling is parameterized so a V2.x downstream decoder can be added without touching the Manchester decoder.
+- Version and sub-standard are configuration, and the testbench must know which one it is testing: a V2.1 host controller talking to a V1.3 sensor, or a powertrain-sub-standard sensor on an airbag-configured channel, is a mismatch the testbench should be able to construct and the DUT should be able to flag — not a combination the testbench silently assumes away.
+
+### 7. How verification is organized
+
+- The receiver validity checks, in the order a frame meets them: (a) a sync pulse arrives and the frame starts inside its assigned slot — a frame in the wrong slot, or no frame in the slot, is a slot error; (b) the two start bits are 0; (c) every bit has exactly one mid-bit transition, in the acceptance window around its expected time — a missing or mistimed transition is a Manchester error; (d) the expected bit count arrives — two start bits, the configured number of data bits, then the check bits; (e) the recomputed check (even parity, or the CRC-3 under the configured parameterization) matches the received check bits; (f) the frame completes before the end of its slot.
+- The scoreboard checks decoded values against an independent model, not against the stimulus. The stimulus generator and the scoreboard must not share a CRC implementation: in this topic the generator's CRC comes from the Python reference model (`test_psi5_model.py`, two independent implementations) and the DUT-side check uses the SystemVerilog function in Worked example 1. A generator and a scoreboard that share one CRC function will agree with each other and both be wrong together.
+- Error injection is the test plan, not an afterthought. Inject each of these and prove the DUT flags it: a CRC error (wrong CRC bits on good data); a parity error on the parity variant; a wrong start bit (first start bit driven as 1); a Manchester error (a bit driven with no mid-bit transition); a sync-pulse timing violation (a second sync pulse in the middle of a frame); a slot overrun (a frame that starts 100 µs into its 250 µs slot and would end at 518 µs, past the slot end at 500 µs); a reset in the middle of a frame; a sensor clock at both ends of its ±5% deviation (7.60 µs and 8.40 µs bit times against the 8.000 µs nominal); and a frame in the wrong slot (the parity frame driven in slot 1 against a receiver listening in slot 2, and vice versa).
+- The golden frame is the regression anchor: 16'h5A3C, CRC 3'b101, 21 bits, 168.000 µs at 125 kbit/s (111.111 µs at 189 kbit/s), slot 1 of a 1 ms / 4-slot cycle, 82 µs of guard. Every test in Worked examples 2 and 3 starts from that frame and changes one thing, so a failure points at the one thing that changed.
+- Daisy-chain tests need an addressing sequence followed by frames in two different slots, proving each sensor answers only in its own slot after addressing. Downstream tests need a parameterized sync-pulse pattern (omitted syncs for V1.3, varied pulse lengths for V2.x) and prove the receiver distinguishes a downstream pattern from a timing fault.
+
+### Worked example 1 — synthesizable SystemVerilog `psi5_rx` receiver and CRC package
+
+The package holds the CRC-3 and the frame arithmetic; the receiver watches for the ECU sync pulse, waits for its slot, then decodes the Manchester line by its mid-bit edges — a rising mid-bit edge is a 0, a falling mid-bit edge is a 1 — and emits the decoded data. Both files are synthesizable IEEE 1800 — no delays, no dynamic arrays, no simulation-only constructs. The 64-bit intermediate in the sync-period calculation matters: 1,000,000 ns × 100 MHz overflows a 32-bit int.
+
+**File: psi5_pkg.sv**
+
+```systemverilog
+// psi5_pkg.sv -- PSI5 helpers: CRC-3 (parameterized) and frame arithmetic.
+// Synthesizable: pure functions with fixed-width ports only.
+package psi5_pkg;
+
+  // CRC-3 EXAMPLE parameterization -- NOT the PSI5 standard.
+  // The PSI5 specification defines the CRC-3 generator and seed, and
+  // they are not reproduced in any public source; a real receiver
+  // takes them from the sensor datasheet. These values exist only so
+  // the worked example has concrete numbers to compute against, and
+  // the Python reference model (test_psi5_model.py) uses the same
+  // parameterization, so the two agree by construction.
+  localparam logic [2:0] PSI5_CRC3_POLY_LOW_EX = 3'b011; // x^3+x+1
+  localparam logic [2:0] PSI5_CRC3_SEED_EX    = 3'b111;
+
+  // CRC-3 over the data bits in TRANSMISSION order (D0 first, LSB
+  // first). Bit-serial shift register: the feedback bit is the XOR
+  // of the register MSB and the input bit; the register shifts left
+  // and is XORed with poly_low when the feedback bit is 1. The
+  // 3-bit remainder is sent MSB first (C2 first). Matches the Python
+  // reference model bit for bit.
+  function automatic logic [2:0] psi5_crc3(
+    input logic [31:0] data,
+    input int unsigned nbits,
+    input logic [2:0]  poly_low,
+    input logic [2:0]  seed
+  );
+    logic [2:0] crc;
+    logic fb;
+    int i;
+    begin
+      crc = seed;
+      for (i = 0; i < int'(nbits); i++) begin
+        fb  = crc[2] ^ data[i];
+        crc = {crc[1:0], 1'b0};
+        if (fb) crc ^= poly_low;
+      end
+      return crc;
+    end
+  endfunction
+
+  // Even-parity bit for a data word of nbits bits: 1 when the data
+  // has an odd number of 1 bits, so the total including the parity
+  // bit is even.
+  function automatic logic psi5_even_parity(
+    input logic [31:0] data,
+    input int unsigned nbits
+  );
+    logic p;
+    int i;
+    begin
+      p = 1'b0;
+      for (i = 0; i < int'(nbits); i++) p ^= data[i];
+      return p;
+    end
+  endfunction
+
+  // Total frame length in bits: 2 start + data + 3 CRC (or 1 parity).
+  function automatic int unsigned psi5_frame_bits(
+    input int unsigned data_bits,
+    input logic        use_crc
+  );
+    return 2 + data_bits + (use_crc ? 3 : 1);
+  endfunction
+
+endpackage
+```
+
+**File: psi5_rx.sv**
+
+```systemverilog
+// psi5_rx.sv -- PSI5 receiver / Manchester decoder.
+// Synthesizable (IEEE 1800). Waits for the ECU sync pulse, waits for
+// its assigned time slot, then decodes the Manchester line by its
+// mid-bit edges: a rising mid-bit edge is a 0, a falling mid-bit
+// edge is a 1. Bit boundaries carry no data and are ignored.
+//
+// Design choices (labelled, not PSI5 numbers):
+//   - A mid-bit edge is accepted when it arrives within +/-25% of a
+//     bit time of its expected time. The sensor clock may deviate
+//     +/-5% over its service life, so the window covers a compliant
+//     sensor with margin; the receiver must know the nominal bit rate.
+//     An edge outside the window is a bit-boundary edge, which carries
+//     no data: it is IGNORED, not flagged. Only a window that closes
+//     with no mid-bit edge in it is a Manchester error.
+//   - The first mid-bit edge must arrive within a quarter to three
+//     quarters of a bit time after the slot starts. An edge at the
+//     slot start itself is a boundary edge, which means start bit 0
+//     is 1, not 0.
+//   - A slot with no frame in it is a slot error: the receiver waits
+//     two bit times after the slot starts for the first mid-bit edge
+//     and then gives up. In synchronous mode a populated slot always
+//     carries a frame, so an empty slot is a fault, not an idle.
+//   - frame_valid pulses half a bit time after the last mid-bit edge,
+//     when the full frame time has elapsed (21 bits = 168 us for the
+//     golden frame at 125 kbit/s).
+module psi5_rx #(
+  parameter int unsigned CLK_FREQ_HZ    = 100_000_000,
+  parameter int unsigned BIT_RATE_KBPS  = 125,
+  parameter int unsigned DATA_BITS      = 16,
+  parameter logic        USE_CRC        = 1'b1,
+  parameter int unsigned SYNC_PERIOD_NS = 1_000_000,
+  parameter int unsigned SLOT_COUNT     = 4,
+  parameter int unsigned SLOT_IDX       = 1
+) (
+  input  logic                  clk,
+  input  logic                  rst_n,
+  input  logic                  psi5_i,  // digitized Manchester line: 1 = current above threshold
+  input  logic                  sync_i,  // ECU sync pulse (voltage modulation, via the transceiver)
+  output logic [DATA_BITS-1:0] data_o,
+  output logic [2:0]            crc_o,
+  output logic                  parity_o,
+  output logic                  frame_valid, // pulses for one clk when a frame completes
+  output logic                  check_ok,    // CRC (or parity) passed
+  output logic                  err_start,      // start bit not 0
+  output logic                  err_manchester, // missing / mistimed mid-bit transition
+  output logic                  err_crc,        // recomputed CRC mismatch
+  output logic                  err_parity,     // parity mismatch
+  output logic                  err_sync,       // unexpected sync pulse
+  output logic                  err_slot        // no frame in slot / frame cannot fit the slot
+);
+  import psi5_pkg::*;
+
+  // Bit time in clocks. At 189 kbit/s a 100 MHz clock gives 529
+  // cycles per bit against an exact 529.1005 -- a 0.019% rounding
+  // error, well inside the +/-5% sensor tolerance.
+  localparam int unsigned BIT_CYCLES = CLK_FREQ_HZ / (BIT_RATE_KBPS * 1000);
+  // Sync period in clocks. The 64-bit intermediate matters:
+  // 1,000,000 ns * 100 MHz overflows a 32-bit int.
+  localparam longint SYNC_PERIOD_CYCLES_64 =
+      longint'(SYNC_PERIOD_NS) * longint'(CLK_FREQ_HZ) / 1_000_000_000;
+  localparam int unsigned SYNC_PERIOD_CYCLES = int'(SYNC_PERIOD_CYCLES_64);
+  localparam int unsigned SLOT_START_CYCLES =
+      SYNC_PERIOD_CYCLES * SLOT_IDX / SLOT_COUNT;
+  localparam int unsigned SLOT_END_CYCLES =
+      SYNC_PERIOD_CYCLES * (SLOT_IDX + 1) / SLOT_COUNT;
+  localparam int unsigned TOTAL_BITS = 2 + DATA_BITS + (USE_CRC ? 3 : 1);
+  localparam int unsigned QUARTER_BIT       = BIT_CYCLES / 4;
+  localparam int unsigned THREE_QUARTER_BIT = (3 * BIT_CYCLES) / 4;
+  localparam int unsigned FIVE_QUARTER_BIT  = (5 * BIT_CYCLES) / 4;
+  localparam int unsigned HALF_BIT          = BIT_CYCLES / 2;
+  localparam int unsigned EDGE_TIMEOUT      = 2 * BIT_CYCLES;
+
+  typedef enum logic [2:0] {
+    S_IDLE, S_SLOT_WAIT, S_WAIT_EDGE, S_RECV, S_FINISH
+  } state_t;
+
+  state_t state;
+  logic psi5_r1, psi5_r2, sync_r1, sync_r2;
+  logic [31:0] cnt;         // cycles since the sync pulse
+  logic [31:0] since_edge;  // cycles since the last accepted mid-bit edge
+  logic [31:0] finish_cnt;
+  logic [5:0]  bit_cnt;     // bits accepted so far (0..TOTAL_BITS)
+  logic [DATA_BITS-1:0] data_r;
+  logic [2:0] crc_r;
+  logic parity_r;
+
+  wire psi5_rise = psi5_r1 & ~psi5_r2;
+  wire psi5_fall = psi5_r2 & ~psi5_r1;
+  wire psi5_edge = psi5_rise | psi5_fall;
+  wire sync_rise = sync_r1 & ~sync_r2;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      state          <= S_IDLE;
+      psi5_r1        <= 1'b0;
+      psi5_r2        <= 1'b0;
+      sync_r1        <= 1'b0;
+      sync_r2        <= 1'b0;
+      cnt            <= 32'd0;
+      since_edge     <= 32'd0;
+      finish_cnt     <= 32'd0;
+      bit_cnt        <= 6'd0;
+      data_r         <= {DATA_BITS{1'b0}};
+      crc_r          <= 3'd0;
+      parity_r       <= 1'b0;
+      data_o         <= {DATA_BITS{1'b0}};
+      crc_o          <= 3'd0;
+      parity_o       <= 1'b0;
+      frame_valid    <= 1'b0;
+      check_ok       <= 1'b0;
+      err_start      <= 1'b0;
+      err_manchester <= 1'b0;
+      err_crc        <= 1'b0;
+      err_parity     <= 1'b0;
+      err_sync       <= 1'b0;
+      err_slot       <= 1'b0;
+    end else begin
+      psi5_r1 <= psi5_i;
+      psi5_r2 <= psi5_r1;
+      sync_r1 <= sync_i;
+      sync_r2 <= sync_r1;
+      frame_valid <= 1'b0;  // one-clock pulse, set below when a frame ends
+
+      // A sync pulse outside the idle state is a timing violation:
+      // the ECU re-triggered while a frame was expected or in flight.
+      if (sync_rise && state != S_IDLE) begin
+        err_sync <= 1'b1;
+        state    <= S_IDLE;
+      end else begin
+        case (state)
+          S_IDLE: begin
+            if (sync_rise) begin
+              // Errors are sticky for one sync cycle: cleared here,
+              // set again only if this cycle's frame fails.
+              err_start      <= 1'b0;
+              err_manchester <= 1'b0;
+              err_crc        <= 1'b0;
+              err_parity     <= 1'b0;
+              err_sync       <= 1'b0;
+              err_slot       <= 1'b0;
+              cnt            <= 32'd0;
+              state          <= S_SLOT_WAIT;
+            end
+          end
+
+          S_SLOT_WAIT: begin
+            cnt <= cnt + 1;
+            if (cnt >= SLOT_START_CYCLES - 1) begin
+              since_edge <= 32'd0;
+              state      <= S_WAIT_EDGE;
+            end
+          end
+
+          S_WAIT_EDGE: begin
+            cnt        <= cnt + 1;
+            since_edge <= since_edge + 1;
+            if (psi5_rise &&
+                since_edge >= QUARTER_BIT &&
+                since_edge <= THREE_QUARTER_BIT) begin
+              // Mid-bit rising edge of start bit 0: bit 0 is 0.
+              bit_cnt    <= 6'd1;
+              since_edge <= 32'd0;
+              state      <= S_RECV;
+            end else if (psi5_fall &&
+                         since_edge >= QUARTER_BIT &&
+                         since_edge <= THREE_QUARTER_BIT) begin
+              // Mid-bit falling edge: start bit 0 is 1, not 0.
+              // (The rising boundary edge that preceded it was
+              // outside the window and was ignored.)
+              err_start <= 1'b1;
+              state     <= S_IDLE;
+            end else if (!psi5_edge && since_edge >= EDGE_TIMEOUT) begin
+              // No frame arrived in this slot.
+              err_slot <= 1'b1;
+              state    <= S_IDLE;
+            end
+            // Edges outside the window are bit-boundary edges: they
+            // carry no data and are ignored, and since_edge keeps
+            // counting toward the expected mid-bit edge.
+          end
+
+          S_RECV: begin
+            cnt        <= cnt + 1;
+            since_edge <= since_edge + 1;
+            if (psi5_edge &&
+                since_edge >= THREE_QUARTER_BIT &&
+                since_edge <= FIVE_QUARTER_BIT) begin
+              if (cnt > SLOT_END_CYCLES) begin
+                // This bit completes after the slot ended.
+                err_slot <= 1'b1;
+                state    <= S_IDLE;
+              end else begin : accept_bit
+                logic bit_val;
+                int unsigned bidx;
+                bit_val = psi5_fall;  // falling mid-bit edge = 1
+                bidx = int'(bit_cnt);
+                if (bidx == 1) begin
+                  // Start bit 1: must be 0 (rising edge).
+                  if (bit_val) begin
+                    err_start  <= 1'b1;
+                    state      <= S_IDLE;
+                  end else begin
+                    bit_cnt    <= bit_cnt + 6'd1;
+                    since_edge <= 32'd0;
+                  end
+                end else if (bidx < 2 + DATA_BITS) begin
+                  // Data bits, LSB first: D0 arrives first.
+                  data_r[bidx - 2] <= bit_val;
+                  bit_cnt    <= bit_cnt + 6'd1;
+                  since_edge <= 32'd0;
+                end else if (USE_CRC) begin
+                  // CRC bits, MSB first: C2, C1, C0.
+                  crc_r[2 - (bidx - 2 - DATA_BITS)] <= bit_val;
+                  if (bidx == TOTAL_BITS - 1) begin
+                    bit_cnt    <= bit_cnt + 6'd1;
+                    finish_cnt <= 32'd0;
+                    state      <= S_FINISH;
+                  end else begin
+                    bit_cnt    <= bit_cnt + 6'd1;
+                    since_edge <= 32'd0;
+                  end
+                end else begin
+                  // Single even-parity bit.
+                  parity_r   <= bit_val;
+                  bit_cnt    <= bit_cnt + 6'd1;
+                  finish_cnt <= 32'd0;
+                  state      <= S_FINISH;
+                end
+              end
+            end else if (!psi5_edge && since_edge > FIVE_QUARTER_BIT) begin
+              // The acceptance window closed with no mid-bit edge.
+              err_manchester <= 1'b1;
+              state          <= S_IDLE;
+            end
+            // Edges outside the acceptance window are bit-boundary
+            // edges: ignored, and since_edge keeps counting.
+          end
+
+          S_FINISH: begin
+            cnt        <= cnt + 1;
+            finish_cnt <= finish_cnt + 1;
+            if (finish_cnt >= HALF_BIT - 1) begin : finish_frame
+              logic [2:0] exp_crc;
+              logic exp_parity;
+              data_o   <= data_r;
+              crc_o    <= crc_r;
+              parity_o <= parity_r;
+              if (USE_CRC) begin
+                exp_crc = psi5_crc3(
+                    {{(32-DATA_BITS){1'b0}}, data_r}, DATA_BITS,
+                    PSI5_CRC3_POLY_LOW_EX, PSI5_CRC3_SEED_EX);
+                check_ok <= (crc_r == exp_crc);
+                err_crc  <= (crc_r != exp_crc);
+              end else begin
+                exp_parity = psi5_even_parity(
+                    {{(32-DATA_BITS){1'b0}}, data_r}, DATA_BITS);
+                check_ok   <= (parity_r == exp_parity);
+                err_parity <= (parity_r != exp_parity);
+              end
+              frame_valid <= 1'b1;
+              state       <= S_IDLE;
+            end
+          end
+
+          default: state <= S_IDLE;
+        endcase
+      end
+    end
+  end
+
+endmodule
+```
+
+Two things the code is doing that are easy to miss: the two-flop synchronizer delays both edges by the same two clocks, so the delay cancels out of the interval between the sync pulse and the slot start and out of the spacing between mid-bit edges — the measured timing is the true wire timing to within one clock. And the receiver never samples the line level to decide a bit: the only thing it trusts is a mid-bit edge inside its acceptance window, and an edge outside the window is a bit-boundary edge, which is ignored rather than flagged — that distinction is what keeps the receiver from rejecting every frame whose consecutive bits differ, since differing consecutive bits always produce a boundary edge half a bit after the previous mid-bit edge. A flat idle line therefore produces a slot error (no frame) rather than a stream of phantom 0 bits.
+
+### Worked example 2 — self-checking SystemVerilog testbench for `psi5_rx`
+
+Simulation-only: delays (`#`), `$display`/`$error`, queues (`push_back`), `string` arguments and realtime measurements do not synthesize. Two receiver instances share one bus, the way two sensors share one PSI5 channel: instance 1 is the CRC receiver (16-bit data, slot 1) and instance 2 is the parity receiver (10-bit data, slot 2). A monitor process records every completed frame from each instance, because `frame_valid` is a one-clock pulse and the checker must already be waiting when it arrives. Every test starts from the golden frame (16'h5A3C, CRC 3'b101, 21 bits, 168.000 µs at 125 kbit/s) and changes one thing.
+
+**File: psi5_rx_tb.sv**
+
+```systemverilog
+// psi5_rx_tb.sv -- self-checking testbench for psi5_rx.
+// SIMULATION-ONLY: delays, $display/$error, queues, string
+// arguments and realtime measurements do not synthesize.
+`timescale 1ns/1ps
+module psi5_rx_tb;
+  import psi5_pkg::*;
+
+  logic clk = 1'b0;
+  logic rst_n = 1'b0;
+  logic psi5 = 1'b0;  // idle low (sensor quiescent current)
+  logic sync = 1'b0;
+
+  // Instance 1: CRC receiver, 16-bit data, slot 1.
+  logic [15:0] data1;
+  logic [2:0]  crc1;
+  logic        parity1;
+  logic        frame_valid1, check_ok1;
+  logic        err_start1, err_manch1, err_crc1;
+  logic        err_parity1, err_sync1, err_slot1;
+
+  // Instance 2: parity receiver, 10-bit data, slot 2.
+  logic [9:0]  data2;
+  logic [2:0]  crc2;
+  logic        parity2;
+  logic        frame_valid2, check_ok2;
+  logic        err_start2, err_manch2, err_crc2;
+  logic        err_parity2, err_sync2, err_slot2;
+
+  int unsigned errors = 0;
+  realtime     t_frame_start;
+
+  // Frame monitors: record every completed frame.
+  logic [15:0] f1_data [$];
+  logic [2:0]  f1_crc [$];
+  logic        f1_ok [$];
+  realtime     f1_time [$];
+  logic [9:0]  f2_data [$];
+  logic        f2_parity [$];
+  logic        f2_ok [$];
+  realtime     f2_time [$];
+
+  always #5 clk = ~clk;  // 100 MHz
+
+  always @(posedge clk) begin
+    if (frame_valid1) begin
+      f1_data.push_back(data1);
+      f1_crc.push_back(crc1);
+      f1_ok.push_back(check_ok1);
+      f1_time.push_back($realtime);
+    end
+    if (frame_valid2) begin
+      f2_data.push_back(data2);
+      f2_parity.push_back(parity2);
+      f2_ok.push_back(check_ok2);
+      f2_time.push_back($realtime);
+    end
+  end
+
+  psi5_rx #(.CLK_FREQ_HZ(100_000_000), .BIT_RATE_KBPS(125),
+            .DATA_BITS(16), .USE_CRC(1'b1), .SYNC_PERIOD_NS(1_000_000),
+            .SLOT_COUNT(4), .SLOT_IDX(1)) dut1 (
+    .clk(clk), .rst_n(rst_n), .psi5_i(psi5), .sync_i(sync),
+    .data_o(data1), .crc_o(crc1), .parity_o(parity1),
+    .frame_valid(frame_valid1), .check_ok(check_ok1),
+    .err_start(err_start1), .err_manchester(err_manch1),
+    .err_crc(err_crc1), .err_parity(err_parity1),
+    .err_sync(err_sync1), .err_slot(err_slot1)
+  );
+
+  psi5_rx #(.CLK_FREQ_HZ(100_000_000), .BIT_RATE_KBPS(125),
+            .DATA_BITS(10), .USE_CRC(1'b0), .SYNC_PERIOD_NS(1_000_000),
+            .SLOT_COUNT(4), .SLOT_IDX(2)) dut2 (
+    .clk(clk), .rst_n(rst_n), .psi5_i(psi5), .sync_i(sync),
+    .data_o(data2), .crc_o(crc2), .parity_o(parity2),
+    .frame_valid(frame_valid2), .check_ok(check_ok2),
+    .err_start(err_start2), .err_manchester(err_manch2),
+    .err_crc(err_crc2), .err_parity(err_parity2),
+    .err_sync(err_sync2), .err_slot(err_slot2)
+  );
+
+  task automatic reset_dut;
+    begin
+      rst_n = 1'b0;
+      psi5  = 1'b0;
+      sync  = 1'b0;
+      #100;
+      rst_n = 1'b1;
+      #100;
+    end
+  endtask
+
+  // One ECU sync pulse: 10 us high. The pulse width is a
+  // transceiver-level parameter of the model, not a PSI5 number.
+  task automatic drive_sync;
+    begin
+      sync = 1'b1;
+      #10_000;
+      sync = 1'b0;
+    end
+  endtask
+
+  // One Manchester bit: first half at the bit value, second half at
+  // its complement, so the mid-bit edge direction is the bit value
+  // (rising = 0, falling = 1). bit_ns is the full bit time.
+  task automatic drive_bit(
+    input logic b,
+    input int unsigned bit_ns
+  );
+    begin
+      psi5 = b;
+      #(bit_ns / 2);
+      psi5 = ~b;
+      #(bit_ns / 2);
+    end
+  endtask
+
+  // Drive one CRC frame. The CRC bits are sent verbatim, so the
+  // caller can inject a CRC error. Ends with the line idle and a
+  // 2-bit gap before the next frame.
+  task automatic drive_frame_crc(
+    input logic [15:0] data,
+    input logic [2:0]  crc,
+    input int unsigned bit_ns
+  );
+    int i;
+    begin
+      drive_bit(1'b0, bit_ns);
+      drive_bit(1'b0, bit_ns);
+      for (i = 0; i < 16; i++) drive_bit(data[i], bit_ns);
+      drive_bit(crc[2], bit_ns);
+      drive_bit(crc[1], bit_ns);
+      drive_bit(crc[0], bit_ns);
+      psi5 = 1'b0;
+      #(2 * bit_ns);
+    end
+  endtask
+
+  // Drive one parity frame (2 start + data + even-parity bit).
+  task automatic drive_frame_parity(
+    input logic [9:0] data,
+    input int unsigned bit_ns
+  );
+    int i;
+    begin
+      drive_bit(1'b0, bit_ns);
+      drive_bit(1'b0, bit_ns);
+      for (i = 0; i < 10; i++) drive_bit(data[i], bit_ns);
+      drive_bit(psi5_even_parity({22'd0, data}, 10), bit_ns);
+      psi5 = 1'b0;
+      #(2 * bit_ns);
+    end
+  endtask
+
+  // The golden frame: 16'h5A3C, CRC 3'b101 (from the Python
+  // reference model). 21 bits, 168 us at 125 kbit/s.
+  // The caller must already be at the slot start.
+  task automatic drive_golden(input int unsigned bit_ns);
+    begin
+      t_frame_start = $realtime;
+      drive_frame_crc(16'h5A3C, 3'b101, bit_ns);
+    end
+  endtask
+
+  // Wait from the end of the sync pulse to a slot start. Slot 1
+  // starts 250 us after the sync rise; the pulse is 10 us, so 240 us
+  // remain. Slot 2 starts 500 us after the rise (490 us remain).
+  task automatic wait_slot1;
+    begin
+      #240_000;
+    end
+  endtask
+
+  task automatic wait_slot2;
+    begin
+      #490_000;
+    end
+  endtask
+
+  task automatic check_frame1(
+    input logic [15:0] exp_data,
+    input logic [2:0]  exp_crc,
+    input logic        exp_ok,
+    input int unsigned base,
+    input real         exp_duration_ns,
+    input string       name
+  );
+    int unsigned last;
+    int unsigned errs_before;
+    begin
+      errs_before = errors;
+      #50_000;  // let the monitor record the frame
+      if (f1_data.size() != base + 1) begin
+        $error("%s: FAIL -- %0d frames recorded, expected %0d",
+               name, f1_data.size(), base + 1);
+        errors++;
+      end else begin
+        last = f1_data.size() - 1;
+        if (f1_data[last] !== exp_data) begin
+          $error("%s: FAIL -- data 16'h%04h, expected 16'h%04h",
+                 name, f1_data[last], exp_data);
+          errors++;
+        end
+        if (f1_crc[last] !== exp_crc) begin
+          $error("%s: FAIL -- crc 3'b%03b, expected 3'b%03b",
+                 name, f1_crc[last], exp_crc);
+          errors++;
+        end
+        if (f1_ok[last] !== exp_ok) begin
+          $error("%s: FAIL -- check_ok %0b, expected %0b",
+                 name, f1_ok[last], exp_ok);
+          errors++;
+        end
+        if (f1_time[last] - t_frame_start < exp_duration_ns - 1000 ||
+            f1_time[last] - t_frame_start > exp_duration_ns + 1000) begin
+          $error("%s: FAIL -- frame took %0.0f ns, expected %0.0f ns",
+                 name, f1_time[last] - t_frame_start, exp_duration_ns);
+          errors++;
+        end
+      end
+      if (errors == errs_before) $display("%s: PASS", name);
+    end
+  endtask
+
+  task automatic check_frame2(
+    input logic [9:0] exp_data,
+    input logic       exp_parity,
+    input logic       exp_ok,
+    input int unsigned base,
+    input real        exp_duration_ns,
+    input string      name
+  );
+    int unsigned last;
+    int unsigned errs_before;
+    begin
+      errs_before = errors;
+      #50_000;
+      if (f2_data.size() != base + 1) begin
+        $error("%s: FAIL -- %0d frames recorded, expected %0d",
+               name, f2_data.size(), base + 1);
+        errors++;
+      end else begin
+        last = f2_data.size() - 1;
+        if (f2_data[last] !== exp_data) begin
+          $error("%s: FAIL -- data 10'h%03h, expected 10'h%03h",
+                 name, f2_data[last], exp_data);
+          errors++;
+        end
+        if (f2_parity[last] !== exp_parity) begin
+          $error("%s: FAIL -- parity %0b, expected %0b",
+                 name, f2_parity[last], exp_parity);
+          errors++;
+        end
+        if (f2_ok[last] !== exp_ok) begin
+          $error("%s: FAIL -- check_ok %0b, expected %0b",
+                 name, f2_ok[last], exp_ok);
+          errors++;
+        end
+        if (f2_time[last] - t_frame_start < exp_duration_ns - 1000 ||
+            f2_time[last] - t_frame_start > exp_duration_ns + 1000) begin
+          $error("%s: FAIL -- frame took %0.0f ns, expected %0.0f ns",
+                 name, f2_time[last] - t_frame_start, exp_duration_ns);
+          errors++;
+        end
+      end
+      if (errors == errs_before) $display("%s: PASS", name);
+    end
+  endtask
+
+  task automatic check_no_frame1(
+    input int unsigned base,
+    input string name
+  );
+    begin
+      #50_000;
+      if (f1_data.size() != base) begin
+        $error("%s: FAIL -- unexpected frame decoded", name);
+        errors++;
+      end else begin
+        $display("%s: PASS -- no frame decoded", name);
+      end
+    end
+  endtask
+
+  task automatic check_err(
+    input logic flag,
+    input string name
+  );
+    begin
+      if (!flag) begin
+        $error("%s: FAIL -- error flag not set", name);
+        errors++;
+      end else begin
+        $display("%s: PASS -- error flag set", name);
+      end
+    end
+  endtask
+
+  initial begin
+    int unsigned base1, base2;
+
+    // Test 1: golden frame in slot 1.
+    reset_dut;
+    base1 = f1_data.size();
+    drive_sync;
+    wait_slot1;
+    drive_golden(8000);
+    check_frame1(16'h5A3C, 3'b101, 1'b1, base1, 168_000, "golden frame");
+
+    // Test 2: CRC error injection -- same data, wrong CRC bits.
+    reset_dut;
+    base1 = f1_data.size();
+    drive_sync;
+    wait_slot1;
+    t_frame_start = $realtime;
+    drive_frame_crc(16'h5A3C, 3'b001, 8000);
+    check_frame1(16'h5A3C, 3'b001, 1'b0, base1, 168_000, "CRC error");
+    check_err(err_crc1, "CRC error");
+
+    // Test 3: sync-pulse timing violation -- a second sync pulse in
+    // the middle of the frame.
+    reset_dut;
+    base1 = f1_data.size();
+    drive_sync;
+    wait_slot1;
+    drive_bit(1'b0, 8000);
+    drive_bit(1'b0, 8000);
+    drive_bit(16'h5A3C[0], 8000);
+    drive_bit(16'h5A3C[1], 8000);
+    drive_bit(16'h5A3C[2], 8000);
+    drive_sync;  // second sync, 40 us into the frame
+    psi5 = 1'b0;
+    #200_000;
+    check_no_frame1(base1, "sync violation");
+    check_err(err_sync1, "sync violation");
+
+    // Test 4: Manchester error -- data bit 3 driven with no mid-bit
+    // transition (both halves high).
+    reset_dut;
+    base1 = f1_data.size();
+    drive_sync;
+    wait_slot1;
+    t_frame_start = $realtime;
+    drive_bit(1'b0, 8000);
+    drive_bit(1'b0, 8000);
+    drive_bit(16'h5A3C[0], 8000);
+    drive_bit(16'h5A3C[1], 8000);
+    drive_bit(16'h5A3C[2], 8000);
+    psi5 = 1'b1;  // no mid-bit transition for this bit
+    #8000;
+    drive_bit(16'h5A3C[4], 8000);
+    drive_bit(16'h5A3C[5], 8000);
+    drive_bit(16'h5A3C[6], 8000);
+    drive_bit(16'h5A3C[7], 8000);
+    drive_bit(16'h5A3C[8], 8000);
+    drive_bit(16'h5A3C[9], 8000);
+    drive_bit(16'h5A3C[10], 8000);
+    drive_bit(16'h5A3C[11], 8000);
+    drive_bit(16'h5A3C[12], 8000);
+    drive_bit(16'h5A3C[13], 8000);
+    drive_bit(16'h5A3C[14], 8000);
+    drive_bit(16'h5A3C[15], 8000);
+    drive_bit(3'b101[2], 8000);
+    drive_bit(3'b101[1], 8000);
+    drive_bit(3'b101[0], 8000);
+    psi5 = 1'b0;
+    #200_000;
+    check_no_frame1(base1, "Manchester error");
+    check_err(err_manch1, "Manchester error");
+
+    // Test 5: slot overrun -- frame starts 100 us into its 250 us
+    // slot, so it would end at 518 us, past the slot end at 500 us.
+    // The receiver times out waiting for the first mid-bit edge
+    // (16 us after the slot starts) and never starts decoding; the
+    // tail of the frame then also reaches slot 2's receiver, which
+    // is the collision a straddling frame causes in a real system.
+    reset_dut;
+    base1 = f1_data.size();
+    drive_sync;
+    wait_slot1;
+    #100_000;  // 100 us into the slot
+    drive_golden(8000);
+    #200_000;
+    check_no_frame1(base1, "slot overrun");
+    check_err(err_slot1, "slot overrun");
+
+    // Test 6: reset in the middle of a frame.
+    reset_dut;
+    base1 = f1_data.size();
+    drive_sync;
+    wait_slot1;
+    drive_bit(1'b0, 8000);
+    drive_bit(1'b0, 8000);
+    drive_bit(16'h5A3C[0], 8000);
+    drive_bit(16'h5A3C[1], 8000);
+    rst_n = 1'b0;  // reset mid-frame
+    psi5 = 1'b0;
+    #100;
+    rst_n = 1'b1;
+    #200_000;
+    check_no_frame1(base1, "reset mid-frame");
+    if (err_sync1 || err_manch1 || err_crc1 || err_slot1) begin
+      $error("reset mid-frame: FAIL -- error flags not cleared by reset");
+      errors++;
+    end else begin
+      $display("reset mid-frame: PASS -- no frame, flags cleared");
+    end
+
+    // Test 7: slow sensor clock, -5% (7.6 us bit, 159.6 us frame).
+    reset_dut;
+    base1 = f1_data.size();
+    drive_sync;
+    wait_slot1;
+    drive_golden(7600);
+    check_frame1(16'h5A3C, 3'b101, 1'b1, base1, 159_600,
+                 "slow clock (-5%)");
+
+    // Test 8: fast sensor clock, +5% (8.4 us bit, 176.4 us frame).
+    reset_dut;
+    base1 = f1_data.size();
+    drive_sync;
+    wait_slot1;
+    drive_golden(8400);
+    check_frame1(16'h5A3C, 3'b101, 1'b1, base1, 176_400,
+                 "fast clock (+5%)");
+
+    // Test 9: parity frame in slot 2 (second sensor on the bus).
+    reset_dut;
+    base2 = f2_data.size();
+    drive_sync;
+    wait_slot2;
+    t_frame_start = $realtime;
+    drive_frame_parity(10'h2A5, 8000);
+    check_frame2(10'h2A5, 1'b1, 1'b1, base2, 104_000, "parity frame");
+
+    // Test 10: wrong start bit -- first start bit driven as 1.
+    reset_dut;
+    base1 = f1_data.size();
+    drive_sync;
+    wait_slot1;
+    drive_bit(1'b1, 8000);  // start bit 0 = 1
+    drive_bit(1'b0, 8000);
+    drive_bit(16'h5A3C[0], 8000);
+    drive_bit(16'h5A3C[1], 8000);
+    drive_bit(16'h5A3C[2], 8000);
+    drive_bit(16'h5A3C[3], 8000);
+    drive_bit(16'h5A3C[4], 8000);
+    drive_bit(16'h5A3C[5], 8000);
+    drive_bit(16'h5A3C[6], 8000);
+    drive_bit(16'h5A3C[7], 8000);
+    drive_bit(16'h5A3C[8], 8000);
+    drive_bit(16'h5A3C[9], 8000);
+    drive_bit(16'h5A3C[10], 8000);
+    drive_bit(16'h5A3C[11], 8000);
+    drive_bit(16'h5A3C[12], 8000);
+    drive_bit(16'h5A3C[13], 8000);
+    drive_bit(16'h5A3C[14], 8000);
+    drive_bit(16'h5A3C[15], 8000);
+    drive_bit(3'b101[2], 8000);
+    drive_bit(3'b101[1], 8000);
+    drive_bit(3'b101[0], 8000);
+    psi5 = 1'b0;
+    #200_000;
+    check_no_frame1(base1, "wrong start bit");
+    check_err(err_start1, "wrong start bit");
+
+    if (errors == 0) $display("ALL TESTS PASSED");
+    else $display("FAILED: %0d error(s)", errors);
+    $finish;
+  end
+
+endmodule
+```
+
+Expected results, all from the model and the DUT's own arithmetic: the golden frame decodes to data 16'h5A3C, CRC 3'b101, `check_ok` 1, frame duration 168000 ns; the CRC-error frame decodes the same data with CRC 3'b001, `check_ok` 0 and `err_crc` set; the sync-violation, Manchester-error, slot-overrun, reset-mid-frame and wrong-start-bit frames decode nothing and set `err_sync` / `err_manchester` / `err_slot` / `err_start` respectively; the ±5% clock frames decode with durations 159600 ns and 176400 ns; the parity frame in slot 2 decodes to 10'h2A5 with parity 1, `check_ok` 1, duration 104000 ns.
+
+### Worked example 3 — cocotb test: drive a frame, check the decode, reject a bad CRC
+
+cocotb 2.x API: `cocotb.start_soon`, `Clock`, `RisingEdge`, `Timer(..., unit="ns")`. The test drives the same golden frame through a small Manchester BFM — one coroutine per bit, first half at the bit value then second half at its complement — and a monitor coroutine records every completed frame, because `frame_valid` is a one-clock pulse and a monitor must already be waiting when it arrives. The CRC value 3'b101 comes from the Python reference model, not from the DUT.
+
+Version notes: cocotb 2.x renamed the time-unit argument from `units` to `unit` — this example uses the current `unit="ns"` spelling; cocotb 1.x code uses `units="ns"`. In cocotb 1.x the older idiom for starting a background task is `cocotb.fork(...)` (`start_soon` arrived in 1.6; `fork` is removed in 2.x). The 189 kbit/s test runs as a separate invocation with the DUT parameter overridden — see the header comment. Run under Verilator or a commercial simulator: `SIM=verilator TOPLEVEL=psi5_rx MODULE=test_psi5_rx VERILOG_SOURCES="psi5_pkg.sv psi5_rx.sv" make`. Icarus Verilog's `-g2012` mode does not support every SystemVerilog construct used in Worked example 2's testbench (`string` arguments, queues, `push_back`), so it is not the recommended simulator for this test.
+
+**File: test_psi5_rx.py**
+
+```python
+# test_psi5_rx.py -- cocotb test for psi5_rx (Worked example 3).
+# cocotb 2.x: cocotb.start_soon, Clock, RisingEdge, Timer(unit="ns").
+#
+# Two runs:
+#   125 kbit/s (default parameters):
+#     SIM=verilator TOPLEVEL=psi5_rx MODULE=test_psi5_rx \
+#       VERILOG_SOURCES="psi5_pkg.sv psi5_rx.sv" make
+#   189 kbit/s (parameter override + env flag):
+#     SIM=verilator TOPLEVEL=psi5_rx MODULE=test_psi5_rx \
+#       VERILOG_SOURCES="psi5_pkg.sv psi5_rx.sv" \
+#       COMPILE_ARGS="-Ppsi5_rx.BIT_RATE_KBPS=189" \
+#       PSI5_RUN_189K=1 make
+import os
+
+import cocotb
+from cocotb.clock import Clock
+from cocotb.triggers import RisingEdge, Timer
+
+BIT_NS_125K = 8000
+BIT_NS_189K = 5291  # 1/189000 s; DUT rounds to 529 cycles at 100 MHz
+CLK_NS = 10
+
+# Golden frame (Python reference model, test_psi5_model.py):
+# 2 start bits, data 16'h5A3C (LSB first), CRC 3'b101 (example
+# parameterization), 21 bits = 168 us at 125 kbit/s, 111.111 us
+# at 189 kbit/s.
+
+RUN_189K = os.environ.get("PSI5_RUN_189K") == "1"
+
+
+async def drive_sync(dut):
+    """One ECU sync pulse: 10 us high (model parameter)."""
+    dut.sync_i.value = 1
+    await Timer(10, unit="us")
+    dut.sync_i.value = 0
+
+
+async def drive_bit(dut, bit, bit_ns):
+    """One Manchester bit: first half at the bit value, second half
+    at its complement, so the mid-bit edge direction is the bit."""
+    dut.psi5_i.value = bit
+    await Timer(bit_ns // 2, unit="ns")
+    dut.psi5_i.value = 1 - bit
+    await Timer(bit_ns // 2, unit="ns")
+
+
+async def drive_frame_crc(dut, data, crc, bit_ns):
+    """Drive one CRC frame: 2 start bits, data LSB first, CRC bits
+    MSB first (C2 first). Ends with the line idle and a 2-bit gap."""
+    await drive_bit(dut, 0, bit_ns)
+    await drive_bit(dut, 0, bit_ns)
+    for i in range(16):
+        await drive_bit(dut, (data >> i) & 1, bit_ns)
+    for k in (2, 1, 0):
+        await drive_bit(dut, (crc >> k) & 1, bit_ns)
+    dut.psi5_i.value = 0
+    await Timer(2 * bit_ns, unit="ns")
+
+
+async def frame_monitor(dut, frames):
+    """Record every completed frame. Runs concurrently with the
+    driver: frame_valid is a one-clock pulse, so the monitor must
+    already be waiting when the pulse arrives."""
+    while True:
+        await RisingEdge(dut.frame_valid)
+        frames.append({
+            "data": dut.data_o.value.integer,
+            "crc": dut.crc_o.value.integer,
+            "check_ok": dut.check_ok.value.integer,
+        })
+
+
+@cocotb.test()
+async def test_psi5_rx_golden_and_crc_error(dut):
+    cocotb.start_soon(Clock(dut.clk, CLK_NS, unit="ns").start())
+    frames = []
+    cocotb.start_soon(frame_monitor(dut, frames))
+
+    dut.rst_n.value = 0
+    dut.psi5_i.value = 0
+    dut.sync_i.value = 0
+    await Timer(100, unit="ns")
+    dut.rst_n.value = 1
+    await Timer(100, unit="ns")
+
+    # Phase 1: golden frame in slot 1 -- sync, wait 240 us to the
+    # slot start (the pulse is 10 us; slot 1 starts 250 us after
+    # the sync rise), then 16'h5A3C with CRC 3'b101.
+    await drive_sync(dut)
+    await Timer(240, unit="us")
+    await drive_frame_crc(dut, 0x5A3C, 0b101, BIT_NS_125K)
+    await Timer(10, unit="us")
+    assert len(frames) == 1, f"expected 1 frame, got {len(frames)}"
+    f = frames[0]
+    assert f["data"] == 0x5A3C, f
+    assert f["crc"] == 0b101, f
+    assert f["check_ok"] == 1, f
+
+    # Phase 2: CRC error -- same data, wrong CRC bits (3'b001).
+    dut.rst_n.value = 0
+    await Timer(100, unit="ns")
+    dut.rst_n.value = 1
+    await Timer(100, unit="ns")
+    await drive_sync(dut)
+    await Timer(240, unit="us")
+    await drive_frame_crc(dut, 0x5A3C, 0b001, BIT_NS_125K)
+    await Timer(10, unit="us")
+    assert len(frames) == 2, f"expected 2 frames, got {len(frames)}"
+    f = frames[1]
+    assert f["check_ok"] == 0, f
+    assert dut.err_crc.value.integer == 1
+
+
+@cocotb.test(skip=not RUN_189K)
+async def test_psi5_rx_189k(dut):
+    # Only runs with PSI5_RUN_189K=1 AND the BIT_RATE_KBPS=189
+    # parameter override (see the header comment). Same golden
+    # frame, 21 bits at 5.291 us per bit = 111.111 us.
+    cocotb.start_soon(Clock(dut.clk, CLK_NS, unit="ns").start())
+    frames = []
+    cocotb.start_soon(frame_monitor(dut, frames))
+
+    dut.rst_n.value = 0
+    dut.psi5_i.value = 0
+    dut.sync_i.value = 0
+    await Timer(100, unit="ns")
+    dut.rst_n.value = 1
+    await Timer(100, unit="ns")
+
+    await drive_sync(dut)
+    await Timer(240, unit="us")
+    await drive_frame_crc(dut, 0x5A3C, 0b101, BIT_NS_189K)
+    await Timer(10, unit="us")
+    assert len(frames) == 1, f"expected 1 frame, got {len(frames)}"
+    f = frames[0]
+    assert f["data"] == 0x5A3C, f
+    assert f["crc"] == 0b101, f
+    assert f["check_ok"] == 1, f
+```
+
+### Common pitfalls
+
+- **Sampling the line level instead of the mid-bit edge.** The value of a bit is the direction of the transition at the middle of the bit time, not the level at any instant. A receiver that samples the line at a fixed rate measures the quiescent level through the inter-frame gap and invents a phantom 0 bit out of every gap — and measures the first half of every bit, which is the complement of nothing meaningful.
+- **Getting the Manchester polarity backwards.** A rising mid-bit edge is a 0 and a falling mid-bit edge is a 1. Inverting them decodes every bit complemented — the start bits then read as 1, 1, so a receiver that checks its start bits rejects every frame, and a receiver that does not check them decodes complemented data with a CRC that never matches. Check the golden frame's first two edges (both rising) before trusting any decode.
+- **Assuming LSB-first or MSB-first without checking.** The data field is sent LSB first (D0 first). A receiver that assembles the data MSB-first still passes the CRC — the CRC is computed over the bits in wire order — and reports a bit-reversed measurement.
+- **Hard-coding the CRC-3 polynomial and seed as "the PSI5 CRC".** The polynomial and seed are defined in the PSI5 specification and the sensor datasheet, and they are not reproduced in any public source this topic could verify. The worked examples parameterize them (the example here is x^3+x+1, seed 111) and the model computes the CRC from those parameters. A testbench that hard-codes the example values as the standard passes its own model and fails against any sensor whose datasheet specifies different values.
+- **Computing the CRC over the wrong bits.** The CRC covers the data bits. Including the start bits (which are fixed 00, so the error is silent for the golden frame and only shows up when the check is recomputed over a different field) or the check bits themselves is the PSI5 analogue of SENT's status-nibble CRC bug. Verify the CRC function against the model on at least two data values, not one.
+- **Driving a frame in the wrong slot — or in no slot at all.** In synchronous mode a frame belongs to exactly one time slot. A testbench that drives frames immediately after the sync pulse, instead of waiting for the slot start, proves nothing about the receiver's slot logic; and a testbench that never drives an empty slot never proves the receiver flags a missing sensor.
+- **Forgetting the inter-frame gap.** Frames must be separated by more than one bit time. Driving frames back-to-back with no gap merges the last half-bit of one frame with the first half-bit of the next into a single long level, and the receiver sees a missing mid-bit transition. The worked examples use a 2-bit gap (16 µs at 125 kbit/s).
+- **Treating a missing sync pulse as a fault in V1.3.** In PSI5 V1.3 downstream data is encoded by leaving sync pulses out. A receiver that flags every missing sync pulse as a timing violation rejects valid V1.3 downstream traffic. Parameterize the sync handling by version.
+- **Testing only one sensor on a multi-sensor bus.** A single-sensor test never exercises slot selection, the empty slot, the daisy-chain addressing sequence, or the collision between two slots. The worked examples put two receivers on one bus (slot 1 CRC, slot 2 parity) for exactly this reason — and the daisy-chain addressing sequence still needs its own test.
+- **Assuming the bit rate instead of the bit time.** 189 kbit/s is not an integer number of clocks at 100 MHz (529.1005 cycles per bit). A receiver that divides by an integer and never checks the rounding error accumulates 0.1 cycles per bit — harmless here, at 0.019% — but the same integer division at a different clock or rate can be off by percent, which is a real failure at the ±5% sensor tolerance boundary. The model computes the rounding error for the configured clock and rate; check it.
+
+### Summary
+
+PSI5 is a current-modulated Manchester protocol in a two-wire disguise: verify it by proving the receiver waits for the ECU sync pulse, answers only in its assigned time slot, decodes bits from the direction of their mid-bit edges, checks the even parity or the parameterized CRC-3 over the data bits, and rejects wrong start bits, missing mid-bit transitions, sync-pulse violations, slot overruns and resets mid-frame — with the golden frame (16'h5A3C, CRC 3'b101, 21 bits, 168.000 µs at 125 kbit/s, slot 1 of a 1 ms / 4-slot cycle) as the anchor every test starts from.
+
+### Sources
+
+PSI5.org (Peripheral Sensor Interface 5 — open standard, base specification v2.3 common to the airbag, chassis and safety control, and powertrain sub-standards; specification text available from psi5.org); DigiKey article "How to Apply PSI5 for Reliable Sensor Intensive Automotive Safety" (physical layer, Manchester encoding, current levels in the example, frame structure table, topologies, daisy-chain addressing, sub-standards); Keysight application note 5992-2269 "Triggering on and Decoding the PSI5 Sensor Serial Bus" (Manchester polarity, frame fields, LSB bit order, 1.5-bit idle gap, 20% baud tolerance); Teledyne LeCroy "Decoding PSI5 with the Manchester Configurable Protocol Decoder" (frame anatomy, two start bits, parity or three CRC bits, 10–28 bit payload, 125/189 kbit/s rates); Infineon AURIX TC3xx and TC4xx PSI5 documentation (V1.3/V2.1 conformance, 125/189 kbit/s, 6 sensor slots per channel, 8/10/16/20/24-bit data words, downstream by omitted sync pulses in V1.3 and by pulse-length variation in V2.x, 3- and 6-bit downstream CRC, Enhanced Serial Messages per SENT SAE J2716); Bosch patent US 2020/0295916 (up to four sensors per bus node, ±5% sensor oscillator deviation over service life, 10-bit data word widespread); CAST PSI5-HOST announcement (PSI5 v2.3, backward compatible with v1.3, up to eight channels, six slots per channel, watchdog slot monitoring); Wikipedia "Peripheral Sensor Interface 5" (history: Autoliv/Bosch/Continental, PAS4 basis, Sensor fair Nuremberg May 2005, IEC 62228-6).
+
+## CAN XL verification — the 2048-byte CAN frame, dual CRC, FAST TX, and the testbench that proves a CAN XL node talks correctly
+*Area: Testbenches / Protocols · Added: 2026-12-03*
+
+### What it is / when you reach for it
+
+CAN XL is the third frame format of the controller area network, standardized in ISO 11898-1:2024 alongside classic CAN (CAN CC) and CAN FD. It keeps the part of CAN that made the bus survive fifty years — non-destructive priority arbitration on a two-wire differential bus, where a dominant bit (logic 0) overwrites a recessive bit (logic 1) and the lowest identifier wins without a collision — and changes everything that limited CAN FD: the payload grows from 64 bytes to 2048 bytes in one-byte steps, the arbitration identifier is split into an 11-bit priority used only for arbitration and a 32-bit acceptance field used only for addressing, two new header fields (SDT and VCID) let one physical bus carry several logical networks and several higher-layer protocols, and the frame carries two CRCs instead of one. The data phase runs at a second, higher bit rate, and the transceiver switches into a dedicated FAST TX mode for it, with push-pull levels instead of dominant/recessive.
+
+That is what makes CAN XL a verification problem rather than a wiring problem. The frame is long — a maximum frame is 18187 transmitted bits, 1885.200 µs on the wire at 500 kbit/s nominal and 10 Mbit/s data rate — and nearly every failure is a framing or rate-switch failure: a receiver that never noticed the bit-rate switch at the ADH/DH1 boundary, a PCRC computed over the wrong bits (including the stuff bits the FCRC excludes), a DLC that promises 2048 bytes while the transmitter only has 1900, a transceiver that never left SIC mode so the data phase arrives at the wrong levels, a fixed stuff bit miscounted after the tenth bit, an acceptance filter matching the priority instead of the AF. Reach for this topic whenever you verify a CAN XL controller, a SIC XL transceiver interface, a gateway that tunnels Ethernet over CAN XL, or a mixed CC/FD/XL bus — and whenever a node "works with short frames and fails with long ones", because short frames never exercise the DLC range, the fixed stuffing, the FCRC over a kilobyte of data, or the transceiver mode switch under load.
+
+This topic is new to the wiki: the corpus has 0 prior mentions of "CAN XL" (the earlier CAN and LIN topic covers classic CAN and CAN FD arbitration, error frames and bit timing, and the J1939 topic covers the higher layer that CAN XL can tunnel). Everything here builds on those two topics and on ISO 11898-1:2024 as published by CiA (CiA 610 series).
+
+### 1. The frame — priority, control, data, CRCs
+
+- A CAN XL data frame (XL frame format, XLFF) has three phases: an arbitration phase at the nominal bit rate, an XL data phase at the data bit rate, and a second arbitration phase at the nominal bit rate again. The arbitration phase is SOF through ADH; the data phase is DH1 through the CRC field; the second arbitration phase is the FCP field through EOF. The bit rate switches nominal to data at the boundary between the ADH bit and the DH1 bit, and back at the start of the FCP field — the CANASTA accounting this topic uses; see section 2 for the one public-source discrepancy about exactly where the switch-back sits.
+- The frame fields, in wire order, with the widths this topic uses (the ADS, DAS and FCP bit values are labelled EXAMPLE patterns in section 2 — the standard fixes them, and the public sources this topic could reach do not reproduce their values):
+  - SOF, 1 bit, dominant (0). One start-of-frame bit, as in classic CAN and CAN FD.
+  - Priority, 11 bits, the arbitration identifier. Lower wins, exactly as a classic 11-bit identifier does. It carries priority only — no addressing.
+  - RRS (remote request substitution), 1 bit, dominant (0). Remote frames are not supported in CAN FD or CAN XL; RRS is a static dominant bit (Linux `CANXL_RRS`).
+  - IDE (identifier extension), 1 bit, dominant (0). 29-bit identifiers are not supported in CAN XL, so IDE is a static dominant bit.
+  - FDF (FD format), 1 bit, recessive (1). Recessive marks FD-or-greater format; dominant is classic CAN (there it is the reserved bit r0).
+  - XLF (XL format), 1 bit, recessive (1). Recessive marks XL format; in a CAN FD frame the same position is the reserved `res` bit, dominant.
+  - resXL, 1 bit, dominant (0). Reserved for future expansion of the protocol.
+  - ADS (arbitration-to-data sequence), 8 bits: ADH (1 bit), DH1–DH6 (6 bits), DL1 (1 bit). The switch-up sequence; the bit rate changes at the ADH/DH1 boundary.
+  - SDT (service data unit type), 8 bits. Names the higher-layer protocol carried in the data field — an EtherType for CAN. Its values are assigned in CiA 611-1 (content-based addressing, CAN CC/FD mapped tunneling, Ethernet-frame tunneling). The golden frame uses SDT 3 as an example value; this topic assigns it no meaning.
+  - SEC (simple extended content), 1 bit. Marks the frame as carrying simple extended content — an add-on service named by the SDT, such as the CANsec security protocol (CiA 613-2, under development). The golden frame uses SEC 0.
+  - DLC (data length code), 11 bits, value 0–2047. The data length in bytes is DLC + 1, so the payload runs from 1 to 2048 bytes in one-byte steps (Linux `CANXL_MIN_DLC` 0, `CANXL_MAX_DLC` 2047, `CANXL_MIN_DLEN` 1, `CANXL_MAX_DLEN` 2048). There is no FD-style length table: every length is directly coded.
+  - SBC (stuff bit count), 3 bits, gray-coded. Reports the number of dynamic stuff bits inserted during the arbitration phase; valid values are 0–3. Section 4 covers it.
+  - PCRC (preface CRC), 13 bits. The header CRC; section 3 covers it.
+  - VCID (virtual CAN network ID), 8 bits. Up to 256 logical networks share one physical segment; VCID 0 means no virtual network. The golden frame uses VCID 8'h01.
+  - AF (acceptance field), 32 bits. The addressing half of the old identifier: it may contain a node address or content-indicating information, depending on the SDT, and it is part of the controller's 64-bit hardware acceptance filter. The golden frame uses AF 32'h0000DEAD.
+  - Data, 8 × DLC+1 bits. The payload, 1–2048 bytes.
+  - CRC field, 36 bits: the 32-bit FCRC plus 4 bits of CRC-field framing whose exact assignment is defined in the standard and is not reproduced in the public sources this topic could reach (see section 3).
+  - FCP (format check pattern), 4 bits. A fixed synchronization pattern that assists the switch back down.
+  - DAS (data-to-arbitration sequence), 3 bits: DAH, AH1, AH2. The switch-down sequence.
+  - ACK slot, 1 bit, sent recessive by the transmitter; every receiver that got a valid frame overwrites it with a dominant bit. ACK delimiter (AL1), 1 bit, recessive.
+  - EOF (end of frame), 7 consecutive recessive bits. Any traffic inside EOF is an error.
+  - IFS (interframe space), 3 recessive bits, after EOF. The bus is idle; the next frame's SOF may follow.
+- The field widths reconcile exactly with the CANASTA frame-length accounting (Table V / Fig. 4): nb = 18 bits from SOF to ADH inclusive (1 + 11 + 1 + 1 + 1 + 1 + 1 + 1); nd = 83 + 8 × DLC+1 bits between ADH and the CRC field with 6 DH bits (6 DH + 1 DL1 + 8 SDT + 1 SEC + 11 DLC + 3 SBC + 13 PCRC + 8 VCID + 32 AF + 8 × DLC+1); nf = 36 bits in the CRC field; nu = 16 bits after the CRC field (4 FCP + 3 DAS + 1 ACK + 1 AL1 + 7 EOF). Total unstuffed bits excluding IFS: 153 + 8 × DLC+1. A frame's worst-case fixed stuff bits add (109 + 8 × DLC+1) / 10 (integer division); section 4 covers why.
+- The golden frame used through this topic — priority 11'h042, SDT 3, SEC 0, DLC 7 (8 data bytes 01 02 03 04 05 06 07 08), VCID 8'h01, AF 32'h0000DEAD, 6 DH bits, nominal 500 kbit/s, data phase 10 Mbit/s — has these numbers, computed by the Python reference model (`test_canxl_model.py`):
+  - SBC: 1 dynamic stuff bit (gray code 3'b001). SOF (0) plus the first four priority bits (0000) make five identical bits, so one stuff bit is inserted.
+  - PCRC message: 35 bits (11 priority + 1 stuff bit + 8 SDT + 1 SEC + 11 DLC + 3 SBC); PCRC-13: 13'h1E13 (13'b1111000010011)
+  - FCRC message: 151 bits (87 header bits + 64 data bits); FCRC-32: 32'hF6B0E75E (32'b11110110101100001110011101011110)
+  - Fixed-stuff region (DL1 through FCRC): 173 bits; fixed stuff bits: 17
+  - Unstuffed frame bits (excluding IFS): 217 (153 + 8 × 8)
+  - Transmitted bits (excluding IFS): 235 (217 + 1 dynamic + 17 fixed stuff bits); including IFS: 238
+  - Frame duration at 500 kbit/s nominal / 10 Mbit/s data: 90.000 µs (96.000 µs including IFS)
+  - Frame duration at 500 kbit/s nominal / 20 Mbit/s data (PWM ceiling): 80.000 µs (86.000 µs including IFS)
+  - Frame duration at 1 Mbit/s nominal (the arbitration-phase maximum) / 10 Mbit/s data: 55.000 µs
+  - Payload efficiency: 64 / 235 = 27.23% — the header dominates an 8-byte frame, which is why CAN XL is a large-payload protocol
+- The same 2048 bytes that fill one maximum XL frame would need 256 classic 8-byte frames, or 32 CAN FD 64-byte frames. A maximum frame (2048 bytes of incremental data, same header fields) has 16537 unstuffed bits, 1649 fixed stuff bits, 18187 transmitted bits excluding IFS, PCRC-13 13'h1119, FCRC-32 32'h365B8196, and lasts 1885.200 µs at 500 kbit/s / 10 Mbit/s (977.600 µs at 20 Mbit/s data rate) with a payload efficiency of 90.09%. The 1-byte variant (DLC 0, data 0xA5, same priority/SDT/VCID/AF) has PCRC-13 13'h1B14, FCRC-32 32'hD8A8E8FC, 11 fixed stuff bits, 173 transmitted bits excluding IFS, and lasts 83.800 µs — barely shorter than the 8-byte frame, because the header dominates.
+
+### 2. Bit-rate switching and FAST TX — ADS, DAS, PWM, SIC XL
+
+- CAN XL always switches bit rate: unlike CAN FD, where bit-rate switching is optional (BRS bit), every XL frame has an arbitration phase at the nominal rate and a data phase at the data rate. The arbitration phase runs at most 1 Mbit/s (CANASTA); the worked examples use the typical 500 kbit/s (2.000 µs per nominal bit). The data phase runs at 10 Mbit/s or more (Keysight: "specified to reach 10 Mbit/s or more, depending on the transceiver capabilities"); the worked examples use 10 Mbit/s (0.100 µs per data bit) and also give the 20 Mbit/s numbers.
+- The 20 Mbit/s figure needs care, because it is the answer to the most common question about CAN XL rates. ISO 11898-1:2024 does not fix one maximum data-phase rate — the rate is a property of the transceiver and the physical network design. What the public sources do say: the PWM coding allows bit rates of 20 Mbit/s and higher, depending on the physical network design (CiA); the first shipping SIC XL transceiver generation reaches 10 Mbit/s in FAST mode (Bosch NT156, compliant with ISO 11898-2:2024; SIC mode up to 8 Mbit/s). So 10 Mbit/s is the specified, shipping-transceiver data-phase rate, and 20 Mbit/s is the PWM-coding ceiling for a network designed for it — not a rate every CAN XL node reaches. The golden frame is timed at 10 Mbit/s, with the 20 Mbit/s durations (80.000 µs) given as the ceiling.
+- The switch-up is done by the ADS field: ADH, DH1–DH6, DL1. The bit rate switches at the boundary between the ADH bit and the DH1 bit (CiA). The DH bits exist to absorb the phase error of the transceiver mode switch: receivers shall tolerate a minimum of one and a maximum of 6 DH bits (CANASTA, draft-standard based). The worked examples use 6 DH bits (the CANASTA worst case, which is what makes nd = 83 + 8 × DLC+1); one DH bit instead of six shortens the golden frame by 5 data-rate bits, to 89.500 µs. The transition from DH2 to DL1 is used for resynchronization of the protocol controller after the transceiver switch (Bosch CAN Newsletter).
+- The switch-down is done by the FCP field and the DAS field (DAH, AH1, AH2). One public-source discrepancy is carried openly here because the durations depend on it: CiA describes the switch-back as happening at the boundary between the FCP(0) bit and the DAH bit, which would put the 4 FCP bits at the data rate; CANASTA counts the FCP bits in nu, the 16 bits after the CRC field transmitted at the nominal rate. The model's durations follow CANASTA (golden frame 90.000 µs). If the FCP bits are in fact transmitted at the data rate, the golden frame would be 7.600 µs shorter — 82.400 µs. The SystemVerilog transmitter in Worked example 1 follows the CANASTA convention (fast_o drops at the start of the FCP field) and the discrepancy is flagged in the code, so a future correction is a one-line change, not a redesign.
+- FAST TX is the transceiver mode, not a protocol bit. CiA 610-1 signals three transceiver modes to the PMA sub-layer, and CiA 610-3 names the SIC XL transceiver's operating modes: arbitration mode is SIC mode, data TX mode is FAST TX mode, data RX mode is FAST RX mode. In FAST TX mode the push-pull PMA bus driver is activated (level_0 and level_1) instead of the dominant/recessive characteristic, and the receiver thresholds change accordingly. In FAST mode both logic states are driven symmetrically from a low-impedance source, and the receiver threshold is 0 V differential with a tolerance of ±100 mV (Teledyne LeCroy). The time duration of the ADH bit and the DAH bit is used to signal the transceiver to switch its operating modes (CiA).
+- The mode switch is signalled over the existing TXD pin, not a new pin, by PWM subcoding — an optional encoding at the attachment unit interface (AUI) between controller and transceiver, kept so transceivers stay pin-compatible. In slow (arbitration) mode the TXD data uses NRZ encoding, as in all prior CAN generations; in fast mode it uses pulse-width modulation, where the duty cycle of each PWM symbol represents the bus state (duty cycle below 50% is level_0, above 50% is level_1). The transmitter switches from dominant to level_0 and afterwards to level_1, and all receiving nodes change their receiver thresholds in parallel; the requirement is that level_1 is stable before the SDT field starts (Bosch CAN Newsletter). A controller that never drives PWM, or a transceiver that never sees it, stays in SIC mode for the whole frame.
+- The transceiver itself is a CAN SIC XL transceiver (ISO 11898-2:2024; requirements originally in CiA 601-4 for SIC and CiA 610-3 for FAST mode). CAN XL also works with high-speed transceivers (ISO 11898-2) and CAN SIC transceivers (CiA 601-4) on mixed-mode buses or when a high data-phase rate is not required (PicoScope CAN XL guide). Stubs up to 1 m in length are allowed on a CAN XL network (Teledyne LeCroy). The Bosch NT156 (HVSON8, ISO 26262 development, sleep mode with wake-up) is the first such transceiver in production samples; its prototypes passed interoperability with SIC XL transceivers from Infineon, NXP and Texas Instruments at a CiA plugfest in May 2024.
+- The frame duration formula, from CANASTA equation (16), is (nb + sb + nu) × τbit + (nd + sd + nf + sf) × τdbit, where nb = 18, nd = 83 + 8 × DLC+1, nf = 36, nu = 16, sb is the number of dynamic stuff bits (1 in the golden frame), and the data-rate stuff term is the number of fixed stuff bits (17 in the golden frame). For the golden frame: (18 + 1 + 16) × 2.000 µs + (147 + 36 + 17) × 0.100 µs = 70.000 + 20.000 = 90.000 µs. The two switch bits (ADH and the first data-phase bit) have stretched durations in the analog domain whose sum equals one nominal bit plus one data bit (CANASTA); the model's accounting absorbs that into the nb/nd split.
+
+### 3. The two CRCs — PCRC-13 and FCRC-32
+
+- CAN XL carries two CRC fields where classic CAN carries one 15-bit field: a 13-bit preface CRC (PCRC) in the control field and a 32-bit frame CRC (FCRC) in the CRC field. The CRCs are cascaded — the FCRC protects the whole frame, including the PCRC. Both are specified to Hamming distance 6, so any five randomly distributed bit errors are detected, and both detect any odd number of bit errors (CiA; University of Stuttgart proposed the polynomials in iCC 2020, University of Kassel double-checked them).
+- The generator polynomials are published by CiA ("Cyclic redundancy check in CAN frames") and are the values this topic uses:
+  - PCRC-13: x^13 + x^12 + x^11 + x^8 + x^7 + x^6 + x^5 + x^2 + x + 1 (low 13 bits 13'h19E7).
+  - FCRC-32: x^32 + x^31 + x^30 + x^29 + x^28 + x^26 + x^23 + x^21 + x^19 + x^18 + x^15 + x^14 + x^13 + x^12 + x^11 + x^9 + x^8 + x^4 + x + 1 (low 32 bits 32'hF4ACFB13).
+- The FCRC generator is NOT CRC-32Q, and this topic does not call it that. Some secondary sources describe the XL frame CRC as "based on CRC-32Q", but CRC-32Q's generator is x^32 + x^31 + x^24 + x^22 + x^16 + x^14 + x^8 + x^7 + x^5 + x^3 + x + 1 (low bits 0x814141AB), which differs from the CiA-published FCRC generator (low bits 32'hF4ACFB13). A testbench that implements CRC-32Q and calls it the XL FCRC will fail against any controller built to the CiA polynomial. The model asserts the two polynomials differ.
+- The PCRC covers the arbitration-phase and control-phase fields up to the PCRC field itself: Priority, SDT, SEC, DLC, SBC (PicoScope CAN XL guide). It includes the dynamic stuff bits inserted in the arbitration phase and excludes the fixed stuff bits and the constant bits (SOF, RRS, IDE, FDF, XLF, resXL, ADS). The PCRC message is therefore 34 bits plus 0–3 dynamic stuff bits — the CiA CRC paper says the header-CRC message has 34 to 37 coefficients. The golden frame's message is 35 bits (34 + 1 stuff bit) and its PCRC is 13'h1E13. The header CRC exists to secure the DLC (CiA CAN XL deck): a wrong DLC means the receiver looks for the FCRC at the wrong bit position, so the header must be protected separately, early, before the data phase is trusted.
+- The FCRC covers the header and the data field (iCC 2020): Priority, SDT, SEC, DLC, SBC, PCRC, VCID, AF, Data — the whole frame, including the PCRC, excluding all stuff bits (dynamic and fixed) and the constant bits (SOF, RRS, IDE, FDF, XLF, resXL, ADS). The golden frame's FCRC message is 151 bits (87 header bits + 64 data bits) and its FCRC is 32'hF6B0E75E. The FCRC excludes the stuff bits because a stuff-bit error is a different failure from a data error: including them would make the FCRC sensitive to the stuffing rule, and the CAN XL design deliberately keeps at most one of the two CRCs sensitive to dynamic stuff bits (Bosch US 11,977,507).
+- What is NOT stated here as standard text: the CRC init values, the bit order, and the exact coverage edge cases. The polynomials above are the CiA-published ones; the init value (0), the MSB-first processing, the absence of a final XOR, and the remainder sent MSB-first are this topic's stated MODEL CONVENTIONS, used identically by the Python model and the SystemVerilog package. A real controller takes its init value and bit order from ISO 11898-1:2024 / CiA 610-1, and the package takes both as parameters, so swapping them in is a parameter change, not a redesign. Hard-coding the conventions as "the CAN XL CRC" would be exactly the kind of guess this topic refuses to make.
+- Two details the public sources leave open, carried here as open items rather than filled in by guessing. First, the CRC field is 36 bits (CANASTA) but the FCRC is 32 bits: the remaining 4 bits of CRC-field framing are defined in the standard and are not reproduced in the public sources this topic could reach. The frame-length arithmetic counts all 36 bits at the data rate (nf = 36), and the transmitter in Worked example 1 emits the 4 framing bits as a parameter (`CRC_FRM`, default four recessive bits) labelled EXAMPLE, exactly as the ADS, DAS and FCP patterns are labelled example parameters in section 2 — the value is a stated placeholder for the standard's framing, not a claimed standard value, and the fixed-stuff region ends at the FCRC, so no stuff bit is inserted after it. Second, one decoder guide (PicoScope) describes the SBC as accompanied by an even parity bit, while the CANASTA frame-length accounting counts SBC as 3 bits (which is what makes nd = 83 + 8 × DLC+1 reconcile exactly). This topic follows CANASTA (3-bit SBC) and flags the parity-bit claim as unverified — do not hard-code a fourth SBC bit.
+
+### 4. Bit stuffing — dynamic in arbitration, fixed in the data phase
+
+- CAN XL uses two different stuffing schemes in one frame, and confusing them is the most common implementation bug in the topic. Dynamic stuffing applies during the first arbitration phase; fixed stuffing applies during the XL data phase; no bit stuffing is present during the second arbitration phase (PicoScope CAN XL guide).
+- Dynamic stuffing is the classic CAN rule: if at any point five consecutive bits of the same logic level are present, an additional bit of the opposite logic state is inserted into the bitstream. It applies to the arbitration region SOF through XLF (16 bits; CANASTA nds = 16). The stuff bit guarantees a signal edge for receiver resynchronization. The golden frame's arbitration region (SOF 0, priority 00001000010, RRS 0, IDE 0, FDF 1, XLF 1) contains one run of five identical bits — SOF plus the first four priority bits are all 0 — so exactly 1 dynamic stuff bit is inserted, a 1 after the fourth priority bit. The SBC field reports that count (1, gray-coded 3'b001). The priority-0x000 variant has two runs of five zeros in its arbitration region, so SBC = 2 (gray 3'b011) and its PCRC message is 36 bits. The maximum possible SBC is 3 (a 16-bit region can hold at most three stuff bits: one per five-bit run), which is why the 3-bit SBC field's valid values are 0–3.
+- Fixed stuffing is the CAN XL invention for the data phase: a stuff bit is inserted into the bitstream at every 11th-bit position, regardless of the bit pattern that preceded it — equivalently, after every 10 bits — starting with the DL1 bit in the ADS phase (PicoScope; Teledyne LeCroy: "fixed bit stuffing after every ten bits"). The logic state of the stuff bit always opposes that of the preceding bit. Because the period is fixed, the receiver knows exactly where the stuff bits are without counting runs, and the length of the data field can be predicted — which is what makes the fixed scheme faster to interpret at the higher data rate. The fixed-stuff region runs from DL1 through the FCRC: nfs = 109 + 8 × DLC+1 bits. The golden frame's region is 173 bits, so it carries 17 fixed stuff bits (one per 10 region bits: floor(173 / 10)). The maximum frame's region is 16493 bits, so it carries 1649 fixed stuff bits. The CRC-field framing bits (section 3) follow the FCRC and are outside the fixed-stuff region, so no stuff bit is inserted after them.
+- The two CRCs treat stuff bits differently, and the testbench must check each rule separately. The PCRC calculation includes the dynamic stuff bits (they are part of the header as transmitted) but excludes the fixed stuff bits; the FCRC calculation excludes both dynamic and fixed stuff bits (iCC 2020; PicoScope). A receiver that includes the dynamic stuff bits in the FCRC, or excludes them from the PCRC, will disagree with a correct transmitter on every frame whose priority produces a stuff bit — which is most frames, since any priority starting with four zeros (or four ones after the SOF edge) stuffs. The golden frame is deliberately such a frame (SBC = 1), so a testbench that only ever uses a stuff-free priority never exercises either rule.
+- Stuff-bit errors are their own error class, distinct from CRC errors. A stuff error is a sixth consecutive identical bit in the arbitration phase (a missing dynamic stuff bit) or a stuff bit in the wrong position — or of the wrong value — in the data phase. The receiver must flag it as a stuff error, not as a CRC error, because the CRCs are computed over the destuffed bits and a stuff error means the destuffing itself is unreliable. The worked examples test a missing fixed stuff bit (section 7).
+
+### 5. Error handling — error frames, ACK, fault confinement
+
+- CAN XL keeps the classic CAN error model, which ISO 11898-1:2024 specifies once for all three frame formats: every controller checks for bit errors, stuff errors, CRC errors, form errors and ACK errors. Whenever a controller detects an error it transmits an error frame that destroys the message on the bus, and the transmitter retransmits. Error frames are always signalled using the nominal bit rate (Microchip CAN FD module documentation, on ISO 11898-1 fault confinement).
+- Fault confinement is the two-counter scheme from classic CAN: every controller has a transmit error counter (TEC) and a receive error counter (REC). A transmit error adds 8 to TEC and a successful transmission subtracts 1; the corresponding receive rules apply to REC. Below 128 on both counters the node is error-active and signals errors with six dominant bits. When either counter exceeds 127 the node becomes error-passive: it can still communicate, but it signals errors with recessive bits that cannot disturb others, and it must wait an extra 8 bit times before starting another transmission of its own. When TEC exceeds 255 the node goes bus-off and stops driving the bus altogether until it recovers after seeing 128 occurrences of 11 consecutive recessive bits (or is restarted). The error-warning threshold is 96 on either counter. A node that is alone on the bus is a useful special case: with nobody to acknowledge, every transmission ends in an ACK error, TEC climbs by 8 per attempt to 128 — sixteen failed attempts — and stays there, because once a transmitter is error-passive, an ACK error that is not followed by a dominant bit during its passive error flag does not increase TEC any further. A lone node is never forced off the bus by ACK errors alone; bus-off means something else is wrong (bit-rate mismatch, swapped CANH/CANL, a missing or faulty transceiver, a short).
+- CAN XL adds one configuration option the older formats do not have: switching off the error signalling (CiA). A node configured this way does not destroy a frame it finds faulty — which matters for very long frames, where an error frame from a single node would discard up to 2048 bytes because of one bad bit. The testbench must know which configuration the DUT uses: a test that expects an error frame from a node configured not to signal one will fail for the wrong reason, and a test that never checks the configuration has never proven the DUT signals errors at all. Linux SocketCAN documents that error signalling behaviour differs between CAN FD, CAN XL mixed-mode, and CAN-XL-only operation — the same frame can be an error-signalling event or a silent drop depending on the mode.
+- The ACK slot is the transmitter's only confirmation that a frame arrived. The transmitter sends it recessive; any receiver that received the frame correctly overwrites it with a dominant bit. No acknowledgement means an ACK error, an error frame, and a retransmission. The worked examples test the no-ACK case (section 7): a single-node testbench that never drives the ACK slot will see every frame retransmitted forever, which looks like a transmitter bug and is in fact a testbench bug.
+- Error handling is also where the two CRCs earn their keep. A PCRC error means the header is untrustworthy — in particular the DLC, which says where the FCRC is. A receiver that ignores a PCRC error and keeps reading data will look for the FCRC at the wrong bit position and then report a spurious FCRC error as well. The correct behaviour is to reject the frame on the PCRC error and say so. An FCRC error means the data is untrustworthy; the frame is rejected and the error is signalled. Neither CRC protects the frame structure: a frame with a wrong FCP pattern, a missing fixed stuff bit, or an EOF violated by traffic is a form error or a stuff error, and must be flagged as such (section 7).
+
+### 6. CAN XL vs CAN FD vs classic CAN — what changes for the testbench
+
+- The three formats in one table, for the testbench that must handle all of them on one bus:
+
+  | | Classic CAN | CAN FD | CAN XL |
+  | --- | --- | --- | --- |
+  | Max payload | 8 bytes | 64 bytes | 2048 bytes |
+  | DLC coding | 0–8 direct | 0–15, length table (9–15 mean 12–64) | 0–2047, length = DLC + 1 |
+  | Max arbitration rate | 1 Mbit/s | 1 Mbit/s | 1 Mbit/s |
+  | Max data rate | 1 Mbit/s (no second rate) | 5 Mbit/s (sometimes 8) | 10 Mbit/s specified; 20 Mbit/s and higher with PWM coding |
+  | Identifier | 11 or 29 bits, arbitration + addressing | 11 or 29 bits, arbitration + addressing | 11-bit priority only; addressing in the 32-bit AF |
+  | CRC | 15 bits | 17 or 21 bits | 13-bit PCRC + 32-bit FCRC |
+  | Stuffing | dynamic | dynamic, then fixed in the data phase | dynamic in arbitration, fixed in the data phase |
+  | Remote frames | yes (RTR) | no (RRS dominant) | no (RRS dominant) |
+  | Error signalling | always | always | optionally switched off by configuration |
+  | Standard | ISO 11898-1 | ISO 11898-1 | ISO 11898-1:2024, CiA 610 series |
+
+- The DLC change is the one that breaks the most testbenches. CAN FD's 4-bit DLC is a length table (codes 9–15 mean 12, 16, 20, 24, 32, 48, 64 bytes); CAN XL's 11-bit DLC is a direct count (length = DLC + 1). A testbench that reuses its FD DLC table for XL will compute the wrong length for every DLC above 8, and a DUT that decodes the DLC as an FD code will look for the FCRC hundreds of bytes early. The worked examples test DLC 0 (1 byte), DLC 7 (8 bytes) and DLC 2047 (2048 bytes) precisely because the length function must be linear, not tabular.
+- The identifier change breaks identifier-keyed tooling. In classic CAN and CAN FD one identifier does arbitration and addressing; in CAN XL the 11-bit priority does arbitration only and the 32-bit AF does addressing. A capture keyed on the identifier is keyed on priority alone: the same priority under two VCIDs is two conversations, and an identifier-keyed dump merges up to 256 logical networks into one column while the field the hardware actually matched (the AF) goes unprinted. The testbench's scoreboard must key on (VCID, AF, SDT), not on priority alone.
+- The higher-layer fields are new test surface. SDT names the next protocol (CiA 611-1: content-based addressing, CAN CC/FD mapped tunneling, Ethernet-frame tunneling); VCID separates up to 256 logical networks on one segment, so several homogeneous networks with the same SDT can share a cable; the AF is matched by the controller's 64-bit hardware acceptance filter. CAN XL is intended for backbone and sub-backbone applications and is designed for easy integration into TCP/IP systems (CiA) — an Ethernet frame tunnels over XL as an SDT value, not as a new wire protocol. The testbench must therefore test SDT dispatch (a frame with an unknown SDT is dropped or flagged, not delivered to the wrong handler), VCID isolation (a frame on VCID 2 is invisible to a VCID 1 receiver), and AF filtering (a frame whose AF does not match the filter is dropped in hardware, not in software).
+- Mixed traffic is a first-class test case, not an afterthought. CAN XL nodes are able to transmit and to receive all frame formats specified in ISO 11898-1:2024 (CiA), and Linux SocketCAN covers CC, FD and XL on one interface with mixed-mode operation. The XLF bit is what distinguishes an XL frame from an FD frame on the wire (recessive XLF means XL; the same position is the dominant `res` bit in FD). The testbench must drive all three formats at the same DUT and prove the DUT classifies each correctly — in particular, that a classic CAN frame's recessive FDF position (dominant r0) is not mistaken for an FD frame, and that an FD frame's dominant `res` bit is not mistaken for an XL frame. Whether a given classic controller tolerates an XL frame on a shared bus is a property of that controller; verify it, do not assume it.
+- Two add-on services are in development and the testbench should not assume them: CANsec (CiA 613-2), the data-link-layer security protocol signalled by the SEC bit, with a 4-byte header (cipher control, secure channel ID, freshness value) and a 16-byte authentication trailer; and LLC frame fragmentation (CiA 613-3), which lets a long frame be interrupted by high-priority traffic and resumed from the fragment where it stopped, so a 2048-byte frame cannot block the network. Neither is part of the base frame the worked examples build; both are named here so a reader does not mistake the SEC bit for a finished security mechanism.
+
+### 7. How verification is organized
+
+- The receiver/transmitter validity checks, in the order a frame meets them: (a) SOF is dominant and the arbitration phase runs at the nominal rate; (b) the priority arbitrates — a node that loses arbitration stops transmitting and waits; (c) FDF and XLF are recessive (an FD frame has a dominant `res` where XL has a recessive XLF, and vice versa); (d) the ADS sequence arrives and the bit rate switches at the ADH/DH1 boundary, with 1–6 DH bits tolerated; (e) the dynamic stuff count in the arbitration phase matches the SBC, and the SBC gray-decodes to that count; (f) the recomputed PCRC over the header fields matches the received PCRC; (g) the fixed stuff bits in the data phase sit at every 11th position with the opposite value of the preceding bit; (h) the recomputed FCRC over the header and data matches the received FCRC; (i) the FCP pattern is correct and the bit rate switches back at the start of the FCP field (CANASTA convention; section 2); (j) the ACK slot is overwritten dominant by at least one receiver; (k) EOF is seven recessive bits and IFS is three recessive bits.
+- The scoreboard checks decoded values against an independent model, not against the stimulus. The stimulus generator and the scoreboard must not share a CRC implementation: in this topic the generator's CRCs come from the Python reference model (`test_canxl_model.py`, two independent implementations per CRC — a bit-serial shift register and a GF(2) polynomial division) and the DUT-side check uses the SystemVerilog functions in Worked example 1. A generator and a scoreboard that share one CRC function will agree with each other and both be wrong together — and with two CRCs, sharing one function is twice as likely to hide a coverage error (PCRC over the wrong bits, FCRC including the stuff bits).
+- Error injection is the test plan, not an afterthought. Inject each of these and prove the DUT flags it: a PCRC error (one PCRC bit flipped on a good header); an FCRC error (one data bit flipped, or one FCRC bit flipped); a wrong SBC (the count field says 0 while the arbitration phase carried 1 stuff bit); a missing fixed stuff bit (one stuff bit deleted from the data phase); a missing dynamic stuff bit (six identical bits in the arbitration phase); a DLC/length mismatch (DLC says 8 bytes, the transmitter sends 4 and ends the frame); an arbitration loss (a second node drives dominant while the DUT sends a recessive priority bit); a missing ACK (no receiver overwrites the ACK slot); a DH-count violation (7 DH bits, or 0 DH bits — the receiver tolerates 1–6); a transceiver that never switches to FAST TX (the data phase arrives at SIC levels — the DUT must flag the mode failure, not decode garbage); a reset in the middle of the data phase; and a frame with an unknown SDT or a non-matching VCID/AF (the DUT must drop it, not deliver it).
+- The golden frame is the regression anchor: priority 11'h042, SDT 3, SEC 0, DLC 7 (8 bytes 01 02 03 04 05 06 07 08), VCID 8'h01, AF 32'h0000DEAD, SBC 1 (gray 001), PCRC-13 13'h1E13, FCRC-32 32'hF6B0E75E, 235 transmitted bits excluding IFS, 90.000 µs at 500 kbit/s / 10 Mbit/s (96.000 µs including IFS). Every test in Worked examples 2 and 3 starts from that frame and changes one thing, so a failure points at the one thing that changed.
+- Long-frame tests need their own plan, because a 2048-byte frame is not a scaled-up 8-byte frame: the DLC range, the fixed stuff count (1649 bits), the FCRC over 16 kilobytes, and the 1885.200 µs occupancy all have to be proven, and a long frame blocks the bus for nearly 2 ms, so the testbench must also prove that a higher-priority frame wins arbitration while a long frame is waiting, and that the long frame's transmitter does not starve shorter traffic after it (the fragmentation add-on in CiA 613-3 exists precisely because a long frame blocks the network; until it exists, the testbench proves the blocking is bounded and reported).
+
+### Worked example 1 — synthesizable SystemVerilog `canxl_tx` transmitter and CRC package
+
+The package holds both CRCs, the stuff-bit counts and the frame arithmetic; the transmitter takes the frame fields and a byte stream and emits the serialized frame on the wire, switching bit rate at the ADH/DH1 boundary and back at the start of the FCP field, inserting dynamic stuff bits in the arbitration phase and fixed stuff bits in the data phase, and driving `fast_o` high exactly while the data phase is on the wire. Both files are synthesizable IEEE 1800 — no delays, no dynamic arrays, no simulation-only constructs. The ADS, DAS, FCP and CRC-field framing patterns are parameters with labelled EXAMPLE defaults (section 2 and section 3): the standard fixes them, and the public sources this topic could reach do not reproduce their values, so a real controller takes them from the standard, not from this topic.
+
+**File: canxl_pkg.sv**
+
+```systemverilog
+// canxl_pkg.sv -- CAN XL helpers: CRC-13/CRC-32, stuff-bit counts,
+// frame arithmetic. Synthesizable: pure functions, fixed-width
+// ports only.
+//
+// CRC polynomials are the CiA-published CAN XL generators (see the
+// topic, section 3). MODEL CONVENTIONS (labelled, not standard
+// text): init value 0, MSB-first processing, no final XOR, the
+// remainder sent MSB-first. Verify init/order against
+// ISO 11898-1:2024 / CiA 610-1 before taping out a controller;
+// both are parameters of the functions below.
+package canxl_pkg;
+
+  // PCRC-13: x^13+x^12+x^11+x^8+x^7+x^6+x^5+x^2+x+1.
+  localparam logic [12:0] CANXL_PCRC_POLY_LOW = 13'h19E7;
+  // FCRC-32: x^32+x^31+x^30+x^29+x^28+x^26+x^23+x^21+x^19+x^18
+  // +x^15+x^14+x^13+x^12+x^11+x^9+x^8+x^4+x+1. NOT CRC-32Q.
+  localparam logic [31:0] CANXL_FCRC_POLY_LOW = 32'hF4ACFB13;
+  localparam logic [12:0] CANXL_PCRC_INIT = 13'h0000;
+  localparam logic [31:0] CANXL_FCRC_INIT = 32'h00000000;
+
+  // One MSB-first CRC-13 step: fb = crc[12] ^ bit_in; shift left;
+  // XOR the polynomial low bits when fb is 1.
+  function automatic logic [12:0] canxl_crc13_step(
+    input logic [12:0] crc,
+    input logic        bit_in,
+    input logic [12:0] poly_low
+  );
+    logic fb;
+    begin
+      fb = crc[12] ^ bit_in;
+      canxl_crc13_step = {crc[11:0], 1'b0};
+      if (fb) canxl_crc13_step ^= poly_low;
+    end
+  endfunction
+
+  // One MSB-first CRC-32 step (same rule, 32 bits).
+  function automatic logic [31:0] canxl_crc32_step(
+    input logic [31:0] crc,
+    input logic        bit_in,
+    input logic [31:0] poly_low
+  );
+    logic fb;
+    begin
+      fb = crc[31] ^ bit_in;
+      canxl_crc32_step = {crc[30:0], 1'b0};
+      if (fb) canxl_crc32_step ^= poly_low;
+    end
+  endfunction
+
+  // One CRC-32 byte step: 8 MSB-first bit steps.
+  function automatic logic [31:0] canxl_crc32_step_byte(
+    input logic [31:0] crc,
+    input logic [7:0]  b,
+    input logic [31:0] poly_low
+  );
+    logic [31:0] c;
+    int i;
+    begin
+      c = crc;
+      for (i = 7; i >= 0; i--) c = canxl_crc32_step(c, b[i], poly_low);
+      return c;
+    end
+  endfunction
+
+  // 3-bit gray code of a 0..7 count (the SBC encoding).
+  function automatic logic [2:0] canxl_gray3(input logic [2:0] n);
+    return n ^ (n >> 1);
+  endfunction
+
+  // Dynamic stuff-bit count over a 16-bit arbitration vector
+  // (SOF, priority, RRS, IDE, FDF, XLF, MSB first): one stuff bit
+  // after every 5 identical consecutive bits. The run counter
+  // carries across field boundaries, exactly as on the wire.
+  function automatic int unsigned canxl_dyn_stuff_count(
+    input logic [15:0] arb
+  );
+    int unsigned count;
+    int unsigned run;
+    logic last;
+    logic have_last;
+    int i;
+    begin
+      count = 0; run = 0; have_last = 1'b0; last = 1'b0;
+      for (i = 15; i >= 0; i--) begin
+        if (!have_last || arb[i] != last) begin
+          run = 1; last = arb[i]; have_last = 1'b1;
+        end else begin
+          run = run + 1;
+        end
+        if (run == 5) begin
+          count = count + 1;
+          run = 0; have_last = 1'b0;
+        end
+      end
+      return count;
+    end
+  endfunction
+
+  // PCRC-13 over the header fields. Builds the message (priority
+  // with the dynamic stuff bits inserted among the priority bits,
+  // then SDT, SEC, DLC, SBC) exactly as the Python reference model
+  // does, then runs the MSB-first shift register over it. sbc_gray
+  // is the transmitted (gray-coded) SBC value; the caller computes
+  // it from canxl_dyn_stuff_count over
+  // {1'b0, prio, 1'b0, 1'b0, 1'b1, 1'b1}.
+  function automatic logic [12:0] canxl_pcrc13(
+    input logic [10:0] prio,
+    input logic [7:0]  sdt,
+    input logic        sec,
+    input logic [10:0] dlc,
+    input logic [2:0]  sbc_gray,
+    input logic [12:0] poly_low,
+    input logic [12:0] init
+  );
+    logic [15:0] arb;
+    logic [63:0] msg;
+    int unsigned msg_len;
+    int unsigned run;
+    logic last;
+    logic have_last;
+    logic [12:0] crc;
+    int i;
+    begin
+      arb = {1'b0, prio, 1'b0, 1'b0, 1'b1, 1'b1};
+      msg = 64'd0; msg_len = 0;
+      run = 0; have_last = 1'b0; last = 1'b0;
+      for (i = 15; i >= 0; i--) begin
+        if (!have_last || arb[i] != last) begin
+          run = 1; last = arb[i]; have_last = 1'b1;
+        end else begin
+          run = run + 1;
+        end
+        // Priority bits are arb[14:4]: append each one to the
+        // message as it is processed.
+        if (i >= 4 && i <= 14) begin
+          msg = {msg[62:0], arb[i]};
+          msg_len = msg_len + 1;
+        end
+        if (run == 5) begin
+          // A stuff bit follows this bit; it belongs to the
+          // message when the bit just processed is a priority bit.
+          if (i >= 4 && i <= 14) begin
+            msg = {msg[62:0], ~arb[i]};
+            msg_len = msg_len + 1;
+          end
+          run = 0; have_last = 1'b0;
+        end
+      end
+      msg = {msg[55:0], sdt};       msg_len = msg_len + 8;
+      msg = {msg[62:0], sec};       msg_len = msg_len + 1;
+      msg = {msg[52:0], dlc};       msg_len = msg_len + 11;
+      msg = {msg[60:0], sbc_gray};  msg_len = msg_len + 3;
+      crc = init;
+      for (i = int'(msg_len) - 1; i >= 0; i--)
+        crc = canxl_crc13_step(crc, msg[i], poly_low);
+      return crc;
+    end
+  endfunction
+
+  // FCRC-32 over the 87-bit header (priority through AF, no data,
+  // no stuff bits). Returns the intermediate CRC state; the caller
+  // steps the data bytes through canxl_crc32_step_byte afterwards.
+  function automatic logic [31:0] canxl_fcrc32_header(
+    input logic [10:0] prio,
+    input logic [7:0]  sdt,
+    input logic        sec,
+    input logic [10:0] dlc,
+    input logic [2:0]  sbc_gray,
+    input logic [12:0] pcrc,
+    input logic [7:0]  vcid,
+    input logic [31:0] af,
+    input logic [31:0] poly_low,
+    input logic [31:0] init
+  );
+    logic [86:0] hdr;
+    logic [31:0] crc;
+    int i;
+    begin
+      hdr = {prio, sdt, sec, dlc, sbc_gray, pcrc, vcid, af};
+      crc = init;
+      for (i = 86; i >= 0; i--)
+        crc = canxl_crc32_step(crc, hdr[i], poly_low);
+      return crc;
+    end
+  endfunction
+
+  // Unstuffed frame bits excluding IFS (CANASTA aggregates;
+  // DH_COUNT = 6 gives 153 + 8*dlen).
+  function automatic int unsigned canxl_frame_bits(
+    input int unsigned dlen,
+    input int unsigned dh_count
+  );
+    return 147 + dh_count + 8 * dlen;
+  endfunction
+
+  // Worst-case fixed stuff bits over the DL1..FCRC region
+  // (109 + 8*dlen bits, one stuff bit per 10 region bits).
+  function automatic int unsigned canxl_fixed_stuff_max(
+    input int unsigned dlen
+  );
+    return (109 + 8 * dlen) / 10;
+  endfunction
+
+endpackage
+```
+
+**File: canxl_tx.sv**
+
+```systemverilog
+// canxl_tx.sv -- CAN XL frame transmitter.
+// Synthesizable (IEEE 1800). Takes the frame fields and a byte
+// stream (valid/ready handshake) and emits the serialized frame:
+// arbitration phase at the nominal rate, data phase at the data
+// rate, second arbitration phase at the nominal rate again.
+//
+// Field order (wire order, MSB first within each field):
+//   0 SOF(1) 1 PRIO(11) 2 RRS(1) 3 IDE(1) 4 FDF(1) 5 XLF(1)
+//   6 resXL(1) 7 ADH(1) 8 DH(DH_COUNT) 9 DL1(1) 10 SDT(8)
+//   11 SEC(1) 12 DLC(11) 13 SBC(3) 14 PCRC(13) 15 VCID(8)
+//   16 AF(32) 17 DATA(8/byte) 18 FCRC(32) 19 CRCFRM(4)
+//   20 FCP(4) 21 DAS(3) 22 ACK(1) 23 AL1(1) 24 EOF(7) 25 IFS(3)
+//
+// Stuffing: dynamic (after 5 identical bits) in fields 0..5;
+// fixed (after every 10 bits) in fields 9..18 (DL1..FCRC).
+// The FCRC is stepped over fields 10..17 (SDT..DATA) only:
+// stuff bits and the constant bits are excluded, exactly as the
+// Python reference model defines the FCRC coverage.
+// fast_o is high for fields 8..19 (DH1 through the CRC framing),
+// i.e. the CANASTA switch convention of section 2.
+//
+// Host contract (labelled design choice, not a CAN XL rule): the
+// host must present each data byte while data_ready_o is high
+// (during the AF field for byte 0, during the last bit of each
+// data byte for the next byte). If a byte is not available when
+// the transmitter needs it, the transmitter flags err_underflow
+// and aborts the frame: a real controller hides host latency
+// behind a TX FIFO, and this DUT exposes it so the testbench can
+// prove the host keeps up. data_last_i must accompany the last
+// byte (byte dlen-1); an early data_last_i aborts with err_len.
+module canxl_tx #(
+  parameter int unsigned CLK_FREQ_HZ  = 100_000_000,
+  parameter int unsigned NOMINAL_KBPS = 500,
+  parameter int unsigned DATA_KBPS    = 10000,
+  parameter int unsigned DH_COUNT     = 6,
+  // EXAMPLE patterns (see the topic, sections 2-3): the standard
+  // fixes the ADS, DAS, FCP and CRC-field framing bit values, and
+  // the public sources this topic could reach do not reproduce
+  // them. Replace these parameters from the standard; do not treat
+  // the defaults as CAN XL values.
+  parameter logic        ADS_ADH  = 1'b1,
+  parameter logic        ADS_DH   = 1'b1,
+  parameter logic        ADS_DL1  = 1'b0,
+  parameter logic [3:0]  CRC_FRM  = 4'b1111,
+  parameter logic [3:0]  FCP_PAT  = 4'b1010,
+  parameter logic        DAS_DAH  = 1'b1,
+  parameter logic        DAS_AH1  = 1'b1,
+  parameter logic        DAS_AH2  = 1'b1
+) (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        start_i,   // 1-cycle pulse, fields valid
+  input  logic [10:0] prio_i,
+  input  logic [7:0]  sdt_i,
+  input  logic        sec_i,
+  input  logic [11:0] dlen_i,    // 1..2048 bytes; DLC = dlen - 1
+  input  logic [7:0]  vcid_i,
+  input  logic [31:0] af_i,
+  input  logic [7:0]  data_i,
+  input  logic        data_valid_i,
+  output logic        data_ready_o,
+  input  logic        data_last_i,
+  input  logic        bus_i,     // observed bus level (wired-AND)
+  output logic        tx_o,      // driven bus bit: 0 dominant, 1 recessive
+  output logic        fast_o,    // 1 while the data phase is on the wire
+  output logic        busy_o,
+  output logic        done_o,    // pulses for one clk when a frame completes
+  output logic        err_len_o,        // bad dlen / data_last mismatch
+  output logic        err_underflow_o,  // host byte not available in time
+  output logic        err_ack_o,        // nobody acknowledged the frame
+  output logic        err_arb_o         // arbitration lost
+);
+  import canxl_pkg::*;
+
+  localparam int unsigned NOM_CYCLES  = CLK_FREQ_HZ / (NOMINAL_KBPS * 1000);
+  localparam int unsigned DATA_CYCLES = CLK_FREQ_HZ / (DATA_KBPS * 1000);
+
+  typedef enum logic { S_IDLE, S_SEND } state_t;
+  state_t state;
+
+  // Latched frame fields.
+  logic [10:0] prio_r;
+  logic [7:0]  sdt_r;
+  logic        sec_r;
+  logic [11:0] dlen_r;
+  logic [10:0] dlc_r;
+  logic [7:0]  vcid_r;
+  logic [31:0] af_r;
+  logic [2:0]  sbc_gray_r;
+  logic [12:0] pcrc_r;
+  logic [31:0] fcrc_r;
+  logic [31:0] crc32_r;    // running FCRC state
+  logic [7:0]  data_byte_r;
+  logic [11:0] byte_idx;   // index of the data byte being sent
+  logic        last_r;     // data_last_i latched with the current byte
+
+  // Bit pump.
+  logic [4:0]  fidx;       // field index 0..25
+  logic [5:0]  bidx;       // bit index within the field, MSB first
+  logic        cur_bit;    // bit currently driven on tx_o
+  logic [31:0] cyc;        // cycles remaining in the current bit
+  logic        sampled;    // mid-bit sample already taken this bit
+  logic        stuff_pend; // cur_bit is a stuff bit, not a field bit
+  logic [2:0]  run_len;    // dynamic-stuff run length (fields 0..5)
+  logic        run_last;
+  logic        run_valid;
+  logic [3:0]  fixed_cnt;  // bits since the last fixed stuff bit
+
+  // Combinational temps used inside the clocked block (assigned
+  // with blocking assignments before use; no registers inferred).
+  logic        adv_now;
+  logic [31:0] fcrc_next;
+
+  // The value of field f at bit position b (b counts down from
+  // width-1, MSB first).
+  function automatic logic field_bit(
+    input int unsigned f,
+    input int unsigned b
+  );
+    logic [2:0] das;
+    begin
+      das = {DAS_DAH, DAS_AH1, DAS_AH2};
+      case (f)
+        0:  return 1'b0;
+        1:  return prio_r[b];
+        2:  return 1'b0;
+        3:  return 1'b0;
+        4:  return 1'b1;
+        5:  return 1'b1;
+        6:  return 1'b0;
+        7:  return ADS_ADH;
+        8:  return ADS_DH;
+        9:  return ADS_DL1;
+        10: return sdt_r[b];
+        11: return sec_r;
+        12: return dlc_r[b];
+        13: return sbc_gray_r[b];
+        14: return pcrc_r[b];
+        15: return vcid_r[b];
+        16: return af_r[b];
+        17: return data_byte_r[b];
+        18: return fcrc_r[b];
+        19: return CRC_FRM[b];
+        20: return FCP_PAT[b];
+        21: return das[b];
+        22: return 1'b1;
+        23: return 1'b1;
+        24: return 1'b1;
+        25: return 1'b1;
+        default: return 1'b1;
+      endcase
+    end
+  endfunction
+
+  function automatic int unsigned field_width(input int unsigned f);
+    case (f)
+      0:  return 1;
+      1:  return 11;
+      2:  return 1;
+      3:  return 1;
+      4:  return 1;
+      5:  return 1;
+      6:  return 1;
+      7:  return 1;
+      8:  return DH_COUNT;
+      9:  return 1;
+      10: return 8;
+      11: return 1;
+      12: return 11;
+      13: return 3;
+      14: return 13;
+      15: return 8;
+      16: return 32;
+      17: return 8;
+      18: return 32;
+      19: return 4;
+      20: return 4;
+      21: return 3;
+      22: return 1;
+      23: return 1;
+      24: return 7;
+      25: return 3;
+      default: return 1;
+    endcase
+  endfunction
+
+  // 1 when field f is transmitted at the data bit rate (fields
+  // 8..19: DH1 through the CRC framing), 0 at the nominal rate.
+  function automatic logic field_is_data(input int unsigned f);
+    return (f >= 8) && (f <= 19);
+  endfunction
+
+  function automatic int unsigned bit_cycles(input int unsigned f);
+    return field_is_data(f) ? DATA_CYCLES : NOM_CYCLES;
+  endfunction
+
+  assign tx_o = (state == S_SEND) ? cur_bit : 1'b1;
+  assign fast_o = (state == S_SEND) && (fidx >= 5'd8) && (fidx <= 5'd19);
+  // A byte is requested during the AF field (byte 0) and during
+  // the last bit of each data byte except the last one.
+  assign data_ready_o = (state == S_SEND) &&
+      ((fidx == 5'd16) ||
+       ((fidx == 5'd17) && (bidx == 6'd0) &&
+        (byte_idx != dlen_r - 12'd1)));
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      state          <= S_IDLE;
+      prio_r         <= 11'd0;
+      sdt_r          <= 8'd0;
+      sec_r          <= 1'b0;
+      dlen_r         <= 12'd0;
+      dlc_r          <= 11'd0;
+      vcid_r         <= 8'd0;
+      af_r           <= 32'd0;
+      sbc_gray_r     <= 3'd0;
+      pcrc_r         <= 13'd0;
+      fcrc_r         <= 32'd0;
+      crc32_r        <= 32'd0;
+      data_byte_r    <= 8'd0;
+      byte_idx       <= 12'd0;
+      last_r         <= 1'b0;
+      fidx           <= 5'd0;
+      bidx           <= 6'd0;
+      cur_bit        <= 1'b1;
+      cyc            <= 32'd0;
+      sampled        <= 1'b0;
+      stuff_pend     <= 1'b0;
+      run_len        <= 3'd0;
+      run_last       <= 1'b0;
+      run_valid      <= 1'b0;
+      fixed_cnt      <= 4'd0;
+      busy_o         <= 1'b0;
+      done_o         <= 1'b0;
+      err_len_o      <= 1'b0;
+      err_underflow_o <= 1'b0;
+      err_ack_o      <= 1'b0;
+      err_arb_o      <= 1'b0;
+    end else begin
+      done_o <= 1'b0;  // one-clock pulse, set below when a frame ends
+
+      if (state == S_IDLE) begin
+        if (start_i) begin
+          err_len_o       <= 1'b0;
+          err_underflow_o <= 1'b0;
+          err_ack_o       <= 1'b0;
+          err_arb_o       <= 1'b0;
+          if (dlen_i == 12'd0 || dlen_i > 12'd2048) begin
+            // Bad length: no frame is started.
+            err_len_o <= 1'b1;
+          end else begin : start_frame
+            logic [15:0] arb;
+            logic [2:0] sbc;
+            logic [11:0] dlc_w;
+            arb = {1'b0, prio_i, 1'b0, 1'b0, 1'b1, 1'b1};
+            sbc = canxl_gray3(canxl_dyn_stuff_count(arb));
+            dlc_w = dlen_i - 12'd1;  // DLC = dlen - 1 (2047 at 2048)
+            prio_r     <= prio_i;
+            sdt_r      <= sdt_i;
+            sec_r      <= sec_i;
+            dlen_r     <= dlen_i;
+            dlc_r      <= dlc_w[10:0];
+            vcid_r     <= vcid_i;
+            af_r       <= af_i;
+            sbc_gray_r <= sbc[2:0];
+            pcrc_r     <= canxl_pcrc13(prio_i, sdt_i, sec_i,
+                                       dlc_w[10:0], sbc,
+                                       CANXL_PCRC_POLY_LOW,
+                                       CANXL_PCRC_INIT);
+            crc32_r    <= CANXL_FCRC_INIT;
+            fcrc_r     <= 32'd0;
+            byte_idx   <= 12'd0;
+            last_r     <= 1'b0;
+            fidx       <= 5'd0;
+            bidx       <= 6'd0;
+            cur_bit    <= 1'b0;  // SOF, dominant
+            cyc        <= NOM_CYCLES - 1;
+            sampled    <= 1'b0;
+            stuff_pend <= 1'b0;
+            run_len    <= 3'd0;
+            run_last   <= 1'b0;
+            run_valid  <= 1'b0;
+            fixed_cnt  <= 4'd0;
+            busy_o     <= 1'b1;
+            state      <= S_SEND;
+          end
+        end
+      end else begin : send_state
+        // Mid-bit sample: arbitration (fields 0..7) and ACK (22).
+        if (cyc != 0) begin
+          cyc <= cyc - 1;
+          if (!sampled && (cyc == ((bit_cycles(fidx) - 1) >> 1))) begin
+            sampled <= 1'b1;
+            if ((fidx <= 5'd7) && cur_bit && !bus_i) begin
+              // Sent recessive, bus is dominant: lost arbitration.
+              err_arb_o <= 1'b1;
+              busy_o    <= 1'b0;
+              state     <= S_IDLE;
+            end else if ((fidx == 5'd22) && bus_i) begin
+              // ACK slot stayed recessive: nobody acknowledged.
+              err_ack_o <= 1'b1;
+            end
+          end
+        end else begin : bit_expired
+          // The bit slot just finished.
+          adv_now = 1'b0;
+          if (stuff_pend) begin
+            // The bit just sent was a stuff bit: it counts toward
+            // neither CRC nor the stuff rules. Advance the field.
+            stuff_pend <= 1'b0;
+            adv_now = 1'b1;
+          end else begin
+            // FCRC stepping: fields 10..17 (SDT..DATA) only.
+            if ((fidx >= 5'd10) && (fidx <= 5'd17))
+              crc32_r <= canxl_crc32_step(crc32_r, cur_bit,
+                                          CANXL_FCRC_POLY_LOW);
+            if (fidx <= 5'd5) begin
+              // Dynamic stuffing (fields 0..5).
+              if (run_valid && (cur_bit == run_last) &&
+                  (run_len == 3'd4)) begin
+                cur_bit    <= ~cur_bit;  // the stuff bit
+                stuff_pend <= 1'b1;
+                run_len    <= 3'd0;
+                run_valid  <= 1'b0;
+                cyc        <= NOM_CYCLES - 1;
+                sampled    <= 1'b0;
+                adv_now    = 1'b0;
+              end else begin
+                if (!run_valid || (cur_bit != run_last)) begin
+                  run_len   <= 3'd1;
+                  run_last  <= cur_bit;
+                  run_valid <= 1'b1;
+                end else begin
+                  run_len <= run_len + 3'd1;
+                end
+                adv_now = 1'b1;
+              end
+            end else if ((fidx >= 5'd9) && (fidx <= 5'd18)) begin
+              // Fixed stuffing (fields 9..18, DL1..FCRC).
+              if (fixed_cnt == 4'd9) begin
+                cur_bit    <= ~cur_bit;  // the stuff bit
+                stuff_pend <= 1'b1;
+                fixed_cnt  <= 4'd0;
+                cyc        <= DATA_CYCLES - 1;
+                sampled    <= 1'b0;
+                adv_now    = 1'b0;
+              end else begin
+                fixed_cnt <= fixed_cnt + 4'd1;
+                adv_now   = 1'b1;
+              end
+            end else begin
+              adv_now = 1'b1;
+            end
+          end
+
+          if (adv_now) begin : advance_bit
+            if (bidx == 0) begin
+              // Last bit of field fidx: move to fidx + 1.
+              if (fidx == 5'd25) begin
+                // IFS done: the frame is complete.
+                done_o <= 1'b1;
+                busy_o <= 1'b0;
+                state  <= S_IDLE;
+              end else if (fidx == 5'd16) begin
+                // Entering DATA: byte 0 must already be offered.
+                if (!data_valid_i) begin
+                  err_underflow_o <= 1'b1;
+                  busy_o <= 1'b0;
+                  state  <= S_IDLE;
+                end else begin
+                  data_byte_r <= data_i;
+                  last_r      <= data_last_i;
+                  if (data_last_i && (dlen_r != 12'd1)) begin
+                    err_len_o <= 1'b1;
+                    busy_o    <= 1'b0;
+                    state     <= S_IDLE;
+                  end else begin
+                    fidx    <= 5'd17;
+                    bidx    <= 6'd7;
+                    cur_bit <= data_i[7];
+                    cyc     <= DATA_CYCLES - 1;
+                    sampled <= 1'b0;
+                  end
+                end
+              end else if (fidx == 5'd17) begin
+                // Last bit of a data byte.
+                if (byte_idx == dlen_r - 12'd1) begin
+                  // Entering FCRC: latch the finalized FCRC. The
+                  // general CRC update above already stepped the
+                  // running CRC over this last data bit, so the
+                  // latch applies the same final step explicitly.
+                  if (!last_r) err_len_o <= 1'b1;
+                  fcrc_next = canxl_crc32_step(crc32_r, cur_bit,
+                                               CANXL_FCRC_POLY_LOW);
+                  fcrc_r  <= fcrc_next;
+                  fidx    <= 5'd18;
+                  bidx    <= 6'd31;
+                  cur_bit <= fcrc_next[31];
+                  cyc     <= DATA_CYCLES - 1;
+                  sampled <= 1'b0;
+                end else begin
+                  // Need the next byte.
+                  if (!data_valid_i) begin
+                    err_underflow_o <= 1'b1;
+                    busy_o <= 1'b0;
+                    state  <= S_IDLE;
+                  end else begin
+                    data_byte_r <= data_i;
+                    last_r      <= data_last_i;
+                    byte_idx    <= byte_idx + 12'd1;
+                    if (data_last_i) begin
+                      err_len_o <= 1'b1;
+                      busy_o    <= 1'b0;
+                      state     <= S_IDLE;
+                    end else begin
+                      bidx    <= 6'd7;
+                      cur_bit <= data_i[7];
+                      cyc     <= DATA_CYCLES - 1;
+                      sampled <= 1'b0;
+                    end
+                  end
+                end
+              end else begin
+                fidx    <= fidx + 5'd1;
+                bidx    <= field_width(fidx + 1) - 1;
+                cur_bit <= field_bit(fidx + 1, field_width(fidx + 1) - 1);
+                cyc     <= bit_cycles(fidx + 1) - 1;
+                sampled <= 1'b0;
+              end
+            end else begin
+              // Next bit of the same field.
+              bidx    <= bidx - 6'd1;
+              cur_bit <= field_bit(fidx, bidx - 1);
+              cyc     <= bit_cycles(fidx) - 1;
+              sampled <= 1'b0;
+            end
+          end
+        end
+      end
+    end
+  end
+
+endmodule
+```
+
+Two things the code is doing that are easy to miss: the FCRC is stepped over the field bits as they are transmitted, never over the stuff bits and never over the constant bits — which is why the transmitter needs no separate FCRC precomputation for the header, and why a stuff bit scheduled after a field bit does not disturb the CRC state. And the mid-bit sample for arbitration loss is taken on the stuff bit too: the field index does not advance for a stuff bit, so a recessive stuff bit that meets a dominant bus still loses arbitration, exactly as a recessive field bit would.
+
+
+### Worked example 2 — self-checking SystemVerilog testbench for `canxl_tx`
+
+Simulation-only: delays (`#`), `$display`/`$error`, queues (`push_back`), `string` arguments and realtime measurements do not synthesize. The testbench drives the golden frame and its variants into the transmitter, samples every transmitted bit at mid-bit with a monitor that knows the two bit rates, and checks the sampled stream bit-for-bit against an expected list built independently from the field values and the Python model's PCRC/FCRC constants — including the stuff bits, the FAST TX window, and the frame duration. Two transmitter instances share the testbench: the 10 Mbit/s data-rate instance and a 20 Mbit/s instance for the PWM-ceiling duration check. The byte feeder is a clocked process that answers `data_ready_o` with the next byte; a test can make it skip a byte (underflow) or assert `data_last_i` early (length error). The bus is a wired-AND model: `bus = tx_o & comp_o`, so a second node driving dominant (`comp_o = 0`) wins arbitration, and a receiver acknowledging drives dominant during the ACK slot.
+
+**File: canxl_tx_tb.sv**
+
+```systemverilog
+// canxl_tx_tb.sv -- self-checking testbench for canxl_tx.
+// SIMULATION-ONLY: delays, $display/$error, queues, string
+// arguments and realtime measurements do not synthesize.
+`timescale 1ns/1ps
+module canxl_tx_tb;
+  import canxl_pkg::*;
+
+  localparam int unsigned NOM_BIT_NS  = 2000;  // 500 kbit/s
+  localparam int unsigned DATA_BIT_NS = 100;   // 10 Mbit/s
+  localparam int unsigned DATA20_BIT_NS = 50;  // 20 Mbit/s
+
+  // Example switch patterns (must match the DUT defaults).
+  localparam logic        ADS_ADH_V = 1'b1;
+  localparam logic        ADS_DH_V  = 1'b1;
+  localparam logic        ADS_DL1_V = 1'b0;
+  localparam logic [3:0]  CRC_FRM_V = 4'b1111;
+  localparam logic [3:0]  FCP_V     = 4'b1010;
+
+  logic clk = 1'b0;
+  logic rst_n = 1'b0;
+
+  // Shared frame-field inputs (both DUTs get the same fields).
+  logic [10:0] prio_i;
+  logic [7:0]  sdt_i;
+  logic        sec_i;
+  logic [11:0] dlen_i;
+  logic [7:0]  vcid_i;
+  logic [31:0] af_i;
+  logic        start0 = 1'b0;
+  logic        start20 = 1'b0;
+
+  // DUT 0: 500 kbit/s nominal, 10 Mbit/s data.
+  logic        dut_tx, dut_fast, dut_busy, dut_done;
+  logic        dut_err_len, dut_err_underflow, dut_err_ack, dut_err_arb;
+  logic        dut_ready;
+  logic        comp0 = 1'b1;
+  logic        bus0;
+  assign bus0 = dut_tx & comp0;
+
+  // DUT 1: 500 kbit/s nominal, 20 Mbit/s data (PWM ceiling).
+  logic        dut20_tx, dut20_fast, dut20_busy, dut20_done;
+  logic        dut20_err_len, dut20_err_underflow, dut20_err_ack;
+  logic        dut20_err_arb;
+  logic        dut20_ready;
+  logic        comp20 = 1'b1;
+  logic        bus20;
+  assign bus20 = dut20_tx & comp20;
+
+  // Byte feeder (shared, muxed to the active DUT).
+  logic        feed_sel = 1'b0;  // 0 = dut, 1 = dut20
+  logic        feed_en = 1'b0;
+  logic        feed_valid = 1'b0;
+  logic        dut_data_valid, dut20_data_valid;
+  logic [7:0]  feed_data = 8'd0;
+  logic        feed_last = 1'b0;
+  int          feed_dlen = 0;
+  int          feed_idx = 0;
+  int          skip_idx = -1;       // byte index to withhold (-1 none)
+  int          early_last_idx = -1; // byte index to end on early (-1 none)
+  logic [7:0]  test_data [0:2047];
+
+  wire feed_ready = feed_sel ? dut20_ready : dut_ready;
+  assign dut_data_valid = feed_sel ? 1'b0 : feed_valid;
+  assign dut20_data_valid = feed_sel ? feed_valid : 1'b0;
+
+  logic [7:0] dut_data_i, dut20_data_i;
+  logic dut_data_last, dut20_data_last;
+  assign dut_data_i = feed_data;
+  assign dut20_data_i = feed_data;
+  assign dut_data_last = feed_last;
+  assign dut20_data_last = feed_last;
+
+  // Monitor mux (the active DUT's outputs).
+  logic mon_sel = 1'b0;  // 0 = dut, 1 = dut20
+  wire tx_mon = mon_sel ? dut20_tx : dut_tx;
+  wire fast_mon = mon_sel ? dut20_fast : dut_fast;
+
+  int unsigned errors = 0;
+  realtime t_frame_start;
+
+  // Sticky done-pulse monitors (done_o is a 1-cycle pulse, so a
+  // check run after the frame must look at a latched flag).
+  logic done_seen = 1'b0;
+  logic done20_seen = 1'b0;
+  always @(posedge dut_done) done_seen = 1'b1;
+  always @(posedge dut20_done) done20_seen = 1'b1;
+
+  // Sampled frame: bits, fast_o and sample times.
+  logic rx_bits [$];
+  logic rx_fast [$];
+  realtime rx_time [$];
+  // Expected frame, built by build_expected.
+  logic exp_bits [$];
+  logic tmp_bits [$];
+
+  always #5 clk = ~clk;  // 100 MHz
+
+  canxl_tx #(.CLK_FREQ_HZ(100_000_000), .NOMINAL_KBPS(500),
+             .DATA_KBPS(10000), .DH_COUNT(6)) dut (
+    .clk(clk), .rst_n(rst_n), .start_i(start0),
+    .prio_i(prio_i), .sdt_i(sdt_i), .sec_i(sec_i), .dlen_i(dlen_i),
+    .vcid_i(vcid_i), .af_i(af_i),
+    .data_i(dut_data_i), .data_valid_i(dut_data_valid),
+    .data_ready_o(dut_ready), .data_last_i(dut_data_last),
+    .bus_i(bus0), .tx_o(dut_tx), .fast_o(dut_fast),
+    .busy_o(dut_busy), .done_o(dut_done),
+    .err_len_o(dut_err_len), .err_underflow_o(dut_err_underflow),
+    .err_ack_o(dut_err_ack), .err_arb_o(dut_err_arb)
+  );
+
+  canxl_tx #(.CLK_FREQ_HZ(100_000_000), .NOMINAL_KBPS(500),
+             .DATA_KBPS(20000), .DH_COUNT(6)) dut20 (
+    .clk(clk), .rst_n(rst_n), .start_i(start20),
+    .prio_i(prio_i), .sdt_i(sdt_i), .sec_i(sec_i), .dlen_i(dlen_i),
+    .vcid_i(vcid_i), .af_i(af_i),
+    .data_i(dut20_data_i), .data_valid_i(dut20_data_valid),
+    .data_ready_o(dut20_ready), .data_last_i(dut20_data_last),
+    .bus_i(bus20), .tx_o(dut20_tx), .fast_o(dut20_fast),
+    .busy_o(dut20_busy), .done_o(dut20_done),
+    .err_len_o(dut20_err_len), .err_underflow_o(dut20_err_underflow),
+    .err_ack_o(dut20_err_ack), .err_arb_o(dut20_err_arb)
+  );
+
+  // Byte feeder: answers data_ready_o with the next byte, holds
+  // data_valid until the DUT consumes it (ready falls). A skipped
+  // byte is never presented (underflow test); data_last is asserted
+  // on the last byte, or early (length-error test).
+  always @(posedge clk) begin
+    if (!feed_en) begin
+      feed_valid <= 1'b0;
+      feed_last  <= 1'b0;
+      feed_idx   <= 0;
+    end else if (feed_ready && !feed_valid) begin
+      if ((feed_idx < feed_dlen) && (feed_idx != skip_idx)) begin
+        feed_data  <= test_data[feed_idx];
+        feed_valid <= 1'b1;
+        feed_last  <= (feed_idx == feed_dlen - 1) ||
+                      (feed_idx == early_last_idx);
+      end
+    end else if (!feed_ready && feed_valid) begin
+      feed_valid <= 1'b0;
+      feed_last  <= 1'b0;
+      feed_idx   <= feed_idx + 1;
+    end
+  end
+
+  task automatic reset_dut;
+    begin
+      rst_n = 1'b0;
+      feed_en = 1'b0;
+      comp0 = 1'b1;
+      comp20 = 1'b1;
+      done_seen = 1'b0;
+      done20_seen = 1'b0;
+      #100;
+      rst_n = 1'b1;
+      #100;
+    end
+  endtask
+
+  task automatic start_frame(
+    input int unsigned which,
+    input logic [10:0] prio,
+    input logic [7:0]  sdt,
+    input logic        sec,
+    input int unsigned dlen,
+    input logic [7:0]  vcid,
+    input logic [31:0] af
+  );
+    begin
+      prio_i = prio;
+      sdt_i  = sdt;
+      sec_i  = sec;
+      dlen_i = dlen;
+      vcid_i = vcid;
+      af_i   = af;
+      @(posedge clk);
+      if (which == 0) start0 = 1'b1; else start20 = 1'b1;
+      @(posedge clk);
+      start0 = 1'b0;
+      start20 = 1'b0;
+    end
+  endtask
+
+  // One receiver acknowledging: drives dominant for exactly the
+  // ACK slot, delay_ns after the SOF fall.
+  task automatic acker(
+    input int unsigned which,
+    input int unsigned delay_ns
+  );
+    begin
+      @(negedge tx_mon);
+      #(delay_ns);
+      if (which == 0) comp0 = 1'b0; else comp20 = 1'b0;
+      #(NOM_BIT_NS);
+      if (which == 0) comp0 = 1'b1; else comp20 = 1'b1;
+    end
+  endtask
+
+  // Expected-list builders (module-level queues, no queue args).
+  task automatic push_tmp(
+    input logic [63:0] value,
+    input int unsigned width
+  );
+    int k;
+    begin
+      for (k = width - 1; k >= 0; k--) tmp_bits.push_back(value[k]);
+    end
+  endtask
+
+  task automatic push_tmp_bit(
+    input logic b,
+    input int unsigned count
+  );
+    int k;
+    begin
+      for (k = 0; k < int'(count); k++) tmp_bits.push_back(b);
+    end
+  endtask
+
+  task automatic push_exp(
+    input logic [63:0] value,
+    input int unsigned width
+  );
+    int k;
+    begin
+      for (k = width - 1; k >= 0; k--) exp_bits.push_back(value[k]);
+    end
+  endtask
+
+  task automatic push_exp_bit(
+    input logic b,
+    input int unsigned count
+  );
+    int k;
+    begin
+      for (k = 0; k < int'(count); k++) exp_bits.push_back(b);
+    end
+  endtask
+
+  // Dynamic stuffing: tmp_bits -> exp_bits, one opposite bit after
+  // every 5 identical bits.
+  task automatic dyn_to_exp;
+    int unsigned run;
+    logic last;
+    logic have_last;
+    int i;
+    begin
+      run = 0; have_last = 1'b0; last = 1'b0;
+      for (i = 0; i < tmp_bits.size(); i++) begin
+        if (!have_last || (tmp_bits[i] != last)) begin
+          run = 1; last = tmp_bits[i]; have_last = 1'b1;
+        end else begin
+          run = run + 1;
+        end
+        exp_bits.push_back(tmp_bits[i]);
+        if (run == 5) begin
+          exp_bits.push_back(!tmp_bits[i]);
+          run = 0; have_last = 1'b0;
+        end
+      end
+      tmp_bits.delete();
+    end
+  endtask
+
+  // Fixed stuffing: tmp_bits -> exp_bits, one opposite bit after
+  // every 10 region bits, counting from DL1 (the first dh_count
+  // bits of tmp_bits are the DH bits and are not counted).
+  task automatic fixed_to_exp(input int unsigned dh_count);
+    int unsigned region_cnt;
+    int i;
+    begin
+      region_cnt = 0;
+      for (i = 0; i < tmp_bits.size(); i++) begin
+        exp_bits.push_back(tmp_bits[i]);
+        if (i >= int'(dh_count)) begin
+          region_cnt = region_cnt + 1;
+          if (region_cnt == 10) begin
+            exp_bits.push_back(!tmp_bits[i]);
+            region_cnt = 0;
+          end
+        end
+      end
+      tmp_bits.delete();
+    end
+  endtask
+
+  // Build the full expected transmitted bit list (including IFS)
+  // for one frame. PCRC/FCRC are the Python model's constants.
+  task automatic build_expected(
+    input logic [10:0] prio,
+    input logic [7:0]  sdt,
+    input logic        sec,
+    input int unsigned dlen,
+    input logic [2:0]  sbc_gray,
+    input logic [12:0] pcrc,
+    input logic [7:0]  vcid,
+    input logic [31:0] af,
+    input logic [31:0] fcrc,
+    input int unsigned dh_count
+  );
+    int i;
+    begin
+      exp_bits.delete();
+      tmp_bits.delete();
+      // Arbitration region (dynamic stuffing).
+      push_tmp(1'b0, 1);            // SOF
+      push_tmp(prio, 11);
+      push_tmp(1'b0, 1);            // RRS
+      push_tmp(1'b0, 1);            // IDE
+      push_tmp(1'b1, 1);            // FDF
+      push_tmp(1'b1, 1);            // XLF
+      dyn_to_exp();
+      push_exp_bit(1'b0, 1);        // resXL
+      push_exp_bit(ADS_ADH_V, 1);   // ADH (example pattern)
+      // Data phase (fixed stuffing from DL1).
+      tmp_bits.delete();
+      push_tmp_bit(ADS_DH_V, dh_count);  // DH bits (example 1)
+      push_tmp_bit(ADS_DL1_V, 1);        // DL1 (example 0)
+      push_tmp(sdt, 8);
+      push_tmp_bit(sec, 1);
+      push_tmp(dlen - 1, 11);       // DLC
+      push_tmp(sbc_gray, 3);
+      push_tmp(pcrc, 13);
+      push_tmp(vcid, 8);
+      push_tmp(af, 32);
+      for (i = 0; i < int'(dlen); i++) push_tmp(test_data[i], 8);
+      push_tmp(fcrc, 32);
+      fixed_to_exp(dh_count);
+      // CRC framing + tail (nominal, no stuffing).
+      push_exp(CRC_FRM_V, 4);
+      push_exp(FCP_V, 4);
+      push_exp_bit(1'b1, 1);        // DAH (example 1)
+      push_exp_bit(1'b1, 1);        // AH1 (example 1)
+      push_exp_bit(1'b1, 1);        // AH2 (example 1)
+      push_exp_bit(1'b1, 1);        // ACK slot (TX recessive)
+      push_exp_bit(1'b1, 1);        // AL1
+      push_exp_bit(1'b1, 7);        // EOF
+      push_exp_bit(1'b1, 3);        // IFS
+    end
+  endtask
+
+  task automatic sample_one;
+    begin
+      rx_bits.push_back(tx_mon);
+      rx_fast.push_back(fast_mon);
+      rx_time.push_back($realtime);
+    end
+  endtask
+
+  // Sample a whole frame at mid-bit: n_nom1 nominal bits, n_data
+  // data-rate bits, n_nom2 nominal bits (tail + IFS).
+  task automatic sample_frame(
+    input int unsigned n_nom1,
+    input int unsigned n_data,
+    input int unsigned n_nom2,
+    input int unsigned data_bit_ns
+  );
+    int unsigned i;
+    begin
+      rx_bits.delete();
+      rx_fast.delete();
+      rx_time.delete();
+      @(negedge tx_mon);  // SOF fall
+      t_frame_start = $realtime;
+      #(NOM_BIT_NS / 2);
+      sample_one();
+      for (i = 1; i < n_nom1; i++) begin
+        #(NOM_BIT_NS);
+        sample_one();
+      end
+      for (i = 0; i < n_data; i++) begin
+        #(data_bit_ns);
+        sample_one();
+      end
+      for (i = 0; i < n_nom2; i++) begin
+        #(NOM_BIT_NS);
+        sample_one();
+      end
+    end
+  endtask
+
+  // Compare the sampled frame with the expected list, the FAST TX
+  // window, and the frame durations (excluding / including IFS).
+  task automatic check_frame(
+    input int unsigned n_nom1,
+    input int unsigned n_data,
+    input int unsigned exp_dur_excl_ifs_ns,
+    input int unsigned exp_dur_incl_ifs_ns,
+    input string name
+  );
+    int unsigned i;
+    int unsigned errs_before;
+    realtime dur_excl, dur_incl;
+    begin
+      errs_before = errors;
+      if (rx_bits.size() != exp_bits.size()) begin
+        $error("%s: FAIL -- %0d bits sampled, expected %0d",
+               name, rx_bits.size(), exp_bits.size());
+        errors++;
+      end else begin
+        for (i = 0; i < exp_bits.size(); i++) begin
+          if (rx_bits[i] !== exp_bits[i]) begin
+            $error("%s: FAIL -- bit %0d is %0b, expected %0b",
+                   name, i, rx_bits[i], exp_bits[i]);
+            errors++;
+          end
+        end
+        for (i = 0; i < exp_bits.size(); i++) begin
+          logic exp_fast;
+          exp_fast = (i >= n_nom1) && (i < n_nom1 + n_data);
+          if (rx_fast[i] !== exp_fast) begin
+            $error("%s: FAIL -- fast_o is %0b at bit %0d, expected %0b",
+                   name, rx_fast[i], i, exp_fast);
+            errors++;
+          end
+        end
+      end
+      dur_excl = rx_time[n_nom1 + n_data + 16 - 1] + NOM_BIT_NS / 2
+                 - t_frame_start;
+      dur_incl = rx_time[rx_time.size() - 1] + NOM_BIT_NS / 2
+                 - t_frame_start;
+      if ((dur_excl < exp_dur_excl_ifs_ns - 100) ||
+          (dur_excl > exp_dur_excl_ifs_ns + 100)) begin
+        $error("%s: FAIL -- duration excl. IFS %0.0f ns, expected %0d ns",
+               name, dur_excl, exp_dur_excl_ifs_ns);
+        errors++;
+      end
+      if ((dur_incl < exp_dur_incl_ifs_ns - 100) ||
+          (dur_incl > exp_dur_incl_ifs_ns + 100)) begin
+        $error("%s: FAIL -- duration incl. IFS %0.0f ns, expected %0d ns",
+               name, dur_incl, exp_dur_incl_ifs_ns);
+        errors++;
+      end
+      if (errors == errs_before) $display("%s: PASS", name);
+    end
+  endtask
+
+  task automatic check_err(
+    input logic flag,
+    input string name
+  );
+    begin
+      if (!flag) begin
+        $error("%s: FAIL -- error flag not set", name);
+        errors++;
+      end else begin
+        $display("%s: PASS -- error flag set", name);
+      end
+    end
+  endtask
+
+  task automatic check_no_done(
+    input logic done,
+    input string name
+  );
+    begin
+      if (done) begin
+        $error("%s: FAIL -- done pulsed on a bad frame", name);
+        errors++;
+      end else begin
+        $display("%s: PASS -- no done pulse", name);
+      end
+    end
+  endtask
+
+  // Wait until the active DUT is idle (or time out).
+  task automatic wait_idle(
+    input int unsigned which,
+    input string name
+  );
+    int unsigned waited;
+    begin
+      waited = 0;
+      while (((which == 0) ? dut_busy : dut20_busy) &&
+             (waited < 3_000_000)) begin
+        #1000;
+        waited = waited + 1000;
+      end
+      if ((which == 0) ? dut_busy : dut20_busy) begin
+        $error("%s: FAIL -- DUT still busy after 3 ms", name);
+        errors++;
+      end
+    end
+  endtask
+
+  initial begin
+    int i;
+
+    // Golden data: 8 bytes 01..08.
+    for (i = 0; i < 8; i++) test_data[i] = i + 1;
+
+    // Test 0: invalid lengths at start (0 and 2049 bytes).
+    reset_dut;
+    feed_sel = 1'b0;
+    mon_sel = 1'b0;
+    start_frame(0, 11'h042, 8'd3, 1'b0, 0, 8'h01, 32'h0000DEAD);
+    #1000;
+    check_err(dut_err_len, "dlen 0 rejected");
+    start_frame(0, 11'h042, 8'd3, 1'b0, 2049, 8'h01, 32'h0000DEAD);
+    #1000;
+    check_err(dut_err_len, "dlen 2049 rejected");
+    if (dut_busy) begin
+      $error("dlen rejected: FAIL -- DUT busy on a bad length");
+      errors++;
+    end else begin
+      $display("dlen rejected: PASS -- DUT stayed idle");
+    end
+
+    // Test 1: golden frame (PCRC 13'h1E13, FCRC 32'hF6B0E75E).
+    reset_dut;
+    feed_sel = 1'b0;
+    mon_sel = 1'b0;
+    feed_dlen = 8;
+    skip_idx = -1;
+    early_last_idx = -1;
+    feed_en = 1'b1;
+    build_expected(11'h042, 8'd3, 1'b0, 8, 3'b001, 13'h1E13,
+                   8'h01, 32'h0000DEAD, 32'hF6B0E75E, 6);
+    fork
+      sample_frame(19, 200, 19, DATA_BIT_NS);
+      acker(0, 58700);
+      start_frame(0, 11'h042, 8'd3, 1'b0, 8, 8'h01, 32'h0000DEAD);
+    join
+    feed_en = 1'b0;
+    check_frame(19, 200, 90000, 96000, "golden frame");
+    if (dut_err_ack || dut_err_arb || dut_err_len || dut_err_underflow) begin
+      $error("golden frame: FAIL -- unexpected error flag");
+      errors++;
+    end
+
+    // Test 2: 1-byte variant (DLC 0, data 0xA5, PCRC 13'h1B14,
+    // FCRC 32'hD8A8E8FC).
+    reset_dut;
+    test_data[0] = 8'hA5;
+    feed_sel = 1'b0;
+    mon_sel = 1'b0;
+    feed_dlen = 1;
+    skip_idx = -1;
+    early_last_idx = -1;
+    feed_en = 1'b1;
+    build_expected(11'h042, 8'd3, 1'b0, 1, 3'b001, 13'h1B14,
+                   8'h01, 32'h0000DEAD, 32'hD8A8E8FC, 6);
+    fork
+      sample_frame(19, 138, 19, DATA_BIT_NS);
+      acker(0, 52500);
+      start_frame(0, 11'h042, 8'd3, 1'b0, 1, 8'h01, 32'h0000DEAD);
+    join
+    feed_en = 1'b0;
+    check_frame(19, 138, 83800, 89800, "1-byte frame");
+    for (i = 0; i < 8; i++) test_data[i] = i + 1;
+
+    // Test 3: priority 0x000 -- two dynamic stuff bits (SBC 2,
+    // gray 011, PCRC 13'h0D41, FCRC 32'h8CE29EDA).
+    reset_dut;
+    feed_sel = 1'b0;
+    mon_sel = 1'b0;
+    feed_dlen = 8;
+    skip_idx = -1;
+    early_last_idx = -1;
+    feed_en = 1'b1;
+    build_expected(11'h000, 8'd3, 1'b0, 8, 3'b011, 13'h0D41,
+                   8'h01, 32'h0000DEAD, 32'h8CE29EDA, 6);
+    fork
+      sample_frame(20, 200, 19, DATA_BIT_NS);
+      acker(0, 60700);
+      start_frame(0, 11'h000, 8'd3, 1'b0, 8, 8'h01, 32'h0000DEAD);
+    join
+    feed_en = 1'b0;
+    check_frame(20, 200, 92000, 98000, "priority 0x000 (SBC 2)");
+
+    // Test 4: maximum frame -- 2048 bytes incremental data
+    // (PCRC 13'h1119, FCRC 32'h365B8196).
+    reset_dut;
+    for (i = 0; i < 2048; i++) test_data[i] = i & 8'hFF;
+    feed_sel = 1'b0;
+    mon_sel = 1'b0;
+    feed_dlen = 2048;
+    skip_idx = -1;
+    early_last_idx = -1;
+    feed_en = 1'b1;
+    build_expected(11'h042, 8'd3, 1'b0, 2048, 3'b001, 13'h1119,
+                   8'h01, 32'h0000DEAD, 32'h365B8196, 6);
+    fork
+      sample_frame(19, 18152, 19, DATA_BIT_NS);
+      acker(0, 1853900);
+      start_frame(0, 11'h042, 8'd3, 1'b0, 2048, 8'h01, 32'h0000DEAD);
+    join
+    feed_en = 1'b0;
+    check_frame(19, 18152, 1885200, 1891200, "maximum frame (2048 bytes)");
+    for (i = 0; i < 8; i++) test_data[i] = i + 1;
+
+    // Test 5: early data_last -- DLC says 8 bytes, the host ends
+    // after byte 3.
+    reset_dut;
+    feed_sel = 1'b0;
+    mon_sel = 1'b0;
+    feed_dlen = 8;
+    skip_idx = -1;
+    early_last_idx = 3;
+    feed_en = 1'b1;
+    start_frame(0, 11'h042, 8'd3, 1'b0, 8, 8'h01, 32'h0000DEAD);
+    wait_idle(0, "early data_last");
+    feed_en = 1'b0;
+    check_err(dut_err_len, "early data_last");
+    check_no_done(done_seen, "early data_last");
+
+    // Test 6: arbitration loss -- a second node drives dominant
+    // from before SOF, so the DUT loses on its first recessive bit.
+    reset_dut;
+    feed_sel = 1'b0;
+    mon_sel = 1'b0;
+    feed_dlen = 8;
+    skip_idx = -1;
+    early_last_idx = -1;
+    feed_en = 1'b1;
+    comp0 = 1'b0;
+    start_frame(0, 11'h042, 8'd3, 1'b0, 8, 8'h01, 32'h0000DEAD);
+    wait_idle(0, "arbitration loss");
+    feed_en = 1'b0;
+    comp0 = 1'b1;
+    check_err(dut_err_arb, "arbitration loss");
+    check_no_done(done_seen, "arbitration loss");
+
+    // Test 7: no ACK -- golden frame, nobody acknowledges.
+    reset_dut;
+    feed_sel = 1'b0;
+    mon_sel = 1'b0;
+    feed_dlen = 8;
+    skip_idx = -1;
+    early_last_idx = -1;
+    feed_en = 1'b1;
+    build_expected(11'h042, 8'd3, 1'b0, 8, 3'b001, 13'h1E13,
+                   8'h01, 32'h0000DEAD, 32'hF6B0E75E, 6);
+    fork
+      sample_frame(19, 200, 19, DATA_BIT_NS);
+      start_frame(0, 11'h042, 8'd3, 1'b0, 8, 8'h01, 32'h0000DEAD);
+    join
+    feed_en = 1'b0;
+    check_frame(19, 200, 90000, 96000, "no ACK frame bits");
+    check_err(dut_err_ack, "no ACK");
+
+    // Test 8: host underflow -- the feeder withholds byte 4.
+    reset_dut;
+    feed_sel = 1'b0;
+    mon_sel = 1'b0;
+    feed_dlen = 8;
+    skip_idx = 4;
+    early_last_idx = -1;
+    feed_en = 1'b1;
+    start_frame(0, 11'h042, 8'd3, 1'b0, 8, 8'h01, 32'h0000DEAD);
+    wait_idle(0, "host underflow");
+    feed_en = 1'b0;
+    check_err(dut_err_underflow, "host underflow");
+    check_no_done(done_seen, "host underflow");
+
+    // Test 9: reset in the middle of the data phase.
+    reset_dut;
+    feed_sel = 1'b0;
+    mon_sel = 1'b0;
+    feed_dlen = 8;
+    skip_idx = -1;
+    early_last_idx = -1;
+    feed_en = 1'b1;
+    fork
+      start_frame(0, 11'h042, 8'd3, 1'b0, 8, 8'h01, 32'h0000DEAD);
+    join
+    #50000;  // mid-data-phase
+    rst_n = 1'b0;
+    #100;
+    rst_n = 1'b1;
+    #1000;
+    feed_en = 1'b0;
+    if (dut_busy) begin
+      $error("reset mid-frame: FAIL -- DUT still busy after reset");
+      errors++;
+    end else begin
+      $display("reset mid-frame: PASS -- DUT idle after reset");
+    end
+    if (dut_err_len || dut_err_underflow || dut_err_ack || dut_err_arb) begin
+      $error("reset mid-frame: FAIL -- error flags not cleared by reset");
+      errors++;
+    end else begin
+      $display("reset mid-frame: PASS -- error flags cleared");
+    end
+    check_no_done(done_seen, "reset mid-frame");
+
+    // Test 10: 20 Mbit/s data rate -- golden frame on dut20
+    // (PCRC 13'h1E13, FCRC 32'hF6B0E75E; no acker, so err_ack set).
+    reset_dut;
+    feed_sel = 1'b1;
+    mon_sel = 1'b1;
+    feed_dlen = 8;
+    skip_idx = -1;
+    early_last_idx = -1;
+    feed_en = 1'b1;
+    build_expected(11'h042, 8'd3, 1'b0, 8, 3'b001, 13'h1E13,
+                   8'h01, 32'h0000DEAD, 32'hF6B0E75E, 6);
+    fork
+      sample_frame(19, 200, 19, DATA20_BIT_NS);
+      start_frame(1, 11'h042, 8'd3, 1'b0, 8, 8'h01, 32'h0000DEAD);
+    join
+    feed_en = 1'b0;
+    check_frame(19, 200, 80000, 86000, "20 Mbit/s data rate");
+    check_err(dut20_err_ack, "20 Mbit/s no ACK (expected)");
+
+    if (errors == 0) $display("ALL TESTS PASSED");
+    else $display("FAILED: %0d error(s)", errors);
+    $finish;
+  end
+
+endmodule
+```
+
+Expected results, all from the model and the DUT's own arithmetic: the golden frame transmits 238 bits including IFS (235 excluding IFS) in 90.000 µs (96.000 µs including IFS), with SBC 1, PCRC-13 13'h1E13 and FCRC-32 32'hF6B0E75E, and `fast_o` high for exactly the 200 data-phase bits; the 1-byte frame transmits 176 bits including IFS in 83.800 µs (89.800 µs including IFS) with PCRC-13 13'h1B14 and FCRC-32 32'hD8A8E8FC; the priority-0x000 frame carries 2 dynamic stuff bits (SBC 2, gray 011) with PCRC-13 13'h0D41 and FCRC-32 32'h8CE29EDA in 92.000 µs; the maximum frame transmits 18190 bits including IFS in 1885.200 µs (1891.200 µs including IFS) with PCRC-13 13'h1119 and FCRC-32 32'h365B8196; the early-data_last, arbitration-loss and host-underflow frames abort with `err_len` / `err_arb` / `err_underflow` set and no `done_o` pulse; the no-ACK frame completes with `err_ack` set; the reset-mid-frame test leaves the DUT idle with all error flags cleared; the 20 Mbit/s frame completes in 80.000 µs (86.000 µs including IFS) with `err_ack` set because no receiver acknowledges it.
+
+### Worked example 3 — cocotb test for `canxl_tx`
+
+The same golden frame, driven from Python. This is the test a Python-first verification team writes first: the expected bit list is built in Python from the model constants (PCRC-13 13'h1E13, FCRC-32 32'hF6B0E75E), the bus is modelled as a wired-AND updated after every clock edge, and a second phase replays the frame with no receiver acknowledging. Written against **cocotb 2.x**: `cocotb.start_soon` (the 1.x `cocotb.fork` was removed in 2.0), `Timer(..., unit="ns")` and `Clock(..., unit="ns")` (1.x spelled the keyword `units=`), and `cocotb.utils.get_sim_time("ns")` for durations. Run under Verilator (`SIM=verilator TOPLEVEL=canxl_tx MODULE=test_canxl_tx`, with `VERILOG_SOURCES` set to `canxl_pkg.sv` and `canxl_tx.sv`); Icarus `-g2012` does not support the SystemVerilog testbench's queues and strings, and the same note applies here only to the SV testbench, not to this file. The DUT files themselves contain no queues or strings, so Verilator accepts them.
+
+**File: test_canxl_tx.py**
+
+```python
+# test_canxl_tx.py -- cocotb 2.x test for canxl_tx.
+# Run: SIM=verilator TOPLEVEL=canxl_tx MODULE=test_canxl_tx make
+# with VERILOG_SOURCES = canxl_pkg.sv canxl_tx.sv in the Makefile.
+import cocotb
+from cocotb.clock import Clock
+from cocotb.triggers import RisingEdge, FallingEdge, Timer
+from cocotb.utils import get_sim_time
+
+NOM_BIT_NS = 2000   # 500 kbit/s
+DATA_BIT_NS = 100    # 10 Mbit/s
+
+# Example switch patterns (must match the DUT defaults).
+ADS_ADH = 1
+ADS_DH = 1
+ADS_DL1 = 0
+CRC_FRM = 0b1111
+FCP = 0b1010
+
+
+def bits_of(value, width):
+    """MSB-first bit list of a value."""
+    return [(value >> k) & 1 for k in range(width - 1, -1, -1)]
+
+
+def dyn_stuff(bits):
+    """Dynamic stuffing: one opposite bit after 5 identical bits."""
+    out = []
+    run = 0
+    last = None
+    for b in bits:
+        if b != last:
+            run = 1
+            last = b
+        else:
+            run += 1
+        out.append(b)
+        if run == 5:
+            out.append(1 - b)
+            run = 0
+            last = None
+    return out
+
+
+def fixed_stuff(bits, dh_count):
+    """Fixed stuffing: one opposite bit after every 10 region bits,
+    counting from DL1 (the first dh_count bits are the DH bits)."""
+    out = []
+    count = 0
+    for i, b in enumerate(bits):
+        out.append(b)
+        if i >= dh_count:
+            count += 1
+            if count == 10:
+                out.append(1 - b)
+                count = 0
+    return out
+
+
+def build_expected(prio, sdt, sec, dlen, sbc_gray, pcrc, vcid, af,
+                   data, fcrc, dh_count=6):
+    """Full expected transmitted bit list (including IFS) for one
+    frame. PCRC/FCRC are the Python model's constants."""
+    exp = []
+    arb = [0] + bits_of(prio, 11) + [0, 0, 1, 1]  # SOF, PRIO, RRS, IDE, FDF, XLF
+    exp += dyn_stuff(arb)
+    exp += [0, ADS_ADH]  # resXL, ADH (example pattern)
+    region = [ADS_DH] * dh_count + [ADS_DL1]  # DH bits, DL1
+    region += bits_of(sdt, 8) + [sec] + bits_of(dlen - 1, 11)
+    region += bits_of(sbc_gray, 3) + bits_of(pcrc, 13)
+    region += bits_of(vcid, 8) + bits_of(af, 32)
+    for byte in data:
+        region += bits_of(byte, 8)
+    region += bits_of(fcrc, 32)
+    exp += fixed_stuff(region, dh_count)
+    exp += bits_of(CRC_FRM, 4) + bits_of(FCP, 4)
+    exp += [1, 1, 1, 1, 1]  # DAH, AH1, AH2, ACK slot, AL1
+    exp += [1] * 7 + [1] * 3  # EOF, IFS
+    return exp
+
+
+async def reset_dut(dut):
+    dut.rst_n.value = 0
+    dut.start_i.value = 0
+    dut.data_valid_i.value = 0
+    dut.data_last_i.value = 0
+    dut.bus_i.value = 1
+    await Timer(100, unit="ns")
+    dut.rst_n.value = 1
+    await Timer(100, unit="ns")
+
+
+async def start_frame(dut, prio, sdt, sec, dlen, vcid, af):
+    dut.prio_i.value = prio
+    dut.sdt_i.value = sdt
+    dut.sec_i.value = sec
+    dut.dlen_i.value = dlen
+    dut.vcid_i.value = vcid
+    dut.af_i.value = af
+    await RisingEdge(dut.clk)
+    dut.start_i.value = 1
+    await RisingEdge(dut.clk)
+    dut.start_i.value = 0
+
+
+async def bus_driver(dut, comp):
+    """Wired-AND bus model: bus_i = tx_o & comp, updated 1 ns
+    after every clock edge so the DUT always samples the current
+    bit's value at its mid-bit check."""
+    while True:
+        await RisingEdge(dut.clk)
+        await Timer(1, unit="ns")
+        dut.bus_i.value = int(dut.tx_o.value) & comp[0]
+
+
+async def feeder(dut, data, dlen):
+    """Byte feeder, acting on falling clock edges (the DUT samples
+    on rising edges, so there is no read/write race). Presents the
+    next byte while data_ready_o is high, drops data_valid once
+    the DUT has consumed it."""
+    idx = 0
+    while idx < dlen:
+        await FallingEdge(dut.clk)
+        ready = int(dut.data_ready_o.value)
+        valid = int(dut.data_valid_i.value)
+        if ready == 1 and valid == 0:
+            dut.data_i.value = data[idx]
+            dut.data_valid_i.value = 1
+            dut.data_last_i.value = 1 if idx == dlen - 1 else 0
+        elif ready == 0 and valid == 1:
+            dut.data_valid_i.value = 0
+            dut.data_last_i.value = 0
+            idx += 1
+
+
+async def acker(dut, comp, delay_ns):
+    """One receiver acknowledging: drives dominant for exactly the
+    ACK slot, delay_ns after the SOF fall."""
+    await FallingEdge(dut.tx_o)
+    await Timer(delay_ns, unit="ns")
+    comp[0] = 0
+    await Timer(NOM_BIT_NS, unit="ns")
+    comp[0] = 1
+
+
+async def sample_frame(dut, n_nom1, n_data, n_nom2, data_bit_ns):
+    """Sample a whole frame at mid-bit. Returns (bits, fast, times,
+    t0) with times in ns and t0 the SOF fall time."""
+    bits = []
+    fast = []
+    times = []
+    await FallingEdge(dut.tx_o)  # SOF fall
+    t0 = float(get_sim_time("ns"))
+    await Timer(NOM_BIT_NS // 2, unit="ns")
+    bits.append(int(dut.tx_o.value))
+    fast.append(int(dut.fast_o.value))
+    times.append(float(get_sim_time("ns")))
+    for _ in range(1, n_nom1):
+        await Timer(NOM_BIT_NS, unit="ns")
+        bits.append(int(dut.tx_o.value))
+        fast.append(int(dut.fast_o.value))
+        times.append(float(get_sim_time("ns")))
+    for _ in range(n_data):
+        await Timer(data_bit_ns, unit="ns")
+        bits.append(int(dut.tx_o.value))
+        fast.append(int(dut.fast_o.value))
+        times.append(float(get_sim_time("ns")))
+    for _ in range(n_nom2):
+        await Timer(NOM_BIT_NS, unit="ns")
+        bits.append(int(dut.tx_o.value))
+        fast.append(int(dut.fast_o.value))
+        times.append(float(get_sim_time("ns")))
+    return bits, fast, times, t0
+
+
+def check_frame(bits, fast, times, t0, exp, n_nom1, n_data,
+                exp_dur_excl_ifs, exp_dur_incl_ifs, name):
+    assert len(bits) == len(exp), \
+        f"{name}: {len(bits)} bits sampled, expected {len(exp)}"
+    for i, (got, want) in enumerate(zip(bits, exp)):
+        assert got == want, f"{name}: bit {i} is {got}, expected {want}"
+    for i, f in enumerate(fast):
+        want_fast = 1 if n_nom1 <= i < n_nom1 + n_data else 0
+        assert f == want_fast, \
+            f"{name}: fast_o is {f} at bit {i}, expected {want_fast}"
+    dur_excl = times[n_nom1 + n_data + 16 - 1] + NOM_BIT_NS / 2 - t0
+    dur_incl = times[-1] + NOM_BIT_NS / 2 - t0
+    assert abs(dur_excl - exp_dur_excl_ifs) <= 100, \
+        f"{name}: duration excl. IFS {dur_excl} ns, expected {exp_dur_excl_ifs} ns"
+    assert abs(dur_incl - exp_dur_incl_ifs) <= 100, \
+        f"{name}: duration incl. IFS {dur_incl} ns, expected {exp_dur_incl_ifs} ns"
+    dut_log = cocotb.log
+    dut_log.info("%s: PASS (%d bits, %.3f us excl. IFS)",
+                 name, len(bits), dur_excl / 1000.0)
+
+
+@cocotb.test()
+async def test_golden_frame(dut):
+    """Golden frame, bit-exact, with one receiver acknowledging."""
+    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    await reset_dut(dut)
+
+    comp = [1]
+    bus_task = cocotb.start_soon(bus_driver(dut, comp))
+    data = list(range(1, 9))
+    exp = build_expected(0x042, 3, 0, 8, 0b001, 0x1E13,
+                         0x01, 0x0000DEAD, data, 0xF6B0E75E)
+    feed_task = cocotb.start_soon(feeder(dut, data, 8))
+    ack_task = cocotb.start_soon(acker(dut, comp, 58700))
+    sample_task = cocotb.start_soon(sample_frame(dut, 19, 200, 19, 100))
+    await start_frame(dut, 0x042, 3, 0, 8, 0x01, 0x0000DEAD)
+    bits, fast, times, t0 = await sample_task
+    feed_task.kill()
+    ack_task.kill()
+
+    check_frame(bits, fast, times, t0, exp, 19, 200,
+                90000, 96000, "golden frame")
+    await Timer(2000, unit="ns")
+    # The DUT leaves S_SEND only on done or on an error abort, so
+    # busy low with no error flag set means the frame completed.
+    assert int(dut.busy_o.value) == 0, "golden frame: DUT still busy"
+    assert int(dut.err_ack_o.value) == 0, "golden frame: unexpected err_ack"
+    assert int(dut.err_arb_o.value) == 0, "golden frame: unexpected err_arb"
+    assert int(dut.err_len_o.value) == 0, "golden frame: unexpected err_len"
+    assert int(dut.err_underflow_o.value) == 0, \
+        "golden frame: unexpected err_underflow"
+
+    # Phase 2: the same frame with nobody acknowledging.
+    await reset_dut(dut)
+    feed_task = cocotb.start_soon(feeder(dut, data, 8))
+    sample_task = cocotb.start_soon(sample_frame(dut, 19, 200, 19, 100))
+    await start_frame(dut, 0x042, 3, 0, 8, 0x01, 0x0000DEAD)
+    bits, fast, times, t0 = await sample_task
+    feed_task.kill()
+    check_frame(bits, fast, times, t0, exp, 19, 200,
+                90000, 96000, "no ACK frame bits")
+    await Timer(2000, unit="ns")
+    assert int(dut.busy_o.value) == 0, "no ACK: DUT still busy"
+    assert int(dut.err_ack_o.value) == 1, "no ACK: err_ack not set"
+    bus_task.kill()
+```
+
+The two phases share the same expected bit list — the transmitted bits do not change when nobody acknowledges; only `err_ack_o` does. That is itself a check worth having: the ACK slot is a receive-side observation, not part of the transmitted frame, and the transmitter must not let a missing ACK corrupt the bits that follow it (EOF, IFS and the next frame's SOF).
+
+### Common pitfalls
+
+- **Treating the 20 Mbit/s figure as a rate every CAN XL node reaches.** 20 Mbit/s is the PWM-coding ceiling (CiA) and the top of the FAST TX design space; the specified/shipping data rate is 10 Mbit/s (Bosch NT156 FAST mode), and SIC mode tops out at 8 Mbit/s. A testbench that only checks 20 Mbit/s has verified a rate the node's transceiver may never be asked to run, and missed the 10 Mbit/s rate it will actually ship at.
+- **Computing SBC from the priority alone.** The stuff-bit count covers SOF, the 11 priority bits, RRS, IDE, FDF and XLF — 16 bits, not 11. Priority 11'h042 gives SBC 1; counting only the priority bits gives SBC 0, the wrong CRC-13, and a frame every correct receiver rejects.
+- **Applying dynamic stuffing past XLF.** Dynamic stuffing (after 5 identical bits) applies only from SOF to XLF. The data phase uses fixed stuffing (one bit after every 10 bits from DL1), and the second arbitration phase has no stuffing at all. A checker that applies dynamic stuffing everywhere will flag correct frames as corrupt.
+- **Calling the FCRC "CRC-32Q".** The FCRC-32 polynomial (low 32'hF4ACFB13) is not the CRC-32Q polynomial (low 0x814141AB); the two CRCs disagree on every frame. Use the CiA-published polynomial and the model's two independent implementations, not a library CRC-32Q.
+- **Forgetting the AF field in the FCRC.** The FCRC covers the header including the 32-bit Acceptance Field, plus the data. Omitting the AF (or the PCRC, or the VCID) from the FCRC message changes the checksum and fails every receiver that checks it.
+- **Assuming the bit-rate switch happens at the same place in both directions.** The switch nominal → data happens at the ADH/DH1 boundary; the switch back happens at the start of the FCP field in the CANASTA accounting this topic follows (CiA wording puts it at the FCP(0)/DAH boundary — see section 2). A monitor that assumes one boundary for both directions will mis-time the FCRC field and the tail.
+- **Checking the ACK slot against the transmitted bits.** The ACK slot is recessive on the transmitter's own output; the dominant bit a receiver drives there is a bus observation, not a transmitted bit. The scoreboard must compare `tx_o` against recessive in the ACK slot and check the bus separately — and must not fail a frame whose only fault is a missing ACK.
+- **Driving `bus_i` from `tx_o` combinationally in a cocotb test.** The DUT samples `bus_i` at a clock edge; a Python assignment made in the same timestep as the edge races the DUT's sampling. Update `bus_i` 1 ns after the clock edge (as `bus_driver` does), or act on falling edges, so the value is stable well before the next rising edge.
+- **Using cocotb 1.x API spellings under cocotb 2.x.** `cocotb.fork` was removed in 2.0 (use `cocotb.start_soon`), and the `units=` keyword became `unit=` on `Timer`, `Clock` and `get_sim_time`. Old spellings fail at import or at the first trigger, not at the assertion.
+
+### Summary
+
+CAN XL verification is a 2048-byte CAN frame checked by two CRCs (PCRC-13 13'h1E13 and FCRC-32 32'hF6B0E75E on the golden 8-byte frame, priority 11'h042, 235 bits transmitted excluding IFS in 90.000 µs at 500 kbit/s nominal / 10 Mbit/s data), a FAST TX data phase, and a scoreboard that samples every bit at mid-bit against an independent model.
+
+### Sources
+
+- ISO 11898-1:2024, *Road vehicles — Controller area network (CAN) — Part 1: Data link layer and physical signalling* (ISO abstract; CAN XL frame format, 2048-byte payload, dual CRC, error handling).
+- CAN in Automation (CiA), *CAN XL* (can-cia.org/can-knowledge/can-xl) and *Cyclic redundancy check in CAN frames* (CRC-13 and CRC-32 polynomials, Hamming distance 6, FAST TX, PWM coding to 20 Mbit/s and higher).
+- CANASTA paper (par.nsf.gov) — frame-length analysis: nb = 18, nd = 83 + 8×Dlen, nf = 36, nu = 16, bit-rate-switch accounting, DH-bit tolerance 1–6.
+- PicoScope / Batterfly, *CAN XL decode guide* (frame layout, SBC parity-bit note).
+- Teledyne LeCroy, *CAN XL* blog (frame fields, FAST TX overview).
+- Bosch, *NT156 CAN SIC XL transceiver* and CAN Newsletter 1/2025 (FAST mode to 10 Mbit/s, SIC mode to 8 Mbit/s).
+- Linux kernel SocketCAN documentation (lkml, `struct canxl_frame`, CANXL_* constants; error-signalling differences across FD / XL mixed-mode / XL-only).
+- Scapy CANXL documentation (frame fields, VCID 0 = no virtual network).
+- CAST, *CAN XL* white paper (dual CRC, functional safety).
+- Bosch, US patent 11,977,507 (two checksums, stuff-bit handling).
+- Microchip, CAN documentation (fault confinement, TEC/REC, error states).
+
+## UVM TLM2 deep-dive — generic payload, sockets, phases, DMI, and the testbench that proves transactions move correctly
+*Area: Testbenches / UVM · Added: 2026-12-03*
+
+### What it is / when you reach for it
+
+TLM2 is transaction-level modelling, second generation: instead of wiggling pins cycle by cycle, a testbench moves whole transactions — a read or a write, with an address, data, and a response status — between models. The standard is IEEE 1666 (SystemC TLM-2.0); UVM 1.2 implements a subset of it in SystemVerilog (IEEE 1800.2), and this topic is about that subset. Three ideas carry the whole of it: one transaction type, the generic payload; sockets, the connection points a transaction crosses; and two transports, blocking and non-blocking, that move the payload through the sockets. Blocking transport is one call that returns when the transaction is done. Non-blocking transport is a four-phase pipelined protocol that lets several transactions be in flight at once, with a timing annotation carried alongside each one.
+
+Reach for TLM2 whenever a testbench needs to move memory-mapped transactions between models without cycle-accurate pin wiggling: a CPU model issuing reads and writes to a memory model, a driver talking to a DUT model, a virtual platform where a SystemC initiator drives a SystemVerilog target (or the reverse) across the UVMC boundary. Reach for it over TLM1 whenever the transaction needs timing — a latency annotation, a pipelined request/response overlap — or whenever the other side of the connection already speaks the generic payload, which every SystemC TLM-2.0 model does. Do not reach for it when the testbench only needs to broadcast observations to a scoreboard: that is what TLM1 analysis ports are for, and a socket has no analysis port.
+
+This topic is the deep-dive the wiki's TLM/scoreboard topic points at: that topic's section 8 mentions TLM-2.0 sockets in one paragraph — blocking/non-blocking transport with a generic payload, from the SystemC world, usually met at a SystemC/SystemVerilog boundary — and everything here builds on it. The corpus has 1 prior mention of "generic payload" (that same paragraph) and 0 prior mentions of `b_transport`, `nb_transport_fw`, or `uvm_tlm_time`. What is new here is the full subset: the payload's fields and rules, the socket classes, both transports with the legal phase table, the timing annotation, and the honest account of what UVM SystemVerilog does not implement — DMI and the debug transport — which the SystemC side of the boundary does.
+
+### 1. The generic payload — the one transaction type
+
+- TLM2 has exactly one transaction type: `uvm_tlm_generic_payload`, which extends `uvm_sequence_item`, so it can be created with the factory and randomized. Every transaction on a socket is one of these. The fields are the whole interface — there is no separate read transaction and write transaction, only a payload whose command field says which it is:
+  - `m_command` (`uvm_tlm_command_e`): `UVM_TLM_READ_COMMAND`, `UVM_TLM_WRITE_COMMAND`, `UVM_TLM_IGNORE_COMMAND`. A read asks the target to fill the data array; a write asks it to consume the data array; an ignore asks it to do nothing and still return OK.
+  - `m_address` (rand `bit [63:0]`): the start address of the transfer.
+  - `m_data` (rand `byte unsigned []`): the data array. Its size is the data length.
+  - `m_length`: the data length in bytes. It shall not be 0 — a zero-byte transfer is expressed as `UVM_TLM_IGNORE_COMMAND`, not as a read or write of length 0.
+  - `m_response_status` (`uvm_tlm_response_status_e`): `UVM_TLM_OK_RESPONSE`, `UVM_TLM_INCOMPLETE_RESPONSE`, `UVM_TLM_GENERIC_ERROR_RESPONSE`, `UVM_TLM_ADDRESS_ERROR_RESPONSE`, `UVM_TLM_COMMAND_ERROR_RESPONSE`, `UVM_TLM_BURST_ERROR_RESPONSE`, `UVM_TLM_BYTE_ENABLE_ERROR_RESPONSE`. The initiator sets `UVM_TLM_INCOMPLETE_RESPONSE` before sending; the target sets the final status before returning from `b_transport`, or before sending `BEGIN_RESP` / returning `UVM_TLM_COMPLETED` in the non-blocking protocol. A payload that comes back still `INCOMPLETE` is a target bug, not a pending transaction.
+  - `m_byte_enable` (`byte unsigned []`) and `m_byte_enable_length`: the byte-enable array. An entry of `8'hFF` enables the corresponding data byte; `8'h00` disables it; any other value is an error the target reports as `UVM_TLM_BYTE_ENABLE_ERROR_RESPONSE`. An empty array means no byte enables — every byte is enabled. A short array is a repeating pattern: a 2-byte `[FF, 00]` pattern over 8 data bytes enables bytes 0, 2, 4, 6 — 4 of 8 bytes enabled. Disabled bytes are not written on a write, and on a read the target does not update them.
+  - `m_streaming_width`: the streaming width in bytes. Each beat of the transfer reuses the same base address, so data byte `i` lands at local address `addr + (i % streaming_width)`. A 16-byte write at `64'h1200` with streaming width 4 is 4 beats, and the last beat wins: memory `64'h1200..64'h1203` ends up holding bytes `0D 0E 0F 10` (the 13th–16th data bytes). Streaming width 0, or wider than the data length, is an invalid burst in this topic's target, reported as `UVM_TLM_BURST_ERROR_RESPONSE`.
+  - `m_dmi` (`bit`): the DMI-allowed hint. In UVM SystemVerilog it is a hint only — see section 6. `set_dmi_allowed` / `is_dmi_allowed` are the accessors.
+- The accessors are the interface to use, not the `m_` members directly: `get/set_command`, `is_read` / `set_read`, `is_write` / `set_write`, `set/get_address`, `get/set_data`, `get/set_data_length`, `get/set_streaming_width`, `get/set_byte_enable`, `get/set_byte_enable_length`, `set_dmi_allowed` / `is_dmi_allowed`, `get/set_response_status`, `is_response_ok`, `is_response_error`, `get_response_string`, and the extension methods `set/get_extension`, `get_num_extensions`, `clear_extension(s)`. `set_data` and `get_data` copy the array — UVM 1.2 has no `set_data_ptr` / `set_byte_enable_ptr`; those are SystemC-only, where the payload carries pointers into the initiator's memory. In UVM the data is copied into the payload, which is why a target must not hold a payload reference after returning: the initiator may reuse or randomize the object.
+- Two SystemC features are not UVM fields and must not be presented as such. `gp_option` (`tlm_gp_option`: `TLM_MIN_PAYLOAD`, `TLM_FULL_PAYLOAD`, `TLM_FULL_PAYLOAD_ACCEPTED`, with `set_gp_option` / `get_gp_option`) exists only in SystemC `tlm_gp.h` — there is no such member or method in the UVM 1.2 generic payload. And the SystemC payload carries a data pointer and a byte-enable pointer; the UVM payload carries arrays. A testbench ported from SystemC that calls `set_data_ptr` or `set_gp_option` will not compile against UVM 1.2.
+- The golden payload used through this topic — the one the Python reference model (`test_tlm2_model.py`) computes and the worked examples drive — is a write at address `64'h1000`, 8 data bytes `01 02 03 04 05 06 07 08`, byte enables all `8'hFF`, streaming width 8, against a 1 KiB target memory at `64'h1000..64'h13FF` pre-filled with `8'hA0 + (offset & 8'h0F)`. After the write, memory `64'h1000..64'h1007` holds `01 02 03 04 05 06 07 08` and a read-back returns the same 8 bytes, with response `UVM_TLM_OK_RESPONSE`. The byte-enable variant (enables `FF 00 FF 00 FF 00 FF 00`) enables 4 of 8 bytes and leaves memory `01 A1 03 A3 05 A5 07 A7` — the disabled lanes keep their pre-fill. A write at `64'h2000`, outside the memory, returns `UVM_TLM_ADDRESS_ERROR_RESPONSE` and touches nothing.
+
+### 2. Sockets — blocking and non-blocking, initiator and target
+
+- A socket is the connection point. The initiator side owns the socket that starts a transaction; the target side owns the socket that serves it. There are four socket classes, two per transport, and UVM splits what SystemC combines: SystemC has a combined initiator/target socket that carries both blocking and non-blocking interfaces, but UVM 1.2 has no combined `uvm_tlm_initiator_socket` or `uvm_tlm_target_socket` — zero matches in the UVM 1.2 API specification. Pick the socket that matches the transport:
+  - `uvm_tlm_b_initiator_socket #(T)` and `uvm_tlm_b_target_socket #(IMP, T)` — blocking transport. `T` defaults to `uvm_tlm_generic_payload`.
+  - `uvm_tlm_nb_initiator_socket #(IMP, T, P)` and `uvm_tlm_nb_target_socket #(IMP, T, P)` — non-blocking transport. `T` defaults to `uvm_tlm_generic_payload`, `P` defaults to `uvm_tlm_phase_e`.
+  - Passthrough variants exist for each: `uvm_tlm_b_passthrough_initiator_socket`, `uvm_tlm_b_passthrough_target_socket`, `uvm_tlm_nb_passthrough_initiator_socket`, `uvm_tlm_nb_passthrough_target_socket`. A passthrough socket forwards the call to the next socket in the chain, which is how an interconnect model sits between an initiator and a target without implementing the transport itself.
+- The target socket is constructed with the component that implements the transport: `new("tgt_socket", this, this)` in the target's constructor is the standard form — the third argument is the implementation, defaulting to the parent — and the target implements `task b_transport(T t, uvm_tlm_time delay)`. The initiator socket is constructed with just a name and a parent: `new("init_socket", this)`. Connection is made in `connect_phase` on the initiator side: `initiator.init_socket.connect(target.tgt_socket)`.
+- The non-blocking target socket is a forward imp with a backward port: it implements `nb_transport_fw` and owns a `bw_port` of type `uvm_tlm_nb_transport_bw_port #(T, P)`, through which it calls back into the initiator. The non-blocking initiator socket is the mirror: it owns a `bw_imp` (the initiator implements `nb_transport_bw`) and calls `nb_transport_fw` on the target. The `uvm_tlm_if #(T, P)` interface underneath declares the two functions — `nb_transport_fw(T t, ref P p, input uvm_tlm_time delay)` and `nb_transport_bw` with the same signature, each returning `uvm_tlm_sync_e` — and the blocking task `b_transport(T t, uvm_tlm_time delay)`. The phase argument is passed by reference so the callee can advance it on the return; the payload is passed by handle.
+- A socket connects only to a socket. It does not connect to a `uvm_tlm_fifo`, an analysis port, or a `seq_item_port` — section 7 covers the bridges. A common first error is declaring a `uvm_tlm_b_target_socket` and trying to connect it to a FIFO's `put_export`; the connection will not elaborate, and the fix is an adapter component, not a cast.
+
+### 3. Blocking transport — b_transport and the timing annotation
+
+- Blocking transport is one call: the initiator calls `init_socket.b_transport(gp, delay)` and the call returns when the transaction is complete. `b_transport` is a task, not a function, because it may consume time. There is no callback, no phase, and no pipelining — while one `b_transport` is outstanding on a socket, the initiator waits. That is the whole protocol, and it is enough whenever the testbench drives one transaction at a time and the target answers promptly.
+- For a read, the data is in the payload when the call returns: the target fills the data array (via `set_data`) before returning, and the initiator reads it back with `get_data`. A testbench that treats `b_transport` like the non-blocking call — sending a read and then waiting for a response to arrive — waits for something that already happened. Conversely, a target that returns from `b_transport` before filling the read data hands the initiator a payload of stale bytes; the fill must happen inside the call.
+- The timing annotation travels in the `uvm_tlm_time delay` argument, which the initiator creates and the target mutates. The target adds its latency with `delay.incr(...)` (section 5) before returning; the initiator may then wait for that annotated time with `#(delay.get_realtime(1ns))`, or ignore it and move on. The annotation is a value carried with the transaction, not a delay the simulator waits automatically — the initiator decides what to do with it. This topic's target adds 10 ns per transport (a model convention, not a standard value): after the golden write returns, the annotation reads 10 ns.
+- The payload is owned by the initiator. It may reuse the same payload object across `b_transport` calls — the worked examples do exactly that for the write/read-back pair — but it must not reuse the object while a transaction is still in flight, and the target must not keep a reference to the payload after returning. A target that stashes the payload handle in a queue and reads it later is reading an object the initiator may already have re-randomized. (For the non-blocking protocol the ownership rule is stricter: the payload is owned by the target from `BEGIN_REQ` until `END_RESP` or `UVM_TLM_COMPLETED` — see section 4.)
+- The target's response-status rules are the same for both transports: set the status before returning from `b_transport`. The golden write returns `UVM_TLM_OK_RESPONSE`; a write at `64'h2000` returns `UVM_TLM_ADDRESS_ERROR_RESPONSE`; a streaming width of 0 (or wider than the data length, e.g. 12 for an 8-byte payload) returns `UVM_TLM_BURST_ERROR_RESPONSE`; a byte-enable entry of `8'h0F` returns `UVM_TLM_BYTE_ENABLE_ERROR_RESPONSE`; an `UVM_TLM_IGNORE_COMMAND` returns `UVM_TLM_OK_RESPONSE` and touches no memory. In every error case the target's memory is untouched — the model verifies that the memory image is byte-identical to the pre-fill after each rejected write.
+
+### 4. Non-blocking transport — the four-phase base protocol
+
+- Non-blocking transport pipelines transactions: the initiator sends a request and gets the socket back immediately, the target answers later on the backward path, and several transactions can be in flight at once. The price is a protocol with four phases (`uvm_tlm_phase_e`: `UNINITIALIZED_PHASE`, `BEGIN_REQ`, `END_REQ`, `BEGIN_RESP`, `END_RESP`) and two directions: the forward path (`nb_transport_fw`, initiator to target) carries `BEGIN_REQ` and `END_RESP`; the backward path (`nb_transport_bw`, target to initiator) carries `END_REQ` and `BEGIN_RESP`. Each call returns a `uvm_tlm_sync_e`: `UVM_TLM_ACCEPTED` (the phase is unchanged; the other side will call back later), `UVM_TLM_UPDATED` (the callee advanced the phase, or updated the timing annotation only — the phase argument is by reference, so the new phase travels back in it), or `UVM_TLM_COMPLETED` (the transaction is finished in this call; no further call for it). The sync spelling matters: the UVM enum values are `UVM_TLM_ACCEPTED`, `UVM_TLM_UPDATED`, `UVM_TLM_COMPLETED`. The bare `TLM_ACCEPTED` / `TLM_UPDATED` / `TLM_COMPLETED` spellings are SystemC, not UVM — code that uses them does not compile against UVM 1.2.
+- The full handshake is 4 `nb_transport` calls: `fw(BEGIN_REQ)` → `bw(END_REQ)` → `bw(BEGIN_RESP)` → `fw(END_RESP)`. The base protocol allows three shortcuts, and the Python reference model walks all four shapes through two independent implementations (an explicit state machine and a table-driven check) and asserts they agree:
+  - Full handshake, 4 calls: the target returns `UVM_TLM_ACCEPTED` at every step and calls back with `END_REQ` and then `BEGIN_RESP`.
+  - `END_REQ` on the return, 3 calls: the target returns `UVM_TLM_UPDATED` with the phase advanced to `END_REQ` from `fw(BEGIN_REQ)`, so the `END_REQ` call is replaced by the return; the target still calls back with `BEGIN_RESP`.
+  - `END_REQ` skipped, 2 calls: the target returns `UVM_TLM_UPDATED` with the phase advanced straight to `BEGIN_RESP` from `fw(BEGIN_REQ)`. The phase change happens on the return, so there is no `bw(BEGIN_RESP)` call either; the initiator answers with `fw(END_RESP)`.
+  - `COMPLETED` shortcut, 1 call: the target returns `UVM_TLM_COMPLETED` from `fw(BEGIN_REQ)` and the transaction is done — no `END_REQ`, no `BEGIN_RESP`, no `END_RESP`.
+- The legal (call, return, returned-phase) table has 13 entries, enumerated by the model over all 180 combinations (2 directions × 5 phases × 3 sync values × 6 returned phases, including `None` for `COMPLETED`):
+  - From `fw(BEGIN_REQ)`: `ACCEPTED` with the phase unchanged; `UPDATED` with the phase unchanged (the delay-only case); `UPDATED` with the phase advanced to `END_REQ`; `UPDATED` with the phase advanced to `BEGIN_RESP`; `COMPLETED`.
+  - From `bw(END_REQ)`: `ACCEPTED` with the phase unchanged; `UPDATED` with the phase unchanged (delay-only). Nothing else: the initiator may not return `COMPLETED` — no response has been sent yet — and may not advance the phase to `BEGIN_RESP`, because announcing the response is the target's job.
+  - From `bw(BEGIN_RESP)`: `ACCEPTED` with the phase unchanged; `UPDATED` with the phase unchanged (delay-only); `UPDATED` with the phase advanced to `END_RESP`; `COMPLETED`.
+  - From `fw(END_RESP)`: `ACCEPTED` or `COMPLETED`; the transaction is complete either way, and the target must not advance the phase past `END_RESP`.
+- The model also rejects 10 illegal sequences through both implementations: a phase on the wrong direction (`fw(END_REQ)`, `fw(BEGIN_RESP)`, `bw(BEGIN_REQ)`, `bw(END_RESP)`); `UNINITIALIZED_PHASE` on the wire — it is the constructor default and must never be sent; `COMPLETED` returned from `bw(END_REQ)`; the initiator advancing `END_REQ` to `BEGIN_RESP` on the return; `BEGIN_REQ` sent twice; `END_RESP` sent before `BEGIN_RESP`; and any call after the transaction completed. The SystemVerilog phase checker in Worked example 2 implements the same table.
+- The target must set the response status before sending `BEGIN_RESP` or returning `UVM_TLM_COMPLETED`. The initiator must not read the response data until `BEGIN_RESP` has been seen (or `COMPLETED` returned with the data filled) — before that, the data array holds whatever the initiator put in it. And the payload ownership rule for the non-blocking protocol: from `BEGIN_REQ` until `END_RESP` or `COMPLETED`, the payload is owned by the target; the initiator must not modify it, reuse it for another transaction, or randomize it in that window.
+
+### 5. Timing annotation — uvm_tlm_time
+
+- `uvm_tlm_time` is the annotation object that travels with a transaction. It is a class, not a time value: the initiator creates one (`new("delay")`), passes it by handle into `b_transport` or `nb_transport_fw`, and the target adds latency to it. The methods are:
+  - `new(string name = "uvm_tlm_time", real res = 0)` — the constructor.
+  - `set_time_resolution(real res)` — the time resolution; the default is `1.0e-12`, i.e. picoseconds.
+  - `reset()` — clears the annotation to zero.
+  - `incr(real t, time scaled, real secs = 1.0e-9)` and `decr(...)` — add to / subtract from the annotation. The class-reference idiom is `delay.incr(10ns, 1ns)`.
+  - `get_realtime(time scaled, real secs = 1.0e-9)` — the annotated time as a simulation time value; the idiom is `#(delay.get_realtime(1ns))`, which waits for exactly the annotated delay.
+  - `get_abstime(real secs)` and `set_abstime(real t, real secs)` — the absolute annotated time, in the given unit.
+- There is no `get_time()` or `set_time()` on `uvm_tlm_time` in UVM 1.2 — zero matches in the API specification. Code that calls them is remembering the SystemC `sc_time` interface, not the UVM one.
+- The annotation accumulates across the phases of one transaction and across the calls that carry it, so the initiator must reset it between transactions (`delay.reset()`) or the second transaction starts with the first one's annotation still in it. In the non-blocking worked example the target adds 10 ns at `END_REQ` and 5 ns at `BEGIN_RESP`, so the annotation reads 15 ns total at `END_RESP` — 10 ns of request latency plus 5 ns of response latency, both model conventions, not standard values. The blocking target adds 10 ns per transport. The numbers are the testbench's choice of latency model; the standard fixes the mechanism (the annotation object and its methods), not the latencies.
+
+### 6. DMI and debug — what UVM SV does and does not implement
+
+- DMI (direct memory interface) is the TLM-2.0 mechanism that lets an initiator bypass the transport entirely: it asks the target for a pointer to the target's memory (`get_direct_mem_ptr`), and if the target grants it, reads and writes go straight to that memory with the latencies from the grant, until the target revokes the grant (`invalidate_direct_mem_ptr`). The debug transport (`transport_dbg`) is the same idea for non-intrusive access: read or write the target's memory without advancing simulation time and without side effects. Both are defined in SystemC TLM-2.0 (IEEE 1666) — and neither is implemented in UVM SystemVerilog.
+- The evidence is the UVM 1.2 API specification itself: `get_direct_mem_ptr`, `transport_dbg`, and `uvm_tlm_dmi` have zero matches in it. The UVMC TLM review states the consequence plainly: "When driving an SV target, the DMI and debug interface calls will be ignored, as they are not implemented in SV." A SystemVerilog target that declares a `get_direct_mem_ptr` task is declaring a method no socket will ever call; an initiator that calls one on a socket will not compile, because the socket classes have no such method. The worked examples in this topic therefore never call a DMI or debug method on a socket — and any UVM TLM2 code that does is either SystemC code or wrong.
+- What SystemC defines, for the reader who meets it across the UVMC boundary: `tlm_fw_transport_if::get_direct_mem_ptr(tlm_generic_payload&, tlm_dmi&)` returns a `bool` — true if the grant is given — and `tlm_bw_transport_if::invalidate_direct_mem_ptr(start_range, end_range)` revokes a grant over an address range. The grant itself is a `tlm_dmi` descriptor: `get_dmi_ptr()` returns the pointer to the memory, `get_start_address()` and `get_end_address()` give the granted range (the end address is inclusive), `get_read_latency()` and `get_write_latency()` give the access latencies, `get_granted_access()` returns the `dmi_access_e` (`DMI_ACCESS_NONE`, `DMI_ACCESS_READ`, `DMI_ACCESS_WRITE`, `DMI_ACCESS_READ_WRITE`), and `allow_read_write()` / `set_granted_access()` set it.
+- What UVM SV has instead is the hint: `set_dmi_allowed` / `is_dmi_allowed` on the generic payload. The target sets it to say "this address range would be DMI-capable in a SystemC model"; nothing in the UVM transport uses it. The worked examples set the hint from the address range (1 for an in-range address, 0 for an out-of-range one) and the scoreboard checks it, so the hint is at least a checked claim rather than a dead field.
+- The Python reference model implements the SystemC DMI descriptor and invalidation semantics as its reference, so the numbers in this section are computed, not asserted: the target grants DMI over its whole 1 KiB memory, start `64'h1000`, end `64'h13FF`, granted access `READ_WRITE`. An access at `64'h1000` is inside the grant (a DMI hit); an access at `64'h2000` is outside it (a DMI miss). Invalidation is interval overlap, checked two ways (an address-by-address loop and interval arithmetic, which agree): invalidating `[64'h1100, 64'h11FF]` overlaps the grant, so the cached DMI is invalidated; invalidating `[64'h2000, 64'h20FF]` does not overlap, so the cached DMI survives; invalidating `[64'h13FF, 64'h1400]` overlaps — the end address is inclusive, so the single address `64'h13FF` is enough to invalidate — while `[64'h1400, 64'h14FF]` does not overlap and the cached DMI survives. The boundary case is the one that catches implementations that treat the end address as exclusive.
+
+### 7. TLM2 beside TLM1 — sockets, FIFOs, and analysis ports
+
+- TLM1 and TLM2 are not two versions of the same thing; they are two connection styles that coexist in one testbench, and the choice is per connection. TLM1 (ports, exports, imps; `put`/`get`/`peek`; analysis ports) is how UVM components pass arbitrary transaction objects to each other, untimed. TLM2 (sockets; the generic payload; `b_transport`/`nb_transport_fw`/`nb_transport_bw`) is how a model moves memory-mapped transactions with a timing annotation and a pipelined protocol. The wiki's TLM/scoreboard topic covers TLM1 in full; this section is the comparison table for the connection you are about to make.
+
+| | UVM TLM2 | UVM TLM1 |
+| --- | --- | --- |
+| Connection | Sockets: initiator socket to target socket (passthrough sockets chain an interconnect between them) | Ports, exports, imps: a port requires a method, an imp provides it, an export forwards through a parent |
+| Transaction type | One type: `uvm_tlm_generic_payload` (command, address, data, length, byte enables, streaming width, response status) | Any type `T`: `put`/`get`/`peek`/`transport` are generic over the transaction class |
+| Timing | Annotated: a `uvm_tlm_time` delay travels with the transaction and the target adds latency to it | Untimed: no timing annotation travels with a transaction |
+| Direction | Bidirectional: forward path (`BEGIN_REQ`, `END_RESP`) plus backward path (`END_REQ`, `BEGIN_RESP`) | Unidirectional per port: `put` is one way; `transport` is a request/response pair on one call |
+| Blocking call | `b_transport` task: returns when the transaction is complete, read data filled in | `put` / `get` / `peek` tasks: block until the transfer completes |
+| Pipelining | Non-blocking four-phase base protocol: several transactions in flight, 4 / 3 / 2 / 1 calls per handshake | None: one transaction per channel at a time; a FIFO queues them instead of overlapping them |
+| Queueing | No built-in queue: the target queues in-flight transactions itself, or the initiator pipelines them | `uvm_tlm_fifo` queues transactions between producer and consumer, with `put_export`, `get_peek_export`, `put_ap`, `get_ap` |
+| Observation | No analysis port on a socket: tap the payload at the initiator or the target and forward it yourself | `uvm_analysis_port` broadcasts to every subscriber; `uvm_tlm_analysis_fifo` bridges a monitor to a pull-based scoreboard |
+
+- A socket connects only to a socket, so a TLM2 transaction reaches a TLM1 FIFO through an adapter component, not a direct connection: a small component with a target socket on one side and a `put_port` on the other, whose `b_transport` (or `nb_transport_fw`) implementation puts the completed payload into the FIFO. The same shape in reverse — a component with a `put_imp` and an initiator socket — feeds TLM1 transactions into a TLM2 target. The `uvm_tlm_b_transport_*` port/export/imp classes are the TLM1-shaped wrappers around the blocking transport for the same purpose.
+- The observation path matters more than the queueing path in practice. A TLM2 socket has no analysis port, so a monitor cannot subscribe to it the way it subscribes to a TLM1 analysis port. The worked examples solve this the straightforward way: the initiator hands each completed payload to a monitor component (cloned, because the initiator reuses its payload object), and the monitor's `uvm_analysis_port` broadcasts it to the scoreboard. The scoreboard itself is an ordinary TLM1 subscriber — `uvm_analysis_imp` with a `write()` method — behind a `uvm_tlm_analysis_fifo` if it needs time to check. The TLM2 part of the testbench is only the initiator/target pair; everything downstream of the monitor is TLM1.
+
+### Worked example 1 — blocking initiator/target pair
+
+- The smallest useful TLM2 system: one initiator, one target, one blocking socket, and the golden payload. The target is a 1 KiB memory at `64'h1000..64'h13FF` with the full response-status rules from section 3 — address, burst, and byte-enable checks, in that order — and a 10 ns timing annotation per transport. The initiator writes the golden 8 bytes and reads them back through the same payload object. Nothing here is synthesizable; it is a testbench, and it is labelled as such.
+
+```systemverilog
+// tlm2_b_demo.sv -- minimal blocking-transport initiator/target pair.
+// UVM 1.2 / IEEE 1800.2. Simulation only: TLM2 sockets model
+// transactions; they are not synthesizable.
+`timescale 1ns/1ps
+import uvm_pkg::*;
+`include "uvm_macros.svh"
+
+class tlm2_mem_target extends uvm_component;
+  `uvm_component_utils(tlm2_mem_target)
+
+  // 1 KiB of memory at 64'h1000..64'h13FF, pre-filled with
+  // 8'hA0 + (offset & 8'h0F) so untouched bytes are verifiable.
+  localparam bit [63:0] MEM_BASE = 64'h1000;
+  localparam int MEM_SIZE = 1024;
+  byte unsigned mem[0:MEM_SIZE-1];
+
+  uvm_tlm_b_target_socket #(tlm2_mem_target) tgt_socket;
+
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+    tgt_socket = new("tgt_socket", this, this);
+    foreach (mem[i]) mem[i] = 8'hA0 + (i & 8'h0F);
+  endfunction
+
+  // The socket calls this task. The payload is owned by the
+  // initiator: the target fills it in and returns, and must not
+  // keep a reference to it after returning.
+  virtual task b_transport(uvm_tlm_generic_payload gp,
+                           uvm_tlm_time delay);
+    bit [63:0] addr = gp.get_address();
+    int unsigned len = gp.get_data_length();
+    int unsigned sw = gp.get_streaming_width();
+    byte unsigned be[];
+    byte unsigned data[];
+    bit ok_addr, ok_burst, ok_be;
+    gp.get_byte_enable(be);
+    gp.get_data(data);
+
+    // Target policy: streaming width 0, or wider than the data,
+    // is an invalid burst.
+    ok_burst = (sw != 0) && (sw <= len);
+    ok_addr = (addr >= MEM_BASE) &&
+              (addr - MEM_BASE + sw <= MEM_SIZE);
+    ok_be = 1;
+    foreach (be[i])
+      if (be[i] != 8'h00 && be[i] != 8'hFF) ok_be = 0;
+
+    if (!ok_burst)
+      gp.set_response_status(UVM_TLM_BURST_ERROR_RESPONSE);
+    else if (!ok_addr)
+      gp.set_response_status(UVM_TLM_ADDRESS_ERROR_RESPONSE);
+    else if (!ok_be)
+      gp.set_response_status(UVM_TLM_BYTE_ENABLE_ERROR_RESPONSE);
+    else begin
+      if (gp.is_write()) begin
+        for (int i = 0; i < len; i++)
+          if (be.size() == 0 || be[i % be.size()] == 8'hFF)
+            mem[addr - MEM_BASE + (i % sw)] = data[i];
+      end
+      else if (gp.is_read()) begin
+        byte unsigned rdata[];
+        rdata = new[len];
+        for (int i = 0; i < len; i++)
+          if (be.size() == 0 || be[i % be.size()] == 8'hFF)
+            rdata[i] = mem[addr - MEM_BASE + (i % sw)];
+        gp.set_data(rdata);
+      end
+      // UVM_TLM_IGNORE_COMMAND: no memory access, still OK.
+      gp.set_response_status(UVM_TLM_OK_RESPONSE);
+    end
+
+    // The DMI flag is a hint only in UVM SV (section 6): it
+    // tracks the address range, nothing more.
+    gp.set_dmi_allowed(ok_addr);
+
+    // Timing annotation: this target adds 10 ns per transport.
+    delay.incr(10ns, 1ns);
+  endtask
+endclass
+
+class tlm2_initiator extends uvm_component;
+  `uvm_component_utils(tlm2_initiator)
+
+  uvm_tlm_b_initiator_socket #(uvm_tlm_generic_payload) init_socket;
+
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+    init_socket = new("init_socket", this);
+  endfunction
+
+  virtual task run_phase(uvm_phase phase);
+    uvm_tlm_generic_payload gp;
+    uvm_tlm_time delay;
+    byte unsigned wdata[];
+    byte unsigned rdata[];
+
+    phase.raise_objection(this);
+
+    // Golden write: 8 bytes 01..08 at 64'h1000, all bytes
+    // enabled, streaming width 8, DMI hint set.
+    gp = uvm_tlm_generic_payload::type_id::create("gp");
+    gp.set_command(UVM_TLM_WRITE_COMMAND);
+    gp.set_address(64'h1000);
+    wdata = new[8];
+    foreach (wdata[i]) wdata[i] = i + 1;
+    gp.set_data(wdata);
+    gp.set_streaming_width(8);
+    begin
+      byte unsigned be[];
+      be = new[8];
+      foreach (be[i]) be[i] = 8'hFF;
+      gp.set_byte_enable(be);
+      gp.set_byte_enable_length(8);
+    end
+    gp.set_dmi_allowed(1);
+    gp.set_response_status(UVM_TLM_INCOMPLETE_RESPONSE);
+    delay = new("delay");
+    init_socket.b_transport(gp, delay);
+    if (!gp.is_response_ok())
+      `uvm_error("TLM2_B_DEMO", $sformatf("write failed: %s",
+                 gp.get_response_string()))
+    `uvm_info("TLM2_B_DEMO", $sformatf(
+      "write done, annotated delay %0.0f ns",
+      delay.get_abstime(1.0e-9)), UVM_LOW)
+
+    // Read-back through the same payload object: the initiator
+    // may reuse it across b_transport calls. Reset the delay
+    // first, or the second transaction inherits the first one's
+    // 10 ns annotation.
+    gp.set_command(UVM_TLM_READ_COMMAND);
+    gp.set_response_status(UVM_TLM_INCOMPLETE_RESPONSE);
+    delay.reset();
+    init_socket.b_transport(gp, delay);
+    if (!gp.is_response_ok())
+      `uvm_error("TLM2_B_DEMO", $sformatf("read failed: %s",
+                 gp.get_response_string()))
+    gp.get_data(rdata);
+    foreach (rdata[i])
+      if (rdata[i] != i + 1)
+        `uvm_error("TLM2_B_DEMO", $sformatf(
+          "read-back mismatch at byte %0d: got 8'h%02x, expected 8'h%02x",
+          i, rdata[i], i + 1))
+    `uvm_info("TLM2_B_DEMO", "read-back matches 01..08", UVM_LOW);
+
+    phase.drop_objection(this);
+  endtask
+endclass
+
+class tlm2_b_env extends uvm_env;
+  `uvm_component_utils(tlm2_b_env)
+  tlm2_initiator initiator;
+  tlm2_mem_target target;
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+  endfunction
+  virtual function void build_phase(uvm_phase phase);
+    initiator = tlm2_initiator::type_id::create("initiator", this);
+    target = tlm2_mem_target::type_id::create("target", this);
+  endfunction
+  virtual function void connect_phase(uvm_phase phase);
+    initiator.init_socket.connect(target.tgt_socket);
+  endfunction
+endclass
+
+class tlm2_b_test extends uvm_test;
+  `uvm_component_utils(tlm2_b_test)
+  tlm2_b_env env;
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+  endfunction
+  virtual function void build_phase(uvm_phase phase);
+    env = tlm2_b_env::type_id::create("env", this);
+  endfunction
+endclass
+
+module tlm2_b_demo;
+  initial run_test("tlm2_b_test");
+endmodule
+```
+
+- The numbers this demo must produce are the model's numbers: the write returns `UVM_TLM_OK_RESPONSE` with a 10 ns annotation, memory `64'h1000..64'h1007` holds `01 02 03 04 05 06 07 08`, and the read-back returns the same 8 bytes. The error paths are exercised by Worked example 3's directed checks: a write at `64'h2000` returns `UVM_TLM_ADDRESS_ERROR_RESPONSE`; streaming width 0 or 12 (wider than the 8-byte data) returns `UVM_TLM_BURST_ERROR_RESPONSE`; a byte-enable entry of `8'h0F` returns `UVM_TLM_BYTE_ENABLE_ERROR_RESPONSE`; and in every error case the memory is byte-identical to the pre-fill. The byte-enable variant (enables `FF 00 FF 00 FF 00 FF 00`) enables 4 of 8 bytes and leaves memory `01 A1 03 A3 05 A5 07 A7`; the streaming variant (16 bytes `01..10` at `64'h1200`, streaming width 4) is 4 beats and leaves memory `64'h1200..64'h1203` holding `0D 0E 0F 10`.
+
+### Worked example 2 — non-blocking four-phase target and phase checker
+
+- The non-blocking target runs the full 4-call handshake and checks every call against the 13-triple table from section 4. The target owns the one phase checker and checks each call once: the forward calls in `nb_transport_fw`, the backward calls in `run_phase` after they return. The initiator returns `UVM_TLM_ACCEPTED` at every step and sends `END_RESP` from its own `run_phase` after `BEGIN_RESP` arrives — the `COMPLETED` shortcut, where the initiator consumes the response inside `nb_transport_bw` itself, is checked by the Python model, not by this demo, because the nested call would reach the checker out of order. All waits are level-sensitive flags (`wait (pending_gp != null)`, `wait (resp_received)`), never bare events, so no wakeup can be missed if the request arrives before the waiter reaches the wait. The golden read returns the target's pre-fill bytes `A0..A7` — this target never saw the write from Worked example 1, so the known pre-fill is the check. Nothing here is synthesizable; it is a testbench, and it is labelled as such.
+
+```systemverilog
+// tlm2_nb_demo.sv -- non-blocking target, full four-phase base
+// protocol, with a phase checker that enforces the legal
+// (call, return, returned-phase) table. UVM 1.2 / IEEE 1800.2.
+// Simulation only.
+`timescale 1ns/1ps
+import uvm_pkg::*;
+`include "uvm_macros.svh"
+
+// Phase checker: one in-flight transaction at a time. It mirrors
+// the Python reference model in test_tlm2_model.py (13 legal
+// triples) and counts completed handshakes. The target owns the
+// one checker and checks every call: the fw calls in
+// nb_transport_fw, the bw calls in run_phase after they return.
+// ret_phase is the phase the callee returns in the ref argument;
+// for UVM_TLM_COMPLETED the checker ignores it.
+class tlm2_phase_checker extends uvm_object;
+  `uvm_object_utils(tlm2_phase_checker)
+
+  typedef enum {IDLE, REQ, END_REQ, RESP, DONE} state_e;
+  state_e state = IDLE;
+  int unsigned n_calls;
+  int unsigned n_completed;
+
+  function new(string name = "tlm2_phase_checker");
+    super.new(name);
+  endfunction
+
+  function void check(string dir, uvm_tlm_phase_e phase,
+                      uvm_tlm_sync_e sync,
+                      uvm_tlm_phase_e ret_phase);
+    n_calls++;
+    if (phase == UNINITIALIZED_PHASE)
+      `uvm_error("TLM2_PHASE", "UNINITIALIZED_PHASE must never be sent")
+    // ACCEPTED means the phase is unchanged; UPDATED with an
+    // unchanged phase is the delay-only case.
+    if (sync == UVM_TLM_ACCEPTED && ret_phase != phase)
+      `uvm_error("TLM2_PHASE", $sformatf(
+        "%s(%s) returned ACCEPTED with phase %s",
+        dir, phase.name(), ret_phase.name()))
+    case (state)
+      IDLE: begin
+        if (dir != "fw" || phase != BEGIN_REQ)
+          `uvm_error("TLM2_PHASE", $sformatf(
+            "first call must be fw(BEGIN_REQ), got %s(%s)",
+            dir, phase.name()))
+        else if (sync == UVM_TLM_COMPLETED) begin
+          state = DONE; n_completed++;
+        end
+        else if (sync == UVM_TLM_ACCEPTED) state = REQ;
+        else if (sync == UVM_TLM_UPDATED) begin
+          if (ret_phase == BEGIN_REQ) state = REQ;
+          else if (ret_phase == END_REQ) state = END_REQ;
+          else if (ret_phase == BEGIN_RESP) state = RESP;
+          else `uvm_error("TLM2_PHASE", $sformatf(
+            "fw(BEGIN_REQ) may not return UPDATED(%s)",
+            ret_phase.name()))
+        end
+      end
+      REQ: begin
+        if (dir != "bw" || phase != END_REQ)
+          `uvm_error("TLM2_PHASE", $sformatf(
+            "in REQ state only bw(END_REQ) is legal, got %s(%s)",
+            dir, phase.name()))
+        else if (sync == UVM_TLM_COMPLETED)
+          `uvm_error("TLM2_PHASE",
+            "bw(END_REQ) may not return UVM_TLM_COMPLETED: no response was sent")
+        else if (ret_phase != END_REQ)
+          `uvm_error("TLM2_PHASE", $sformatf(
+            "bw(END_REQ) returned %s with phase %s",
+            sync.name(), ret_phase.name()))
+        else state = END_REQ;
+      end
+      END_REQ: begin
+        if (dir != "bw" || phase != BEGIN_RESP)
+          `uvm_error("TLM2_PHASE", $sformatf(
+            "in END_REQ state only bw(BEGIN_RESP) is legal, got %s(%s)",
+            dir, phase.name()))
+        else if (sync == UVM_TLM_COMPLETED) begin
+          state = DONE; n_completed++;
+        end
+        else if (sync == UVM_TLM_ACCEPTED) state = RESP;
+        else if (sync == UVM_TLM_UPDATED) begin
+          if (ret_phase == BEGIN_RESP) state = RESP;
+          else if (ret_phase == END_RESP) begin
+            state = DONE; n_completed++;
+          end
+          else `uvm_error("TLM2_PHASE", $sformatf(
+            "bw(BEGIN_RESP) may not return UPDATED(%s)",
+            ret_phase.name()))
+        end
+      end
+      RESP: begin
+        if (dir != "fw" || phase != END_RESP)
+          `uvm_error("TLM2_PHASE", $sformatf(
+            "in RESP state only fw(END_RESP) is legal, got %s(%s)",
+            dir, phase.name()))
+        else if (sync != UVM_TLM_ACCEPTED && sync != UVM_TLM_COMPLETED)
+          `uvm_error("TLM2_PHASE", $sformatf(
+            "fw(END_RESP) may not return %s", sync.name()))
+        else begin
+          state = DONE; n_completed++;
+        end
+      end
+      DONE: `uvm_error("TLM2_PHASE", "call after the transaction completed")
+    endcase
+  endfunction
+endclass
+
+class tlm2_nb_target extends uvm_component;
+  `uvm_component_utils(tlm2_nb_target)
+
+  localparam bit [63:0] MEM_BASE = 64'h1000;
+  localparam int MEM_SIZE = 1024;
+  byte unsigned mem[0:MEM_SIZE-1];
+
+  uvm_tlm_nb_target_socket #(tlm2_nb_target) tgt_socket;
+  tlm2_phase_checker checker;
+
+  // One in-flight transaction at a time in this demo.
+  uvm_tlm_generic_payload pending_gp;
+  uvm_tlm_time pending_delay;
+
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+    tgt_socket = new("tgt_socket", this, this);
+    checker = tlm2_phase_checker::type_id::create("checker");
+    foreach (mem[i]) mem[i] = 8'hA0 + (i & 8'h0F);
+  endfunction
+
+  // Forward path: BEGIN_REQ arrives here, END_RESP closes the
+  // transaction here.
+  virtual function uvm_tlm_sync_e nb_transport_fw(
+      uvm_tlm_generic_payload gp,
+      ref uvm_tlm_phase_e phase,
+      input uvm_tlm_time delay);
+    uvm_tlm_sync_e sync;
+    if (phase == BEGIN_REQ) begin
+      if (pending_gp != null) begin
+        `uvm_error("TLM2_NB",
+          "target accepts one in-flight transaction in this demo")
+        sync = UVM_TLM_ACCEPTED;
+      end
+      else begin
+        pending_gp = gp;
+        pending_delay = delay;
+        sync = UVM_TLM_ACCEPTED;
+      end
+    end
+    else if (phase == END_RESP) begin
+      pending_gp = null;
+      sync = UVM_TLM_COMPLETED;
+    end
+    else begin
+      `uvm_error("TLM2_NB", $sformatf(
+        "target received illegal fw phase %s", phase.name()))
+      sync = UVM_TLM_ACCEPTED;
+    end
+    checker.check("fw", phase, sync, phase);
+    return sync;
+  endfunction
+
+  virtual task run_phase(uvm_phase phase);
+    uvm_tlm_generic_payload gp;
+    uvm_tlm_time delay;
+    uvm_tlm_phase_e p;
+    uvm_tlm_sync_e sync;
+    forever begin
+      // Level-sensitive wait: no event to miss if the request
+      // arrived before this task reached the wait.
+      wait (pending_gp != null);
+      gp = pending_gp;
+      delay = pending_delay;
+      // Request phase: 10 ns annotation, then END_REQ.
+      delay.incr(10ns, 1ns);
+      p = END_REQ;
+      sync = tgt_socket.nb_transport_bw(gp, p, delay);
+      checker.check("bw", END_REQ, sync, p);
+      // Response phase: fill the read data, set the status,
+      // 5 ns annotation, then BEGIN_RESP. This demo moves the
+      // golden in-range read only; the full address,
+      // byte-enable, and burst checks live in Worked example 1.
+      if (gp.is_read()) begin
+        byte unsigned rdata[];
+        int unsigned len = gp.get_data_length();
+        int unsigned sw = gp.get_streaming_width();
+        rdata = new[len];
+        for (int i = 0; i < len; i++)
+          rdata[i] = mem[gp.get_address() - MEM_BASE + (i % sw)];
+        gp.set_data(rdata);
+      end
+      gp.set_response_status(UVM_TLM_OK_RESPONSE);
+      delay.incr(5ns, 1ns);
+      p = BEGIN_RESP;
+      sync = tgt_socket.nb_transport_bw(gp, p, delay);
+      checker.check("bw", BEGIN_RESP, sync, p);
+      // The initiator answers with fw(END_RESP); wait for the
+      // close before accepting the next request, or this task
+      // would start a second END_REQ cycle on the same payload.
+      wait (pending_gp == null);
+    end
+  endtask
+endclass
+
+class tlm2_nb_initiator extends uvm_component;
+  `uvm_component_utils(tlm2_nb_initiator)
+
+  uvm_tlm_nb_initiator_socket #(tlm2_nb_initiator) init_socket;
+
+  // Set by nb_transport_bw when BEGIN_RESP arrives; run_phase
+  // waits on it (level-sensitive, so no wakeup can be missed).
+  bit resp_received;
+
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+    init_socket = new("init_socket", this, this);
+  endfunction
+
+  // Backward path: END_REQ and BEGIN_RESP arrive here. This demo
+  // returns ACCEPTED at every step (the full 4-call handshake)
+  // and lets run_phase send END_RESP.
+  virtual function uvm_tlm_sync_e nb_transport_bw(
+      uvm_tlm_generic_payload gp,
+      ref uvm_tlm_phase_e phase,
+      input uvm_tlm_time delay);
+    uvm_tlm_sync_e sync;
+    if (phase == END_REQ) begin
+      sync = UVM_TLM_ACCEPTED;
+    end
+    else if (phase == BEGIN_RESP) begin
+      if (!gp.is_response_ok())
+        `uvm_error("TLM2_NB", $sformatf("response error: %s",
+                   gp.get_response_string()))
+      resp_received = 1;
+      sync = UVM_TLM_ACCEPTED;
+    end
+    else begin
+      `uvm_error("TLM2_NB", $sformatf(
+        "initiator received illegal bw phase %s", phase.name()))
+      sync = UVM_TLM_ACCEPTED;
+    end
+    return sync;
+  endfunction
+
+  virtual task run_phase(uvm_phase phase);
+    uvm_tlm_generic_payload gp;
+    uvm_tlm_time delay;
+    uvm_tlm_phase_e p;
+    uvm_tlm_sync_e sync;
+    byte unsigned rdata[];
+
+    phase.raise_objection(this);
+
+    // Golden read: 8 bytes at 64'h1000, streaming width 8.
+    gp = uvm_tlm_generic_payload::type_id::create("gp");
+    gp.set_command(UVM_TLM_READ_COMMAND);
+    gp.set_address(64'h1000);
+    gp.set_data_length(8);
+    gp.set_streaming_width(8);
+    gp.set_response_status(UVM_TLM_INCOMPLETE_RESPONSE);
+    delay = new("delay");
+    p = BEGIN_REQ;
+    sync = init_socket.nb_transport_fw(gp, p, delay);
+    if (sync != UVM_TLM_ACCEPTED)
+      `uvm_error("TLM2_NB", $sformatf(
+        "BEGIN_REQ returned %s, expected UVM_TLM_ACCEPTED",
+        sync.name()))
+
+    // Wait for BEGIN_RESP, then close with END_RESP.
+    wait (resp_received);
+    p = END_RESP;
+    sync = init_socket.nb_transport_fw(gp, p, delay);
+    if (sync != UVM_TLM_COMPLETED && sync != UVM_TLM_ACCEPTED)
+      `uvm_error("TLM2_NB", $sformatf("END_RESP returned %s",
+                 sync.name()))
+
+    gp.get_data(rdata);
+    foreach (rdata[i])
+      if (rdata[i] != 8'hA0 + i)
+        `uvm_error("TLM2_NB", $sformatf(
+          "read-back mismatch at byte %0d: got 8'h%02x, expected 8'h%02x",
+          i, rdata[i], 8'hA0 + i))
+    `uvm_info("TLM2_NB",
+      "4-call handshake done, read-back matches A0..A7 (pre-fill)",
+      UVM_LOW);
+
+    phase.drop_objection(this);
+  endtask
+endclass
+
+class tlm2_nb_env extends uvm_env;
+  `uvm_component_utils(tlm2_nb_env)
+  tlm2_nb_initiator initiator;
+  tlm2_nb_target target;
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+  endfunction
+  virtual function void build_phase(uvm_phase phase);
+    initiator = tlm2_nb_initiator::type_id::create("initiator", this);
+    target = tlm2_nb_target::type_id::create("target", this);
+  endfunction
+  virtual function void connect_phase(uvm_phase phase);
+    initiator.init_socket.connect(target.tgt_socket);
+  endfunction
+  virtual function void report_phase(uvm_phase phase);
+    if (target.checker.n_calls != 4 || target.checker.n_completed != 1)
+      `uvm_error("TLM2_NB", $sformatf(
+        "expected 4 calls and 1 completed handshake, got %0d calls and %0d completed",
+        target.checker.n_calls, target.checker.n_completed))
+  endfunction
+endclass
+
+class tlm2_nb_test extends uvm_test;
+  `uvm_component_utils(tlm2_nb_test)
+  tlm2_nb_env env;
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+  endfunction
+  virtual function void build_phase(uvm_phase phase);
+    env = tlm2_nb_env::type_id::create("env", this);
+  endfunction
+endclass
+
+module tlm2_nb_demo;
+  initial run_test("tlm2_nb_test");
+endmodule
+```
+
+- The Python reference model is the exhaustive check for the protocol: it enumerates all 180 (call, return, returned-phase) combinations, walks the four handshake shapes through an explicit state machine and through a table-driven check, and rejects 10 illegal sequences through both. The excerpt below is the table and the shapes, verbatim from `test_tlm2_model.py`:
+
+```python
+# test_tlm2_model.py -- reference phase checker (excerpt). The full
+# model also checks the blocking golden transaction, byte-enable
+# and streaming arithmetic, and DMI ranges, each by two
+# independent implementations.
+LEGAL_TRIPLES = {
+    (("fw", "BEGIN_REQ"), "UVM_TLM_ACCEPTED", "BEGIN_REQ"),
+    (("fw", "BEGIN_REQ"), "UVM_TLM_UPDATED", "BEGIN_REQ"),  # delay-only
+    (("fw", "BEGIN_REQ"), "UVM_TLM_UPDATED", "END_REQ"),
+    (("fw", "BEGIN_REQ"), "UVM_TLM_UPDATED", "BEGIN_RESP"),  # END_REQ skipped
+    (("fw", "BEGIN_REQ"), "UVM_TLM_COMPLETED", None),
+    (("bw", "END_REQ"), "UVM_TLM_ACCEPTED", "END_REQ"),
+    (("bw", "END_REQ"), "UVM_TLM_UPDATED", "END_REQ"),  # delay-only
+    (("bw", "BEGIN_RESP"), "UVM_TLM_ACCEPTED", "BEGIN_RESP"),
+    (("bw", "BEGIN_RESP"), "UVM_TLM_UPDATED", "BEGIN_RESP"),  # delay-only
+    (("bw", "BEGIN_RESP"), "UVM_TLM_UPDATED", "END_RESP"),
+    (("bw", "BEGIN_RESP"), "UVM_TLM_COMPLETED", None),
+    (("fw", "END_RESP"), "UVM_TLM_ACCEPTED", "END_RESP"),
+    (("fw", "END_RESP"), "UVM_TLM_COMPLETED", None),
+}  # 13 legal (call, return, returned-phase) triples
+
+# The four handshake shapes, each walked by an explicit state
+# machine AND by a table-driven check, which must agree:
+FULL = [("fw", "BEGIN_REQ", "UVM_TLM_ACCEPTED", "BEGIN_REQ"),
+        ("bw", "END_REQ", "UVM_TLM_ACCEPTED", "END_REQ"),
+        ("bw", "BEGIN_RESP", "UVM_TLM_ACCEPTED", "BEGIN_RESP"),
+        ("fw", "END_RESP", "UVM_TLM_ACCEPTED", "END_RESP")]
+ON_RETURN = [("fw", "BEGIN_REQ", "UVM_TLM_UPDATED", "END_REQ"),
+             ("bw", "BEGIN_RESP", "UVM_TLM_ACCEPTED", "BEGIN_RESP"),
+             ("fw", "END_RESP", "UVM_TLM_ACCEPTED", "END_RESP")]
+SKIPPED = [("fw", "BEGIN_REQ", "UVM_TLM_UPDATED", "BEGIN_RESP"),
+           ("fw", "END_RESP", "UVM_TLM_ACCEPTED", "END_RESP")]
+SHORTCUT = [("fw", "BEGIN_REQ", "UVM_TLM_COMPLETED", None)]
+assert len(LEGAL_TRIPLES) == 13
+assert len(FULL) == 4 and len(ON_RETURN) == 3
+assert len(SKIPPED) == 2 and len(SHORTCUT) == 1
+```
+
+- The numbers this demo must produce: 4 `nb_transport` calls, 1 completed handshake, read-back `A0 A1 A2 A3 A4 A5 A6 A7`, and a total timing annotation of 15 ns at `END_RESP` — 10 ns added at `END_REQ` plus 5 ns at `BEGIN_RESP`. The demo exercises only the full handshake; the 3-call, 2-call, and 1-call shapes are exercised by the Python model, which is the executable check for them.
+
+### Worked example 3 — randomized scoreboard testbench
+
+- The testbench that proves the model moves transactions correctly: a randomized initiator drives 64 transactions through the blocking socket — address, length, streaming width, byte-enable pattern, and DMI hint all randomized — and then 8 directed golden checks. The target is `tlm2_mem_target` from Worked example 1, reused verbatim (compile both files together). The observation path is TLM1, as section 7 describes: after each `b_transport` returns, the initiator hands the completed payload to a monitor, which clones it — the initiator reuses its payload object for the next transaction, so the scoreboard must never see the live object — and the monitor's analysis port broadcasts the clone to the scoreboard. The scoreboard keeps its own reference memory (same 1 KiB, same pre-fill, same write rules) and checks every payload against it: the response status must match the target's rules (burst, then address, then byte-enable, then OK), the DMI hint must track the address range, a write must update the reference memory exactly as the target did, and a read must return the reference memory's bytes. Nothing here is synthesizable; it is a testbench, and it is labelled as such.
+
+```systemverilog
+// tlm2_scoreboard_tb.sv -- scoreboard testbench: 64 randomized
+// payloads plus 8 directed golden checks through the blocking
+// socket. UVM 1.2 / IEEE 1800.2. Simulation only.
+// Reuses tlm2_mem_target from tlm2_b_demo.sv (Worked example 1).
+`timescale 1ns/1ps
+import uvm_pkg::*;
+`include "uvm_macros.svh"
+
+class tlm2_monitor extends uvm_component;
+  `uvm_component_utils(tlm2_monitor)
+
+  uvm_analysis_port #(uvm_tlm_generic_payload) mon_ap;
+
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+    mon_ap = new("mon_ap", this);
+  endfunction
+
+  // The initiator calls this after each b_transport returns, so
+  // the monitor sees only completed payloads. It clones the
+  // payload: the initiator reuses its gp object for the next
+  // transaction, and the scoreboard must not see that reuse.
+  function void observe(uvm_tlm_generic_payload gp);
+    uvm_tlm_generic_payload gp_c;
+    if (!$cast(gp_c, gp.clone()))
+      `uvm_error("TLM2_MON", "payload clone failed")
+    else
+      mon_ap.write(gp_c);
+  endfunction
+endclass
+
+class tlm2_scoreboard extends uvm_component;
+  `uvm_component_utils(tlm2_scoreboard)
+
+  uvm_analysis_imp #(uvm_tlm_generic_payload, tlm2_scoreboard) sb_imp;
+
+  // Reference memory: the same 1 KiB at 64'h1000..64'h13FF,
+  // same pre-fill, same write rules as the target.
+  localparam bit [63:0] MEM_BASE = 64'h1000;
+  localparam int MEM_SIZE = 1024;
+  byte unsigned ref_mem[0:MEM_SIZE-1];
+
+  int unsigned n_checked;
+  int unsigned n_errors;
+
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+    sb_imp = new("sb_imp", this);
+    foreach (ref_mem[i]) ref_mem[i] = 8'hA0 + (i & 8'h0F);
+  endfunction
+
+  function bit be_has_bad(byte unsigned be[]);
+    foreach (be[i])
+      if (be[i] != 8'h00 && be[i] != 8'hFF) return 1;
+    return 0;
+  endfunction
+
+  virtual function void write(uvm_tlm_generic_payload gp);
+    bit [63:0] addr = gp.get_address();
+    int unsigned len = gp.get_data_length();
+    int unsigned sw = gp.get_streaming_width();
+    byte unsigned be[];
+    byte unsigned data[];
+    bit in_range;
+    gp.get_byte_enable(be);
+    gp.get_data(data);
+    n_checked++;
+
+    in_range = (addr >= MEM_BASE) &&
+               (addr - MEM_BASE + sw <= MEM_SIZE);
+
+    // The response status must match the target's rules, in the
+    // same order the target applies them: burst, address,
+    // byte-enable, then OK.
+    if (sw == 0 || sw > len) begin
+      if (gp.get_response_status() != UVM_TLM_BURST_ERROR_RESPONSE) begin
+        `uvm_error("TLM2_SB", "expected UVM_TLM_BURST_ERROR_RESPONSE")
+        n_errors++;
+      end
+    end
+    else if (!in_range) begin
+      if (gp.get_response_status() != UVM_TLM_ADDRESS_ERROR_RESPONSE) begin
+        `uvm_error("TLM2_SB", "expected UVM_TLM_ADDRESS_ERROR_RESPONSE")
+        n_errors++;
+      end
+    end
+    else if (be_has_bad(be)) begin
+      if (gp.get_response_status() != UVM_TLM_BYTE_ENABLE_ERROR_RESPONSE) begin
+        `uvm_error("TLM2_SB", "expected UVM_TLM_BYTE_ENABLE_ERROR_RESPONSE")
+        n_errors++;
+      end
+    end
+    else begin
+      if (!gp.is_response_ok()) begin
+        `uvm_error("TLM2_SB", $sformatf("in-range transaction failed: %s",
+                   gp.get_response_string()))
+        n_errors++;
+      end
+      // The DMI hint must track the address range.
+      if (gp.is_dmi_allowed() != in_range) begin
+        `uvm_error("TLM2_SB", "DMI hint does not match the address range")
+        n_errors++;
+      end
+      if (gp.is_write()) begin
+        for (int i = 0; i < len; i++)
+          if (be.size() == 0 || be[i % be.size()] == 8'hFF)
+            ref_mem[addr - MEM_BASE + (i % sw)] = data[i];
+      end
+      else if (gp.is_read()) begin
+        for (int i = 0; i < len; i++)
+          if (be.size() == 0 || be[i % be.size()] == 8'hFF)
+            if (data[i] != ref_mem[addr - MEM_BASE + (i % sw)]) begin
+              `uvm_error("TLM2_SB", $sformatf(
+                "read mismatch at 64'h%0h byte %0d: got 8'h%02x, expected 8'h%02x",
+                addr + (i % sw), i, data[i],
+                ref_mem[addr - MEM_BASE + (i % sw)]))
+              n_errors++;
+            end
+      end
+      // UVM_TLM_IGNORE_COMMAND: no check, no memory change.
+    end
+  endfunction
+endclass
+
+class tlm2_rand_initiator extends uvm_component;
+  `uvm_component_utils(tlm2_rand_initiator)
+
+  uvm_tlm_b_initiator_socket #(uvm_tlm_generic_payload) init_socket;
+  tlm2_monitor monitor; // set by the env in connect_phase
+
+  uvm_tlm_generic_payload gp;
+  uvm_tlm_time delay;
+
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+    init_socket = new("init_socket", this);
+  endfunction
+
+  virtual function void build_phase(uvm_phase phase);
+    gp = uvm_tlm_generic_payload::type_id::create("gp");
+    delay = new("delay");
+  endfunction
+
+  // One transaction: fill the payload, transport it, hand the
+  // completed payload to the monitor.
+  task send_and_observe(uvm_tlm_command_e cmd, bit [63:0] addr,
+                        byte unsigned data[], byte unsigned be[],
+                        int unsigned sw, bit dmi_hint);
+    gp.set_command(cmd);
+    gp.set_address(addr);
+    gp.set_data(data);
+    gp.set_data_length(data.size());
+    gp.set_streaming_width(sw);
+    gp.set_byte_enable(be);
+    gp.set_byte_enable_length(be.size());
+    gp.set_dmi_allowed(dmi_hint);
+    gp.set_response_status(UVM_TLM_INCOMPLETE_RESPONSE);
+    delay.reset();
+    init_socket.b_transport(gp, delay);
+    monitor.observe(gp);
+  endtask
+
+  virtual task run_phase(uvm_phase phase);
+    int unsigned len, sw, r, n_be;
+    bit [63:0] addr;
+    bit is_read, dmi_hint;
+    byte unsigned data[];
+    byte unsigned be[];
+
+    phase.raise_objection(this);
+
+    // 64 randomized transactions: address (usually in range,
+    // sometimes out), length 1..16, streaming width from
+    // {1, 2, 4, 8, 16} (so sw > len happens and exercises the
+    // burst-error path), read or write, byte enables (none, a
+    // 2-byte repeating pattern, a full 8-byte pattern, or a
+    // 16-byte pattern), and a random DMI hint.
+    for (int t = 0; t < 64; t++) begin
+      assert(std::randomize(len) with { len inside {[1:16]}; });
+      assert(std::randomize(sw) with { sw inside {1, 2, 4, 8, 16}; });
+      assert(std::randomize(r) with { r inside {[0:3]}; });
+      if (r == 0)
+        addr = 64'h2000 + $urandom_range(255, 0); // out of range
+      else
+        addr = 64'h1000 + $urandom_range(1023, 0); // in range
+      is_read = ($urandom_range(1, 0) == 1);
+      dmi_hint = ($urandom_range(1, 0) == 1);
+      data = new[len];
+      foreach (data[i]) data[i] = $urandom_range(255, 0);
+      assert(std::randomize(n_be) with { n_be inside {0, 2, 8, 16}; });
+      be = new[n_be];
+      foreach (be[i])
+        be[i] = ($urandom_range(1, 0) == 1) ? 8'hFF : 8'h00;
+      send_and_observe(is_read ? UVM_TLM_READ_COMMAND
+                               : UVM_TLM_WRITE_COMMAND,
+                       addr, data, be, sw, dmi_hint);
+    end
+
+    // 8 directed golden checks (the Python model's values).
+    begin
+      byte unsigned d8[];
+      byte unsigned be8[];
+      byte unsigned be_alt[];
+      byte unsigned be_bad[];
+      byte unsigned d16[];
+      byte unsigned be_none[];
+      d8 = new[8];
+      foreach (d8[i]) d8[i] = i + 1;
+      be8 = new[8];
+      foreach (be8[i]) be8[i] = 8'hFF;
+      be_alt = new[8];
+      foreach (be_alt[i]) be_alt[i] = (i % 2 == 0) ? 8'hFF : 8'h00;
+      be_bad = new[8];
+      foreach (be_bad[i]) be_bad[i] = 8'hFF;
+      be_bad[1] = 8'h0F;
+      d16 = new[16];
+      foreach (d16[i]) d16[i] = i + 1;
+      be_none = new[0];
+      // 1. Golden write, 2. golden read-back.
+      send_and_observe(UVM_TLM_WRITE_COMMAND, 64'h1000, d8, be8, 8, 1);
+      send_and_observe(UVM_TLM_READ_COMMAND, 64'h1000, d8, be8, 8, 1);
+      // 3. Byte-enable variant: 4 of 8 bytes land.
+      send_and_observe(UVM_TLM_WRITE_COMMAND, 64'h1000, d8, be_alt, 8, 1);
+      // 4. Streaming variant: 16 bytes at 64'h1200, width 4.
+      send_and_observe(UVM_TLM_WRITE_COMMAND, 64'h1200, d16, be_none, 4, 1);
+      // 5. Address error. 6. Burst error (width 0).
+      send_and_observe(UVM_TLM_WRITE_COMMAND, 64'h2000, d8, be8, 8, 0);
+      send_and_observe(UVM_TLM_WRITE_COMMAND, 64'h1000, d8, be8, 0, 1);
+      // 7. Byte-enable error. 8. IGNORE command.
+      send_and_observe(UVM_TLM_WRITE_COMMAND, 64'h1000, d8, be_bad, 8, 1);
+      send_and_observe(UVM_TLM_IGNORE_COMMAND, 64'h1000, d8, be8, 8, 1);
+    end
+
+    phase.drop_objection(this);
+  endtask
+endclass
+
+class tlm2_sb_env extends uvm_env;
+  `uvm_component_utils(tlm2_sb_env)
+  tlm2_rand_initiator initiator;
+  tlm2_mem_target target;
+  tlm2_monitor monitor;
+  tlm2_scoreboard scoreboard;
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+  endfunction
+  virtual function void build_phase(uvm_phase phase);
+    initiator = tlm2_rand_initiator::type_id::create("initiator", this);
+    target = tlm2_mem_target::type_id::create("target", this);
+    monitor = tlm2_monitor::type_id::create("monitor", this);
+    scoreboard = tlm2_scoreboard::type_id::create("scoreboard", this);
+  endfunction
+  virtual function void connect_phase(uvm_phase phase);
+    initiator.init_socket.connect(target.tgt_socket);
+    initiator.monitor = monitor;
+    monitor.mon_ap.connect(scoreboard.sb_imp);
+  endfunction
+  virtual function void report_phase(uvm_phase phase);
+    if (scoreboard.n_checked != 72 || scoreboard.n_errors != 0)
+      `uvm_error("TLM2_SB", $sformatf(
+        "expected 72 checked and 0 errors, got %0d checked and %0d errors",
+        scoreboard.n_checked, scoreboard.n_errors))
+  endfunction
+endclass
+
+class tlm2_sb_test extends uvm_test;
+  `uvm_component_utils(tlm2_sb_test)
+  tlm2_sb_env env;
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+  endfunction
+  virtual function void build_phase(uvm_phase phase);
+    env = tlm2_sb_env::type_id::create("env", this);
+  endfunction
+endclass
+
+module tlm2_scoreboard_tb;
+  initial run_test("tlm2_sb_test");
+endmodule
+```
+
+- The pass criterion is exact: 72 transactions checked (64 randomized + 8 directed) and 0 errors. The randomized half exercises what the directed half cannot: out-of-range addresses (1 in 4 transactions), streaming widths wider than the data length (the burst-error path), short repeating byte-enable patterns, and reads of bytes written by earlier randomized writes — the scoreboard's reference memory is the only thing that ties a read back to the write that produced it, and a single shared implementation of the write rules would hide a bug in both. The scoreboard and the target implement the write rules independently (the target in SystemVerilog, the reference model in Python, the scoreboard in SystemVerilog from the same rules), and the directed checks anchor them to the model's computed values: golden write and read-back `01..08`, byte-enable variant leaving `01 A1 03 A3 05 A5 07 A7`, streaming variant leaving `0D 0E 0F 10` at `64'h1200..64'h1203`, and the four error/ignore responses.
+
+### Common pitfalls
+
+- Reusing a payload that is still owned by the target. For blocking transport the rule is simple — reuse is legal after `b_transport` returns — but for non-blocking transport the payload is owned by the target from `BEGIN_REQ` until `END_RESP` or `UVM_TLM_COMPLETED`. An initiator that re-randomizes the payload while the target still holds it corrupts the transaction in flight, and the failure looks like a target bug. The monitor in Worked example 3 clones the payload for exactly this reason.
+- Forgetting `set_response_status`. A target that returns from `b_transport` (or sends `BEGIN_RESP`) without setting the status leaves the payload at `UVM_TLM_INCOMPLETE_RESPONSE`, and `is_response_ok()` returns false for a transaction that actually succeeded. The initiator cannot distinguish a forgotten status from a failed transaction, so the scoreboard must treat `INCOMPLETE` on return as an error, not as "not finished yet".
+- Confusing byte enables with streaming width. They are independent and they compose: byte enables select which data bytes are active (`8'hFF` on, `8'h00` off, anything else an error), streaming width folds the address (byte `i` lands at `addr + (i % streaming_width)`). A 16-byte write with streaming width 4 and enables `FF 00 FF 00` repeated does not write 8 bytes to 8 addresses — it writes 4 enabled bytes to 4 addresses, with the last beat winning each one. Test them separately before combining them, which is what the directed checks in Worked example 3 do.
+- Phase-sequence violations. The four most common ones are sending `BEGIN_RESP` on the forward path (it is a backward-path phase), returning `UVM_TLM_COMPLETED` from `bw(END_REQ)` (no response has been sent), sending `END_RESP` before `BEGIN_RESP`, and sending `UNINITIALIZED_PHASE` — usually by declaring a phase variable, never assigning it, and passing it into `nb_transport_fw`. The phase checker in Worked example 2 catches all four, and the Python model rejects 10 illegal sequences.
+- Treating `b_transport` like `nb_transport`. `b_transport` is a task that returns only when the transaction is complete, and for reads the data is already in the payload when it returns — there is no callback to wait for. A testbench that sends a read with `b_transport` and then waits for a response event waits forever.
+- Assuming DMI works in UVM SystemVerilog. It does not — section 6. A testbench that expects `get_direct_mem_ptr` to return a usable pointer, or that treats `set_dmi_allowed(1)` as a grant, will compile the hint and then read through the socket anyway. Across the UVMC boundary, a SystemC initiator's DMI calls into an SV target are ignored, so the SystemC side must fall back to transport for every access.
+- Using the SystemC spellings and APIs in UVM code. `TLM_ACCEPTED` (no `UVM_` prefix), `set_data_ptr`, `set_byte_enable_ptr`, `set_gp_option`, and the combined `uvm_tlm_initiator_socket` / `uvm_tlm_target_socket` do not exist in UVM 1.2. None of them produces a helpful error — the compiler reports an unknown identifier or an unknown member, and the fix is the UVM spelling (`UVM_TLM_ACCEPTED`, `set_data` / `get_data`, no `gp_option`, split blocking/non-blocking sockets).
+- Connecting a socket to a FIFO. Sockets connect only to sockets. The connection `init_socket.connect(fifo.put_export)` does not elaborate; the fix is an adapter component (section 7), not a cast. Similarly, a socket has no analysis port — a monitor taps the payload at the initiator or target, as Worked example 3 does.
+- Not resetting the timing annotation between transactions. The `uvm_tlm_time` object is passed by handle and mutated by the target, so the second transaction on a reused delay object starts with the first one's annotation still in it. Call `delay.reset()` before each transport — the worked examples do — or create a fresh delay object per transaction.
+
+### Summary
+
+UVM TLM2 moves one transaction type, the generic payload, through blocking or non-blocking sockets: `b_transport` for one call that returns complete, `nb_transport_fw`/`nb_transport_bw` for a pipelined four-phase protocol with a timing annotation, and a DMI/debug layer that exists in SystemC but not in UVM SystemVerilog — proven by a scoreboard that drives 64 randomized payloads and 8 directed golden checks through the socket and checks every byte end to end.
+
+### Sources
+
+- Accellera UVM 1.2 User Guide (IEEE 1800.2-2020) — the standard this topic implements.
+- UVM 1.2 Class Reference, Verification Academy (uvm_tlm_generic_payload, uvm_tlm_phase_e, uvm_tlm_sync_e, uvm_tlm_time, uvm_tlm_b_* / uvm_tlm_nb_* sockets, uvm_tlm_if) — consulted 2026-12-03 for every API name, enum value, and method signature quoted here.
+- UVM 1.2 API Specification, AMIQ / Specador (PDF) — consulted 2026-12-03 to confirm the socket class list (no combined initiator/target socket in UVM 1.2), the `uvm_tlm_time` method list (no `get_time` / `set_time`), the absence of `set_data_ptr` / `set_byte_enable_ptr`, and the absence of `get_direct_mem_ptr`, `transport_dbg`, and `uvm_tlm_dmi` from the UVM SV subset.
+- IEEE 1666-2011, SystemC Language Reference Manual, TLM-2.0 (generic payload, base protocol, DMI, debug transport) — the SystemC side of the boundary, including `tlm_gp.h` (`tlm_gp_option`, `set_gp_option` / `get_gp_option`) consulted 2026-12-03.
+- chipverify.com, UVM TLM sockets — consulted 2026-12-03 for the socket usage idioms (`b_transport` task, `nb_transport_fw` / `nb_transport_bw` signatures, socket construction and connection).
+- UVMC TLM Review — consulted 2026-12-03 for the statement that DMI and debug interface calls into an SV target are ignored because they are not implemented in SV.
+- `test_tlm2_model.py` (this topic's Python reference model) — computes every derived number quoted in this topic by two independent implementations: the 13 legal phase triples, the 4 / 3 / 2 / 1 handshake call counts, the golden blocking transaction (`01..08` at `64'h1000`, read-back `01..08`), the byte-enable variant (4 of 8 enabled, memory `01 A1 03 A3 05 A5 07 A7`), the streaming variant (4 beats, memory `0D 0E 0F 10` at `64'h1200..64'h1203`), the 15 ns non-blocking annotation (10 ns + 5 ns), and the DMI grant/invalidation ranges.
+
+## cocotb 2.x migration guide — porting a 1.x testbench to async/await, LogicArray, and the 2.1 concurrency primitives
+*Area: cocotb · Added: 2026-12-03*
+
+### What it is / when you reach for it
+
+cocotb 2.0.0, released 2025-09-12, is a major, API-breaking release of the Python testbench framework: generator coroutines, `cocotb.fork()`, `BinaryValue`, `TestFactory`, and `units=` are gone or renamed, and the replacements — `async`/`await`, `cocotb.start_soon()`, `Logic`/`LogicArray`, `@cocotb.parametrize`, and `unit=` — are not drop-in renames. Most cocotb examples on the web, in books, and in older repositories are still written in the 1.x style, so a working 1.x bench does not port by running a search-and-replace: the scheduler semantics changed (a forked task no longer runs immediately), value indexing flipped, and several 1.x idioms fail silently rather than loudly. cocotb 2.1.0, released 2026-08-30, is backwards compatible with 2.0 and adds structured concurrency (`gather`, `select`, `wait`, `TaskManager`) and test control (`cocotb.end_test()`, an experimental pytest plugin); this topic covers both releases. cocotb 2.2.0.dev49, dated 2026-12-01, is a development release — anything from it in this topic is labelled dev-only.
+
+Reach for this guide when a 1.x testbench has to move to 2.x: a bench that still uses `@cocotb.coroutine` and `yield`, a CI flow pinned to cocotb 1.9, or a new project that must build on 2.x while its reference examples are 1.x. Do not reach for it to learn cocotb from scratch — the wiki's cocotb core topic covers the testbench shape first, and this topic assumes a bench that already drives a DUT. The migration itself is two steps (section 1), and every later section is one change family with the exact 1.x → 2.x mapping; Worked example 1 ports one complete bench line by line, Worked example 2 is the indexing lab, and Worked example 3 adopts the 2.1 concurrency primitives.
+
+### 1. The two-step migration
+
+- The official upgrade guide prescribes two steps, in order, and the order is the point: (1) upgrade to cocotb 1.9 and resolve ALL deprecation warnings, keeping the bench operational; (2) move to 2.0 from a known-good, committed state, run the tests, replace the outdated constructs, and repeat. Step 1 turns the migration surface into a warning list while the bench still runs; step 2 is then mechanical replacement plus test runs, not archaeology.
+- Commit between the steps. The 1.9 state — warnings resolved, tests green — is the fallback if a 2.0 replacement misbehaves, and it is the state the diff is read against. A bench that jumps straight from 1.8 or earlier to 2.0 meets the removed APIs and the renamed APIs at the same time, with no warning list to work from.
+- Work through the removals in the order of this topic: coroutines first (section 2), then values (section 3), then handles (section 4), then the test harness (sections 5–7), then the runner and environment (section 8), then Clock and time (section 9). The families are a work order, not a staging plan — nothing compiles until all of them are done.
+- The numbers that anchor this topic: 2.0.0 released 2025-09-12, 2.1.0 released 2026-08-30 (backwards compatible with 2.0), and 2.2.0.dev49 dated 2026-12-01 is a dev release. The Python model (`test_cocotb2x_migration.py`) verifies every derived number quoted here by two independent implementations.
+
+### 2. Coroutines — fork, coroutine, and start_soon
+
+- `@cocotb.coroutine` and generator coroutines are REMOVED in 2.0: a test or driver written as `def` with `yield` becomes `async def` with `await`. Drop the decorator and its import; every `yield` becomes an `await`, with one exception below.
+- `yield [t1, t2]` — waiting for the first of several triggers — becomes `await First(t1, t2)`. Every other `yield` becomes a plain `await` of the same trigger or coroutine.
+- `cocotb.fork()` is REMOVED in 2.0 (it was deprecated in 1.7.0) — use `cocotb.start_soon()`. The difference is scheduling, not spelling: `fork` ran the coroutine immediately, up to its first `await`, on the calling task's stack — a re-entrant scheduler that produced hard-to-reproduce bugs — while `start_soon` defers the task: it runs "soon", after the current task yields. Code that depended on the forked task having run before the next line is the most common silent break in a migration.
+- To force a started task to run, `await NullTrigger()` after `start_soon()`: the null trigger yields control to the scheduler once, which lets the started task run to its first `await`. Worked example 1 uses exactly this shape.
+- Exceptions raised before a task's first `await` now surface when the task is awaited, not at the `start_soon()` call. A `start_soon()` that looks successful can therefore hide a failure until the `await task` line — check the awaited result, and do not treat a quiet `start_soon()` as a passing task.
+- `cocotb.start()` is DEPRECATED — use `cocotb.start_soon()` and drop the `await` before it: `start_soon` returns a `Task` directly and is not itself awaited.
+- `Event.data`, `Event.set(data=...)`, and `Event.name` are DEPRECATED: keep the data in an adjacent variable or a class attribute instead of on the event. An event is a notification, not a mailbox.
+
+### 3. Values — BinaryValue to Logic and LogicArray
+
+- `BinaryValue` and `BinaryRepresentation` are REMOVED in 2.0 — use `Logic` for a single value and `LogicArray` for a vector. Construction is explicit about signedness: `LogicArray.from_unsigned(n, width)`, `LogicArray.from_signed(n, width)`, `LogicArray.from_bytes(b, byteorder=)`. Reading is explicit too: `.to_unsigned()`, `.to_signed()`, `.to_bytes(byteorder=)`, and `str()`.
+- The old accessors map one to one: `.integer` becomes `.to_unsigned()`, `.signed_integer` becomes `.to_signed()`, `.binstr` becomes `str()`. There is no attribute that still answers to the old names — `.integer` on a `LogicArray` is an `AttributeError`, not a deprecation warning.
+- There is NO arithmetic on a `LogicArray`: `val + 1` does not work. Convert to `int` first, do the arithmetic, then assign the result back with setitem — `val[:] = val_int * 3` assigns the whole array. The guide's own example, for a `LogicArray(12, 8)`, is arithmetic on the converted `int`: `8 * int` is 96, `int << 2` is 48, `int / 6` is 2.0, and `-int` is -12.
+- `LogicArray`s are fixed size, and oversize assignment raises `ValueError`: assigning a value that does not fit the width is an error, where `BinaryValue` silently truncated it and emitted a `RuntimeWarning`. A bench that relied on silent truncation now fails loudly at the assignment — which is the point, but the failure lands in the middle of a drive loop, so audit every assignment whose value can exceed the width.
+- There is no `big_endian` / bit-endianness concept on a `LogicArray`. A partial assignment must give an explicit slice matching the value size.
+- A dynamic-sized `BinaryValue` — one constructed with no `n_bits` — has no equivalent: rebind the variable to a new `LogicArray` of the size you need instead of resizing in place.
+- THE INDEXING CHANGE. `BinaryValue` indexed left-to-right: index 0 is the leftmost bit, the MSB. `LogicArray` follows the HDL range: `LogicArray(10, 4)` defaults to `Range(3, "downto", 0)`, so index 0 is the RIGHTMOST bit, the LSB. The numbers, verified by the model two ways (bit-shifts and string positions): `BinaryValue(10, 4)` has `[0] == 1` and `[3] == 0`, while `LogicArray(10, 4)` has `[0] == 0` and `[3] == 1`. Both describe the same four bits, `1010`. To keep the old scheme, construct the `LogicArray` with an ascending range, `Range(0, 3)` for a 4-bit value — in general `Range(0, range - 1)` — and index 0 is the leftmost bit again.
+- The conversion numbers for `LogicArray(10, 4)`, verified by the model two ways (arithmetic and bit-string): `.to_unsigned()` is 10, `.to_signed()` is -6, and `str()` is `"1010"`. `LogicArray.from_unsigned(10, 4)` round-trips back to 10, and `LogicArray.from_signed(-6, 4)` has the same bits, `1010`, and `.to_unsigned()` 10.
+
+### 4. Handles — Logic, LogicArray, Array, and the compat bridge
+
+- Scalar logic handles now return `Logic` and array handles return `LogicArray` (they returned `BinaryValue`); arrayed handles return `Array` (they returned a plain `list`). A loop that indexed an arrayed handle expecting a list still works element-wise, but `isinstance(x, list)` checks and list methods do not.
+- The deliberate compat bridge: equality with `int`/`str`/`bool`, `len()`, and `int()`/`str()`/`bool()` casts work the SAME for `Logic`/`LogicArray` as they did for `BinaryValue`. A check written as `if dut.ready.value == 1:` or `int(dut.count.value)` needs no change — the bridge was built so that read-side comparisons survive the migration untouched. What changed is construction and arithmetic, not comparison.
+- Handle properties grew: `LogicArrayObject`, `ArrayObject`, and `StringObject` gain `.range`, `.left`, `.direction`, and `.right` — the range of the handle, so a bench can ask a signal for its own bounds instead of hard-coding them. `HierarchyObject` gains `_keys()`, `_values()`, and `_items()`, plus `handle["child"]` getitem syntax for descending into a hierarchy by name.
+- Removals and renames on handles: `ConstantObject` is removed — use `handle.is_const`; `handle._id()` is deprecated — use `handle["child"]` getitem; `handle._log`, `Task.log`, and `Trigger.log` are made private — use `cocotb.log`. Iteration and `len()` of `IntegerObject`, `EnumObject`, and `RealObject` are removed. `cocotb.decorators.public` is removed, unmaintained WaveDrom support is removed, and the `cocotb.ANSI` module is removed.
+
+### 5. TestFactory to parametrize
+
+- `TestFactory` is DEPRECATED — use `@cocotb.parametrize`, added in 2.0.0b1. `TestFactory.add_option()` arguments become `@parametrize` arguments: `factory.add_option("width", [8, 16])` becomes `@cocotb.parametrize(width=[8, 16])`. `generate_tests()` goes away entirely; its arguments move to `@cocotb.test` — `prefix` and `postfix` become the `name` argument on `@cocotb.test`.
+- The decorator order is `@cocotb.parametrize(...)` above `@cocotb.test()`, and the test function takes the parameters as arguments: `@cocotb.parametrize(width=[8, 16])` over `async def fifo_smoke(dut, width)` produces two tests, one per width. Worked example 1 shows the before and after side by side.
+- In 2.1, `@cocotb.parametrize` is stackable — several `@parametrize` decorators multiply out into the full combination of cases — and `@cocotb.skipif` and `@cocotb.xfail` are new stackable decorators for conditional skips and expected failures.
+
+### 6. Join, kill, and cancel — ending tasks cleanly
+
+- `Join` and `Task.join()` are DEPRECATED — simply `await task`. Awaiting a `Task` returns its result, not the task itself. To tell WHICH task finished when several are awaited together in a `First`, use `TaskComplete` / `task.complete`: await each task's completion trigger inside the `First` and see which one fired. Worked example 3 shows both shapes.
+- `Task.kill()` becomes `Task.cancel()`, and the semantics change with the name: `kill` stopped a task immediately, on the calling task's stack (the same re-entrancy problem as `fork`); `cancel` SCHEDULES the stop and throws `asyncio.CancelledError` into the task, so `finally` blocks and context managers run their cleanup. A task that holds a resource must release it in `finally`, not after the `await`, because the `await` after a `cancel` never returns normally.
+- Tasks are NOT done immediately after `cancel()`: `await NullTrigger()` first, and only then is `task.done()` `True`. A check written as `task.cancel(); assert task.done()` fails on 2.x — the assertion needs the `NullTrigger` in between.
+- Running tasks are cancelled at test end: a bench that leaves a driver task running when the test returns does not leak it — cocotb cancels it — but the cancellation still throws into the task, so the task's cleanup must be safe to run at test end.
+- Squashing `CancelledError` makes cocotb raise `RuntimeError`: a handler that catches `BaseException` (or a bare `except:`) and swallows the cancellation breaks the scheduler's bookkeeping. Catch only `Exception`, or catch `CancelledError` first and re-raise it.
+
+### 7. Test outcomes — pass_test, TestFailure, and TestError
+
+- `TestSuccess` is DEPRECATED — use `cocotb.pass_test()`, introduced in 2.0.0b1. But `cocotb.pass_test()` itself is DEPRECATED in 2.1 — use `cocotb.skip()` to skip a test or `cocotb.end_test()` to end it (section 11). This is the deprecation trap of the migration: a bench that migrates `TestSuccess` to `pass_test()` in the 2.0 step must migrate it again in the 2.1 step, so skip the intermediate form and go straight to `skip()` / `end_test()` when the target is 2.1.
+- `TestFailure` is REMOVED — use a plain `assert` with a message. `TestError` is REMOVED — raise a more appropriate exception type. `cocotb.result.TestComplete`, `TestError`, and `TestFailure` are removed along with them; the `cocotb.result` module no longer carries test-outcome exceptions.
+- The rule behind the removals: a failed test is an assertion failure or an exception, not a special result object. A bench that raised `TestFailure("...")` to fail with a message raises `AssertionError` the same way now — `assert condition, "..."`.
+
+### 8. Runner, Makefile, and environment variables
+
+- `Runner.build()`: the `vhdl_sources` and `verilog_sources` arguments are DEPRECATED — pass a single `sources` argument, compiled left-to-right in the order given. For a mixed-language simulation, prefer all VHDL sources first and then all Verilog sources (the old split order). Use the `Verilog` / `VHDL` tag classes for custom file extensions.
+- The Makefile flow itself still works in 2.x — only the environment variable names changed, renamed to avoid collisions with simulator variables. The old names are deprecated, not removed, so a Makefile that still sets `MODULE` keeps running while silently using the old name — which is why this rename breaks CI quietly (see the pitfalls). The six renames:
+
+| Old name (1.x) | New name (2.x) |
+| --- | --- |
+| MODULE | COCOTB_TEST_MODULES |
+| TOPLEVEL | COCOTB_TOPLEVEL |
+| TESTCASE | COCOTB_TESTCASE |
+| COVERAGE | COCOTB_USER_COVERAGE |
+| PLUSARGS | COCOTB_PLUSARGS |
+| RANDOM_SEED | COCOTB_RANDOM_SEED |
+
+- New in 2.0 on the runner side: `COCOTB_TEST_FILTER` (a regex that filters which tests run), `cocotb.packages`, `Task.locals`, `cocotb.is_simulation`, `handle.set()` / `handle.get()`, `GpiClock` backing for `Clock`, `COCOTB_TRUST_INERTIAL_WRITES`, and end-of-test task cancellation. `cocotb_tools.runner` is still experimental in 2.x.
+
+### 9. Clock and time — unit=, Clock.start(), and get_sim_time
+
+- `units=` becomes `unit=` on `Clock`, `Timer`, and friends — the singular keyword in 2.x. `Clock(dut.clk, 10, units="ns")` is a `TypeError` in 2.x; `Clock(dut.clk, 10, unit="ns")` is the call. This is the most-searched rename in the migration because every `Clock` and `Timer` in the bench carries it.
+- `Clock` owns its driver task in 2.0: call `clock.start()` directly — no `start_soon` wrapper is needed, and wrapping it is wrong. `clock.stop()` stops it, and `clock.cycles(n)` waits `n` cycles. `Clock` gained `period_high` for setting the duty cycle. In 2.2 (dev-only), the `start_high` argument to `Clock.start()` is deprecated — pass `start_high` to the `Clock` constructor instead.
+- `get_sim_time()` moved from `cocotb.utils` to `cocotb.simtime`; `cocotb.simtime.convert()` replaces `get_time_from_sim_steps()` and `get_sim_steps()`. A bench that imported `get_sim_time` from `cocotb.utils` must change the import, not the call.
+
+### 10. Structured concurrency in 2.1 — gather, select, wait, and TaskManager
+
+- 2.1 adds four primitives in `cocotb.triggers`, and they are the reason to target 2.1 rather than stopping at 2.0: `gather(*awaitables)` awaits all of them concurrently and returns all results — if any raises, the rest are cancelled and the exception is re-raised; `select(*awaitables)` returns `(index, result)` of the first to complete and cancels the rest; `wait(*awaitables, return_when=...)` waits with an explicit policy, `FIRST_COMPLETED`, `FIRST_EXCEPTION`, or `ALL_COMPLETED`; and `TaskManager` is an async context manager whose block exit waits for all its children, with a `continue_on_error` policy.
+- `TaskManager` has two ways to add children: the `@tm.fork` decorator on a coroutine, or `tm.start_soon()`. Either way the `async with` block does not exit until every child has finished, so a test cannot return while a driver is still running — the shape that replaces ad-hoc `Join` bookkeeping.
+- Passing `Task`s to `First` / `Combine` is DEPRECATED in 2.1 — pass coroutines directly to `select()` / `gather()`. `First` and `Combine` themselves still exist for trigger-level waits; what changed is that tasks are no longer their input. Worked example 3 shows the conversion.
+- The concurrency model is still cocotb's, not asyncio's: the scheduler drives `cocotb.queue`, triggers, and `Task`; no asyncio event loop runs inside a test. `gather` / `select` / `wait` look like their `asyncio` namesakes and behave like them at the call site, but they run on the cocotb scheduler — `asyncio.create_task` and `asyncio.gather` have no meaning inside a test.
+
+### 11. Test control in 2.1 — end_test, skip/xfail, the pytest plugin, and previews
+
+- `cocotb.end_test()` ends the test immediately from any `Task`, without forcing a pass: a watchdog task (Worked example 3) calls it when the DUT has not responded in time, and the test ends there rather than hanging until the timeout. `pytest.skip()` and `pytest.xfail()` also work inside tests, and `@cocotb.skipif` / `@cocotb.xfail` are the stackable decorator forms (section 5).
+- The experimental pytest plugin (2.1) makes pytest the regression manager: an `hdl` fixture, the `@pytest.mark.cocotb_runner` marker, `--cocotb-*` command-line options, `pyproject.toml` configuration, and `pytest-xdist` parallelism. Enable it with `pytest -p cocotb_tools._pytest.plugin`. The docs say explicitly that the API will change in breaking ways over the next release or two, and the `_pytest` path signals that it is private — prototype with it now, and keep a Makefile or runner flow in production.
+- The previews system: the `COCOTB_PREVIEW` environment variable opts into breaking changes early, so a bench can try the next release's behaviour before it lands. Two new environment variables in 2.1: `COCOTB_RANDOM_TEST_ORDER` and `COCOTB_MAX_FAILURES`.
+- Platform changes in 2.x: Python 3.6, 3.7, and 3.8 support is removed; macOS 13 is dropped; 32-bit builds are removed; Python 3.14 is supported. SAIF switching-activity tracing is available with Verilator 5.042+. The scheduler was rewritten in 2.0 — invisibly to users, which is the point: a bench that slows down or deadlocks after the migration has a real bug, not a scheduler difference.
+
+### 12. What did not change, and the 2.2 dev note
+
+- `cocotbext-axi`'s API did not change across the migration: its examples use the 2.x `async`/`await` style, and under 1.x the test functions convert back to `yield` coroutines. A bench built on the wiki's cocotb BFM topic keeps its BFM calls and ports only the test functions around them.
+- cocotb 2.x is NOT asyncio (section 10): the scheduler drives `cocotb.queue`, triggers, and `Task`; no asyncio event loop runs inside a test.
+- `cocotb_tools.runner` is still experimental in 2.x, and the Makefile flow still works (section 8) — the migration changes names and coroutines, not the choice of regression manager.
+- 2.2 is a dev release (2.2.0.dev49, dated 2026-12-01) — two items from it, both labelled dev-only: the `start_high` argument to `Clock.start()` is deprecated in favour of the `Clock` constructor, and `COCOTB_INDEXING_CHANGED_WARNING` / `IndexingChangedWarning` are removed. The upgrade path is 1.x → 2.0 / 2.1 → 2.x: do not skip 2.0/2.1 on the way to a 2.2 dev build.
+
+### Comparison table — 1.x to 2.x at a glance
+
+Every change family in sections 2–9, in one place:
+
+| Area | cocotb 1.x | cocotb 2.x |
+| --- | --- | --- |
+| Coroutine | `@cocotb.coroutine` + `yield` | `async def` + `await` |
+| Wait for first of several | `yield [t1, t2]` | `await First(t1, t2)` |
+| Fork a task | `cocotb.fork(coro)` | `cocotb.start_soon(coro)` |
+| Start a task | `cocotb.start(coro)` (awaited) | `cocotb.start_soon(coro)` (not awaited) |
+| Join a task | `await task.join()` | `await task` |
+| Stop a task | `task.kill()` | `task.cancel()` |
+| Value type | `BinaryValue` / `BinaryRepresentation` | `Logic` / `LogicArray` |
+| Value to int | `.integer` | `.to_unsigned()` |
+| Signed value | `.signed_integer` | `.to_signed()` |
+| Value to string | `.binstr` | `str()` |
+| Array handles | `list` | `Array` |
+| Test parameters | `TestFactory` + `add_option` + `generate_tests()` | `@cocotb.parametrize` |
+| Test success | `TestSuccess` | `cocotb.pass_test()` (2.0) → `cocotb.skip()` / `cocotb.end_test()` (2.1) |
+| Test failure | `TestFailure` | plain `assert` with a message |
+| Immediate value | `handle.setimmediatevalue(v)` | `handle.set(Immediate(v))` |
+| Build sources | `Runner.build(vhdl_sources=..., verilog_sources=...)` | `Runner.build(sources=[...])` |
+| Time keyword | `units=` | `unit=` |
+| Sim time | `cocotb.utils.get_sim_time()` | `cocotb.simtime.get_sim_time()` |
+| Wait for all | `Combine(task_a, task_b)` | `gather(coro_a(), coro_b())` (2.1) |
+| Wait for first | `First(task_a, task_b)` | `select(coro_a(), coro_b())` (2.1) |
+
+### Worked example 1 — before and after: a FIFO smoke test
+
+- The smallest bench that exercises every change family at once: an 8- or 16-bit FIFO with `clk`, `wr_en`, `wr_data`, `rd_en`, `rd_data`, `full`, and `empty`. The 1.x file writes `0xA5` and reads it back; the 2.x file does the same thing with the new APIs, and the two files are line-for-line counterparts — every changed line is one row of the comparison table. Nothing here is synthesizable; both files are testbenches, and they are labelled as such. The code is structurally verified with `ast.parse` (no simulator is installed here), not executed against a simulator.
+
+```python
+# fifo_smoke_1x.py -- cocotb 1.x style. DO NOT copy into a 2.x
+# project: @cocotb.coroutine, yield, cocotb.fork, BinaryValue, and
+# units= are all removed or renamed in cocotb 2.0. Simulation only.
+import cocotb
+from cocotb.binary import BinaryValue
+from cocotb.clock import Clock
+from cocotb.regression import TestFactory
+from cocotb.triggers import RisingEdge, Timer
+
+
+@cocotb.coroutine
+def drive_write(dut, data, width):
+    dut.wr_en <= 1
+    dut.wr_data <= BinaryValue(data, n_bits=width)
+    yield RisingEdge(dut.clk)
+    dut.wr_en <= 0
+    yield RisingEdge(dut.clk)
+
+
+@cocotb.test()
+def fifo_smoke(dut, width=8):
+    cocotb.fork(Clock(dut.clk, 10, units="ns").start())
+    yield Timer(100, units="ns")
+
+    # Wait for the first clock edge, or give up after 50 ns.
+    yield [RisingEdge(dut.clk), Timer(50, units="ns")]
+
+    yield drive_write(dut, 0xA5, width)
+
+    dut.rd_en <= 1
+    yield RisingEdge(dut.clk)
+    dut.rd_en <= 0
+    value = dut.rd_data.value.integer
+    assert value == 0xA5, "read back 0x%02X, expected 0xA5" % value
+
+
+factory = TestFactory(fifo_smoke)
+factory.add_option("width", [8, 16])
+factory.generate_tests()
+```
+
+- The 1.x file, line by line: `@cocotb.coroutine` plus `yield` (section 2); `cocotb.fork(Clock(...).start())` (section 2); `units="ns"` on `Clock` and `Timer` (section 9); `yield [RisingEdge(dut.clk), Timer(50, units="ns")]` — wait for the first clock edge or a 50 ns timeout (section 2); `BinaryValue(data, n_bits=width)` and `.integer` (section 3); `TestFactory` with `add_option` and `generate_tests()` (section 5). The factory produces two tests, one per width.
+
+```python
+# fifo_smoke_2x.py -- the same bench ported to cocotb 2.x: async def
+# + await, cocotb.start_soon, LogicArray, unit=, clock.start(), and
+# @cocotb.parametrize. Simulation only.
+import cocotb
+from cocotb.clock import Clock
+from cocotb.triggers import First, NullTrigger, RisingEdge, Timer
+from cocotb.types import LogicArray
+
+
+async def drive_write(dut, data, width):
+    dut.wr_en.value = 1
+    dut.wr_data.value = LogicArray.from_unsigned(data, width)
+    await RisingEdge(dut.clk)
+    dut.wr_en.value = 0
+    await RisingEdge(dut.clk)
+
+
+@cocotb.parametrize(width=[8, 16])
+@cocotb.test()
+async def fifo_smoke(dut, width):
+    clock = Clock(dut.clk, 10, unit="ns")
+    clock.start()  # 2.0: the Clock owns its driver task.
+    await Timer(100, unit="ns")
+
+    # Wait for the first clock edge, or give up after 50 ns.
+    await First(RisingEdge(dut.clk), Timer(50, unit="ns"))
+
+    # start_soon DEFERS: the writer has not run yet here.
+    writer = cocotb.start_soon(drive_write(dut, 0xA5, width))
+    await NullTrigger()  # let the writer run to its first await
+    await writer  # awaiting a Task returns its result (None here)
+
+    dut.rd_en.value = 1
+    await RisingEdge(dut.clk)
+    dut.rd_en.value = 0
+    value = dut.rd_data.value.to_unsigned()
+    assert value == 0xA5, "read back 0x%02X, expected 0xA5" % value
+
+    await clock.cycles(10)  # idle 10 cycles, then stop the clock
+    clock.stop()
+    cocotb.log.info("fifo_smoke width=%d: wrote 0xA5, read back 0xA5",
+                    width)
+```
+
+- The 2.x file, line by line: `async def` plus `await` (section 2); `clock.start()` directly — the `Clock` owns its driver task (section 9); `unit="ns"` (section 9); `await First(RisingEdge(dut.clk), Timer(50, unit="ns"))` (section 2); `LogicArray.from_unsigned(data, width)` and `.to_unsigned()` (section 3); `cocotb.start_soon()` plus `await NullTrigger()` to force the writer to run (section 2); `await writer` — awaiting a `Task` returns its result (section 6); `@cocotb.parametrize(width=[8, 16])` above `@cocotb.test()` (section 5). The parametrize produces the same two tests the factory produced.
+- The numbers: both files write `0xA5` and read back `0xA5`, at widths 8 and 16 — two tests each. The model verifies the round-trip (`[0xA5, 0x3C]` written and read back) by a list comparison and by a per-byte loop, and the width list `[8, 16]` by length and by count.
+
+### Worked example 2 — LogicArray indexing and conversion lab
+
+- A short script that prints every number in section 3, computed two ways each, so the indexing flip and the conversion accessors can be checked without a simulator. It is pure Python — cocotb is not installed here — and re-implements only the documented indexing rules: `BinaryValue` index 0 is the leftmost bit, `LogicArray` index 0 is the rightmost bit.
+
+```python
+# logicarray_lab.py -- the indexing and conversion numbers from
+# section 3, computed by two independent routes each and printed.
+# Pure Python: cocotb is not installed here, so this file
+# re-implements only the documented indexing rules. Run it with:
+# python3 logicarray_lab.py
+
+
+def bv_bits(value, width):
+    return format(value, "0%db" % width)
+
+
+def bv_index(value, width, i):
+    # BinaryValue: index 0 is the LEFTMOST bit (MSB).
+    return int(bv_bits(value, width)[i])
+
+
+def bv_index_alt(value, width, i):
+    return (value >> (width - 1 - i)) & 1
+
+
+def la_index(value, width, i):
+    # LogicArray: index 0 is the RIGHTMOST bit (LSB), the HDL range.
+    return (value >> i) & 1
+
+
+def la_index_alt(value, width, i):
+    return int(bv_bits(value, width)[width - 1 - i])
+
+
+def la_to_signed(value, width):
+    if value >= (1 << (width - 1)):
+        return value - (1 << width)
+    return value
+
+
+def la_to_signed_alt(value, width):
+    if value >> (width - 1):
+        return -((1 << width) - value)
+    return value
+
+
+def la_str(value, width):
+    return bv_bits(value, width)
+
+
+def la_str_alt(value, width):
+    return "".join(str((value >> i) & 1)
+                   for i in range(width - 1, -1, -1))
+
+
+def from_signed(value, width):
+    return value & ((1 << width) - 1)
+
+
+def from_unsigned_checked(value, width):
+    if value >= (1 << width):
+        raise ValueError(
+            "value %d does not fit in %d bits" % (value, width))
+    return value
+
+
+if __name__ == "__main__":
+    # BinaryValue(10, 4) vs LogicArray(10, 4): the same bits, 1010,
+    # indexed from opposite ends.
+    print("BinaryValue(10, 4): [0] =", bv_index(10, 4, 0),
+          "[3] =", bv_index(10, 4, 3))
+    print("LogicArray(10, 4):  [0] =", la_index(10, 4, 0),
+          "[3] =", la_index(10, 4, 3))
+    assert bv_index(10, 4, 0) == bv_index_alt(10, 4, 0) == 1
+    assert bv_index(10, 4, 3) == bv_index_alt(10, 4, 3) == 0
+    assert la_index(10, 4, 0) == la_index_alt(10, 4, 0) == 0
+    assert la_index(10, 4, 3) == la_index_alt(10, 4, 3) == 1
+
+    # Conversions for LogicArray(10, 4).
+    assert la_to_signed(10, 4) == la_to_signed_alt(10, 4) == -6
+    assert la_str(10, 4) == la_str_alt(10, 4) == "1010"
+    print("LogicArray(10, 4): to_unsigned() = 10, to_signed() = -6,",
+          'str() = "1010"')
+
+    # Round-trips: from_unsigned(10, 4) is 10; from_signed(-6, 4)
+    # has the same bits, 1010, and to_unsigned() 10.
+    assert from_unsigned_checked(10, 4) == 10
+    assert from_signed(-6, 4) == 10
+    assert la_str(from_signed(-6, 4), 4) == "1010"
+    print("from_unsigned(10, 4) round-trips to 10;",
+          "from_signed(-6, 4) has bits 1010")
+
+    # from_bytes(b"\x0a", byteorder="big") is 10.
+    assert int.from_bytes(b"\x0a", "big") == 10 == b"\x0a"[0]
+    print('from_bytes(b"\\x0a", byteorder="big").to_unsigned() = 10')
+
+    # The guide's LogicArray(12, 8) arithmetic, on the int.
+    assert 8 * 12 == 96
+    assert 12 << 2 == 48
+    assert 12 / 6 == 2.0
+    assert -12 == 0 - 12
+    print("LogicArray(12, 8): 8*int = 96, int<<2 = 48,",
+          "int/6 = 2.0, -int = -12")
+
+    # Oversize assignment raises ValueError (300 > 255 for 8 bits).
+    try:
+        from_unsigned_checked(300, 8)
+        raise SystemExit("expected ValueError for from_unsigned(300, 8)")
+    except ValueError as exc:
+        print("from_unsigned(300, 8) raises ValueError:", exc)
+
+    # The old scheme: ascending Range(0, 3) puts index 0 back at
+    # the leftmost bit.
+    old_index = lambda i: (10 >> (4 - 1 - i)) & 1
+    assert old_index(0) == 1 and old_index(3) == 0
+    print("Range(0, 3): [0] =", old_index(0), "[3] =", old_index(3))
+```
+
+- The model excerpt behind the lab — the same helpers, as assertions, from `test_cocotb2x_migration.py`:
+
+```python
+# test_cocotb2x_migration.py -- reference model (excerpt). The full
+# model verifies every derived number in this topic by two
+# independent implementations each; the lab file in this section
+# is the runnable form of the same checks.
+def bv_index(value, width, i):
+    # BinaryValue: index 0 is the LEFTMOST bit (MSB).
+    return int(format(value, "0%db" % width)[i])
+
+
+def bv_index_alt(value, width, i):
+    return (value >> (width - 1 - i)) & 1
+
+
+def la_index(value, width, i):
+    # LogicArray: index 0 is the RIGHTMOST bit (LSB), the HDL range.
+    return (value >> i) & 1
+
+
+def la_index_alt(value, width, i):
+    return int(format(value, "0%db" % width)[width - 1 - i])
+
+
+assert bv_index(10, 4, 0) == 1 == bv_index_alt(10, 4, 0)
+assert bv_index(10, 4, 3) == 0 == bv_index_alt(10, 4, 3)
+assert la_index(10, 4, 0) == 0 == la_index_alt(10, 4, 0)
+assert la_index(10, 4, 3) == 1 == la_index_alt(10, 4, 3)
+```
+
+- The numbers the lab prints: `BinaryValue(10, 4)`: `[0] == 1`, `[3] == 0`; `LogicArray(10, 4)`: `[0] == 0`, `[3] == 1`; `.to_unsigned() == 10`, `.to_signed() == -6`, `str() == "1010"`; `from_unsigned(10, 4)` round-trips to 10; `from_signed(-6, 4)` has bits `1010` and `.to_unsigned() == 10`; `from_bytes(b"\x0a", byteorder="big")` is 10; the guide's `LogicArray(12, 8)` arithmetic: `8 * 12 == 96`, `12 << 2 == 48`, `12 / 6 == 2.0`, `-12`; `from_unsigned(300, 8)` raises `ValueError` (300 exceeds the 8-bit maximum 255); and with the ascending range `Range(0, 3)`, index 0 is the leftmost bit again (`[0] == 1`).
+
+### Worked example 3 — structured concurrency in 2.1
+
+- A complete 2.1 test driving two interfaces at once: a transmitter that sends `[0xA5, 0x3C]` and a receiver that collects the same two words, run concurrently under `gather`, with a watchdog task that ends the test if the interfaces do not finish in 1000 ns. The `TaskManager` variant below it does the same work without an explicit `gather`. Nothing here is synthesizable; it is a testbench, and it is labelled as such. The code is structurally verified with `ast.parse` (no simulator is installed here), not executed against a simulator.
+
+```python
+# structured_concurrency_2x.py -- two interfaces driven concurrently
+# under gather, with a watchdog that ends the test, plus the
+# TaskManager variant. cocotb 2.1. Simulation only.
+import cocotb
+from cocotb.clock import Clock
+from cocotb.triggers import NullTrigger, RisingEdge, Timer
+from cocotb.triggers import TaskManager, gather
+
+
+async def drive_tx(dut, words):
+    for word in words:
+        dut.tx_data.value = word
+        dut.tx_valid.value = 1
+        await RisingEdge(dut.clk)
+        dut.tx_valid.value = 0
+        await RisingEdge(dut.clk)
+    return len(words)
+
+
+async def drive_rx(dut, expected):
+    got = []
+    while len(got) < len(expected):
+        await RisingEdge(dut.clk)
+        if dut.rx_valid.value:
+            got.append(dut.rx_data.value.to_unsigned())
+    assert got == expected, "rx got %s, expected %s" % (got, expected)
+    return got
+
+
+async def watchdog(dut, timeout_ns=1000):
+    await Timer(timeout_ns, unit="ns")
+    cocotb.log.error("watchdog: interfaces did not finish in %d ns",
+                     timeout_ns)
+    cocotb.end_test()
+
+
+@cocotb.test()
+async def two_interfaces(dut):
+    clock = Clock(dut.clk, 10, unit="ns")
+    clock.start()
+    watchdog_task = cocotb.start_soon(watchdog(dut))
+    n_tx, rx_words = await gather(drive_tx(dut, [0xA5, 0x3C]),
+                                  drive_rx(dut, [0xA5, 0x3C]))
+    # The interfaces finished: cancel the watchdog. A task is NOT
+    # done immediately after cancel() -- await NullTrigger() first.
+    watchdog_task.cancel()
+    await NullTrigger()
+    assert watchdog_task.done()
+    cocotb.log.info("sent %d words, received %s", n_tx, rx_words)
+
+
+@cocotb.test()
+async def two_interfaces_managed(dut):
+    clock = Clock(dut.clk, 10, unit="ns")
+    clock.start()
+    async with TaskManager() as tm:
+        tm.start_soon(drive_tx(dut, [0xA5, 0x3C]))
+        tm.start_soon(drive_rx(dut, [0xA5, 0x3C]))
+    # The async with block exits only after both children finish.
+    cocotb.log.info("TaskManager: both interfaces finished")
+```
+
+- The conversion snippet — `First` / `Combine` with tasks (2.0 style) against `select` / `gather` with coroutines (2.1 style):
+
+```python
+# snippet: First/Combine to select()/gather()
+async def first_2x_style():
+    # 2.0 style: pass Tasks to First, and tell which one finished
+    # by awaiting each task's completion trigger.
+    task_a = cocotb.start_soon(coro_a())
+    task_b = cocotb.start_soon(coro_b())
+    return await First(task_a.complete, task_b.complete)
+
+
+async def first_2x1_style():
+    # 2.1 style: pass the coroutines straight to select(); it
+    # returns (index, result) of the first to complete and cancels
+    # the rest.
+    index, result = await select(coro_a(), coro_b())
+    return index, result
+
+
+async def all_2x1_style():
+    # 2.0 style: Combine waits for both tasks but returns no
+    # results. 2.1 style: gather awaits all coroutines and returns
+    # all results.
+    await Combine(cocotb.start_soon(coro_a()),
+                  cocotb.start_soon(coro_b()))
+    return await gather(coro_a(), coro_b())
+```
+
+- The numbers: `gather` returns the results in order, `[2, [0xA5, 0x3C]]` — 2 words sent, the same 2 words received. The watchdog fires at 1000 ns, which is 100 clock cycles at the 10 ns period — the model verifies the division both ways (1000 / 10 and repeated subtraction). Cancelling the watchdog needs `await NullTrigger()` before `task.done()` is `True` (section 6); the test asserts exactly that.
+
+### Common pitfalls
+
+- `start_soon` not running immediately. The deferred task has not run when `start_soon()` returns — a bench that starts a driver and immediately checks its first output reads stale values. `await NullTrigger()` after `start_soon()` lets the task run to its first `await`.
+- Exceptions before the first `await` surface on `await task`, not at `start_soon()`. A quiet `start_soon()` is not a passing task; the failure appears at the `await`, far from the call that caused it.
+- Arithmetic directly on a `LogicArray`. `val + 1` does not work — convert to `int`, do the arithmetic, and assign back with setitem (`val[:] = val_int * 3`). The error is loud, but it lands in the middle of a drive loop.
+- The indexing flip. `BinaryValue(10, 4)[0]` is 1 and `LogicArray(10, 4)[0]` is 0 — the same bits, the opposite end. Any bench that indexes into a value (bit-slicing, per-bit checks, packing loops) must be re-checked bit by bit, not just re-run: a flipped index still produces a value, just the wrong one.
+- Squashing `CancelledError`. Catching `BaseException` (or a bare `except:`) around an `await` swallows the cancellation and makes cocotb raise `RuntimeError`. Catch only `Exception`, or catch `CancelledError` first and re-raise it.
+- The `pass_test` deprecation trap. `pass_test()` was introduced in 2.0.0b1 and deprecated in 2.1 — a bench migrating to 2.1 that stops at `pass_test()` has to migrate the same line again. Go straight to `cocotb.skip()` or `cocotb.end_test()`.
+- Environment renames breaking CI silently. The old Makefile names (`MODULE`, `TOPLEVEL`, `TESTCASE`, `COVERAGE`, `PLUSARGS`, `RANDOM_SEED`) are deprecated, not removed — a Makefile that still sets them keeps running, and the new names are simply never set. The bench passes with the wrong test modules or the wrong top level, and nothing fails loudly. Rename the variables and grep the CI configs for the old names.
+- The pytest plugin is experimental and its API will change in breaking ways over the next release or two; the `_pytest` import path signals that it is private. Prototype with it, but keep a Makefile or runner flow in production.
+- Forgetting the `unit=` rename breaks every `Clock` and `Timer` call. `units=` is a `TypeError` in 2.x, so this one at least fails loudly — but it fails on every call site at once, so fix it with one pass over the bench before running anything.
+- Reusing `BinaryValue` idioms that no longer exist. `.integer`, `.signed_integer`, and `.binstr` are `AttributeError`s on a `LogicArray`, and `BinaryValue` itself is gone — a bench that imports `cocotb.binary` fails at import time. The replacements are `.to_unsigned()`, `.to_signed()`, and `str()`.
+- Passing `Task`s to `First` / `Combine` in 2.1. It is deprecated — pass coroutines directly to `select()` / `gather()`. The old form still runs in 2.1, which is worse than failing: the deprecation warning is the only signal.
+- Assuming cocotb 2.x is asyncio. There is no asyncio event loop inside a test — `asyncio.create_task` and `asyncio.gather` have no meaning there, and a bench that mixes them in deadlocks or silently never runs the asyncio task.
+
+### Summary
+
+cocotb 2.x replaces generator coroutines with `async`/`await`, `fork` with the deferred `start_soon`, `BinaryValue` with `Logic`/`LogicArray` (index 0 flipped from the MSB to the LSB), `TestFactory` with `@cocotb.parametrize`, and `units=` with `unit=` — migrate in two steps via 1.9, then adopt 2.1's `gather`, `select`, and `TaskManager` for structured concurrency, and end tests with `end_test()` instead of the twice-deprecated `pass_test()`.
+
+### Sources
+
+- cocotb 2.0.0 release notes (2025-09-12) — consulted 2026-12-03 for the release date, the removals, and the new APIs.
+- Upgrading to cocotb 2.0 (the official migration guide) — consulted 2026-12-03 for the two-step migration, the coroutine/value/handle conversions, and the indexing change.
+- cocotb 2.1.0 release notes (2026-08-30) — consulted 2026-12-03 for the 2.1 additions and deprecations.
+- cocotb 2.1.0 blog post (2026-09-01) — consulted 2026-12-03 for the 2.1 overview.
+- cocotb 2.1.0 library reference (`gather`, `select`, `wait`, `TaskManager`) — consulted 2026-12-03 for the structured-concurrency semantics.
+- `test_cocotb2x_migration.py` (this topic's Python model) — computes every derived number quoted in this topic by two independent implementations: the `BinaryValue` / `LogicArray` indexing values, the `to_unsigned` / `to_signed` / `str` conversions, the `from_unsigned` / `from_signed` / `from_bytes` round-trips, the guide's `12 / 8` arithmetic (96, 48, 2.0, -12), the oversize `ValueError`, the six environment-variable renames (forward and reverse lookup), the 20-row comparison table (counted two ways), the FIFO round-trip, the watchdog timing (1000 ns = 100 cycles at 10 ns), and the `gather` / `select` result shapes.
+## Verilator-based SystemVerilog simulation workflow — lint, compile, run, trace, and cover with the open-source compiler-simulator
+*Area: testbench · Added: 2026-12-03*
+
+### What it is / when you reach for it
+
+Verilator is an open-source compiler, not an event-driven simulator: it translates synthesizable Verilog/SystemVerilog, plus some SVA and PSL, into a cycle-accurate C++ or SystemC model, which you then drive from C++ (or from a SystemVerilog testbench top, with `--timing`) and run as an ordinary executable. It is two-state and cycle-based by default — there is no four-state X/Z the way an event simulator keeps it; uninitialized values and explicit X assignments are replaced by two-state values under `--x-initial` and `--x-assign` (section 7). Verilator 5.0, released in 2022, added the IEEE scheduler and delay semantics, so `#` delays and `@(posedge clk)` in testbench code now work instead of being ignored. The current release is 5.054, dated 2026-11-01.
+
+Reach for it when the RTL is synthesizable and the run must be fast and free: lint as the first gate on every edit, fast regression of a synthesizable design, embedding the DUT in a C++ harness or a software model, driving the same design from cocotb, or CI where no commercial simulator license exists. Do not reach for it when the bench needs full four-state X/Z semantics, analog or mixed-signal, SDF timing annotation, or testbench-only constructs inside the DUT itself — Verilator compiles synthesizable RTL, and the behavioral testbench lives in a separate, simulation-only top module run with `--timing`.
+
+This topic follows the workflow in order: versions (section 1), the three flows (section 2), lint (section 3), the `--binary` flow (section 4), the classic flow and the C++ harness (section 5), timing, tracing, assertions, and coverage (section 6), threads and X handling (section 7), then a flag table and two worked examples on one 8-bit counter. Honesty note, stated plainly: no Verilator or Icarus is installed in this environment (`which verilator iverilog` returns nothing), so the SystemVerilog and C++ code in this topic is structurally verified only — syntax-checked by inspection, with the Python model executed — and NOT executed against a simulator. Do not read any output quoted here as a run log from this machine.
+
+### 1. Versions: the current release, distro lag, and the cocotb floor
+
+- The current release is 5.054, dated 2026-11-01, per the project's own `Changes` file and Wikipedia. The `master` branch is already on 5.055-devel — anything from it is development, not a release, and nothing in this topic uses it.
+- The six releases of 2026, and what each one added that this workflow uses:
+
+| Version | Date | Headline for this workflow |
+| --- | --- | --- |
+| 5.044 | 2026-01-01 | `std::randomize(){...}`, global constraints, `#1step` delays; `--lint-only` / `--json-only` now imply `--timing` |
+| 5.046 | 2026-02-28 | IEEE-compliant `#0` delay semantics; `solve..before` constraints |
+| 5.048 | 2026-04-26 | `--coverage-fsm` (experimental FSM state/arc coverage); jemalloc as the default allocator on Linux |
+| 5.050 | 2026-07-01 | Covergroups, coverpoints, and bins; new FST writer API (FST tracing may need `liblz4` installed) |
+| 5.052 | 2026-09-05 | UVM 2020-3.2 support (see issue #1538 for limitations); `NEVERMATCH` warning for sequences that can never match |
+| 5.054 | 2026-11-01 | `--coverage-branch` split out from `--coverage-line`; covergroup runtime registry; `--coverage-max-bins` |
+
+- The release cadence is roughly one release every two months: the gaps between the six 2026 releases are 58, 57, 66, 66, and 57 days, which sum to a 304-day span from 2026-01-01 to 2026-11-01. The Python model verifies every gap two ways (date subtraction and ordinal difference).
+- Distro lag is the trap. `apt install verilator` on Ubuntu 24.04 LTS ships 5.020, dated 2024-01-01 — 1,035 days before 5.054, and 34 minor versions behind it (54 − 20 = 34). On 5.020, `--trace-vcd` does not exist yet (use `--trace`, the spelling it replaced), `--coverage-branch` and covergroups do not exist, and `--coverage-fsm` does not exist. If you need anything from the 2026 releases, build Verilator from source.
+- The cocotb floor: cocotb 2.1 raised the minimum supported Verilator to v5.036, and SAIF tracing needs Verilator 5.042 or later. Ubuntu's 5.020 is below that floor, so it cannot drive cocotb 2.1's Verilator backend at all — the version check fails before any test runs.
+- UVM: 5.052 added support for UVM 2020-3.2, with limitations listed under issue #1538. Do not assume a full UVM bench elaborates cleanly — read the limitations first, and expect the UVM testbench top to need `--timing` and the classic `--cc --exe --build` flow rather than `--binary`.
+
+### 2. The three flows at a glance
+
+- Lint-only: `verilator --lint-only -Wall file.sv` reads the design, reports errors and warnings, and produces no output. This is the fastest flow and the CI gate — it runs in seconds on designs that take minutes to compile. Section 3 is the whole flow.
+- `--binary`: `verilator --binary -j 0 --top-module top file.sv` builds a runnable simulation binary in one command and runs it as `./obj_dir/Vtop`. It is an alias for `--main --exe --build --timing`: Verilator generates a C++ `main()` for you, links it, builds it, and enables timing support. Use it when the testbench is SystemVerilog and lives in the top module — Worked example 1 is this flow.
+- Classic: `verilator --cc --exe --build -j 0 file.sv sim_main.cpp` gives you the C++ output, links your own harness, and builds it. Use it when you need to arm tracing or coverage yourself, drive the model from software, use DPI, or embed the DUT in a larger program — Worked example 2 is this flow. `--sc` instead of `--cc` produces a SystemC model for the same harness shape.
+- The three flows share the front end: the same lint, the same elaboration, the same generated model class `V<top>`. The difference is only what happens after Verilation — nothing, a generated main, or your own main. Learn lint first, then `--binary`, then the classic flow; every later section assumes that order.
+
+### 3. Lint first: --lint-only -Wall
+
+- The command, run from the directory holding the sources: `verilator --lint-only -Wall --language 1800-2017 --top-module counter_tb counter.sv counter_tb.sv`. `--language 1800-2017` parses the files as SystemVerilog 2017; `--top-module` names the top when a file holds more than one module (here the DUT `counter` and the testbench `counter_tb`).
+- `-Wall` enables all warnings, and the warnings are the point: `WIDTH` (a width mismatch that silently truncates), `MULTIDRIVEN` (two drivers on one signal), `UNUSED` / `UNDRIVEN` (dead or unconnected logic), `LATCH` (an inferred latch), `CASEINCOMPLETE`, and, since 5.052, `MULTIDRIVENPROC` and `SIMILARNAME`. A clean `-Wall` lint is the first acceptance test for any RTL change — if it warns, the change is not done.
+- Lint fails (non-zero exit) on errors, and only warns on warnings. Promote a warning to an error with `-Werror-<CODE>`, for example `-Werror-WIDTH`, so CI fails on the warnings you care about instead of letting them accumulate.
+- Waive a warning locally, never globally: `/* verilator lint_off WIDTH */` before the offending line and `/* verilator lint_on WIDTH */` after it, with a comment saying why the waiver is correct. A global waiver in a `.vlt` file or on the command line hides the same bug in every file.
+- Since 5.044, `--lint-only` (and `--json-only`) imply `--timing`, so lint sees the delay and event constructs in testbench code instead of silently skipping them. Lint the testbench top together with the DUT — a testbench that does not lint is a testbench that does not run.
+
+### 4. The --binary flow
+
+- The command, for the counter of Worked example 1: `verilator --binary -j 0 --top-module counter_tb counter.sv counter_tb.sv`. `-j 0` uses all cores for the C++ build; the build is the slow step, and `-j 0` is the single biggest build-time win on a many-core machine.
+- `--binary` is an alias for `--main --exe --build --timing`. `--main` generates a C++ `main()` that constructs the model and runs it until the SystemVerilog code calls `$finish`; `--exe` links that main in; `--build` invokes the toolchain to build it; `--timing` enables the delay and event semantics the testbench needs. You write no C++ at all.
+- Run the result: `./obj_dir/Vcounter_tb`. The binary is named `V<top>` and lives in `obj_dir`, the default output directory (overridable with `--Mdir`). Its exit code is the simulation's exit code: 0 when the testbench passes and calls `$finish`, non-zero when it calls `$fatal` or an assertion fails.
+- The SystemVerilog top owns everything the generated main does not: the clock (`always #5 clk = ~clk`), reset sequencing, stimulus, checking, and the final `$finish`. Because `--binary` implies `--timing`, the `#5` delays and the `@(posedge clk)` waits in the testbench suspend and resume correctly across `eval()` calls. Without `--timing`, those delays are ignored, the clock never toggles, `$finish` is never reached, and the binary runs until you kill it — see the pitfalls.
+- `--binary` is the flow for a SystemVerilog testbench top. It is not the flow for a software-driven model: if the stimulus must come from C++ (a file, a socket, a golden model), use the classic flow of section 5 instead.
+
+### 5. The classic flow and the C++ harness contract
+
+- The command, for the counter of Worked example 2: `verilator --cc --exe --build -j 0 --timing --trace-vcd --coverage --assert --top-module counter_tb counter.sv counter_tb.sv sim_main.cpp`. `--cc` selects C++ output; `--exe` links the harness; `--build` builds it; `--trace-vcd`, `--coverage`, and `--assert` arm tracing, coverage, and assertions at Verilation time.
+- The build writes `obj_dir/`, holding the generated `Vcounter_tb.h` / `Vcounter_tb.cpp`, the symbol tables, the generated makefile, and the executable `obj_dir/Vcounter_tb`. Rebuilding after an RTL change re-runs Verilator and recompiles only what changed.
+- The harness contract, in order — every hand-written harness follows it, and Worked example 2 shows it complete:
+  - Create a `VerilatedContext` and pass the command line to it (`contextp->commandArgs(argc, argv)`), so `+` plusargs reach the SystemVerilog code.
+  - Construct the model (`Vcounter_tb *top = new Vcounter_tb{contextp}`); the model's ports are plain C++ member variables (`top->clk`, `top->count`) that the harness reads and writes.
+  - Call `top->eval()` to evaluate the model after changing inputs. A full clock cycle is two `eval()` calls — one per half-period — with the clock toggled in between.
+  - Advance simulation time with `contextp->timeInc(1)` before each `eval()` when the design uses `--timing`: timed SystemVerilog processes resume only when time advances, so a loop that calls `eval()` without `timeInc()` never lets a `#` delay expire.
+  - End the loop on `contextp->gotFinish()`, which becomes true when the SystemVerilog code calls `$finish`; then call `top->final()` and delete the model.
+- `--main` is the alternative to writing this harness: it generates a `main()` that does the same loop, and since 5.048 it supports VPI callbacks. Write your own harness when you need tracing or coverage control, DPI calls, or to embed the model — otherwise let `--main` generate it.
+- `--public-flat-rw` makes every signal readable and writable from C++ without changing the RTL, which is how a harness peeks at an internal counter or forces a node during debug. It is a debug aid, not a design interface: do not ship RTL that depends on it.
+
+### 6. Timing, tracing, assertions, and coverage
+
+- Timing. `--timing` enables `#` delays, `@(event)` waits, and `fork`/`join` suspension in testbench code, with the IEEE scheduler that arrived in Verilator 5.0. `--no-timing` forces it off. Two version notes: 5.046 gave `#0` delays IEEE-compliant semantics (the old performance is available through the no-sched-zero-delay option), and 5.050 added non-blocking assignments in `initial` blocks with delay and event controls.
+- Tracing. Three formats, one flag each: `--trace-vcd` writes VCD, `--trace-fst` writes FST (smaller and faster for long runs; the 5.050 FST writer API is a new C++ writer and FST tracing may need `liblz4` installed), `--trace-saif` writes SAIF switching-activity traces for power estimation (added in 5.040; cocotb uses it with Verilator 5.042 or later). Bare `--trace` is the deprecated spelling of `--trace-vcd` — it was renamed in 5.040, still works, and should not appear in new commands. The flag only compiles tracing into the model: a hand-written harness must arm it (`Verilated::traceEverOn(true)`, `top->trace(tfp, 99)`, `tfp->open("counter.vcd")`, a `tfp->dump(time)` after every `eval()`, `tfp->close()` at the end), or no waveform file appears and nothing errors. `--trace-depth` limits how deep the trace descends into the hierarchy.
+- Assertions. `--assert` enables all assertions, and implies `--assert-case` (the `unique` / `unique0` / `priority` case checks). Without it, the SVA properties in the testbench are not evaluated — the run passes with a broken checker, which is worse than failing. Since 5.052, `+verilator+assert+lock` ignores RTL assert-control statements, and the `NEVERMATCH` warning fires when an SVA sequence can never match.
+- Coverage. `--coverage` enables all coverage: line, toggle, and user. The pieces are `--coverage-line`, `--coverage-toggle`, `--coverage-user` (cover properties), and `--coverage-expr` (expression coverage). Since 5.054, `--coverage-branch` is separate from `--coverage-line` — a command that used `--coverage-line` alone before 5.054 now needs `--coverage-branch` added to keep branch coverage. `--coverage-fsm` adds experimental FSM state and arc coverage (5.048, improved in 5.050), `--coverage-per-instance` splits coverage per instance (5.050), and covergroups, coverpoints, and bins are supported since 5.050 with a runtime registry in 5.054.
+- Reading coverage. When the run ends, the model writes `coverage.dat` in the working directory (the default data-file name). `verilator_coverage --annotate cov_annotated coverage.dat` writes annotated copies of the sources with a hit count on each covered line; `verilator_coverage --write-info coverage.info coverage.dat` exports an lcov `.info` file for an HTML report; `verilator_coverage --write merged.dat run1/coverage.dat run2/coverage.dat` merges several runs into one database before judging gaps, because one seed's holes are often another seed's hits.
+
+### 7. Threads and X handling
+
+- `--threads N` builds a multithreaded model that runs on N threads. `--threads 1` is the single-threaded model; `--threads 4` (or more) splits the design's mtasks across threads and is the lever for long regressions on large designs. On a small design like the counter it only adds overhead — thread count is not free performance, it is parallelism for designs big enough to split. With `--trace-vcd`, trace construction is parallelized onto the same thread pool.
+- `--threads-dpi` controls DPI imports in a multithreaded model; the default (`none`) assumes DPI imports are not thread-safe and serializes their calls, which can cap the speedup when the bench leans on DPI.
+- Build parallelism is separate from model parallelism: `-j N` / `--build-jobs N` parallelizes the C++ compile, while `--threads N` parallelizes the running model. `-j 0` means all cores for the build; there is no equivalent "all cores" spelling for the model — pick a thread count and measure.
+- X handling, and the defaults matter more than the flags. `--x-initial unique` is the default: every uninitialized variable gets a per-variable unique initial value, which finds missing-reset bugs and costs performance. `--x-initial fast` lets Verilator pick whatever value is cheapest, which is fastest and hides reset bugs. `--x-initial 0` initializes everything to zero. Clocks are initialized to 0 unless `--x-initial-edge` is given, which emulates the X-to-0 / X-to-1 edge triggers an event simulator would produce.
+- `--x-assign fast` is the default for values explicitly assigned X in the source: they become whatever is best for performance. `--x-assign unique` calls a function to pick the value, which randomizes X assignments and finds reset bugs, and is the slowest. `--x-assign 0` / `--x-assign 1` convert Xs to 0s / 1s; `1` is nearly as fast as `0` and more likely to fire active-high logic.
+- The manual's own performance recipe is `-O3 --x-assign=fast --x-initial=fast --noassert` — the fastest regression, and the one most likely to hide a missing reset. Use it for the nightly regression, and run the debug configuration (the `unique` defaults, assertions on) where correctness is being established.
+
+### Comparison table — flags at a glance
+
+Every flag in sections 3–7, in one place:
+
+| Flag | What it does | When to use it |
+| --- | --- | --- |
+| `--lint-only` | Lint only; generate no code | Every edit, and as the CI gate |
+| `-Wall` | Enable all warnings | With `--lint-only`, always |
+| `--binary` | Build a runnable sim binary; alias for `--main --exe --build --timing` | Quick runs with an SV testbench top |
+| `--main` | Generate a C++ `main()` for the model | With `--binary`, or instead of a hand harness |
+| `--timing` | Enable delay and event timing support | Any bench with `#` delays or `@(event)` in SV |
+| `--cc --exe --build` | C++ output, link a harness, build it | The classic flow, with your own `main()` |
+| `--trace-vcd` | VCD waveform tracing | Waveforms; `--trace` is the deprecated spelling |
+| `--trace-fst` | FST waveform tracing (smaller, faster) | Long runs, GTKWave / Surfer |
+| `--trace-saif` | SAIF switching-activity tracing | Power estimation |
+| `--coverage` | Enable all coverage (line, toggle, user) | Coverage runs |
+| `--threads N` | Multithreaded model on N threads | Large designs, long regressions |
+| `--build-jobs N` (`-j N`) | Parallelism for the C++ build (`-j 0` = all cores) | Big builds |
+| `--x-initial <mode>` | Initial value for uninitialized variables (default `unique`) | Leave default; `fast` for regressions |
+| `--x-assign <mode>` | Value substituted for explicit X assigns (default `fast`) | Leave default; `unique` to hunt reset bugs |
+| `--assert` | Enable all assertions (implies `--assert-case`) | Any run with SVA |
+| `--top-module <name>` | Pick the top when several modules exist | Multi-module files |
+| `--language 1800-2017` | Parse as SystemVerilog 2017 | `.sv` files, mixed-language dirs |
+| `--public-flat-rw` | Make all signals public read/write from C++ | Debug peeking, not a design interface |
+
+### Worked example 1 — the --binary flow on an 8-bit counter
+
+- The design under test is `counter.sv` (18 lines), a synthesizable 8-bit up-counter with a synchronous active-low reset and a count-enable: on each rising edge it clears to 0 when `rst_n` is low, increments by 1 when `en` is high, and holds otherwise. Only `always_ff`, no delays, no `initial` block — this file is synthesizable, and it is labelled as such.
+- The testbench is `counter_tb.sv` (61 lines), the top module: it generates a 10 ns clock (`#5` half-period), holds reset for 2 cycles, then runs five directed phases and checks the count after each one — 0 after reset, 10 after 10 enabled cycles, 10 after 3 held cycles, 15 after 5 more enabled cycles, and 0 after 241 more enabled cycles, when 15 + 241 = 256 wraps an 8-bit counter to 0. The file is simulation-only (delays, `initial`, `$display` / `$error` / `$fatal`, and the SVA property), and it is labelled as such. The code is structurally verified only (no simulator is installed here), not executed against a simulator.
+- The commands, and what each one proves:
+  - `verilator --version` — prints the installed version; expect 5.054, and on Ubuntu 24.04 expect 5.020 (section 1).
+  - `verilator --binary -j 0 --top-module counter_tb counter.sv counter_tb.sv` — Verilates, generates the main, links, and builds; it proves the design and the testbench elaborate cleanly under `--timing`.
+  - `./obj_dir/Vcounter_tb` — runs the binary; it prints 5 `PASS` lines, one per phase, then `ALL CHECKS PASSED: 261 cycles, 2606 ns`, and exits 0. A wrong count prints `FAIL` with the phase name and calls `$fatal(1)`, so the exit code is non-zero.
+- The numbers, verified by the Python model two ways each: the five phases wait 2 + 10 + 3 + 5 + 241 = 261 clock edges; the first posedge is at t = 5 ns and the last at t = 2605 ns (5 + 260 × 10), and with the final `#1` check delay the run ends at t = 2606 ns — the four `#1` delays sit inside the gaps between clock edges and do not stretch the clock. The SVA property `p_advance` fires on every enabled edge: 256 increments, each advancing the count by exactly 1.
+
+```systemverilog
+// counter.sv -- 8-bit up-counter with synchronous active-low reset
+// and a count-enable. SYNTHESIZABLE: only always_ff, no delays,
+// no initial block, no $display, no $finish.
+module counter #(
+    parameter int WIDTH = 8
+) (
+    input  logic             clk,
+    input  logic             rst_n,
+    input  logic             en,
+    output logic [WIDTH-1:0] count
+);
+    always_ff @(posedge clk) begin
+        if (!rst_n)
+            count <= '0;
+        else if (en)
+            count <= count + 1'b1;
+    end
+endmodule
+```
+
+```systemverilog
+// counter_tb.sv -- self-checking testbench for counter, written as the
+// top module Verilator runs with --binary/--main. SIMULATION ONLY:
+// delays, initial blocks, $display/$error/$fatal, and the SVA
+// property below are not synthesizable.
+`timescale 1ns/1ps
+module counter_tb;
+    logic       clk = 1'b0;
+    logic       rst_n = 1'b0;
+    logic       en = 1'b0;
+    logic [7:0] count;
+
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count));
+
+    // 10 ns clock: #5 half-period. Needs --timing (implied by --binary).
+    always #5 clk = ~clk;
+
+    // The counter must advance by exactly one on every enabled edge.
+    property p_advance;
+        @(posedge clk) disable iff (!rst_n)
+            en |-> count == $past(count) + 8'd1;
+    endproperty
+    a_advance: assert property (p_advance);
+
+    task automatic check_count(input [7:0] expected, input string phase);
+        if (count !== expected) begin
+            $error("FAIL %0s: count=%0d, expected %0d", phase, count, expected);
+            $fatal(1);
+        end
+        $display("PASS %0s: count=%0d", phase, count);
+    endtask
+
+    initial begin
+        // Hold reset for 2 cycles, then release on a falling edge so
+        // the first enabled edge is clean.
+        repeat (2) @(posedge clk);
+        @(negedge clk) rst_n = 1'b1;
+        check_count(8'd0, "after reset");
+
+        // 10 enabled cycles: count 0 -> 10.
+        en = 1'b1;
+        repeat (10) @(posedge clk);
+        #1 check_count(8'd10, "after 10 enabled cycles");
+
+        // 3 disabled cycles: count holds at 10.
+        en = 1'b0;
+        repeat (3) @(posedge clk);
+        #1 check_count(8'd10, "after 3 held cycles");
+
+        // 5 enabled cycles: count 10 -> 15.
+        en = 1'b1;
+        repeat (5) @(posedge clk);
+        #1 check_count(8'd15, "after 5 more enabled cycles");
+
+        // 241 enabled cycles: count 15 -> 256 -> wraps to 0.
+        repeat (241) @(posedge clk);
+        #1 check_count(8'd0, "after wrap (15 + 241 = 256 mod 256)");
+
+        $display("ALL CHECKS PASSED: 261 cycles, 2606 ns");
+        $finish;
+    end
+endmodule
+```
+
+- The two files, line by line: `counter.sv` is 18 lines — a parameter, four ports, one `always_ff` with three branches (reset, enable, hold). `counter_tb.sv` is 61 lines — a 10 ns clock, one SVA property, one checking task, and an `initial` block with five phases. The model counts both files two ways (line split and newline count).
+- Why the reset is released on a falling edge: `repeat (2) @(posedge clk)` ends at a rising edge with `rst_n` still low; releasing `rst_n` at the next falling edge means the first enabled rising edge sees a clean, settled reset release, and the SVA property's `disable iff (!rst_n)` never samples a half-released reset.
+- Why the checks use `#1` after the last edge of each phase: the count updates by non-blocking assignment at the edge, so checking in the same timestep would read the old value. `#1` lets the update settle before the check, and the four `#1` delays do not change the 2606 ns total — they sit inside the 10 ns gaps between edges.
+
+### Worked example 2 — lint, trace, and coverage on the same counter
+
+- The same two files, driven through the classic flow. Lint is the gate, the C++ harness is the driver, and the run produces a VCD waveform and a coverage database — three outputs that prove three different things: lint proves the code is clean, the VCD proves the clock and the count moved as expected, and `coverage.dat` proves which branches and toggles the run actually exercised.
+- The commands, and what each one proves:
+  - `verilator --lint-only -Wall --language 1800-2017 --top-module counter_tb counter.sv counter_tb.sv` — lints both files; it proves the design and the testbench are warning-clean under `-Wall` (fix or waive any warning it reports; do not ship past it).
+  - `verilator --cc --exe --build -j 0 --timing --trace-vcd --coverage --assert --top-module counter_tb counter.sv counter_tb.sv sim_main.cpp` — Verilates with tracing, coverage, and assertions armed, links the harness below, and builds `obj_dir/Vcounter_tb`; it proves the design builds with all three instrumentations at once.
+  - `./obj_dir/Vcounter_tb` — runs the binary; it prints the same 5 `PASS` lines and `ALL CHECKS PASSED: 261 cycles, 2606 ns`, and writes two files: `counter.vcd` (the waveform) and `coverage.dat` (the coverage database, written when the run ends).
+  - `verilator_coverage --annotate cov_annotated coverage.dat` — writes annotated copies of the sources with a hit count on each covered line; it proves which lines ran. `verilator_coverage --write-info coverage.info coverage.dat` exports an lcov `.info` file for an HTML report.
+- The harness, `sim_main.cpp` (36 lines): it creates the `VerilatedContext`, passes the command line through, constructs the model, arms VCD tracing, then loops once per time unit — `timeInc(1)`, `eval()`, `dump(time)` — until the testbench calls `$finish`, and closes with `top->final()`. The SystemVerilog testbench owns the clock, the stimulus, and the checking; the C++ owns time. The code is structurally verified only (no simulator is installed here), not executed against a simulator.
+- The numbers, verified by the Python model two ways each: the run is 2,606 `eval()` calls and 2,606 VCD dumps, one per time unit from t = 1 to t = 2606. Toggle coverage on `count[7:0]` is 8 of 8 bits — 100%: bit 0 toggles 256 times, bit 1 toggles 128 times, and so on down to bit 7 toggling 2 times, for 510 toggles in total. Line-branch coverage on the DUT is 3 of 3 branches taken: reset, enable, and hold all execute in the five phases.
+
+```cpp
+// sim_main.cpp -- C++ harness for the classic Verilator flow.
+// Time advances here; the SystemVerilog testbench (counter_tb)
+// owns stimulus and checking. Compile with:
+//   verilator --cc --exe --build -j 0 --timing --trace-vcd
+//   --coverage --assert --top-module counter_tb
+//   counter.sv counter_tb.sv sim_main.cpp
+#include "Vcounter_tb.h"
+#include "verilated.h"
+#include "verilated_vcd_c.h"
+
+int main(int argc, char **argv) {
+    VerilatedContext *contextp = new VerilatedContext;
+    contextp->commandArgs(argc, argv);
+    Vcounter_tb *top = new Vcounter_tb{contextp};
+
+    // Arm tracing: without these lines the --trace-vcd flag
+    // compiles tracing in but no .vcd file appears.
+    Verilated::traceEverOn(true);
+    VerilatedVcdC *tfp = new VerilatedVcdC;
+    top->trace(tfp, 99);
+    tfp->open("counter.vcd");
+
+    // One eval per time unit; the SV testbench advances its own
+    // clock with #5 delays, so this loop only advances time.
+    while (!contextp->gotFinish()) {
+        contextp->timeInc(1);
+        top->eval();
+        tfp->dump(contextp->time());
+    }
+
+    tfp->close();
+    top->final();
+    delete top;
+    delete tfp;
+    return 0;
+}
+```
+
+- The harness, line by line: `VerilatedContext` plus `commandArgs` passes `+` plusargs through to the SystemVerilog code; constructing `Vcounter_tb{contextp}` binds the model to that context; `traceEverOn(true)` plus `top->trace(tfp, 99)` plus `tfp->open("counter.vcd")` arm VCD tracing (depth 99 traces the whole hierarchy); the loop advances time by 1, evaluates, and dumps at every time unit; `gotFinish()` ends the loop when the testbench calls `$finish`; `top->final()` runs the model's final blocks before the deletes.
+- The lab, `counter_model.py`, is the pure-Python form of the numbers above: it re-implements only the counter's documented behaviour and the testbench's clock, and prints every number quoted in the two worked examples. Run it with `python3 counter_model.py`.
+
+```python
+# counter_model.py -- the numbers behind Worked examples 1 and 2,
+# computed by two independent routes each. Pure Python: no simulator
+# is installed here, so this file re-implements only the counter's
+# documented behaviour (reset to 0, +1 per enabled edge, 8-bit wrap)
+# and the testbench's clock (10 ns period, first posedge at t=5 ns).
+# Run it with: python3 counter_model.py
+
+
+def simulate(phases):
+    # Cycle-by-cycle loop: the count after each phase, and the
+    # per-bit toggle counts.
+    count = 0
+    toggles = [0] * 8
+    after = []
+    for cycles, enabled in phases:
+        for _ in range(cycles):
+            prev = count
+            if enabled:
+                count = (count + 1) % 256
+            for bit in range(8):
+                if ((prev >> bit) & 1) != ((count >> bit) & 1):
+                    toggles[bit] += 1
+        after.append(count)
+    return after, toggles
+
+
+def simulate_alt(phases):
+    # Phase totals: only enabled cycles change the count.
+    after = []
+    total = 0
+    for cycles, enabled in phases:
+        if enabled:
+            total += cycles
+        after.append(total % 256)
+    # Bit i flips once per 2**i increments, starting from 0.
+    total_enabled = sum(c for c, en in phases if en)
+    toggles = [total_enabled // (1 << bit) for bit in range(8)]
+    return after, toggles
+
+
+def sim_time(phases):
+    # Event-by-event: the first posedge is at t=5 ns, then one
+    # every 10 ns; the four #1 check delays sit inside the gaps
+    # between posedges and do not stretch the clock.
+    t = 5
+    posedges = 0
+    for cycles, _enabled in phases:
+        for _ in range(cycles):
+            if posedges:
+                t += 10
+            posedges += 1
+    return t + 1  # the final #1 check delay
+
+
+def sim_time_alt(phases):
+    # Arithmetic: first posedge at 5 ns, 260 ten-ns gaps, final #1.
+    total_posedges = sum(c for c, _en in phases)
+    return 5 + (total_posedges - 1) * 10 + 1
+
+
+if __name__ == "__main__":
+    phases = [(2, False), (10, True), (3, False), (5, True),
+              (241, True)]
+    after, toggles = simulate(phases)
+    after_alt, toggles_alt = simulate_alt(phases)
+    assert after == after_alt == [0, 10, 10, 15, 0]
+    assert toggles == toggles_alt == [256, 128, 64, 32, 16, 8, 4, 2]
+    print("counts after each phase:", after)
+    print("toggles per bit:", toggles, "total:", sum(toggles))
+    assert sum(toggles) == 510
+    assert sim_time(phases) == sim_time_alt(phases) == 2606
+    print("total cycles:", sum(c for c, _e in phases),
+          "total time:", sim_time(phases), "ns")
+    print("evals/dumps:", sim_time(phases),
+          "(one per time unit, t=1..2606)")
+    print("toggle coverage: %d/8 bits = 100%%"
+          % sum(1 for t in toggles if t > 0))
+```
+
+- The model excerpt behind the lab — the same helpers, as assertions, from `test_verilator_workflow_model.py`:
+
+```python
+# test_verilator_workflow_model.py -- reference model (excerpt). The
+# full model verifies every derived number in this topic by two
+# independent implementations each; the lab file in this section
+# is the runnable form of the same checks.
+def simulate(phases):
+    count = 0
+    toggles = [0] * 8
+    after = []
+    for cycles, enabled in phases:
+        for _ in range(cycles):
+            prev = count
+            if enabled:
+                count = (count + 1) % 256
+            for bit in range(8):
+                if ((prev >> bit) & 1) != ((count >> bit) & 1):
+                    toggles[bit] += 1
+        after.append(count)
+    return after, toggles
+
+
+phases = [(2, False), (10, True), (3, False), (5, True), (241, True)]
+after, toggles = simulate(phases)
+assert after == [0, 10, 10, 15, 0]
+assert toggles == [256, 128, 64, 32, 16, 8, 4, 2]
+assert sum(toggles) == 510
+```
+
+- The numbers the lab prints: counts after each phase `[0, 10, 10, 15, 0]`; toggles per bit `[256, 128, 64, 32, 16, 8, 4, 2]`, total 510; total cycles 261, total time 2606 ns; evals/dumps 2606, one per time unit from t = 1 to t = 2606; toggle coverage 8/8 bits = 100%.
+
+### Common pitfalls
+
+- Forgetting `--timing` on the classic flow. The `#5` clock delays are ignored without it, `clk` never toggles, the testbench never reaches `$finish`, and the binary runs until killed. `--binary` implies `--timing`, so this bites only the classic flow — which is exactly where it is easiest to forget.
+- `--trace-vcd` alone produces no file. The flag compiles tracing into the model; the harness must arm it (`traceEverOn`, `top->trace`, `open`, `dump` after every `eval()`, `close`). A run that exits 0 with no `.vcd` file has a harness bug, not a flag bug.
+- Forgetting `--assert`. Without it the SVA properties in the testbench are not evaluated, so the run passes with a broken checker. Always pass `--assert` on any run that carries assertions, including the `--binary` flow.
+- Checking a non-blocking update in the same timestep. Reading `count` at the posedge that updates it returns the old value; the testbench waits `#1` before checking for exactly this reason. Every check after an edge needs the same settle delay.
+- `--x-initial fast` hiding a missing reset. The default `unique` initialization finds reset bugs because uninitialized flops take distinct, observable values; `fast` lets Verilator pick the cheapest value, which is usually 0, and the bug disappears. Use `fast` for the nightly regression, `unique` where correctness is being established.
+- Assuming two-state means X-proof. Verilator replaces X with a two-state value, so an X-propagation bug that an event simulator would flag as X on an output shows up here as a deterministic wrong value — or as no failure at all, if the substituted value happens to be the right one. Pair Verilator runs with `--x-initial unique` and, for X-critical logic, an event simulator.
+- Distro lag breaking the flow. Ubuntu 24.04's 5.020 has no `--trace-vcd` (use `--trace`), no `--coverage-branch`, no covergroups, and is below cocotb 2.1's 5.036 floor. A command copied from this topic fails on 5.020 with an unknown-option error — check `verilator --version` first.
+- Lint warnings accumulating. `-Wall` without `-Werror-<CODE>` lets warnings pile up until nobody reads them. Promote the warnings you care about to errors in CI, and waive the rest locally with `lint_off` / `lint_on` and a reason.
+- Threads on a small design. `--threads 4` on an 8-bit counter only adds thread overhead; the model has almost nothing to split. Measure before threading, and remember `--threads-dpi none` serializes DPI imports, which caps the speedup on DPI-heavy benches.
+- `coverage.dat` is written when the run ends. A run killed mid-way (timeout, Ctrl-C) may leave no coverage file at all, and a `verilator_coverage` report built from a partial file understates coverage. Let the run reach `$finish`, then merge runs with `--write` before judging gaps.
+- Keeping delays in synthesizable RTL. `#` delays and `initial` blocks belong in the simulation-only top module; the DUT file must stay synthesizable. A delay that slips into the DUT verilates under `--timing` but will not synthesize, and the lint that should have caught it is the one that was skipped.
+
+### Summary
+
+Verilator compiles synthesizable SystemVerilog into a C++ model you lint with `--lint-only -Wall`, run in one command with `--binary`, or drive from your own C++ harness with `--cc --exe --build` — adding `--timing` for `#` delays, `--trace-vcd` / `--trace-fst` for waveforms (armed in the harness), `--assert` for SVA, and `--coverage` plus `verilator_coverage` for a coverage database — on the current 5.054 release, with the `unique` X defaults where correctness is being established and the `fast` recipe for the nightly regression.
+
+### Sources
+
+- Verilator manual, `exe_verilator` (verilator.org/guide/latest) — consulted 2026-12-03 for `--binary` as the alias for `--main --exe --build --timing`, `--assert`, `--top-module`, `--language`, `--threads`, and the `--x-initial` / `--x-assign` defaults.
+- Verilator manual, Example C++ Execution (verilator.org/guide/latest/example_cc.html) — consulted 2026-12-03 for the `VerilatedContext` harness shape (`commandArgs`, `new Vtop{contextp}`, `eval()` loop, `gotFinish()`).
+- Verilator `Changes` (raw.githubusercontent.com/verilator/verilator/master/Changes) — consulted 2026-12-03 for the 5.044, 5.046, 5.048, 5.050, 5.052, and 5.054 dates and features, and for the 5.040 `--trace` to `--trace-vcd` rename.
+- Wikipedia, Verilator — consulted 2026-12-03 for the 5.054 stable release dated 2026-11-01 and for Verilator 5.0 (2022) adding the IEEE scheduler and delay semantics.
+- cocotb 2.1.0 release notes (docs.cocotb.org) — consulted 2026-12-03 for the minimum Verilator v5.036 and for SAIF tracing needing Verilator 5.042 or later.
+- `verilator_coverage` manual (veripool.org/guide/latest/exe_verilator_coverage.html) — consulted 2026-12-03 for `coverage.dat` as the default data file, `--annotate`, `--write`, and `--write-info`.
+- Ubuntu manpage for Verilator (manpages.ubuntu.com) — consulted 2026-12-03 for the `--x-initial unique` and `--x-assign fast` defaults and the `-O3 --x-assign=fast --x-initial=fast --noassert` performance recipe.
+- Ubuntu package pool (ubuntu.ethz.ch/ubuntu/pool/universe/v/verilator/) — consulted 2026-12-03 for the 5.020 package dated 2024-01-13, confirming Ubuntu 24.04 ships Verilator 5.020.
+- `test_verilator_workflow_model.py` (this topic's Python model) — computes every derived number quoted in this topic by two independent implementations: the phase counts (0, 10, 10, 15, 0), the 261-cycle total, the 2606 ns run time (first posedge t = 5, last t = 2605), the 4 `#1` check delays, the 5 `PASS` lines, the per-bit toggle counts (256, 128, 64, 32, 16, 8, 4, 2; total 510), the 8/8-bit = 100% toggle coverage, the 3/3 DUT branches, the 2,606 evals/dumps, the 10 ns period with a 5 ns half-period, the six 2026 release gaps (58, 57, 66, 66, 57 days; 304-day span), the Ubuntu lag (34 minor versions, 1,035 days), the 6-row version table and the 18-row flag table (counted two ways each), and the file line counts (counter.sv 18, counter_tb.sv 61, sim_main.cpp 36).
+## Verilator + cocotb integration deep-dive — driving a Verilator simulation from Python testbenches
+*Area: cocotb · Added: 2026-12-03*
+
+### What it is / when you reach for it
+
+This topic is the seam between two topics the wiki already has: the Verilator-based simulation workflow (lint, `--binary`, the C++ harness, tracing, coverage) and the cocotb core and 2.x migration topics (async/await tests, `LogicArray`, the Python runner). Neither of those says how the two tools actually connect. This one does: how cocotb drives a Verilated model from Python testbenches — which interface carries the signals, which flags the build needs, which of the three driver flows (Makefile, Python runner, cocotb-test) to use, how time, tracing, and coverage behave through the pair, and where the pair genuinely falls short of an event-driven simulator.
+
+Reach for it when the DUT is synthesizable, the testbench belongs in Python (randomization, a golden model in NumPy, pytest, CI), and the run must be fast and free: unit and regression tests of synthesizable blocks, protocol BFMs in Python, and any bench where the same test should also run on Icarus or a commercial simulator by changing one variable. Do not reach for it when the bench needs full four-state X/Z semantics, sub-cycle glitch timing, analog or mixed-signal, or testbench-only SystemVerilog constructs inside the DUT — Verilator compiles synthesizable RTL, and the Python testbench replaces the SystemVerilog testbench top entirely; there is no SV testbench module in this flow at all.
+
+This topic is ordered the way you build the flow: versions (section 1), how the pair fits together (section 2), the `--timing` requirement and the trigger model it enables (section 3), time and timescales (section 4), then the three driver flows — Makefile (section 5), Python runner (section 6), cocotb-test (section 7) — then tracing, coverage, and SAIF (section 8), X handling and failure behavior (section 9), two comparison tables, and two worked examples on one 8-bit counter: the cocotb test, and the equivalent SystemVerilog testbench for contrast. Honesty note, stated plainly: no Verilator, Icarus, or cocotb is installed in this environment (`which verilator iverilog cocotb-config` returns nothing), so the SystemVerilog and Python-against-simulator code in this topic is structurally verified only — syntax-checked by inspection and by `ast.parse`, with the Python model executed — and NOT executed against a simulator. Do not read any output quoted here as a run log from this machine.
+
+### 1. Versions: cocotb 2.1.0, the 5.036 floor, and the Verilator side
+
+- The current cocotb release is 2.1.0, dated 2026-08-30, per the project's own release notes and PyPI. It is the latest stable 2.x release as of 2026-12-03: the only newer version on record is 2.2.0.dev49, dated 2026-12-01, which is a development pre-release, not a stable release. Nothing in this topic uses it.
+- The Verilator floor: cocotb supports Verilator 5.036 and later, per the Simulator Support page ("cocotb supports Verilator 5.036+"). The floor was raised to v5.036 in cocotb 2.0.0 (2025-09-12), release-note item #4644 — not in 2.1.0, as the Verilator workflow topic states. That topic's wording is corrected here: 2.1.0 keeps the 5.036 floor that 2.0.0 set. The gap between the two cocotb releases is 352 days (2025-09-12 to 2026-08-30), and 2.1.0 is 95 days old as of 2026-12-03. The Python model verifies both gaps two ways (date subtraction and ordinal difference).
+- The Verilator side is the same as the workflow topic: the current release is 5.054, dated 2026-11-01. Ubuntu 24.04's `apt` package is still 5.020, dated 2024-01-01 — below the 5.036 floor, so it cannot drive cocotb 2.x's Verilator backend at all. Build Verilator from source, or install the `verilator` wheel from PyPI, which is how the cocotbpynq project satisfies the same floor.
+- What 2.1.0 changed for Verilator, specifically: SAIF tracing with Verilator 5.042 or later (`--trace-saif`, #5114); a `--coverage-per-instance` runtime option with the matching `VERILATOR_COVERAGE_PER_INSTANCE` Makefile variable (#5687); a fix for Verilator hanging when `$fatal` fires with waves/tracing enabled (#5423); and Verilator now exits with a non-zero status code if any `$error` or assertion fired during the simulation (#5699). The last two matter for CI: before 2.1.0 a run could hang on `$fatal` with tracing on, and a run with a fired assertion could exit 0.
+- What 2.0.0 changed for Verilator: the evaluator loop cocotb uses to drive the model was reimplemented, for better performance and behavior more consistent with event-based simulators, and support for inertial writes was added, which noticeably improves performance. An older note, still true: cocotb 1.5 improved Verilator performance when using a higher time precision, which is why section 4's precision advice is not cosmetic.
+- Two 2.1.0 changes that shape the flows in sections 6 and 7: `pytest` is no longer an optional dependency but is required, and the Python runner gained `cwd` support in `Runner.build()` plus `SIM_CMD_PREFIX` / `SIM_CMD_SUFFIX` support. Python 3.14 is supported; Python 3.6, 3.7, and 3.8 support was removed, as were 32-bit Linux and Windows builds.
+
+### 2. How the pair fits together: VPI, cocotb's harness, and what disappears
+
+- cocotb operates as an extension module loaded by the simulator through the standard procedural interfaces — VPI for Verilog, VHPI for VHDL, FLI for Questa. A Python interpreter is embedded directly into the running simulator process, and cocotb builds its coroutine scheduler on top of the interface. For Verilator the interface is VPI: the cocotb 1.9 announcement says Verilator "added more functionality to its VPI interface (which is used to connect cocotb and the simulator)".
+- What disappears, compared with the Verilator workflow topic: there is no C++ harness and no `--main`. You do not write a `main()` that constructs the model, calls `eval()`, and advances time — cocotb's build links its own VPI harness into the Verilated executable, and that harness embeds the Python interpreter and drives the model. You also do not write a SystemVerilog testbench top: the DUT itself is the top level (`TOPLEVEL = counter`), and Python owns the clock, the stimulus, and the checking. The exact harness filename inside the cocotb installation was not verified from cocotb's own makefile source in this run, so this topic does not name it — the observable contract is what matters: no user C++ file appears in any cocotb + Verilator flow.
+- The build writes the Verilated model and the executable into the build directory (`sim_build` by default), and the run executes it. Inside the simulator process, cocotb's RegressionManager runs the `@cocotb.test()` coroutines found in `MODULE`, and writes `results.xml` when they finish. The simulator owns time; Python code runs in zero simulated time until it awaits a trigger, at which point the simulator continues until that trigger fires.
+- The same test runs on another simulator by changing one variable: `make SIM=icarus` runs the same `test_counter.py` on Icarus, and `get_runner("icarus")` runs it through the same runner code. That portability is the point of the pair — and the comparison table in section 11 is where the differences that break it are listed.
+- Verilator support in cocotb goes back to 1.3.0 (2020-01-08, "version 4.020 and above"), and the Simulator Support page marks it "Added in version 1.3", "Changed in version 1.5" (performance at higher time precision), "Changed in version 2.0" (the reimplemented evaluator loop). It is not experimental anymore — but it is still the backend with the most behavioral differences from event-driven simulators, which is section 3.
+
+### 3. --timing and the cycle-based trigger model
+
+- `--timing` is the one flag the pair cannot run without. Verilator's `--timing` enables delay and event timing support in the model; cocotb 1.8.0's release notes record the fix as "Cocotb can now correctly drive Verilator when its new `--timing` flag is used" (#3316). Pass it in `EXTRA_ARGS` in the Makefile flow or in `build_args` in the runner flow (sections 5 and 6). Without it, the triggers cocotb schedules against have no timing to attach to, and the test hangs or never advances — the same failure shape as forgetting `--timing` on the classic flow in the workflow topic.
+- Verilator is a cycle-based simulator rather than an event-based one, and the cocotb documentation's own how-to guide, "Understand timing trigger behavior in Verilator", states the consequences exactly:
+  - Timing triggers — `Timer`, `NextTimeStep`, `ReadWrite`, and `ReadOnly` — work as intended, because they map well to Verilator's cycle-based model.
+  - Value-change triggers — `ValueChange`, `RisingEdge`, and `FallingEdge` — cannot be handled in the middle of a cycle. Instead, they are handled after the cycle has ended, during the "values settle" phase.
+  - The mental model the docs give: when using Verilator, think of every value-change trigger as having an implicit `await cocotb.triggers.ReadWrite()` immediately following it.
+- The practical consequence is a sampling rule: after `await RisingEdge(dut.clk)`, the registers driven by that edge may not have updated yet — the same race as reading a non-blocking update in the same timestep in SystemVerilog. Sample at `FallingEdge`, where every register has settled, or `await ReadOnly()` after the rising edge and read there. Worked example 1 uses the `ReadOnly` form, and the model verifies its timing.
+- The other side of the same rule is a driving rule: after `await ReadOnly()`, you are in the read-only phase, where you may read but not write. Leave it before driving again — `await Timer(1, unit="ns")` is the explicit form used in the worked example, and it costs 1 ns of simulated time inside the 10 ns gap between clock edges, so the clock never moves. Driving from inside the read-only phase is the single most common Verilator + cocotb bug, and it is in the pitfalls.
+- `ClockCycles(dut.clk, n)` is the workhorse for this pair: it waits for n rising edges, and because each edge carries the implicit `ReadWrite`, the count is settled by the time it returns. `Timer` with sub-cycle precision (finer than the clock period) still works — it is a timing trigger — but a `Timer` that expires mid-cycle only resumes the coroutine at the cycle boundary, not in the middle of it.
+
+### 4. Time: timescale, timeunit, and Timer units
+
+- The DUT's own `timescale` governs its time unit and precision: the counter in the worked example declares `timescale 1ns/1ps`, so one simulation time unit is 1 ns and the precision is 1 ps. The cocotb `Clock` period and `Timer` values are interpreted in those units.
+- When a module specifies no timescale, cocotb's Makefile variables decide: `COCOTB_HDL_TIMEUNIT` is the default time unit, assumed to be `1ns` if unset; `COCOTB_HDL_TIMEPRECISION` is the default precision, assumed to be `1ps` if unset. Allowed values are 1, 10, and 100; allowed units are `s`, `ms`, `us`, `ns`, `ps`, `fs`. Both variables were added in cocotb 1.3. The runner flow takes the same pair as the `timescale=("1ns", "1ps")` tuple argument to `build()` and `test()`.
+- `Timer` and `Clock` take `unit=` in cocotb 2.x — not `units=`. The `units` argument was renamed to `unit` in cocotb 2.0, across `Clock`, `Timer`, `get_sim_time()`, and the test timeout arguments. Old 1.x code that passes `units="ns"` fails on 2.x; the migration guide covers the rename, and the worked example uses `unit="ns"` throughout.
+- Simulation time is not real time: `Timer(1, unit="ns")` advances the test's position in simulated time by 1 ns; it says nothing about how long the computer takes. The model in Worked example 1 verifies the simulated-time arithmetic (261 edges, last at t = 2605 ns) without any claim about wall-clock runtime.
+- Precision is a performance lever, not just a correctness one: the 1.5 release note records greatly improved Verilator performance when using a higher time precision. If the DUT's timescale is coarse (say `1ns/1ns`), consider `COCOTB_HDL_TIMEPRECISION=1ps` or a finer DUT timescale before concluding the pair is slow.
+
+### 5. The Makefile flow
+
+- The Makefile is the traditional flow, and it is four variables plus one include: `SIM`, `TOPLEVEL_LANG`, `VERILOG_SOURCES`, `TOPLEVEL`, `MODULE`, and the `cocotb-config --makefiles` include of `Makefile.sim`. The worked example's Makefile is in Worked example 1.
+- `SIM ?= verilator` selects the Verilator makefile; `TOPLEVEL_LANG ?= verilog` says the top level is Verilog/SystemVerilog, which selects the VPI interface. `VERILOG_SOURCES` lists the RTL files; `TOPLEVEL` names the DUT module; `MODULE` names the Python test module (without `.py`). The `sim` target (the default) builds and runs; `regression` only rebuilds when a dependency changed; `clean` removes the build artifacts.
+- Where the Verilator flags go: `EXTRA_ARGS`. The Simulator Support page's own Verilator examples put `--coverage` and the `--trace` variants in `EXTRA_ARGS`, and since cocotb 1.9.1 `EXTRA_ARGS` is passed to both the compilation and the simulation steps of the Verilator Makefile. That is why `--timing` belongs in `EXTRA_ARGS` and not only in a compile-only variable: the same string reaches both steps, and the binary accepts the Verilator options at run time.
+- `COMPILE_ARGS` is the compile-only alternative: flags passed only to the compile (Verilation) stage. Use it for parameter overrides (`-G<param>=<value>`, the Verilator spelling — Icarus uses `-P<top>.<param>=<value>` instead) and warning controls (`-Wno-WIDTH`). `SIM_ARGS` is the run-only counterpart: flags passed only to the execution of the compiled simulation. `PLUSARGS` passes `+` arguments to the simulator, readable in Python as `cocotb.plusargs` and in HDL as `$test$plusargs` / `$value$plusargs`; `+seed` is the conventional seed plusarg.
+- Set `EXTRA_ARGS` (and the other make variables) as an environment variable, not on the `make` command line: the troubleshooting guide warns that `make EXTRA_ARGS=...` is swallowed when a makefile internally appends to the same variable with `+=`, which cocotb's makefiles do. The correct form is `EXTRA_ARGS="--timing --trace-fst" make SIM=verilator`. This is a real failure mode — a trace that silently never appears — and it is in the pitfalls.
+- `VERILATOR_TRACE` is gone: the makefile variable was deprecated (it printed a warning pointing at the Simulator Support page), and the documented mechanism is `EXTRA_ARGS` with the `--trace` flags. Do not set it.
+- There is no `VERILATOR_ARGS` makefile variable in cocotb. The task's lead asked to check it: the documented Makefile variables are `COMPILE_ARGS`, `SIM_ARGS`, `EXTRA_ARGS`, and `PLUSARGS`, plus the Verilator-specific `VERILATOR_COVERAGE_PER_INSTANCE` (section 8). Anyone writing `VERILATOR_ARGS += --timing` in a cocotb Makefile is setting a variable nothing reads.
+
+### 6. The runner flow (cocotb_tools.runner + pytest)
+
+- The Python runner is the current flow: `cocotb_tools.runner.get_runner("verilator")` returns a `Verilator` runner, and `runner.build()` then `runner.test()` replace the Makefile. It arrived as the experimental Python Test Runner in cocotb 1.8 and is the flow the cocotb-test README itself points at ("Since version 1.8 cocotb supports python based runner"). The worked example's runner file is in Worked example 1.
+- `build()` takes the sources (`sources=[...]`, the language-agnostic list that replaced `verilog_sources` / `vhdl_sources` in 2.0), `hdl_toplevel`, `build_args` (extra build arguments — this is where `--timing` goes), `timescale=("1ns", "1ps")`, `waves=True`, and `build_dir` (default `sim_build`). Verilator control files (`.vlt`) can be passed as `sources` entries tagged `VerilatorControlFile` (added in 2.0.1, #4989).
+- `test()` takes `test_module`, `hdl_toplevel`, `testcase`, `seed`, `elab_args`, `test_args` (extra arguments for the simulator at run time — this is where the runtime `--trace-file` argument goes, per 1.9.0 #3683), `plusargs`, `extra_env`, `waves`, and `timescale`. It returns the path of the `results.xml` file; `cocotb_tools.runner.get_results()` reads it back as a `(num_tests, num_failed)` tuple, which is how the pytest wrapper asserts the run passed.
+- Two Verilator-specific rules from the library reference: `waves=True` must be given to `build()` if either `waves` or `gui` is to be used during `test()` — pass it in both calls, or the run-time trace request has nothing built to trace with — and the Verilator runner does not support the `pre_cmd` argument to `test()`.
+- Two 2.0 behaviors that break 1.x runner code: the runner moved from `cocotb.runner` to `cocotb_tools.runner`, and `defines` are no longer implicitly converted to HDL literals — convert explicitly with `as_sv_literal()` / `as_vhdl_literal()` (both in `cocotb_tools.runner`). The 2.1.0 release added a `cwd` argument to `build()` and `SIM_CMD_PREFIX` / `SIM_CMD_SUFFIX` support for the runners.
+- Run the runner file under pytest (`pytest test_counter_runner.py -v`). Since 2.1.0 pytest is a required dependency of cocotb, not an optional one, so this needs no extra install. The 2.1.0 experimental pytest plugin is a separate, newer mechanism — it lets pytest act as the regression manager directly — and this topic does not use it; the runner file is the stable documented path.
+
+### 7. The cocotb-test flow (legacy)
+
+- cocotb-test (`pip install cocotb-test`, import `cocotb_test.simulator.run`) is the third-party pytest wrapper that predates cocotb's own runner. It still works, and a downstream project pins cocotb-test 0.2.6 with cocotb 1.9.2 — but it is the legacy path: its own README notes that since cocotb 1.8 the framework ships its own Python runner, and new work should use section 6. The worked example's cocotb-test file is in Worked example 1.
+- The call is `run(verilog_sources=[...], toplevel="counter", module="test_counter", ...)`, and the simulator is selected by the `SIM` environment variable: `SIM=verilator pytest test_counter_cocotb_test.py -v`. There is no `sim="verilator"` argument to `run()`.
+- The flag question the task asked to settle: there is no `verilator_args` keyword in `cocotb_test.simulator.run`. The real kwargs, from the project's README, are `verilog_compile_args` (flags passed only when compiling Verilog sources — this is where `--timing` and the `--trace` flags go), `compile_args` (flags to the compile stage), `sim_args` (flags to the execution stage), `extra_args` (passed to both the compile and execute phases), and `plus_args` (plusargs). `make_args` is Verilator-only: arguments passed to the make phase. Use `verilog_compile_args` for the Verilator flags — it is the precise, compile-only vehicle, and it avoids passing Verilation flags to the run step.
+- The other kwargs worth knowing: `parameters` (a dict of top-level parameter values, applied per simulator), `defines`, `includes`, `seed` (seeds the Python random module), `extra_env` (extra environment variables for the simulator process), `waves` (enable wave dumps; not all simulators support it), `timescale` (time unit/precision), `sim_build` (default `sim_build`), and `compile_only` (build without running). `toplevel` accepts a list when the simulator supports multiple top levels.
+- Because cocotb-test shells out to the same cocotb makefiles, everything in sections 3, 4, 8, and 9 applies unchanged — the trigger model, the timescale variables, the trace and coverage flags, and the X behavior are properties of the pair, not of the driver.
+
+### 8. Tracing, coverage, and SAIF through the pair
+
+- Waveforms come from the build flags, not from the testbench. The Simulator Support page's Verilator section gives the recipes verbatim: `EXTRA_ARGS += --trace --trace-structs` writes `dump.vcd` in the current directory; `EXTRA_ARGS += --trace --trace-fst --trace-structs` writes `dump.fst` (FST is smaller and faster to write than VCD, and opens in GTKWave or Surfer); and the runner equivalent is `build_args=["--trace", "--trace-fst", "--trace-structs"]`. `WAVES=1` does not enable Verilator tracing: the building page says "To get wave traces in Verilator see Waveforms", and `WAVES` only enables traces for Riviera-PRO, Questa, and Icarus. A `make SIM=verilator WAVES=1` run with no `--trace` flag produces no waveform file and no error.
+- The trace flags are compile-time: a model built without `--trace` cannot produce a waveform at run time, however the test is invoked. Rebuild after adding a trace flag; the `regression` target and the runner's `always=False` default will not rebuild for a flag change alone, so use `make clean` or `always=True` / `clean=True` when the flags change. The 1.9.0 notes record the two halves of the runtime side: `--trace` is passed to the Verilator binary at run time when `waves` is true in `test()`, and `--trace-file` names the trace file, passed via `test_args`.
+- SAIF is the third format, for power estimation rather than waveforms: Verilator 5.042 or later can generate SAIF activity files, enabled with `EXTRA_ARGS += --trace --trace-saif --trace-structs` (Makefile) or `build_args=["--trace", "--trace-saif", "--trace-structs"]` (runner), writing `dump.saif`. SAIF records switching statistics per signal, not signal values over time. Only one output format (VCD, FST, or SAIF) can be used per build — if both waveform tracing and activity tracing are needed, do them with different builds.
+- Coverage is the same shape: `EXTRA_ARGS += --coverage` enables Verilator's line, toggle, and user coverage, and the model writes `coverage.dat` when the run ends. Per-instance coverage — recording separately for each instance of a module instead of merging across instances — is `VERILATOR_COVERAGE_PER_INSTANCE = 1` in the Makefile (added in cocotb 2.1.0), which passes `--coverage-per-instance` to the simulation executable at run time. Read the database with `verilator_coverage` exactly as in the workflow topic (`--annotate`, `--write-info`, `--write` to merge runs); the commands are Verilator's, and cocotb changes nothing about them except producing the `coverage.dat`.
+- The coverage caveat from the workflow topic carries over unchanged: a run killed mid-way may leave no `coverage.dat` at all, and Verilator 1.8.0's fix ("Fixed Verilator not writing coverage files in some cases", #1478) is the reason the file now reliably appears when the run reaches its end.
+
+### 9. X handling and failure behavior
+
+- Verilator is two-state: there is no four-state X/Z the way an event simulator keeps it. Uninitialized values are replaced per `--x-initial` (default `unique`: a per-variable unique initial value, which finds missing-reset bugs) and explicit X assignments per `--x-assign` (default `fast`). Pass both through `EXTRA_ARGS` / `build_args` exactly as in the workflow topic; the debug configuration is the `unique` defaults with assertions on, the nightly regression is the `fast` recipe.
+- What that means for the Python side: an X-propagation bug that an event simulator would flag as X on an output shows up here as a deterministic wrong value — or as no failure at all, if the substituted value happens to be the right one. The free check `int(dut.count.value)` raises `ValueError` on an X bit, but under Verilator there is rarely an X bit left to raise on. Pair Verilator runs with `--x-initial unique` and, for X-critical logic, an event simulator.
+- When a non-`0`/`1` value does reach Python, `COCOTB_RESOLVE_X` decides what `int()` does with it. The 2.x values are `error` (resolve nothing — the default), `weak` (resolve `L` to 0 and `H` to 1), `zeros`, `ones`, and `random`; the 1.x spellings `VALUE_ERROR`, `ZEROS`, `ONES`, and `RANDOM` are deprecated since 2.0. The 2.0 release also added `Logic.resolve()` / `LogicArray.resolve()` and the `resolve` parameter on `to_unsigned()` / `to_signed()` for on-demand resolution. Cocotb 2.1.0 fixed `COCOTB_RESOLVE_X="random"` resolving every non-`0`/`1` bit in a vector to the same value (#5306), and split its RNG from the global Python RNG so the testbench's own random sequence is unaffected.
+- Failure behavior, and the two 2.1.0 fixes that change it: before 2.1.0, Verilator could hang when `$fatal` fired in a simulation with waves/tracing enabled (#5423) — fixed; and Verilator now exits with a non-zero status code if any `$error` or assertion fired during the simulation (#5699) — so a cocotb run that drives a `$fatal` in the DUT now fails loudly instead of hanging or passing. A cocotb `assert` failure in Python fails the test in the usual way and is reported in `results.xml`.
+- The old Verilator limitation that the DUT cannot use SystemVerilog structs or multi-dimensional arrays at the top level through VPI is a real one — the RaveNoC project wraps its struct-based AXI interfaces in a flattening wrapper module for exactly this reason, because Verilator 4.106 could not introspect them — but it is version-bound (4.106-era) and was not re-verified against 5.054 in this run, so this topic records it as a reported limitation with its version attached rather than as a current fact.
+
+### Comparison table — options at a glance
+
+Every knob in sections 4–8, in one place:
+
+| Option | What it does | Where it lives |
+| --- | --- | --- |
+| `SIM=verilator` | Selects the Verilator makefile / runner | Makefile, `SIM` env var, `get_runner("verilator")` |
+| `TOPLEVEL_LANG=verilog` | HDL language of the top level; selects VPI | Makefile |
+| `VERILOG_SOURCES` | RTL source files to build | Makefile |
+| `TOPLEVEL` | DUT module name (the top level) | Makefile |
+| `MODULE` | Python test module (without `.py`) | Makefile |
+| `EXTRA_ARGS` | Flags to both the compile and run steps (`--timing`, `--trace-*`, `--coverage`) | Makefile (set as env var, not on the `make` line) |
+| `COMPILE_ARGS` | Flags to the compile step only (`-G<param>=<value>`, `-Wno-*`) | Makefile |
+| `SIM_ARGS` | Flags to the run step only | Makefile |
+| `PLUSARGS` | `+` arguments to the simulator (readable as `cocotb.plusargs`) | Makefile |
+| `COCOTB_HDL_TIMEUNIT` | Default time unit with no timescale (default `1ns`) | Env var |
+| `COCOTB_HDL_TIMEPRECISION` | Default precision with no timescale (default `1ps`) | Env var |
+| `VERILATOR_COVERAGE_PER_INSTANCE=1` | Per-instance coverage (cocotb 2.1.0) | Makefile |
+| `WAVES=1` | Wave traces — Riviera-PRO, Questa, Icarus only; NOT Verilator | Env var |
+| `build_args` | Extra build arguments (`--timing`, `--trace-*`) | `Runner.build()` |
+| `test_args` | Extra arguments for the simulator at run time (`--trace-file`) | `Runner.test()` |
+| `plusargs` | Plusargs to set for the simulator | `Runner.test()` |
+| `timescale` | `(unit, precision)` tuple, e.g. `("1ns", "1ps")` | `Runner.build()` / `Runner.test()` |
+| `waves` | Record traces; must be `True` in `build()` to use in `test()` (Verilator) | `Runner.build()` / `Runner.test()` |
+| `verilog_compile_args` | Compile-only Verilog flags (`--timing`, `--trace-*`) | `cocotb_test.simulator.run` |
+| `extra_args` | Flags to both the compile and execute phases | `cocotb_test.simulator.run` |
+| `sim_args` | Flags to the execution stage only | `cocotb_test.simulator.run` |
+| `make_args` | Arguments to the make phase (Verilator only) | `cocotb_test.simulator.run` |
+
+### Comparison table — cocotb + Verilator vs cocotb + Icarus vs cocotb + commercial
+
+Only rows verified against cocotb's own documentation are included; commercial-simulator cells are per-vendor, not measured here:
+
+| Aspect | cocotb + Verilator | cocotb + Icarus | cocotb + commercial sim |
+| --- | --- | --- | --- |
+| Simulator interface | VPI | VPI | VPI / VHPI / FLI, per simulator |
+| Minimum version cocotb supports | Verilator 5.036+ | Icarus 11.0+ | Per vendor; no single floor |
+| Timing model | Cycle-based; value-change triggers settle at end of cycle | Event-driven; triggers fire mid-cycle | Event-driven (vendor) |
+| `--timing` needed | Yes — pass `--timing` in `EXTRA_ARGS` / `build_args` | No — Icarus has no `--timing` flag | No |
+| Waveforms | `EXTRA_ARGS --trace` / `--trace-fst` / `--trace-saif` → `dump.vcd` / `dump.fst` / `dump.saif` | `WAVES=1` → `<toplevel>.fst` in the build directory | Vendor formats; `WAVES=1` enables traces on Questa and Riviera-PRO |
+| HDL code coverage | `--coverage` → `coverage.dat`; per-instance via `VERILATOR_COVERAGE_PER_INSTANCE` | No documented HDL code-coverage mechanism in cocotb's docs; Python-side functional coverage instead | Per-vendor coverage (not Verilator's `coverage.dat`) |
+| X / uninitialized values | Two-state; substituted per `--x-initial` (default `unique`) / `--x-assign` (default `fast`) | Four-state X/Z kept (event simulator) | Four-state X/Z kept |
+| Runner `waves=True` in `build()` | Required to use `waves` / `gui` in `test()` | Required to use `waves` / `gui` in `test()` | Varies: Xcelium takes `waves` in `test()` only |
+| Same test on another sim | Same `test_counter.py`; change `SIM` only | Same `test_counter.py`; change `SIM` only | Same `test_counter.py`; change `SIM` only |
+
+### Worked example 1 — the cocotb test on the 8-bit counter
+
+- The design under test is `counter.sv` (18 lines), the same synthesizable 8-bit up-counter as the Verilator workflow topic: a synchronous active-low reset and a count-enable — on each rising edge it clears to 0 when `rst_n` is low, increments by 1 when `en` is high, and holds otherwise. Only `always_ff`, no delays, no `initial` block — this file is synthesizable, and it is labelled as such. It is reproduced here verbatim so this topic is self-contained.
+- The test is `test_counter.py` (63 lines): a 10 ns clock starting low (first rising edge at t = 5 ns), reset held for 2 cycles and released on a falling edge, then the same five phases as the SystemVerilog testbench — 0 after reset, 10 after 10 enabled cycles, 10 after 3 held cycles, 15 after 5 more enabled cycles, and 0 after 241 more enabled cycles, when 15 + 241 = 256 wraps an 8-bit counter to 0. The checks sample in the read-only phase (`await ReadOnly()` inside `check_count`) and leave it with a 1 ns `Timer` before driving again — the Verilator-safe pattern from section 3. The file is Python, not synthesizable, and it is labelled as such. The code is structurally verified only (no simulator is installed here), not executed against a simulator.
+- The numbers, verified by the Python model two ways each: the five phases wait 2 + 10 + 3 + 5 + 241 = 261 clock edges; the first posedge is at t = 5 ns and the last at t = 2605 ns (5 + 260 × 10); the final check is a `ReadOnly` at t = 2605 ns, which costs no simulated time, so the run ends at t = 2605 ns — 1 ns earlier than the SystemVerilog testbench of Worked example 2, whose final `#1` check delay ends its run at t = 2606 ns. The three settle `Timer(1, unit="ns")` calls (one per check except the last) sit inside the 10 ns gaps between clock edges and do not stretch the clock. The test contains one `await ReadOnly()` line, executed 4 times (once per phase check), and one `await Timer(1, unit="ns")` line, executed 3 times.
+- The Makefile flow (`Makefile`, 16 lines): `make SIM=verilator` builds the model with `--timing --trace --trace-fst --trace-structs` and runs the test, writing `dump.fst` in the current directory. The `-GWIDTH=8` line changes nothing (WIDTH is already 8) — it shows the Verilator parameter spelling. The runner flow (`test_counter_runner.py`, 27 lines): `pytest test_counter_runner.py -v` builds with `--timing --trace-fst --trace-structs`, runs `test_counter`, and asserts zero failures from `results.xml`. The cocotb-test flow (`test_counter_cocotb_test.py`, 15 lines): `SIM=verilator pytest test_counter_cocotb_test.py -v` does the same through `cocotb_test.simulator.run`, with the Verilator flags in `verilog_compile_args`.
+
+```systemverilog
+// counter.sv -- 8-bit up-counter with synchronous active-low reset
+// and a count-enable. SYNTHESIZABLE: only always_ff, no delays,
+// no initial block, no $display, no $finish.
+module counter #(
+    parameter int WIDTH = 8
+) (
+    input  logic             clk,
+    input  logic             rst_n,
+    input  logic             en,
+    output logic [WIDTH-1:0] count
+);
+    always_ff @(posedge clk) begin
+        if (!rst_n)
+            count <= '0;
+        else if (en)
+            count <= count + 1'b1;
+    end
+endmodule
+```
+
+```python
+# test_counter.py -- cocotb test for the 8-bit counter, run under Verilator.
+# SIMULATION ONLY: this file is Python, not synthesizable RTL. It drives
+# the DUT (counter.sv) through cocotb's VPI interface to the Verilated
+# model. Requires --timing at build time (see the Makefile). Run it with:
+#   make SIM=verilator
+# or with the runner (test_counter_runner.py) or cocotb-test
+# (test_counter_cocotb_test.py).
+import cocotb
+from cocotb.clock import Clock
+from cocotb.triggers import ClockCycles, FallingEdge, ReadOnly, Timer
+
+
+async def check_count(dut, expected, phase, settle=True):
+    # Sample in the read-only phase, after the edge has settled, then
+    # leave the read-only phase before driving anything again: 1 ns
+    # inside the 10 ns gap, so the clock never moves. The last check
+    # passes settle=False: the run ends at the ReadOnly, at t = 2605 ns.
+    await ReadOnly()
+    actual = int(dut.count.value)
+    assert actual == expected, (
+        "%s: count=%d, expected %d" % (phase, actual, expected)
+    )
+    cocotb.log.info("PASS %s: count=%d", phase, actual)
+    if settle:
+        await Timer(1, unit="ns")
+
+
+@cocotb.test()
+async def test_counter(dut):
+    # Clock: 10 ns period, starting low, so the first rising edge is
+    # at t = 5 ns -- the same clock the SystemVerilog testbench uses.
+    clock = Clock(dut.clk, 10, unit="ns")
+    cocotb.start_soon(clock.start(start_high=False))
+
+    # Hold reset for 2 cycles, then release on a falling edge so the
+    # first enabled edge is clean.
+    dut.rst_n.value = 0
+    dut.en.value = 0
+    await ClockCycles(dut.clk, 2)
+    await FallingEdge(dut.clk)
+    dut.rst_n.value = 1
+    assert int(dut.count.value) == 0, "count not 0 after reset"
+    cocotb.log.info("PASS after reset: count=0")
+
+    # 10 enabled cycles: count 0 -> 10.
+    dut.en.value = 1
+    await ClockCycles(dut.clk, 10)
+    await check_count(dut, 10, "after 10 enabled cycles")
+
+    # 3 disabled cycles: count holds at 10.
+    dut.en.value = 0
+    await ClockCycles(dut.clk, 3)
+    await check_count(dut, 10, "after 3 held cycles")
+
+    # 5 enabled cycles: count 10 -> 15.
+    dut.en.value = 1
+    await ClockCycles(dut.clk, 5)
+    await check_count(dut, 15, "after 5 more enabled cycles")
+
+    # 241 enabled cycles: count 15 -> 256 -> wraps to 0.
+    await ClockCycles(dut.clk, 241)
+    await check_count(dut, 0, "after wrap (15 + 241 = 256 mod 256)",
+                      settle=False)
+```
+
+```makefile
+# Makefile -- run the counter test under Verilator with cocotb.
+# Run it with: make SIM=verilator
+SIM ?= verilator
+TOPLEVEL_LANG ?= verilog
+VERILOG_SOURCES += $(PWD)/counter.sv
+TOPLEVEL = counter
+MODULE = test_counter
+# --timing is what lets cocotb drive the model (section 3); --trace-fst
+# writes dump.fst, --trace-structs adds struct fields to the trace.
+EXTRA_ARGS += --timing --trace --trace-fst --trace-structs
+# -G passes a parameter value to the DUT; WIDTH is already 8, so this
+# changes nothing -- it shows the Verilator spelling (-G<param>=<value>).
+COMPILE_ARGS += -GWIDTH=8
+# Plusargs reach the simulator and cocotb.plusargs.
+PLUSARGS += +seed=42
+include $(shell cocotb-config --makefiles)/Makefile.sim
+```
+
+```python
+# test_counter_runner.py -- pytest driver for the counter under Verilator,
+# using cocotb's own Python runner (cocotb_tools.runner, the current
+# flow since cocotb 1.8; cocotb-test is the legacy alternative, section 7).
+# Run it with: pytest test_counter_runner.py -v
+from pathlib import Path
+
+from cocotb_tools.runner import get_results, get_runner
+
+SOURCES = [Path(__file__).resolve().parent / "counter.sv"]
+
+
+def test_counter_verilator():
+    runner = get_runner("verilator")
+    runner.build(
+        sources=SOURCES,
+        hdl_toplevel="counter",
+        build_args=["--timing", "--trace-fst", "--trace-structs"],
+        timescale=("1ns", "1ps"),
+        waves=True,
+    )
+    results = runner.test(
+        hdl_toplevel="counter",
+        test_module="test_counter",
+        waves=True,
+    )
+    num_tests, num_failed = get_results(results)
+    assert num_failed == 0, "%d of %d tests failed" % (num_failed, num_tests)
+```
+
+```python
+# test_counter_cocotb_test.py -- pytest driver via cocotb-test (legacy).
+# Prefer the runner (test_counter_runner.py) for new work: cocotb has
+# shipped its own Python runner since 1.8, and cocotb-test's README
+# points at it. Run it with: SIM=verilator pytest test_counter_cocotb_test.py -v
+from cocotb_test.simulator import run
+
+
+def test_counter():
+    run(
+        verilog_sources=["counter.sv"],
+        toplevel="counter",
+        module="test_counter",
+        verilog_compile_args=["--timing", "--trace-fst", "--trace-structs"],
+        sim_build="sim_build",
+    )
+```
+
+- The three drivers, side by side: the Makefile is the shortest path to a first run and the one every cocotb example starts from; the runner is the current path, keeps the flow in Python, and is what pytest and CI should call; cocotb-test is the legacy path, kept here so an existing suite using it can be read and migrated. All three build the same model with the same `--timing` and trace flags, and all three run the same `test_counter.py` — the driver is not the testbench.
+- The lab, `cocotb_counter_model.py`, is the pure-Python form of the numbers above: it re-implements only the counter's documented behaviour and the test's clock, and prints every number quoted in the two worked examples. Run it with `python3 cocotb_counter_model.py`.
+
+```python
+# cocotb_counter_model.py -- the numbers behind Worked examples 1 and 2,
+# computed by two independent routes each. Pure Python: no simulator
+# is installed here, so this file re-implements only the counter's
+# documented behaviour (reset to 0, +1 per enabled edge, 8-bit wrap)
+# and the test's clock (10 ns period, first posedge at t=5 ns).
+# Run it with: python3 cocotb_counter_model.py
+
+
+def simulate(phases):
+    # Cycle-by-cycle loop: the count after each phase, and the
+    # per-bit toggle counts.
+    count = 0
+    toggles = [0] * 8
+    after = []
+    for cycles, enabled in phases:
+        for _ in range(cycles):
+            prev = count
+            if enabled:
+                count = (count + 1) % 256
+            for bit in range(8):
+                if ((prev >> bit) & 1) != ((count >> bit) & 1):
+                    toggles[bit] += 1
+        after.append(count)
+    return after, toggles
+
+
+def simulate_alt(phases):
+    # Phase totals: only enabled cycles change the count.
+    after = []
+    total = 0
+    for cycles, enabled in phases:
+        if enabled:
+            total += cycles
+        after.append(total % 256)
+    # Bit i flips once per 2**i increments, starting from 0.
+    total_enabled = sum(c for c, en in phases if en)
+    toggles = [total_enabled // (1 << bit) for bit in range(8)]
+    return after, toggles
+
+
+def cocotb_time(phases):
+    # Event-by-event: the clock edges sit at absolute times
+    # (first at t=5 ns, then every 10 ns). ClockCycles waits for
+    # the next edge at or after the test's time; the settle Timers
+    # (1 ns each, after the first three checks) sit inside the
+    # gaps between edges and never move the next edge; the final
+    # ReadOnly costs no time.
+    edge = 5
+    t = 0
+    for idx, (cycles, _enabled) in enumerate(phases):
+        for _ in range(cycles):
+            while edge < t:
+                edge += 10
+            t = edge
+            edge += 10
+        if idx in (1, 2, 3):
+            t += 1  # the settle Timer after this phase's check
+    return t
+
+
+def cocotb_time_alt(phases):
+    # Arithmetic: first posedge at 5 ns, 260 ten-ns gaps, and the
+    # final ReadOnly at the last posedge costs no time.
+    total_posedges = sum(c for c, _en in phases)
+    return 5 + (total_posedges - 1) * 10
+
+
+def sv_time_alt(phases):
+    # The SystemVerilog testbench ends with a #1 check delay.
+    return cocotb_time_alt(phases) + 1
+
+
+if __name__ == "__main__":
+    phases = [(2, False), (10, True), (3, False), (5, True),
+              (241, True)]
+    after, toggles = simulate(phases)
+    after_alt, toggles_alt = simulate_alt(phases)
+    assert after == after_alt == [0, 10, 10, 15, 0]
+    assert toggles == toggles_alt == [256, 128, 64, 32, 16, 8, 4, 2]
+    print("counts after each phase:", after)
+    print("toggles per bit:", toggles, "total:", sum(toggles))
+    assert sum(toggles) == 510
+    assert cocotb_time(phases) == cocotb_time_alt(phases) == 2605
+    assert sv_time_alt(phases) == 2606
+    print("total cycles:", sum(c for c, _e in phases),
+          "cocotb time:", cocotb_time(phases), "ns",
+          "SV time:", sv_time_alt(phases), "ns",
+          "difference:", sv_time_alt(phases) - cocotb_time(phases), "ns")
+    print("toggle coverage: %d/8 bits = 100%%"
+          % sum(1 for t in toggles if t > 0))
+```
+
+- The model excerpt behind the lab — the same helpers, as assertions, from `test_verilator_cocotb_model.py`:
+
+```python
+# test_verilator_cocotb_model.py -- reference model (excerpt). The
+# full model verifies every derived number in this topic by two
+# independent implementations each; the lab file in this section
+# is the runnable form of the same checks.
+def simulate(phases):
+    count = 0
+    toggles = [0] * 8
+    after = []
+    for cycles, enabled in phases:
+        for _ in range(cycles):
+            prev = count
+            if enabled:
+                count = (count + 1) % 256
+            for bit in range(8):
+                if ((prev >> bit) & 1) != ((count >> bit) & 1):
+                    toggles[bit] += 1
+        after.append(count)
+    return after, toggles
+
+
+phases = [(2, False), (10, True), (3, False), (5, True), (241, True)]
+after, toggles = simulate(phases)
+assert after == [0, 10, 10, 15, 0]
+assert toggles == [256, 128, 64, 32, 16, 8, 4, 2]
+assert sum(toggles) == 510
+```
+
+- The numbers the lab prints: counts after each phase `[0, 10, 10, 15, 0]`; toggles per bit `[256, 128, 64, 32, 16, 8, 4, 2]`, total 510; total cycles 261, cocotb time 2605 ns, SV time 2606 ns, difference 1 ns; toggle coverage 8/8 bits = 100%.
+
+### Worked example 2 — the SystemVerilog contrast, and the 1 ns difference
+
+- The same DUT and the same five phases, written as a SystemVerilog testbench top for the `--binary` flow (`counter_tb_contrast.sv`, 50 lines). It is the `counter_tb.sv` of the Verilator workflow topic with the SVA property removed, so the only difference between the two worked examples is the driver language. The file is simulation-only (delays, `initial`, `$display` / `$error` / `$fatal`), and it is labelled as such. The code is structurally verified only (no simulator is installed here), not executed against a simulator.
+- The commands, and what each one proves:
+  - `verilator --binary -j 0 --top-module counter_tb_contrast counter.sv counter_tb_contrast.sv` — Verilates, generates the main, links, and builds; it proves the design and the contrast testbench elaborate cleanly under `--timing`.
+  - `./obj_dir/Vcounter_tb_contrast` — runs the binary; it prints 5 `PASS` lines, one per phase, then `ALL CHECKS PASSED: 261 cycles, 2606 ns`, and exits 0.
+- The numbers, verified by the Python model two ways each: the five phases wait the same 261 clock edges; the first posedge is at t = 5 ns and the last at t = 2605 ns; the four `#1` check delays sit inside the gaps between clock edges, and the final `#1` ends the run at t = 2606 ns. The cocotb test ends at t = 2605 ns because its final check is a `ReadOnly`, which costs no simulated time. The 1 ns difference is the final `#1` and nothing else — the two tests check the same values at the same edges.
+- What the contrast teaches: the SystemVerilog testbench owns its own clock (`always #5 clk = ~clk`) and its own time, so its `#1` delays are part of the run's time; the cocotb test owns no clock in HDL — the `Clock` coroutine in Python generates it — and its `ReadOnly` / `Timer` calls are the only time-advancing constructs, each accounted for in the model. When a cocotb run and an SV run of the same DUT disagree on the final time by 1 ns, look at the check delays first: they are the usual suspect, not the DUT.
+
+```systemverilog
+// counter_tb_contrast.sv -- the same five phases as test_counter.py,
+// written as a SystemVerilog testbench top for the --binary flow.
+// SIMULATION ONLY: delays, initial blocks, $display/$error/$fatal
+// are not synthesizable. Compare with test_counter.py: the same DUT,
+// the same phases, the same checks -- only the driver language and
+// the final time differ (2606 ns here, 2605 ns in cocotb).
+`timescale 1ns/1ps
+module counter_tb_contrast;
+    logic       clk = 1'b0;
+    logic       rst_n = 1'b0;
+    logic       en = 1'b0;
+    logic [7:0] count;
+
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count));
+
+    // 10 ns clock: #5 half-period. Needs --timing (implied by --binary).
+    always #5 clk = ~clk;
+
+    task automatic check_count(input [7:0] expected, input string phase);
+        if (count !== expected) begin
+            $error("FAIL %0s: count=%0d, expected %0d", phase, count, expected);
+            $fatal(1);
+        end
+        $display("PASS %0s: count=%0d", phase, count);
+    endtask
+
+    initial begin
+        repeat (2) @(posedge clk);
+        @(negedge clk) rst_n = 1'b1;
+        check_count(8'd0, "after reset");
+
+        en = 1'b1;
+        repeat (10) @(posedge clk);
+        #1 check_count(8'd10, "after 10 enabled cycles");
+
+        en = 1'b0;
+        repeat (3) @(posedge clk);
+        #1 check_count(8'd10, "after 3 held cycles");
+
+        en = 1'b1;
+        repeat (5) @(posedge clk);
+        #1 check_count(8'd15, "after 5 more enabled cycles");
+
+        repeat (241) @(posedge clk);
+        #1 check_count(8'd0, "after wrap (15 + 241 = 256 mod 256)");
+
+        $display("ALL CHECKS PASSED: 261 cycles, 2606 ns");
+        $finish;
+    end
+endmodule
+```
+
+- The two files, line by line: `counter.sv` is 18 lines, `test_counter.py` is 63 lines, `counter_tb_contrast.sv` is 50 lines. The model counts each file two ways (line split and newline count).
+- Why the cocotb test releases reset on a falling edge: `await ClockCycles(dut.clk, 2)` ends at a rising edge with `rst_n` still low; releasing `rst_n` at the next falling edge means the first enabled rising edge sees a clean, settled reset release — the same reason as in the SystemVerilog testbench, expressed with `FallingEdge` instead of `@(negedge clk)`.
+- Why the cocotb checks use `ReadOnly` instead of `#1`: Python has no `#` delays. `ReadOnly` is the cocotb way to say "the edge has settled, let me read" — and under Verilator it is also the honest one, because a value-change trigger already carries an implicit `ReadWrite` (section 3). The `Timer(1, unit="ns")` that follows each check except the last is the price of leaving the read-only phase before driving again.
+
+### Common pitfalls
+
+- Forgetting `--timing`. Without it the triggers have no timing to schedule against and the test hangs or never advances. It belongs in `EXTRA_ARGS` (Makefile), `build_args` (runner), or `verilog_compile_args` (cocotb-test) — never assume the driver adds it.
+- `make SIM=verilator WAVES=1` and no waveform. `WAVES` enables traces for Riviera-PRO, Questa, and Icarus — not Verilator. Verilator traces need `--trace` / `--trace-fst` / `--trace-saif` in `EXTRA_ARGS` or `build_args`, and the model must be rebuilt with them.
+- Reading right after `RisingEdge` without `ReadOnly`. The registers driven by that edge may not have updated yet under Verilator's settle-phase model. Sample with `await ReadOnly()` or at `FallingEdge`.
+- Driving while still in the read-only phase. After `await ReadOnly()`, leave the phase with `Timer(1, unit="ns")` (or `NextTimeStep`) before setting any signal. The worked example's `check_count` does this, except for the last check, which ends the test.
+- Setting `EXTRA_ARGS` on the `make` command line. The makefile's own `EXTRA_ARGS += ...` lines swallow command-line values; set it as an environment variable (`EXTRA_ARGS="..." make SIM=verilator`) instead.
+- Using `verilator_args` with cocotb-test. There is no such keyword. The flags go in `verilog_compile_args` (compile-only) or `extra_args` (both phases).
+- Using `units=` in cocotb 2.x. It was renamed to `unit=` in 2.0 — `Clock(dut.clk, 10, unit="ns")`, `Timer(1, unit="ns")`.
+- Importing the runner from `cocotb.runner` on 2.x. It moved to `cocotb_tools.runner`; `cocotb.runner` is the 1.x location.
+- Using `VERILATOR_ARGS` in a Makefile. No such variable exists; nothing reads it. `EXTRA_ARGS` is the vehicle.
+- Assuming X will show up. Verilator is two-state, so an X-propagation bug appears as a deterministic wrong value or not at all. Use `--x-initial unique` where correctness is being established, and an event simulator for X-critical logic.
+- Asking for two trace formats in one build. Only one of VCD, FST, or SAIF per build — do waveform tracing and SAIF activity tracing in separate builds.
+- Passing `waves=True` only to `test()` in the runner. The Verilator runner requires `waves=True` in `build()` as well, or the run-time trace request has nothing built to trace with.
+- Rebuilding after a flag change. A model built without `--trace` cannot produce a waveform, and neither `make regression` nor the runner's default rebuilds for a flag change alone. Use `make clean` or `always=True` / `clean=True` when the flags change.
+- Ubuntu 24.04's Verilator 5.020 is below the 5.036 floor. A cocotb 2.x Verilator flow on that package is unsupported before it starts — check `verilator --version` first.
+- Keeping a `timescale` out of the DUT and forgetting the defaults. With no `` `timescale ``, the run assumes `COCOTB_HDL_TIMEUNIT=1ns` and `COCOTB_HDL_TIMEPRECISION=1ps`; a test written for a different unit silently runs at the wrong time scale. Put the timescale in the DUT.
+
+### Summary
+
+cocotb drives Verilator through VPI with no C++ harness and no SystemVerilog testbench top: the DUT is the top level, Python owns the clock, stimulus, and checking, and `--timing` (in `EXTRA_ARGS`, `build_args`, or `verilog_compile_args`) is what makes the triggers work — with the cycle-based rule that timing triggers work as written while value-change triggers settle at the end of the cycle, so you sample with `ReadOnly` and leave the read-only phase before driving again. Drive it from a Makefile, from `cocotb_tools.runner` under pytest, or from cocotb-test (legacy) — all three build the same model — and take waveforms (`dump.vcd` / `dump.fst`), SAIF activity (`dump.saif`, Verilator 5.042+), and `coverage.dat` from the documented flags, on cocotb 2.1.0 with Verilator 5.036 or later (the floor 2.0.0 set).
+
+### Sources
+
+- cocotb documentation, Simulator Support — Verilator section (docs.cocotb.org/en/stable/simulator_support.html) — consulted 2026-12-03 for "cocotb supports Verilator 5.036+", the 2.0 evaluator-loop reimplementation and inertial writes, the `--coverage` / `VERILATOR_COVERAGE_PER_INSTANCE` coverage recipes, the `--trace` / `--trace-fst` / `--trace-saif` waveform recipes with `dump.vcd` / `dump.fst` / `dump.saif`, one format per build, and the Icarus 11.0+ floor with `WAVES=1` writing `<toplevel>.fst` in the build directory.
+- cocotb documentation, "Understand timing trigger behavior in Verilator" (how-to guide, master branch, via the docs search index) — consulted 2026-12-03 for Timer / NextTimeStep / ReadWrite / ReadOnly working as intended, ValueChange / RisingEdge / FallingEdge handled after the cycle ends in the values-settle phase, and the implicit-`ReadWrite` mental model.
+- cocotb documentation, Makefile-based Build System and Test Runner (docs.cocotb.org/en/stable/building.html) — consulted 2026-12-03 for `COMPILE_ARGS` / `SIM_ARGS` / `EXTRA_ARGS` / `PLUSARGS`, `COCOTB_HDL_TIMEUNIT` defaulting to `1ns` and `COCOTB_HDL_TIMEPRECISION` to `1ps`, the `sim` / `regression` / `clean` targets, `sim_build` as the default scratch directory, and `WAVES` enabling traces only for Riviera-PRO, Questa, and Icarus.
+- cocotb documentation, Library Reference — Python Test Runner (docs.cocotb.org/en/stable/library_reference.html) — consulted 2026-12-03 for `cocotb_tools.runner.get_runner`, the `Runner.build()` / `Runner.test()` signatures (`build_args`, `test_args`, `plusargs`, `timescale`, `waves`, `log_file`, `cwd`, `results_xml`, `test_filter`), `get_results()`, `VerilatorControlFile`, `as_sv_literal()` / `as_vhdl_literal()`, the Verilator rules (`waves=True` must be in `build()` to use in `test()`; no `pre_cmd`), and the `COCOTB_RESOLVE_X` 2.x values (`error` / `weak` / `zeros` / `ones` / `random`, old names deprecated in 2.0).
+- cocotb 2.1.0 release notes (docs.cocotb.org/en/v2.1.0/release_notes.html) — consulted 2026-12-03 for the 2026-08-30 date, SAIF tracing with Verilator 5.042+ (#5114), `--coverage-per-instance` / `VERILATOR_COVERAGE_PER_INSTANCE` (#5687), the `$fatal`-with-waves hang fix (#5423), the non-zero exit on `$error` / assertion (#5699), Python 3.14 support, pytest becoming required, and the 2.0.0 section's Verilator 5.036 floor (#4644, dated 2025-09-12).
+- cocotb 1.8.0 / 1.9.0 / 1.9.1 release notes (docs.cocotb.org) — consulted 2026-12-03 for "Cocotb can now correctly drive Verilator when its new `--timing` flag is used" (#3316, 1.8.0), the `--trace` / `--trace-file` runtime arguments and `waves` in `build()` for Verilator (1.9.0, #3667 / #3681 / #3682 / #3683), and `EXTRA_ARGS` passed to both the compilation and simulation steps (1.9.1, #4088).
+- cocotb-test README (raw.githubusercontent.com/markusdd/cocotb-test/master/README.md) — consulted 2026-12-03 for the `simulator.run` argument list (`verilog_compile_args`, `compile_args`, `sim_args`, `extra_args`, `plus_args`, `make_args` Verilator-only, `waves`, `timescale`, `sim_build`), the `SIM` environment variable selecting the simulator, and the note that cocotb ships its own Python runner since 1.8.
+- cocotb troubleshooting guide (docs.cocotb.org, 1.8.0) — consulted 2026-12-03 for setting make variables as environment variables rather than on the `make` command line.
+- Verilator manual, `exe_verilator`, and the Verilator workflow topic's sources — consulted 2026-12-03 (via that topic) for the 5.054 release dated 2026-11-01, the `--binary` alias, and the `--x-initial unique` / `--x-assign fast` defaults.
+- `test_verilator_cocotb_model.py` (this topic's Python model) — computes every derived number quoted in this topic by two independent implementations: the phase counts (0, 10, 10, 15, 0), the 261-cycle total, the 256 enabled cycles, the cocotb run time of 2605 ns (first posedge t = 5, last t = 2605) against the SV run time of 2606 ns (difference 1 ns), the three settle Timers and four ReadOnly executions, the per-bit toggle counts (256, 128, 64, 32, 16, 8, 4, 2; total 510), the 8/8-bit = 100% toggle coverage, the 5 `PASS` lines, the 352-day gap from cocotb 2.0.0 to 2.1.0 and the 95-day gap from 2.1.0 to 2026-12-03, the 22-row options table and the 9-row comparison table (counted two ways each), and the file line counts (counter.sv 18, test_counter.py 63, Makefile 16, test_counter_runner.py 27, test_counter_cocotb_test.py 15, counter_tb_contrast.sv 50).
