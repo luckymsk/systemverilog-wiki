@@ -472774,3 +472774,1428 @@ Formal MIPI CSI-2/DSI C-PHY verification proves a C-PHY trio's 3-phase symbol en
 ### Sources
 
 M. Walker, nearfieldnotes.com, "How do C-PHY trios carry a camera's video…" Rev 1, 9 Nov 2026 — the primary source for the six wire states, the receiver signs, the 30-entry transition table, the flip/rotate/polarity symbol semantics, the per-symbol flip counts, the anchor 0x7290 → 0224100, the sync word 3444443 and end word 4444444, and the 1080p line arithmetic. MIPI DevCon 2016/2017 decks (Wiley/Hafed, via that page's sources) — the flip/rotate/polarity semantics and the 3-phase encoding. Mixel/ChipEstimate, "Exploring the Latest Innovations in MIPI D-PHY and MIPI C-PHY: Part 2" (June 2026) — the C-PHY version history and rate progression. Keysight, C-PHY 3.1 / D-PHY 3.6 piece — the v3.1 7 Gsps short-channel rate. MIPI C-PHY v3.0 version-history table — the adoption dates (v1.0 4Q 2014, v1.1 1Q 2016, v1.2 1Q 2017, v2.0 3Q 2019, v2.1 3Q 2021, v3.0 1Q 2025). sipi.work, D-PHY vs C-PHY page — the 18-wirestate arithmetic (7 levels, 32 bits in 9 symbols). The MIPI C-PHY specification itself is members-only and was NOT read; the spec's word table is therefore not reproduced here, and the twin's encoder is the base-5 stand-in, labelled as such. Three discrepancies are recorded here rather than smoothed over. First, the background topic `mipi-dphy-cphy-verification` §8 says "only the six states where the three wires are not all at the same level are valid" — read literally that admits 24 states; the correct rule, proved by this twin, is that all three wires sit at DIFFERENT levels, exactly the six permutations. Second, the background topic's version table says C-PHY v1.1 released 2015; MIPI's version-history table lists v1.1 adoption in 1Q 2016 — this twin uses the adoption dates. Third, the background topics never give the transition table, the sync word 3444443 / end word 4444444, the anchor 0x7290 → 0224100, the flip/rotate/polarity semantics, or the per-symbol flip counts — this twin newly proves all of them. Four claims the research could not verify are left out rather than asserted: the spec's word table (members-only); the low-power entry/exit timing beyond the background topic's stated values; any deskew or ALP behaviour (not in the public sources read); and any C-PHY v3.1 rate beyond the short-channel 7 Gsps figure. The SBY/Yosys versions are reused from the AXI4-Lite slave topic's first-hand verification (2026-12-03), restated with attribution. The MIPI CSI-2/DSI Verification and MIPI D-PHY/C-PHY Verification background topics on this wiki describe the same trio in simulation; this topic proves it formally. All other numbers in this article (check counts, violation counts, DONE cycles, wire clocks, state bits) are the Python model's own output, recomputed by the independent checker from the transaction programs.
+## Formal MIPI D-PHY verification — proving LP/HS lane-state transitions, SoT/EoT, escape mode, ULPS, deskew, and a completion bound for a D-PHY clock+data lane pair with SymbiYosys (SBY)
+
+*Area: testbench · Added: 2026-12-06*
+
+### What it is / when you reach for it
+
+Formal MIPI D-PHY verification is the proof for the D-PHY side of the wiki that the background topics explicitly leave unproved: a D-PHY clock lane and one data lane, proved end to end — every lane state one of the six legal states, every phase-boundary transition a legal one, the HS entry walks timed to the UI, the data lane entering exactly 8 UI after the clock starts toggling, the SoT sync byte 0x1D arriving as 0xB8 on the wire, the EoT trail held for exactly T_HS-TRAIL, the escape-mode commands spaced-one-hot encoded, ULPS entered and exited on both lanes, the deskew pattern alternating for its full minimum duration, every payload byte round-tripping, and every burst completing on its expected DONE cycle inside its bound. You reach for it when you have the D-PHY physical layer described — the background topics cover MIPI D-PHY/C-PHY verification and MIPI CSI-2/DSI verification in simulation, and the sibling topics prove SPI, UART, I2C, classic CAN, CAN FD, FlexRay, LIN, J1939, UDS, SOME/IP, SOME/IP-SD, Ethernet MAC, I3C, MIPI CSI-2/DSI, PCIe TLP, NVMe queues, and the C-PHY trio formally — and the D-PHY lane pair itself is still unproved: a transmitter that enters HS from the wrong LP state, starts its data lane early, sends a corrupt SoT, cuts its trail short, or wakes from ULPS too early can still pass a simulation that only checks the decoded bytes, and only the lane-state and phase-timing properties watch the wires cross the lane pair. The DUT is `dphy_formal`, an original transmitter, receiver, and wrapper written for the wiki — no copied IP — and the proof is written, model-checked, and waiting on its SBY run (see the honesty note in section 6). This topic is the direct sibling of the C-PHY formal topic (#427), which proves the 3-phase trio; this topic proves the D-PHY lane pair. Two scope limits are stated up front and matter for everything that follows: the proof covers one clock lane plus one data lane (lane 0), forward direction, at exactly 2.5 Gbps — the SV proves HS bursts and deskew bursts, while the Python twin additionally proves LPDT and ULPS, which have no SV mode. NOT proved: the preamble (required only above 2.5 Gbps), the alternate (PRBS9) calibration, bus turnaround (needs a bidirectional lane), multi-lane operation and lane-to-lane deskew, D-PHY v3.x ECM / LRTE, and the packet layer on D-PHY (CSI-2/DSI headers, ECC, CRC — the sibling formal-csi2-dsi topic proves it). The model parameters are the phase durations in UI (one model clock = 1 UI = 400 ps at 2.5 Gbps), the first-transaction start (cycle 250,000, T_INIT after reset), and the completion bound margin (1 cycle).
+
+### 1. Versions pinned: SBY 0.71 / Yosys 0.71
+
+| Tool | Version | Released / tagged | Age on 2026-12-06 |
+| --- | --- | --- | --- |
+| SymbiYosys (SBY) | 0.71 | tagged 2026-11-10 | 26 days |
+| Yosys | 0.71 | released 2026-11-12 | 24 days |
+| Yosys | 0.70 | released 2026-10-13 | 54 days |
+
+These versions are REUSED from the sibling formal topics, not re-verified here: they were verified first-hand against primary sources in the AXI4-Lite slave topic on 2026-12-03 (SBY v0.71 tagged 2026-11-10, GitHub release page; Yosys 0.71 released 2026-11-12, fpgaguide.com; Yosys 0.70 released 2026-10-13, yowasp-yosys PyPI history, corroborated by openhwexplorer's Oct 13, 2026 Yosys 0.70 note), and the SPI, UART, I2C, classic CAN, CAN FD, FlexRay, LIN, J1939, UDS, SOME/IP, SOME/IP-SD, Ethernet MAC, I3C, MIPI CSI-2/DSI, PCIe TLP, NVMe queue, and C-PHY siblings reuse them. The ages above were computed two ways (date subtraction and ordinal difference) and agree: SBY 0.71 is 26 days old, Yosys 0.71 is 24 days old, Yosys 0.70 is 54 days old, all as of 2026-12-06. The matching-releases rule still holds: SBY and Yosys must be upgraded together — a Yosys 0.71 with an older SBY, or the reverse, is the configuration that produced the `KeyError: 'asserts'` failure in the formal.org tutorial the wiki's SBY topic cites, restated here with attribution. The D-PHY topic adds nothing to that rule; it inherits it.
+
+### 2. What formal proves about a D-PHY lane pair — and what it does not
+
+A D-PHY lane is two wires (Dp, Dn) in exactly one of six states, and the proof is end to end: the properties read the wrapper's own reference (the expected phase durations, the expected SoT byte, the expected decoded bytes, and the expected DONE cycle), never the DUT's registers alone — that is the only way to state them for this lane pair, because a lane state carries no phase tag on the interface, and the DUT's own counter cannot say which phase it was meant to be in. The fifteen properties below are stated in SystemVerilog Assertions in `dphy_formal.sv` (twenty-two asserts, two assumes) and checked every cycle by the Python model against the same transaction programs.
+
+- The proof covers lane-state legality: every emitted state on each lane is one of the six legal states — so a state code outside 0..5, or an HS code on an LP phase, is caught at that phase.
+- The proof covers legal transitions: every phase-boundary transition on each lane is one of the thirteen legal pairs — so a lane that jumps from LP-11 straight to HS-0, or from HS-0 to LP-00, is caught at that boundary. A hold (the same state twice) is exempt, as in the model.
+- The proof covers the HS entry walks: the clock lane walks LP-11 → LP-00 → HS-0 and the data lane walks LP-11 → LP-01 → LP-00 → HS-0 — so a data lane that enters through LP-00 instead of LP-01, or a clock lane that passes through LP-01, is caught at that entry.
+- The proof covers clock-prepare: the data lane enters exactly 8 UI after the clock starts toggling — so a data lane that starts 6 UI early, or 2 UI late, is caught at that entry.
+- The proof covers phase timing: every phase lasts exactly its specified UI count — so a T_HS-PREPARE cut to 40 UI against the 104 UI minimum, or a trail cut to 100 UI against 154, is caught at that phase.
+- The proof covers the SoT byte: the eight HS bits after the data-zero hold are 0x1D LSB-first (wire order 10111000, read as 0xB8) — so a SoT with its last bit flipped is caught at that byte, and no payload byte is decoded before it.
+- The proof covers EoT: the trail after the last payload bit is exactly T_HS-TRAIL cycles of HS-0 — so a burst that ends early, or that releases HS termination mid-trail, is caught at that trail.
+- The proof covers escape mode: the entry walk is LP-10, LP-00, LP-01, LP-00 and the command byte decodes to LPDT 0x87 or ULPS 0x78 (and the other three commands are recognised) — so a command with one bit flipped is caught at that command.
+- The proof covers deskew: the deskew pattern starts with 1, strictly alternates, and lasts its full minimum duration (2015 UI initial, 210 UI periodic) — so a pattern cut to 1000 UI is caught at that burst.
+- The proof covers ULPS: the park is LP-00 for PARK, the wake is Mark-1 (LP-11) for exactly T_WAKEUP = 1 ms, and the init hold is LP-11 for T_INIT = 100 µs, on both lanes — so a wakeup of 250 µs instead of 1 ms is caught at that transaction.
+- The proof covers the round-trip: every decoded payload byte equals the byte that was sent — so a byte corrupted on the wire is caught at that byte.
+- The proof covers the public anchor: the SoT bits, states, byte 0x1D and wire byte 0xB8 equal the checker's re-derived anchor — so the one public test vector the community can check without the members-only spec is proved, not just asserted.
+- The proof covers the rates: the twelve rate goldens (4-lane 10.0 Gbps, the 1080p and 4K video rates with and without blanking, the headrooms, the 1080p line time of 2.592 µs, and the 1.25 / 2.25 GHz D-PHY clocks) — so a rate claim that does not reproduce from the lane count and the per-lane rate is caught at that golden.
+- The proof covers the error flag: the recorded error flag agrees with the violations the checker derived for that transaction — so a transaction that fails silently, or flags an error it did not have, is caught at that transaction.
+- The proof covers the completion bound: on every DONE pulse, the DONE cycle is the reference's expected DONE cycle (accept + DONE, DONE = max lane end + 1 from the transaction start), inside the bound accept + DONE + 1 — so a burst that completes early or late is caught at DONE.
+
+The twin-proven figures the proof's numbers rest on are the six lane states with their (Dp, Dn) codes (LP-00 (0,0), LP-01 (0,1), LP-10 (1,0), LP-11 (1,1), HS-0 (0,1), HS-1 (1,0) — HS-0 shares its code with LP-01 and HS-1 with LP-10, so the modes are told apart by level, not by code), the thirteen legal transitions, the phase durations at 2.5 Gbps (UI = 400 ps) in the timing table below, the SoT byte 0x1D / wire byte 0xB8, the five escape commands, and the rate goldens. The honesty note: the MIPI D-PHY specification itself is members-only and was NOT read — every spec-table fact here comes from the background topic, the Linux kernel header `include/linux/phy/phy-mipi-dphy.h` (spec Table 14 bounds), vendor user guides, or the public articles in Sources. Where the spec's own bound was not verifiable from a public source (notably T_CLK-ZERO), the twin uses the kernel helper's program value (262 ns) and says so.
+
+| Lane state | (Dp, Dn) | Mode | Level |
+| --- | --- | --- | --- |
+| LP-00 | (0, 0) | LP | Both wires low (~0 V) |
+| LP-01 | (0, 1) | LP | Dp low, Dn high (~1.2 V) |
+| LP-10 | (1, 0) | LP | Dp high, Dn low |
+| LP-11 | (1, 1) | LP | Both wires high — Stop, the idle state |
+| HS-0 | (0, 1) | HS | Differential, 140–270 mV swing, 200 mV common |
+| HS-1 | (1, 0) | HS | Differential, opposite polarity |
+
+| Parameter | UI cycles | ns at 2.5 Gbps | Bound |
+| --- | --- | --- | --- |
+| T_LPX | 150 | 60.0 | At least 50 ns |
+| T_CLK-PREPARE | 200 | 80.0 | 38–95 ns |
+| T_CLK-ZERO | 655 | 262.0 | Kernel helper's program value |
+| T_CLK-PRE | 8 | 3.2 | 8 UI minimum |
+| T_HS-PREPARE | 104 | 41.6 | 40 + 4×UI minimum, 85 + 6×UI maximum |
+| T_HS-ZERO | 270 | 108.0 | At least 105 + 6×UI (107.4 ns) |
+| T_HS-SETTLE | 370 (receiver ignore) | 148.0 | 85 + 6×UI to 145 + 10×UI (87.4–149.0 ns) |
+| T_HS-TRAIL | 154 | 61.6 | At least max(8×UI, 60 + 4×UI) |
+| T_CLK-POST | 202 | 80.8 | At least 60 + 52×UI |
+| T_CLK-TRAIL | 150 | 60.0 | 60 ns minimum |
+| T_HS-EXIT | 250 (gap) | 100.0 | 100 ns Stop hold between bursts |
+| T_INIT | 250,000 | 100,000.0 | 100 µs |
+| T_WAKEUP | 2,500,000 | 1,000,000.0 | 1 ms |
+| Deskew initial | 2015 | 806.0 | At least 2015 UI, at most 100 µs |
+| Deskew periodic | 210 | 84.0 | At least 210 UI, at most 10 µs |
+| Preamble | 32 | 12.8 | At least 32 UI, required only above 2.5 Gbps |
+
+| Command | Wire order | Byte |
+| --- | --- | --- |
+| LPDT | 11100001 | 0x87 |
+| ULPS | 00011110 | 0x78 |
+| Reset-Trigger | 01100010 | 0x46 |
+| Tearing-Effect Trigger | 01011101 | 0xBA |
+| Acknowledge Trigger | 00100001 | 0x84 |
+
+### 3. The DUT: a D-PHY transmitter and receiver on one clock lane and one data lane
+
+The DUT is `dphy_formal`, an original transmitter, receiver, and wrapper written for the wiki. It contains three pieces: `dphy_tx`, a new design (it waits idle, takes a payload of up to 8 bytes and a burst kind on accept, then walks a master counter through the phase sequences — clock prepare, clock zero, clock toggle with the data entry 8 UI in, SoT, payload, trail, clock post, clock trail — one UI per cycle, and pulses DONE on the expected cycle); `dphy_rx`, a new design (it decodes the SoT byte from the first eight HS bits, accumulates payload bytes, counts the trail cycles, checks the deskew pattern's alternation and length, and raises err on any illegal state, wrong SoT, short trail, or non-alternating deskew pattern); and the wrapper `dphy_formal`, which connects the transmitter to the receiver, holds the reference, and states the assumes and the twenty-two asserts. There is no bridge: the transmitter drives the receiver directly on the lane pair, because this topic proves the physical layer itself. A reset at any cycle clears the transmitter, the receiver, and the reference, abandoning the in-flight burst; a partially emitted burst never completes. One model clock cycle carries one UI: every phase duration is a UI count, and the DONE and bound cycles take one cycle each with no phase on the wire. LPDT and ULPS are not in the SV: the transmitter and receiver prove HS bursts and deskew bursts, and the Python model proves LPDT and ULPS. The packet layer is not in the SV either: the transmitter and receiver prove the lane pair, and the Python model proves the anchor, the escape commands, and the rates.
+
+| Signal | Direction | Width | Meaning |
+| --- | --- | --- | --- |
+| clk | in | 1 | Single clock for the transmitter and the receiver (one UI per model cycle) |
+| rst_n | in | 1 | Active-low reset (asynchronous) |
+| req_valid | in | 1 | Burst request present (wrapper drives; assumed only while the transmitter can take it) |
+| req_ready | out | 1 | Transmitter can take a burst (high exactly while idle) |
+| payload_i | in | 64 | Up to 8 bytes, byte 0 in the low 8 bits |
+| nbytes_i | in | 4 | Number of payload bytes in this burst, 0..8 |
+| kind_i | in | 2 | Burst kind (0 HS, 1 initial deskew, 2 periodic deskew) |
+| clk_state_o / data_state_o | out | 3 / 3 | Clock-lane / data-lane state this cycle |
+| valid_o | out | 1 | An HS bit or deskew bit is on the data lane this cycle |
+| sot_first_o | out | 1 | First SoT cycle of the burst |
+| burst_first_o | out | 1 | First data-entry cycle of the burst (not of a phase) |
+| eot_o | out | 1 | Trail end this cycle |
+| deskew_o | out | 1 | Inside the deskew pattern this cycle |
+| done_o | out | 1 | DONE pulse, one cycle, on the expected cycle |
+| phase_o / clk_phase_o | out | 4 / 2 | Data-lane / clock-lane phase this cycle |
+| byte_o / byte_valid_o | out | 8 / 1 | Decoded byte / byte valid this cycle |
+| sot_ok_o / eot_ok_o / deskew_ok_o | out | 1 / 1 / 1 | SoT / EoT / deskew recognised this cycle |
+| err_o | out | 1 | Receiver error (illegal state, wrong SoT, short trail, bad deskew) |
+
+The timing note, derived first-hand from the transmitter's master counter: a burst accepted on cycle A0 has its first phase on the wire on A0+3 (the model's FIRST_OFFSET), its SoT byte on A0+1390..A0+1397, its payload on A0+1398.., its trail ending on A0+1552+8n (n = payload bytes), and DONE on A0+1905+8n, inside its bound of A0+1906+8n. An initial deskew burst has DONE on A0+3912 and its bound on A0+3913; a periodic deskew burst has DONE on A0+2107 and its bound on A0+2108. An LPDT burst of two bytes (Python twin only) has DONE on A0+8104; a ULPS transaction (Python twin only) has DONE on A0+2754504 — the 1 ms wakeup and 100 µs init dominate it. The Python model lands its DONE at the same cycle (start + max lane end + 1) and its bound at start + max lane end + 2; the checker verifies the model's numbers and the article records the SV derivation separately. A Verilator simulation smoke test of the RTL (not part of the article's code) drives three bursts — HS with one byte 0x1D, HS with two bytes 0x00/0xFF, initial deskew — and passes: DONE spans 1913, 1921, and 3912 cycles exactly as the model predicts, all bytes decode correctly, and the SoT/EoT/deskew pulses fire once each. A second Verilator run with `--assert` drives the `dphy_formal` wrapper itself over four bursts (HS 1-byte, HS 2-byte, initial deskew, periodic deskew) and passes with no assert firing — the wrapper's twenty-two asserts were executed, not just elaborated. The SV state count, from `formal_dphy_verification_checker.py`'s `count_state_bits()`, is 513 bits — the transmitter holds the 32-bit master counter, the 64-bit latched payload, and the kind/byte-count registers; the receiver holds the bit accumulator, the trail and deskew counters, and the decoded byte; the wrapper holds the 64-bit latched payload, the cycle trackers, the phase-duration counter, and the toggle-start/entry-cycle registers. That total was counted first-hand from the registers assigned in `always_ff` blocks in `dphy_formal.sv` and verified by hand: every declaration assigned inside a clocked block, including output ports — the combinational next-state signals (`*_n`) are not counted. The hand count agrees exactly: transmitter 2 + 32 + 64 + 4 + 2 = 104; receiver 8 + 3 + 1 + 8 + 1 + 1 + 1 + 1 + 1 + 32 + 32 + 4 + 1 + 1 = 95; wrapper 32 + 32 + 32 + 32 + 64 + 4 + 2 + 4 + 1 + 1 + 1 + 1 + 3 + 3 + 4 + 32 + 32 + 1 + 32 + 1 = 314.
+
+| Block | State bits |
+| --- | --- |
+| dphy_tx | 104 |
+| dphy_rx | 95 |
+| dphy_formal (wrapper: reference plus trackers) | 314 |
+| Total | 513 |
+
+The full formal file — transmitter, receiver, wrapper with all twenty-two asserts and the assumes — is:
+
+```systemverilog
+<!-- DPHY-FORMAL-VERBATIM -->
+```
+
+### 4. The properties: proving a D-PHY lane pair end to end — fifteen properties, two assumes
+
+The formal wrapper is `dphy_formal`: it instantiates the transmitter and the receiver in loopback (no bridge), holds the reference (the expected phase durations, the expected SoT byte, the expected decoded bytes, and the expected DONE cycle), tracks the expected burst from the burst acceptance and the observed interface only (never from the DUT's registers — the DUT's own counter cannot say which phase it was meant to be in), and states the properties. The wrapper tracks the expected burst itself because the DUT's counter is internal — a lane state carries no phase tag on the interface — so the wrapper recomputes the expectation from the accepted payload and the observed interface: every burst acceptance latches the expected burst (payload, kind, DONE cycle), every decoded byte is compared against the expected byte at that index, and every phase change is timed against the expected duration. The environment assumptions are the load-bearing ones, stated as `assume` so the engine only considers executions a real environment can produce: a burst holds at most 8 payload bytes (`a_nbytes`), because the payload register is 64 bits wide, and the burst kind is a known kind (`a_kind`). There is NO termination-fairness assume, and that absence is the point: the transmitter's master counter always terminates within DONE cycles, so the bound is a property of the DUT alone given the byte-count bound. There is NO assumption that the receiver ever decodes a particular byte, and NO assumption about which phase a lane state belongs to — the phase decoding is what `p_entry`, `p_timing`, and `p_roundtrip` prove, and the completion timing is what `p_completion` proves. If a property fails, the fault is in the lane pair, never in the stimulus — the assume is what makes that sentence true. Two splits are stated here so neither is misread: the phase durations are model parameters, assumed in the wrapper's reference, while `p_timing` proves each phase lasts exactly its specified count; and reset is handled by `disable iff (!rst_n)` on every assert, not by a reset-first assume, because the DONE arithmetic uses cycle differences and needs no absolute cycle anchor. The properties table states each one in words, with the model's clean-run check count; the SystemVerilog listing carries the exact operators. The counts in section 7 are the model's counts. The twenty-two SV asserts are written as single assert statements with boolean logic (no sequence operators), because the sequence AND operator is unsupported by Verilator SVA. The DONE sampling convention: the wrapper samples done at the posedge ending the done cycle, and its cycle counter at that edge reads accept + DONE — the same DONE the Python model states — so the wrapper expects accept + DONE and bounds it at accept + DONE + 1.
+
+| Property | Checks (clean run) | What it states |
+| --- | --- | --- |
+| p_state | 3769 | Every emitted phase state element is a legal code (one check per hold state, HS bit state, LP line state, and toggle first state) |
+| p_transition | 456 | Every phase-boundary transition on each lane is one of the thirteen legal pairs (one check per boundary, from Stop LP-11) |
+| p_entry | 86 | The clock entry is LP-00 then HS-0 and the data entry is LP-01, LP-00, HS-0 (two checks per HS/deskew burst) |
+| p_clk_pre | 43 | The data lane enters exactly 8 UI after the clock starts toggling (one check per HS/deskew burst) |
+| p_timing | 912 | Every phase lasts exactly its specified UI count, phases are contiguous, and each lane starts at offset 3 or later (two checks per phase) |
+| p_sot | 41 | The SoT bits are 0x1D LSB-first with matching states (one check per HS burst) |
+| p_eot | 43 | The trail is exactly 154 cycles of HS-0 (one check per HS/deskew burst) |
+| p_esc | 6 | The escape entry walk is LP-10, LP-00, LP-01, LP-00 and the command decodes to 0x87 / 0x78 (two checks per LPDT/ULPS burst) |
+| p_deskew | 2 | The deskew pattern starts with 1, strictly alternates, and lasts its full minimum duration (one check per deskew burst) |
+| p_ulps | 1 | Park is LP-00 for 1500 UI, wake is LP-11 for 2,500,000 UI, init is LP-11 for 250,000 UI, on both lanes (one check per ULPS burst) |
+| p_roundtrip | 43 | Every decoded byte equals the byte that was sent (one check per HS/LPDT burst) |
+| p_anchor | 1 | The anchor record equals the re-derived anchor (one check per run) |
+| p_rate | 12 | The twelve rate goldens (twelve checks per run) |
+| p_error | 46 | The recorded error flag agrees with the checker's derived violations (one check per burst) |
+| p_completion | 46 | DONE on the expected cycle and within the bound (one check per burst) |
+
+### 5. The .sby file: one clock, prove, smtbmc
+
+The proof file is `dphy.sby`: one task (`prove`), `mode prove`, `depth 12000`, engine `smtbmc`, reading `dphy_formal.sv` with `read_verilog -sv -formal` and preparing the top `dphy_formal`. Depth 12000 is three times the longest bound span (3913 cycles: an initial deskew burst, DONE at accept + 3912, bound at accept + 3913), so it covers the longest burst with margin — the 3x rule the sibling topics use (the C-PHY topic uses depth 300 = 4x its 75-cycle bound span). The model commands live as trailing comments in the `.sby` file (bare lines would be read as Yosys script commands) and in `run_sby_dphy.sh`, as the sibling topics do.
+
+```text
+<!-- SBY-VERBATIM -->
+```
+
+```sh
+<!-- RUN-SBY-VERBATIM -->
+```
+
+### 6. Engines, depth, and what "proved" means here
+
+The engine is `smtbmc` (the SMT-based bounded model checker) in `prove` mode: it unrolls the design to the depth and asks the solver whether any property can fail within that unrolling. Depth 12000 is a starting depth, not a claim about what the solver will finish: SBY has not been run in this environment (SBY/Yosys are not installed here), so the verdicts in this article are the Python model's, not SBY's — the honesty note the sibling topics carry, restated here because it matters more than the numbers. What the Python model proves is the same fifteen properties, checked against the same transaction programs, with an independent checker that re-derives every expectation from the program itself (the six lane states, the thirteen legal transitions, the HS entry walks, the clock-prepare offset, every phase duration, the SoT byte, the EoT trail, the escape commands, the deskew pattern, the ULPS walk, the payload round-trip, the anchor, the rate goldens, the error flags, and the completion bound). The SBY run is the remaining step: run `run_sby_dphy.sh` where SBY 0.71 and Yosys 0.71 are installed, and the twenty-two asserts either all hold to depth 12000 or the solver returns a counterexample trace naming the failing cycle. The depth covers the longest burst in the programs (an initial deskew burst, bound span 3913 cycles) three times over; a longer burst cannot appear because the assume bounds the byte count to 8 and the kind to a known kind. The ULPS transaction's 2,754,504-cycle span is a Python-model span only — it never enters the SV, whose longest burst is the initial deskew at 3912 cycles. The 3-cycle first-phase offset and the 1-cycle bound margin are model parameters, not DUT work: the Python model's completion bound counts the phases one UI per clock, while the SV bound counts the master-counter cycles — the article states both bounds separately so neither is misread as the other.
+
+### 7. Worked example 1 — the clean run: model numbers
+
+The clean program is 46 transactions: 1 initial deskew (T0), 41 HS bursts (T1–T40, T45), 2 LPDT (T41, T44), 1 ULPS (T42), and 1 periodic deskew (T43). The directed block opens with the initial deskew (T0 — deskew must precede the first HS burst), then the SoT byte as payload (T1, 0x1D), the all-zero byte (T2, 0x00), the all-ones byte (T3, 0xFF), a mixed 4-byte burst (T4, 0x00/0xFF/0x1D/0xB8 — the SoT byte and its wire byte as payload, proving the twin tells a payload byte from the sync byte), an 8-byte burst (T5, 0x12/0x34/0xAB/0xCD/0x55/0xAA/0x80/0x01), 12 seeded-random single-byte bursts (T6–T17, seed 20261208), 12 seeded-random multi-byte bursts of 2–4 bytes (T18–T29), two repeated-byte bursts (T30, three 0x00; T31, two 0xFF), the zero-payload HS burst (T32, SoT + trail only — the twin edge case), 7 seeded-random bursts of 1–6 bytes (T33–T39), the wire-byte collision (T40, two 0xB8), LPDT with command 0x02 and data 0x11 (T41), ULPS (T42), periodic deskew after the ULPS re-initialisation (T43), LPDT with the escape-command byte 0x87 as data (T44 — the collision that would confuse a decoder that matches command values), and the SoT byte repeated as payload (T45, three 0x1D). The stress program is 26 HS bursts (seed 20261209): six 8-byte bursts at the extremes (S0, eight 0x00; S1, eight 0xFF; S2, eight 0x1D; S3, eight 0xB8 — wire-byte stress; S4, 0x00/0xFF alternating; S5, 0xFF/0x00 alternating) and 20 back-to-back random bursts of 1–8 bytes (S6–S25). The directed trace table below is verified row by row against the model records (36 cells, 0 mismatches): the transaction, its kind, its payload, its phase count, its DONE cycle, and its bound cycle.
+
+| Txn | Kind | Payload | Phases | DONE cycle | Bound cycle |
+| --- | --- | --- | --- | --- | --- |
+| T0 | deskew_init | (none) | 9 | 253912 | 253913 |
+| T1 | hs | 0x1D | 10 | 256075 | 256076 |
+| T4 | hs | 0x00, 0xFF, 0x1D, 0xB8 | 10 | 262588 | 262589 |
+| T41 | lpdt | 0x02, 0x11 | 8 | 349178 | 349179 |
+| T42 | ulps | (none) | 13 | 3103932 | 3103933 |
+| T43 | deskew_periodic | (none) | 9 | 3106289 | 3106290 |
+
+T1 is the twin's own anchor in miniature: its SoT bits are 1,0,1,1,1,0,0,0, its payload is the SoT byte itself (0x1D), and its DONE at cycle 256075 is start + 1913, inside its bound of 256076. T4 is the collision burst: the payload carries both 0x1D and 0xB8, and the twin decodes both as payload — the SoT byte appears exactly once, at the SoT position, and nowhere else counts as one. T41 is the LPDT walk: escape entry (4 LP states), the LPDT command 0x87 as 16 spaced-one-hot line states, two payload bytes as 32 more line states, and the escape exit — 8104 cycles for two bytes, because every LP bit costs two T_LPX line states. T42 is the ULPS transaction: both lanes park, wake for 1 ms, and hold Stop for 100 µs — 2,754,504 cycles, and the data lane finishes last, so it drives DONE. T43 is the periodic deskew after the ULPS re-initialisation: 210 UI of alternating pattern, DONE at start + 2107. The clean run totals 5,507 checks and 0 violations over 2,866,822 cycles (46 transactions: 41 HS — 16 one-byte, 11 two-byte, 7 four-byte, 4 three-byte, 1 eight-byte, 1 zero-byte, 1 six-byte — plus 2 LPDT, 1 ULPS, 1 initial deskew, 1 periodic deskew; 96 payload bytes, 456 phases, 0 outstanding at program end). The stress run totals 2,473 checks and 0 violations over 56,836 cycles (26 HS bursts: 8 eight-byte, 5 five-byte, 4 one-byte, 3 seven-byte, 2 four-byte, 2 three-byte, 2 two-byte; 132 payload bytes, 260 phases). The model files are:
+
+```python
+<!-- DPHY-MODEL-VERBATIM -->
+```
+
+```python
+<!-- HARNESS-VERBATIM -->
+```
+
+```python
+<!-- CHECKER-VERBATIM -->
+```
+
+```python
+<!-- BUILD-OPS-VERBATIM -->
+```
+
+### 8. Worked example 2 — fault injection: what formal catches that simulation misses
+
+Each fault run replays the whole clean program with one fault injected into one transaction. Every fault run has at least one violation, and every fault violates its target property — the checker exits non-zero otherwise. The table gives the total violations and the target property's count; the secondary violations are the fault's real consequences, not noise.
+
+| Fault | Total violations | Target property | Target violations | What it proves |
+| --- | --- | --- | --- | --- |
+| tx_state_bad | 2 | p_state | 1 | One illegal wire state (code 6) in the payload is caught; the illegal state cannot be decoded (p_roundtrip 1 — the byte decodes to None) |
+| tx_sot_bad | 2 | p_sot | 1 | The SoT byte sent with its last bit flipped is caught; the anchor is the SoT, so it is corrupted too (p_anchor 1 — byte 0x9D, wire byte 0xB9) |
+| tx_eot_bad | 2 | p_eot | 1 | The trail cut to 100 cycles is caught; the short trail is also a phase-duration violation (p_timing 1) |
+| tx_lp_trans_bad | 1 | p_entry | 1 | The data entry held at LP-00 instead of LP-01 is caught, and nothing else fires — the LP-11 → LP-00 transition is legal in isolation, so only the entry-walk check carries the fault |
+| tx_clk_pre_bad | 1 | p_clk_pre | 1 | The data entry 6 cycles early (offset 860 instead of 866) is caught, and nothing else fires — the phases are all the right length, just shifted |
+| tx_prepare_bad | 1 | p_timing | 1 | T_HS-PREPARE cut to 40 UI against the 104 UI minimum is caught, and nothing else fires — the entry states are all correct |
+| tx_ulps_wake_bad | 3 | p_ulps | 1 | T_WAKEUP cut to 250,000 UI on both lanes is caught; the short wake is also a phase-duration violation on both lanes (p_timing 2) |
+| tx_deskew_bad | 2 | p_deskew | 1 | The deskew pattern cut to 1000 UI is caught; the short pattern is also a phase-duration violation (p_timing 1) |
+| tx_bound_late | 1 | p_completion | 1 | A DONE 3 cycles late is caught, and nothing else fires — the wires are untouched, so the completion check alone carries the fault |
+
+Three fault behaviours are worth naming because they are easy to misread. First, tx_lp_trans_bad's total of 1 is not a weak catch: the LP-11 → LP-00 transition is a legal pair in the transition table, so the transition check correctly stays silent — the fault is a wrong entry walk, and the entry check is the one property that states the walk. Second, tx_clk_pre_bad's and tx_prepare_bad's totals of 1 are not weak catches either: each fault touches exactly one property's evidence — the entry offset for the first, the prepare duration for the second — and the single violation is the complete catch. Third, tx_sot_bad's p_anchor 1 is not a second fault: the anchor record IS the SoT byte, so corrupting the SoT corrupts the anchor by construction — the two violations are the one fault seen from both sides.
+
+### 9. Reading an SBY verdict
+
+Run `run_sby_dphy.sh` where SBY 0.71 and Yosys 0.71 are installed. SBY prints one line per assert: `PASS` means the property holds to the depth; `FAIL` means the solver found a counterexample, and the trace names the cycle and the values — read the trace from the failing property backwards (the wrapper's reference registers say which burst the transmitter was on). `UNKNOWN` means the solver ran out of time or memory at that depth: raise the depth in steps (the bound span is 3913 cycles, so depth 12000 already covers it three times over) or narrow the design, and do not read `UNKNOWN` as a pass. If `p_completion` fails, check the DONE cycle against the timing note first (accept + 1905 + 8n for HS, accept + 3912 for initial deskew, accept + 2107 for periodic deskew, in both the SV and the Python model) before suspecting the bound. If `p_timing` fails, check the phase durations first: the trail is 154 UI, the prepare is 104 UI, the deskew pattern is 2015 or 210 UI — a checker that expects the trail to be 100 UI, or the prepare to be 40 UI, has the minimum confused with the value. If `p_sot` fails, check the bit order first: the SoT byte is 0x1D sent LSB-first, so the wire order is 10111000 and reads as 0xB8 — a checker that expects 0x1D on the wire has the reading order backwards. If `p_entry` fails, check the walks first: the data lane enters LP-11 → LP-01 → LP-00 → HS-0 and the clock lane enters LP-11 → LP-00 → HS-0 — a checker that puts LP-01 on the clock lane, or LP-00 first on the data lane, has the two lanes confused. If `p_roundtrip` fails, check the decode first: HS bytes are LSB-first on the wire and LPDT bytes are spaced-one-hot — a checker that reads HS bytes MSB-first, or LPDT bytes as plain LP states, decodes every byte wrong.
+
+### 10. Common pitfalls
+
+- The SoT byte is 0x1D sent LSB-first, so the wire order is 10111000 and reads as 0xB8. A checker that expects 0x1D on the wire, or 0xB8 as the byte, has the reading order backwards — the byte and the wire pattern are the same eight bits in opposite orders.
+- EoT is not a byte: after the last payload bit the transmitter holds HS-0 for T_HS-TRAIL and returns to LP-11. A receiver that releases HS termination early, or that waits for an end byte that never comes, reads the trail as data or hangs.
+- The data lane enters HS through LP-01, the clock lane does not: the data walk is LP-11 → LP-01 → LP-00 → HS-0 and the clock walk is LP-11 → LP-00 → HS-0. A checker that puts LP-01 on the clock lane (one public reprint does) has the two lanes confused.
+- T_HS-SETTLE is a range, not a maximum: the receiver ignores HS transitions for 85 + 6×UI to 145 + 10×UI from the start of T_HS-PREPARE (87.4–149.0 ns at 2.5 Gbps). The background topic calls 85 + 6×UI the maximum and "the sum" — it is the minimum, and it is measured from the start of prepare, not summed with zero. The transmitter's prepare+zero (149.6 ns at the minimum) must exceed the window's maximum, or the SoT is ignored.
+- A low-power line state shorter than 20 ns is ignored by the receiver (AMD PG202): an LP state driven for less than 20 ns is not a state the receiver ever sees, so T_LPX (at least 50 ns) has real margin, and a testbench that drives 10 ns LP states is testing nothing.
+- Escape commands are spaced-one-hot: bit 0 is mark-0 (LP-01) then space (LP-00), bit 1 is mark-1 (LP-10) then space — 16 line states per byte, LSB first. A decoder that reads the mark states as plain LP bits, or that forgets the space states, decodes every command and every LPDT byte wrong.
+- The clock lane has no escape mode, but it has ULPS: its entry is LP-11 → LP-10 → LP-00 with no entry command, and it exits with the same Mark-1 + T_INIT sequence as the data lane. A testbench that drives an escape command on the clock lane is driving a walk the lane does not have.
+- Deskew is mandatory above 1.5 Gbps per lane: a transmitter that never sends the initial deskew signal produces a link that trains, locks, and captures nothing (capture timeout after about 2.5 s). The initial pattern is 1010… for at least 2015 UI; the periodic pattern is 1010… for at least 210 UI.
+- The SV proves HS bursts and deskew bursts only: LPDT and ULPS have no SV mode and are proved by the Python twin. The preamble (32 UI minimum, required only above 2.5 Gbps), the alternate PRBS9 calibration, bus turnaround, multi-lane deskew, and D-PHY v3.x ECM / LRTE are proved by nothing here.
+- The background topic's version table and rate fits agree with the public sources checked field by field, except for the T_HS-SETTLE range above and the missing SoT wire order, spaced-one-hot encoding, deskew durations, clock-lane ULPS walk, and 20 ns ignore threshold — this twin newly proves all of them.
+
+### Summary
+
+Formal MIPI D-PHY verification proves a D-PHY clock lane and data lane end to end: lane-state legality, legal transitions, the HS entry walks, clock-prepare, phase timing, the SoT byte, EoT, escape mode, deskew, ULPS, the payload round-trip, the public anchor, the rate goldens, the error flag, and a completion bound — fifteen properties, 5,507 checks and 0 violations on the clean run, 2,473 checks and 0 violations on the stress run, and nine fault runs each caught at its target property.
+
+### Sources
+
+The wiki's own background topic `mipi-dphy-cphy-verification` (part-03) — the D-PHY lane states, HS entry/exit walks and timing formulas, escape codes, ULPS, deskew rule, version table, rate fits; checked field by field. Linux kernel header `include/linux/phy/phy-mipi-dphy.h` — the timing parameters with spec-Table-14 bounds (clk_post 60 ns + 52×UI, clk_pre 8 UI, clk_prepare 38–95 ns, clk_settle 95–300 ns from the beginning of clk_prepare, hs_prepare 40+4UI to 85+6UI, hs_settle 85+6UI to 145+10UI from the beginning of hs_prepare, hs_zero, hs_trail, hs_exit, lpx, init, wakeup, ta_get/ta_go/ta_sure). Intel/Altera Agilex 5 MIPI D-PHY IP User Guide §3.4 (Calibration) — initial skew calibration (1010…, 2015 UI minimum, 100 µs maximum, required above 1.5 Gbps), alternate calibration (PRBS9, 2015 UI minimum, required above 2.5 Gbps), periodic skew calibration (1010…, 210 UI minimum, 10 µs maximum), preamble (1010…, 32 UI minimum, 512 UI maximum, required above 2.5 Gbps). Antmicro, "CMOS to D-PHY converter" — SoT as "single byte 0xb8 on each line", packets ending "with the HS-Trail state". AMD PG202 (MIPI D-PHY) — SoT sync error reporting, the 20 ns LP-state ignore rule; AMD PG436 — LPDT spaced-one-hot, 10 Mb/s LP maximum, 20 MHz LPDT clock maximum. US patent application 20100061428, "Spaced One-Hot Receiver" — the four two-wire states (00 space, 01 mark-0, 10 mark-1, 11 stop) and the mark+space bit encoding. MIPI D-PHY v1.0 specification §5.6.2 text (Scribd index) — LPDT data "encoded on the lines with the same Spaced-One-Hot code as used for the Entry Commands". NVIDIA developer forums — deskew required above 1.5 Gbps, receiver stalls/timeouts without it. boardor.com (Zhihu reprint), "Detailed Explanation of the MIPI D-PHY Protocol" — the SoT sequence, escape entry walk, clock-lane ULPS entry, clock-lane exit. M. Walker, nearfieldnotes.com, "How do C-PHY trios carry a camera's video…" Rev 1, 9 Nov 2026 — the D-PHY/C-PHY rate comparison and the D-PHY v3.5 embedded-clock note. WINSTAR, "MIPI DSI Compatibility and D-PHY Timing" — THS-PREPARE + THS-ZERO > 145 ns + 10×UI. The MIPI D-PHY specification itself is members-only and was NOT read; the spec's own bound for T_CLK-ZERO was not verified from a public source (the kernel helper's 262 ns program value is used instead), and the preamble sequence beyond the Agilex guide's summary, the alternate PRBS9 calibration, bus turnaround, D-PHY v3.x ECM / LRTE, the packet layer, and multi-lane operation are left out rather than asserted. Four corrections were made during this run: the receiver's deskew-pattern counter and trail counter were separated, with a burst-first reset (the shared counter counted the first trail cycle twice at the deskew-to-trail transition); the SV rate function overflowed 32-bit arithmetic on the 4K video rate (fixed with 64-bit arithmetic, caught by the Verilator wrapper run); the wrapper's expected DONE cycle was one cycle late (accept + DONE, not accept + DONE + 1, caught by the Verilator wrapper run); and the checker's lane-state check flagged legal HS-0 holds as illegal (fixed to per-element legality). Three discrepancies are recorded here rather than smoothed over. First, the background topic `mipi-dphy-cphy-verification` §4 says "T_HS-SETTLE (the sum, what the receiver must tolerate) is 85 + 6×UI maximum" — per the Linux kernel header (quoting spec Table 14), T_HS-SETTLE is the interval during which the HS receiver ignores Data Lane HS transitions, starting from the beginning of T_HS-PREPARE, with minimum 85 + 6×UI and maximum 145 + 10×UI; at 2.5 Gbps that is 87.4–149.0 ns — 85 + 6×UI is the minimum, not the maximum, and it is not "the sum" of prepare and zero; this twin uses the header's range. Second, the boardor reprint's text puts an LP-01 step on the clock lane's HS entry, while the background topic and the kernel header's clk_prepare definition both give LP-11 → LP-00 → HS-0 with no LP-01 step on the clock lane; the twin follows the background/kernel version and records boardor's LP-01 step as a likely conflation with the data lane's entry. Third, the background topic never gives the SoT wire order (10111000, read as 0xB8, vs the byte 0x1D sent LSB first), the spaced-one-hot LP encoding (mark+space, 16 line states per byte), the deskew pattern durations (2015 / 210 / 32 UI), the T_HS-SETTLE range, the clock-lane ULPS entry walk (LP-11 → LP-10 → LP-00), or the 20 ns LP-state ignore threshold — this twin newly proves all of them. The SBY/Yosys versions are reused from the AXI4-Lite slave topic's first-hand verification (2026-12-03), restated with attribution. The MIPI CSI-2/DSI Verification and MIPI D-PHY/C-PHY Verification background topics on this wiki describe the same lane pair in simulation; this topic proves it formally. All other numbers in this article (check counts, violation counts, DONE cycles, state bits) are the Python model's own output, recomputed by the independent checker from the transaction programs.
+## Formal USB4 verification — proving SuperSpeed link training, LTSSM, tunneling, bandwidth allocation, and a completion bound for a USB4 router with SymbiYosys (SBY)
+
+*Area: testbench · Added: 2026-12-07*
+
+### What it is / when you reach for it
+
+Formal USB4 verification is the proof for the USB4 side of the wiki that the background topics explicitly leave unproved: a USB4 link and router, proved end to end — every LASM transition a legal one, the five lane-initialization phases in order and at their durations, Training running LOCK1 before LOCK2 before lane bonding, the negotiated preset in range for the generation, the lane count and pool matching the configuration, every tunnel set up only with the link in CL0 and its adapter DOWN, the bandwidth budget never exceeded and every refusal exactly the model rule, every packet's route 20 bits with at most five tiers, every delivered byte equal to the byte sent, a DisplayPort tunnel up only with the TMU in HiFi, a Gen 4 training failure landing on Gen 3 inside the fallback bound, and every op completing on its expected DONE cycle inside its bound. You reach for it when you have the USB4 link and router described — the background topics cover USB 3.x / USB4 verification and USB4 Gen 4 verification in simulation, and the sibling topics prove SPI, UART, I2C, classic CAN, CAN FD, FlexRay, LIN, J1939, UDS, SOME/IP, SOME/IP-SD, Ethernet MAC, I3C, MIPI CSI-2/DSI, PCIe TLP, NVMe queues, C-PHY, and D-PHY formally — and the USB4 router itself is still unproved: a router that sets up a tunnel on a down link, allocates more bandwidth than the link carries, forwards a packet with a six-tier route, or enters a deep low-power state while a DisplayPort tunnel is active can still pass a simulation that only checks the delivered bytes, and only the LASM, tunnel, bandwidth, route, and TMU properties watch the router's decisions. The DUT is `usb4_formal`, an original link, router, and wrapper written for the wiki — no copied IP — and the proof is written, model-checked, and waiting on its SBY run (see the honesty note in section 6). This topic is the direct sibling of the D-PHY formal topic (#428), which proves the MIPI D-PHY lane pair; this topic proves the USB4 router/link side. Three scope limits are stated up front and matter for everything that follows: the proof covers one link (2 lanes symmetric, or 3+1 asymmetric) plus one router with three adapters (USB3, DisplayPort, PCIe) — a second router / multi-hop fabric is not modelled, and the route string is checked for width and depth on every packet rather than routed across hops; the USB 3.2 LTSSM inside a tunnel is stated as context, not modelled — the twin proves the USB4 LASM, and the tunnel-side LTSSM's twelve states are the contract the tunnel must carry; and Gen 4 TS1–TS4 field layouts, TxFFE preset search, retimers, SKP insertion, scrambling/precoding, and the transport-layer packet format are context, not modelled. NOT proved: the exact per-phase timeouts of lane initialization (their values were not verified from a public source), the 42-preset table's individual equalization values (only that the negotiated preset is in range 0..41), the link-up budget figures 1200–1500 ms and Phase 5's 1000 ms (unverified from any public source first-hand), and the DisplayPort UHBR payload figures beyond the Gen4 draft's tunnel-fit table. The model parameters are the phase durations in abstract cycles (one model clock = one abstract cycle), the first op's start (cycle 1000), the gap between ops (10 cycles), and the completion bound margin (1 cycle).
+
+### 1. Versions pinned: SBY 0.71 / Yosys 0.71
+
+| Tool | Version | Released / tagged | Age on 2026-12-07 |
+| --- | --- | --- | --- |
+| SymbiYosys (SBY) | 0.71 | tagged 2026-11-10 | 27 days |
+| Yosys | 0.71 | released 2026-11-12 | 25 days |
+| Yosys | 0.70 | released 2026-10-13 | 55 days |
+
+These versions are REUSED from the sibling formal topics, not re-verified here: they were verified first-hand against primary sources in the AXI4-Lite slave topic on 2026-12-03 (SBY v0.71 tagged 2026-11-10, GitHub release page; Yosys 0.71 released 2026-11-12, fpgaguide.com; Yosys 0.70 released 2026-10-13, yowasp-yosys PyPI history, corroborated by openhwexplorer's Oct 13, 2026 Yosys 0.70 note), and the SPI, UART, I2C, classic CAN, CAN FD, FlexRay, LIN, J1939, UDS, SOME/IP, SOME/IP-SD, Ethernet MAC, I3C, MIPI CSI-2/DSI, PCIe TLP, NVMe queue, C-PHY, and D-PHY siblings reuse them. The ages above were computed two ways (date subtraction and ordinal difference) and agree: SBY 0.71 is 27 days old, Yosys 0.71 is 25 days old, Yosys 0.70 is 55 days old, all as of 2026-12-07. The matching-releases rule still holds: SBY and Yosys must be upgraded together — a Yosys 0.71 with an older SBY, or the reverse, is the configuration that produced the `KeyError: 'asserts'` failure in the formal.org tutorial the wiki's SBY topic cites, restated here with attribution. The USB4 topic adds nothing to that rule; it inherits it.
+
+### 2. What formal proves about a USB4 link and router — and what it does not
+
+A USB4 link is a lane adapter state machine (LASM) in exactly one of eight states, and a USB4 router is a packet switch with a 20-bit route string and three protocol adapters sharing one bandwidth pool, and the proof is end to end: the properties read the wrapper's own reference (the expected phase durations, the expected lane count and pool, the expected allocations, the expected packet bytes, and the expected DONE cycle), never the DUT's registers alone — that is the only way to state them for this link and router, because a LASM state carries no phase tag on the interface, and the DUT's own counter cannot say which phase it was meant to be in. The fifteen properties below are stated in SystemVerilog Assertions in `usb4_formal.sv` (twenty-seven asserts, five assumes) and checked every cycle by the Python model against the same op programs.
+
+- The proof covers LASM legality: every LASM transition while an op is active is one of the sixteen legal pairs — so a link that jumps from CL0 straight to CLd, or from CL0s straight to CL0, is caught at that transition. A hold (the same state twice) is exempt, as in the model.
+- The proof covers lane initialization: the five phases run in order (Phase 1 detect, Phase 2 router detection, Phase 3 characteristics, Phase 4 synchronization, then Training) and every CLd phase runs in the CLd state — so a link that enters Training from the wrong phase, or that runs a characteristics phase in Training, is caught at that phase.
+- The proof covers training: LOCK1 comes before LOCK2 before lane bonding on every bring-up, training failure, and wake-up, and the negotiated preset is in range for the generation (0..41 for Gen 4, 0..15 for Gen 2/3) — so a link that bonds before it locks, or that negotiates preset 42 on Gen 4, is caught at that op.
+- The proof covers bonding: after a bring-up, training failure, or wake-up, the lane count matches the configuration (3 if asymmetric, else 2) and the pool is lanes × lane payload — so an asymmetric bring-up recorded with 2 TX lanes is caught at that op.
+- The proof covers tunnels: a tunnel is set up only with the link in CL0 and its adapter DOWN, a teardown or packet is issued only to an UP adapter, and after done the adapter states and allocations match the reference — so a tunnel set up on a Disabled link, or a packet sent through a DOWN adapter, is caught at that op.
+- The proof covers bandwidth: the allocations never exceed the pool, and the refusal flag is exactly the model rule — so a DisplayPort allocation of 90,000 mGbps against a 73,880 pool is caught at that op, and a tunnel that should have been refused but was not (or the reverse) is caught at that op.
+- The proof covers routes: every packet's route is 20 bits with at most five tiers — so a packet with a 21-bit route is caught at that packet.
+- The proof covers the round-trip: every delivered byte equals the byte that was sent — so a byte corrupted in the router is caught at that byte.
+- The proof covers the TMU: a DisplayPort tunnel up after the op requires the TMU in HiFi — so a DP tunnel recorded up with the TMU off is caught at that op.
+- The proof covers fallback: a Gen 4 training failure lands on Gen 3, the fallback wait was visited, and it is inside the 10-cycle bound — so a fallback that lands on Gen 4, or that waits 25 cycles, is caught at that op.
+- The proof covers phase timing: every link and router phase lasts exactly its specified cycle count — so a fallback wait stretched to 25 cycles against 6, or a setup cut to 2 cycles against 4, is caught at that phase.
+- The proof covers the public anchor: the PAM3 11b/7t code (2048 data values, 2187 patterns, 139 unused) and the RS-FEC (480,504) budget (12 correctable, 13 not) equal the checker's re-derived anchor — so the one public test vector the community can check without the members-only spec is proved, not just asserted.
+- The proof covers the rates: the twelve payload goldens (Gen 4 lane 36.94 nominal / 37.15 exact, symmetric 73.88, asymmetric TX 110.82 / RX 36.94, Gen 3 x2 38.79, Gen4/Gen3 ratio 1.90×, marketing overstatement 8.28%, UHBR20 symmetric shortfall 3.49, PCIe+USB3 symmetric shortfall 9.13) — so a rate claim that does not reproduce from the symbol rate and the framing/FEC fractions is caught at that golden.
+- The proof covers the error flag: the recorded error flag agrees with the violations the checker derived for that op — so an op that fails silently, or flags an error it did not have, is caught at that op.
+- The proof covers the completion bound: on every DONE pulse, the DONE cycle is the reference's expected DONE cycle (accept + DONE, DONE = max timeline end + 1 from the op start), inside the bound accept + DONE + 1 — so an op that completes early or late is caught at DONE.
+
+The twin-proven figures the proof's numbers rest on are the eight LASM states, the sixteen legal transitions, the five lane-init phases, the Gen 2/3/4 rates and encodings, the PAM3 11b/7t code and RS-FEC (480,504) budget, the payload goldens, the tunnel-fit table, the 20-bit route string with five tiers, and the TMU off-by-default rule with 16 µs HiFi and 1 ms Normal TSNOS intervals. The honesty note: the USB4 specification itself (v1.0 and v2.0) is a USB-IF members/adopters document and was NOT read — every spec-numbered fact here comes from the background topics, the Linux kernel thunderbolt driver, Intel public datasheets, or the public articles in Sources. Where a figure could not be verified from a public source first-hand (notably the link-up budget figures and the per-phase timeouts), the twin uses model parameters in abstract cycles and says so.
+
+| LASM state | Meaning |
+| --- | --- |
+| Disabled | Lane adapter off, no link |
+| CLd | Lane initialization happens here (Phases 1–4) |
+| Training | High-speed training sequence (LOCK1, LOCK2) |
+| Lane Bonding | Merges two single-lane links into one dual-lane link |
+| CL0 | Active state |
+| CL0s | Shallow low-power state, returns through Training |
+| CL1 | Deeper low-power state, returns through Training |
+| CL2 | Deepest low-power state, returns through Training |
+
+| Generation | Rate per lane | Encoding | TX presets | Lane payload |
+| --- | --- | --- | --- | --- |
+| Gen 2 | 10 Gbps | 64b/66b | 16 | 9.70 Gbps |
+| Gen 3 | 20 Gbps | 128b/132b | 16 | 19.39 Gbps |
+| Gen 4 | 40 Gbps | PAM3 11b/7t + RS-FEC (480,504) | 42 | 36.94 Gbps |
+
+| Phase | Model cycles | What it is |
+| --- | --- | --- |
+| p1_detect | 10 | Phase 1: determination of initial conditions |
+| p2_router | 20 | Phase 2: router detection over the sideband channel |
+| p3_chars | 30 | Phase 3: determination of USB4 port characteristics |
+| p4_sync | 40 | Phase 4: lane parameters synchronization and transmit start |
+| lock1 | 25 | Training LOCK1 (Gen 4: TS1/TS2 TxFFE negotiation) |
+| lock2 | 15 | Training LOCK2 (clock and data lock) |
+| bond | 20 | Lane bonding (two single-lane links into one) |
+| cl0_entry | 5 | Entry to CL0 |
+| fb_wait | 6 | Fallback wait inside the 10-cycle bound |
+| setup | 4 | Tunnel setup |
+| up_hold | 2 | Tunnel up hold |
+| teardown | 3 | Tunnel teardown |
+| refuse | 2 | Refusal (correct behaviour, not an error) |
+| forward | 2 + 1 per payload byte | Packet forwarding |
+| sleep_enter | 5 / 10 / 15 | CL0s / CL1 / CL2 entry |
+| reset | 3 | Reset |
+
+| Tunnel need | Payload Gbps | Fits symmetric 73.88? | Fits asymmetric TX 110.82? |
+| --- | --- | --- | --- |
+| DP UHBR20 x4 | 77.37 | No, short by 3.49 | Yes, margin 33.45 |
+| DP UHBR13.5 x4 | 52.22 | Yes, margin 21.66 | Yes, margin 58.60 |
+| DP UHBR10 x4 | 38.69 | Yes, margin 35.19 | Yes, margin 72.13 |
+| USB 3.2 Gen T | 20.00 | Yes, margin 53.88 | Yes, margin 90.82 |
+| PCIe 4.0 x4 | 63.02 | Yes, margin 10.87 | Yes, margin 47.81 |
+| PCIe x4 + USB3 | 83.02 | No, short by 9.13 | Yes, margin 27.81 |
+| DP UHBR20 + USB3 | 97.37 | No, short by 23.49 | Yes, margin 13.45 |
+
+### 3. The DUT: a USB4 link, router, and wrapper on one abstract clock
+
+The DUT is `usb4_formal`, an original link, router, and wrapper written for the wiki. It contains three pieces: `usb4_link`, a new design (it waits idle, takes an op on accept — kind, generation, asymmetry, preset, adapter, need, route, payload, byte count, sleep state, and the wrapper's refusal verdict — then walks a master counter through the op's phase sequence — the five lane-init phases, LOCK1, LOCK2, bonding, and CL0 entry for a bring-up; the same sequence twice with a fallback wait for a training failure; a CL0 hold for tunnels, teardowns, packets, and refused sleeps; a sleep entry for an accepted sleep; LOCK1, LOCK2, bonding, and CL0 entry for a wake-up; a reset phase for a reset — one abstract cycle per cycle, and pulses DONE on the expected cycle); `usb4_router`, a new design (it latches the op at accept and applies the op's end effects when the link signals done: a bring-up sets the generation, lane count, and pool; a training failure falls back to Gen 3; a tunnel that was not refused raises its adapter and allocates its need, and a DisplayPort tunnel also drives the TMU to HiFi; a teardown drops its adapter; an accepted sleep moves the LASM; a wake-up returns it to CL0; a reset clears everything); and the wrapper `usb4_formal`, which connects the link to the router, computes the refusal verdict from the router's session at accept, holds the reference, and states the assumes and the twenty-seven asserts. There is no bridge: the link drives the router directly on the op interface, because this topic proves the link and router themselves. A reset at any cycle clears the link, the router, and the reference, abandoning the in-flight op; a partially completed op never completes. One model clock cycle carries one abstract cycle: every phase duration is a cycle count, and the DONE and bound cycles take one cycle each with no phase on the wire. The USB 3.2 LTSSM inside a tunnel, the Gen 4 TS1–TS4 field layouts, TxFFE preset search, retimers, SKP insertion, scrambling/precoding, and the transport-layer packet format are not in the SV: the link and router prove the LASM, the bonding, the tunnel setup order, the bandwidth budget, the route-string width, the payload round-trip, the TMU rule, the fallback ladder, and the completion bound, and the Python model proves the same properties plus the anchor and the rate goldens.
+
+| Signal | Direction | Width | Meaning |
+| --- | --- | --- | --- |
+| clk | in | 1 | Single clock for the link and the router (one abstract cycle per model cycle) |
+| rst_n | in | 1 | Active-low reset (asynchronous) |
+| req_valid | in | 1 | Op request present (wrapper drives; assumed only while the link can take it) |
+| kind_i | in | 3 | Op kind (0 bring-up, 1 training failure, 2 tunnel, 3 teardown, 4 packet, 5 sleep, 6 wake-up, 7 reset) |
+| gen_i | in | 3 | Generation for a bring-up (2, 3, or 4) |
+| asym_i | in | 1 | Asymmetric link (3 TX lanes) for a bring-up |
+| preset_i | in | 6 | Negotiated TX preset for a bring-up (0..41 for Gen 4) |
+| adapter_i | in | 2 | Adapter for a tunnel / teardown / packet (0 USB3, 1 DP, 2 PCIe) |
+| need_i | in | 17 | Tunnel need in milli-Gbps |
+| route_i | in | 20 | Packet route string (20 bits, one nibble per tier) |
+| payload_i | in | 128 | Up to 16 bytes, byte 0 in the low 8 bits |
+| nbytes_i | in | 5 | Number of payload bytes in this op, 0..16 |
+| sleep_i | in | 2 | Sleep state for a sleep op (0 CL0s, 1 CL1, 2 CL2) |
+| lasm_o | out | 3 | LASM state this cycle |
+| lphase_o / rphase_o | out | 5 / 4 | Link / router phase this cycle |
+| byte_o / byte_valid_o | out | 8 / 1 | Forwarded byte / byte valid this cycle |
+| done_o | out | 1 | DONE pulse, one cycle, on the expected cycle |
+| err_o | out | 1 | Packet forwarded to a DOWN adapter or with an illegal route |
+
+The timing note, derived first-hand from the link's master counter: an op accepted on cycle A0 has its first phase on the wire on A0+3 (the model's FIRST_OFFSET), and DONE on A0+169 for a bring-up (3 + 165 + 1), A0+300 for a training failure with Gen 3 fallback (3 + 296 + 1), A0+10 for an accepted tunnel (3 + 6 + 1) and A0+6 for a refused tunnel (3 + 2 + 1), A0+7 for a teardown or a reset (3 + 3 + 1), A0+6+n for a packet of n bytes (3 + 2 + n + 1), A0+9 / A0+14 / A0+19 for a CL0s / CL1 / CL2 sleep (3 + 5/10/15 + 1), and A0+69 for a wake-up (3 + 65 + 1) — each inside its bound of one cycle later. The Python model lands its DONE at the same cycle (start + max timeline end + 1) and its bound at start + max timeline end + 2; the checker verifies the model's numbers and the article records the SV derivation separately. A Verilator simulation smoke test of the RTL (not part of the article's code) drives four ops through the link alone — bring-up, a 4-byte packet, a training failure, a reset — and passes: DONE spans 169, 10, 300, and 7 cycles exactly as the model predicts, all bytes deliver correctly, and the end LASM states match. A second Verilator run with `--assert` drives the `usb4_formal` wrapper itself over nine ops (bring-up, DP tunnel, USB3 tunnel, packet, CL0s sleep, wake-up, refused PCIe tunnel, reset, training failure) and passes with no assert firing — the wrapper's twenty-seven asserts were executed, not just elaborated — and the session checks pass: the pool is 73,880 mGbps after the Gen 4 bring-up, the DP allocation is 52,220 with the TMU in HiFi, the refused PCIe tunnel allocates nothing, and the training failure lands on Gen 3 with a 38,788 pool. The SV state count is 931 bits — the link holds the 32-bit master counter, the 128-bit latched payload, and the kind/sleep/refusal/route registers; the router holds the session (LASM, generation, lane count, pool, TMU, three adapter states and allocations) and the latched op; the wrapper holds the cycle trackers, the latched op, the expected-after session, the lock/bond first-seen cycles, and the phase-duration counters. That total was counted first-hand from the registers assigned in `always_ff` blocks in `usb4_formal.sv` and verified by hand: every declaration assigned inside a clocked block, including output ports — the combinational next-state signals (`*_n`) are not counted. The hand count agrees exactly: link 2 + 32 + 128 + 20 + 5 + 3 + 2 + 1 + 3 + 3 = 199; router 88 + 35 = 123; wrapper 128 + 187 + 23 + 88 + 5 + 99 + 1 + 2 + 12 + 64 = 609.
+
+| Block | State bits |
+| --- | --- |
+| usb4_link | 199 |
+| usb4_router | 123 |
+| usb4_formal (wrapper: reference plus trackers) | 609 |
+| Total | 931 |
+
+The full formal file — link, router, wrapper with all twenty-seven asserts and the assumes — is:
+
+```systemverilog
+<!-- USB4-FORMAL-VERBATIM -->
+```
+
+### 4. The properties: proving a USB4 link and router end to end — fifteen properties, five assumes
+
+The formal wrapper is `usb4_formal`: it instantiates the link and the router (no bridge), holds the reference (the expected phase durations, the expected lane count and pool, the expected allocations, the expected packet bytes, and the expected DONE cycle), tracks the expected op from the op acceptance and the observed interface only (never from the DUT's registers — the DUT's own counter cannot say which phase it was meant to be in), and states the properties. The wrapper tracks the expected op itself because the DUT's counter is internal — a LASM state carries no phase tag on the interface — so the wrapper recomputes the expectation from the accepted op and the observed interface: every op acceptance latches the expected op (kind, generation, preset, adapter, need, route, payload, DONE cycle, and the expected post-op session), every delivered byte is compared against the expected byte at that index, every phase change is timed against the expected duration, and one cycle after DONE the router's session is compared against the expected post-op session. The environment assumptions are the load-bearing ones, stated as `assume` so the engine only considers executions a real environment can produce: an op holds at most 16 payload bytes (`a_nbytes`), because the payload register is 128 bits wide; a bring-up names a known generation (`a_gen`) and a preset below 42 (`a_preset`); a tunnel names a known adapter (`a_adapter`); and a packet names a legal route (`a_route`). There is NO termination-fairness assume, and that absence is the point: the link's master counter always terminates within DONE cycles, so the bound is a property of the DUT alone given the byte-count bound. There is NO assumption that the router ever accepts a particular op, and NO assumption about which phase a LASM state belongs to — the phase decoding is what `p_laneinit`, `p_timing`, and `p_roundtrip` prove, and the completion timing is what `p_completion` proves. If a property fails, the fault is in the link or router, never in the stimulus — the assume is what makes that sentence true. Two splits are stated here so neither is misread: the phase durations are model parameters, assumed in the wrapper's reference, while `p_timing` proves each phase lasts exactly its specified count; and reset is handled by `disable iff (!rst_n)` on every assert, not by a reset-first assume, because the DONE arithmetic uses cycle differences and needs no absolute cycle anchor. The properties table states each one in words, with the model's clean-run check count; the SystemVerilog listing carries the exact operators. The counts in section 7 are the model's counts. The twenty-seven SV asserts are written as single assert statements with boolean logic (no sequence operators), because the sequence AND operator is unsupported by Verilator SVA. The DONE sampling convention: the wrapper samples done at the posedge ending the done cycle, and its cycle counter at that edge reads accept + DONE — the same DONE the Python model states — so the wrapper expects accept + DONE and bounds it at accept + DONE + 1.
+
+| Property | Checks (clean run) | What it states |
+| --- | --- | --- |
+| p_lasm | 135 | Every LASM transition while an op is active is one of the sixteen legal pairs, and the link-after state agrees with the checker's simulated session (one check per link phase plus one per op) |
+| p_laneinit | 24 | Every CLd phase lasts its specified cycle count and the bring-up / training-failure label order is p1, p2, p3, p4, lock1, lock2, bond, cl0_entry (one check per CLd phase plus one per bring-up / training failure) |
+| p_training | 10 | LOCK1 before LOCK2 before Bond on every bring-up, training failure, and wake-up, and the preset is in range for the generation (one check per op plus one per bring-up) |
+| p_bond | 14 | The lane count matches the configuration and the pool is lanes × lane payload, and config-after agrees with the checker's simulated session (one check per bring-up / training failure / wake-up plus one per op for config agreement) |
+| p_tunnel | 16 | A tunnel is set up only with the link in CL0 and its adapter DOWN, a teardown only of an UP adapter (one check per tunnel / teardown) |
+| p_bandwidth | 64 | The allocations after each op agree with the checker's simulated session, the sum never exceeds the pool, and the refusal flag is exactly the model rule (one check per op plus two per tunnel) |
+| p_route | 17 | Every packet's route is 20 bits with at most five tiers and the right adapter (one check per packet) |
+| p_roundtrip | 17 | Every delivered byte equals the byte that was sent (one check per packet) |
+| p_tmu | 46 | A DisplayPort tunnel up after the op requires the TMU in HiFi (one check per op) |
+| p_fallback | 1 | A Gen 4 training failure lands on Gen 3 with the fallback wait inside the 10-cycle bound (one check per training failure) |
+| p_timing | 300 | Every link and router phase lasts its expected cycle count and the timelines are contiguous from offset 3 (two checks per phase) |
+| p_completion | 46 | DONE on the expected cycle and within the bound (one check per op) |
+| p_anchor | 1 | The anchor record equals the re-derived PAM3 / RS-FEC anchor (one check per run) |
+| p_rate | 12 | The twelve payload goldens (twelve checks per run) |
+| p_error | 46 | The recorded error flag agrees with the checker's derived violations (one check per op) |
+
+### 5. The .sby file: one clock, prove, smtbmc
+
+The proof file is `usb4.sby`: one task (`prove`), `mode prove`, `depth 1000`, engine `smtbmc`, reading `usb4_formal.sv` with `read_verilog -sv -formal` and preparing the top `usb4_formal`. Depth 1000 is three times the longest bound span (301 cycles: a Gen 4 training failure with Gen 3 fallback, DONE at accept + 300, bound at accept + 301), so it covers the longest op with margin — the 3x rule the sibling topics use (the D-PHY topic uses depth 12000 = 3x its 3913-cycle bound span). The model commands live as trailing comments in the `.sby` file (bare lines would be read as Yosys script commands) and in `run_sby_usb4.sh`, as the sibling topics do.
+
+```text
+<!-- SBY-VERBATIM -->
+```
+
+```sh
+<!-- RUN-SBY-VERBATIM -->
+```
+
+### 6. Engines, depth, and what "proved" means here
+
+The engine is `smtbmc` (the SMT-based bounded model checker) in `prove` mode: it unrolls the design to the depth and asks the solver whether any property can fail within that unrolling. Depth 1000 is a starting depth, not a claim about what the solver will finish: SBY has not been run in this environment (SBY/Yosys are not installed here), so the verdicts in this article are the Python model's, not SBY's — the honesty note the sibling topics carry, restated here because it matters more than the numbers. What the Python model proves is the same fifteen properties, checked against the same op programs, with an independent checker that re-derives every expectation from the program itself (the LASM transitions, the lane-init phase order and durations, the training substate order, the bonding and pool, the tunnel setup preconditions, the bandwidth budget, the route strings, the packet round-trip, the TMU rule, the fallback bound, the error flags, and the completion bound). The SBY run is the remaining step: run `run_sby_usb4.sh` where SBY 0.71 and Yosys 0.71 are installed, and the twenty-seven asserts either all hold to depth 1000 or the solver returns a counterexample trace naming the failing cycle. The depth covers the longest op in the programs (a training failure, bound span 301 cycles) three times over; a longer op cannot appear because the assume bounds the byte count to 16 and the kind to a known kind. The 3-cycle first-phase offset and the 1-cycle bound margin are model parameters, not DUT work: the Python model's completion bound counts the phases one abstract cycle per clock, while the SV bound counts the master-counter cycles — the article states both bounds separately so neither is misread as the other.
+
+### 7. Worked example 1 — the clean run: model numbers
+
+The clean program is 46 ops: 3 bring-ups (U0 Gen 4 symmetric preset 12, U14 Gen 4 asymmetric preset 30, U43 Gen 2), 1 training failure with Gen 3 fallback (U26), 9 tunnels (U1 DP UHBR13.5, U2 USB3 Gen T, U8 PCIe x4 refused, U10 PCIe x4, U15 DP UHBR20, U16 USB3 Gen T, U27 USB3 Gen 2, U30 USB3 Gen 2, U44 USB3 Gen 2), 7 teardowns, 17 packets (41 bytes: 5 four-byte, 5 two-byte, 5 one-byte, 2 three-byte), 3 sleeps (U5 CL0s with a DP tunnel active, U21 CL1, U23 CL2), 3 wake-ups, and 3 resets. The directed block opens with the Gen 4 symmetric bring-up (U0 — the link must be up before any tunnel), then the DP tunnel (U1 — DisplayPort first, per the setup order), then the USB3 tunnel (U2), then packets through both tunnels (U3, U4), then the CL0s sleep with the DP tunnel active (U5 — allowed, because the TMU in HiFi uni-directional keeps time sync) and the wake through Training (U6), then the refused PCIe tunnel (U8 — 63.02 on top of 52.22 is 115.24 against a 73.88 pool, and refusal is the correct outcome), then the asymmetric bring-up (U14 — 3 TX lanes, 110.82 pool) with the DP UHBR20 tunnel that only fits asymmetrically (U15 — 77.37 against 110.82), then the CL1 and CL2 sleep/wake cycles (U21–U24 — deep low-power states only after the DP tunnel is down), then the training failure (U26 — Gen 4 fails, falls back to Gen 3, pool 38.79), then 10 seeded-random packets on the Gen 3 link (U31–U40, seed 20261208), and finally the Gen 2 bring-up with a local packet (U43–U45, route 0x00000, payload 0x00). The stress program is 26 ops (seed 20261209): an asymmetric Gen 4 bring-up at the top preset (S0, preset 41), both tunnels up (S1–S2, 77.37 + 20.00 = 97.37 of 110.82), three 16-byte packets at the route extremes (S3–S5, routes 0xFFFFF and 0x00000, all-zero and all-one bytes), rapid CL0s sleep/wake cycles (S6–S9), a refused PCIe tunnel (S11), a PCIe tunnel with a packet (S13–S14), and 9 seeded-random packets (S17–S25). The directed trace table below is verified row by row against the model records (42 cells, 0 mismatches): the op, its kind, its payload, its phase count, its DONE cycle, and its bound cycle.
+
+| Op | Kind | Payload | Phases | DONE cycle | Bound cycle |
+| --- | --- | --- | --- | --- | --- |
+| U0 | bringup | (none) | 10 | 1169 | 1170 |
+| U1 | tunnel | (none) | 3 | 1189 | 1190 |
+| U3 | packet | 0x01, 0x02, 0x03, 0x04 | 2 | 1229 | 1230 |
+| U8 | tunnel (refused) | (none) | 2 | 1378 | 1379 |
+| U14 | bringup | (none) | 10 | 1648 | 1649 |
+| U15 | tunnel | (none) | 3 | 1668 | 1669 |
+| U26 | train_fail | (none) | 16 | 2296 | 2297 |
+
+U0 is the twin's bring-up in miniature: five lane-init phases, LOCK1, LOCK2, bonding, and CL0 entry — 8 link phases and 2 router phases (wait, link-up) — and its DONE at cycle 1169 is start + 169, inside its bound of 1170. U1 is the DP tunnel: a 4-cycle setup and a 2-cycle up hold on the router timeline while the link holds CL0 — 1 link phase and 2 router phases — DONE at start + 10. U3 is the packet: 4 bytes forwarded, one per cycle, with a 2-cycle base — DONE at start + 10. U8 is the refused tunnel: the router refuses in 2 cycles and the link holds CL0 — DONE at start + 6, and the refusal allocates nothing, which is the correct outcome. U14 is the asymmetric bring-up: the same 10 phases as U0, but 3 TX lanes and a 110.82 pool — DONE at start + 169. U15 is the DP UHBR20 tunnel that only fits asymmetrically: 77.37 against the 110.82 pool — DONE at start + 10. U26 is the training failure: the full lane-init sequence, a failed LOCK1, a 6-cycle fallback wait, the whole sequence again at Gen 3, and CL0 entry — 14 link phases and 2 router phases — DONE at start + 300, inside its bound of 301. The clean run totals 749 checks and 0 violations, spanning cycles 1000–2805 (46 ops: 3 bring-ups, 1 training failure, 9 tunnels, 7 teardowns, 17 packets, 3 sleeps, 3 wake-ups, 3 resets; 41 payload bytes, 150 phases, 0 outstanding at program end). The stress run totals 385 checks and 0 violations, spanning cycles 1000–1816 (26 ops: 1 bring-up, 5 tunnels, 3 teardowns, 13 packets, 2 sleeps, 2 wake-ups; 96 payload bytes, 72 phases). The model files are:
+
+```python
+<!-- USB4-MODEL-VERBATIM -->
+```
+
+```python
+<!-- HARNESS-VERBATIM -->
+```
+
+```python
+<!-- CHECKER-VERBATIM -->
+```
+
+```python
+<!-- BUILD-OPS-VERBATIM -->
+```
+
+### 8. Worked example 2 — fault injection: what formal catches that simulation misses
+
+Each fault run replays the whole clean program with one fault injected into one op's record. Every fault run has at least one violation, and every fault violates its target property — the checker exits non-zero otherwise. The table gives the total violations and the target property's count; the secondary violations are the fault's real consequences, not noise.
+
+| Fault | Total violations | Target property | Target violations | What it proves |
+| --- | --- | --- | --- | --- |
+| tx_lasm_bad | 2 | p_lasm | 2 | The bring-up's CL0 entry phase recorded as CLD is caught: BOND → CLD is an illegal transition, and the link-after state disagrees with the checker's session too |
+| tx_bond_bad | 2 | p_bond | 2 | The asymmetric bring-up recorded with 2 TX lanes and a 2-lane pool instead of 3 is caught: the lane count and the pool are both wrong |
+| tx_tunnel_bad | 3 | p_tunnel | 2 | The DP tunnel recorded as set up while the link was Disabled is caught; the recorded link-before state also disagrees with the checker's session (p_lasm 1) |
+| tx_bandwidth_bad | 2 | p_bandwidth | 2 | The DP allocation recorded as 90,000 mGbps against the 73,880 pool is caught: the allocations-after record disagrees with the session, and the sum exceeds the pool |
+| tx_route_bad | 1 | p_route | 1 | The packet's route recorded with 21 bits (0x100000) is caught, and nothing else fires — the route is the only thing wrong |
+| tx_packet_bad | 1 | p_roundtrip | 1 | One delivered payload byte flipped is caught, and nothing else fires — the bytes are the only thing wrong |
+| tx_tmu_bad | 1 | p_tmu | 1 | The DP tunnel recorded up with the TMU off is caught, and nothing else fires — the TMU is the only thing wrong |
+| tx_fallback_bad | 2 | p_fallback | 1 | The fallback wait stretched to 25 cycles past the 10-cycle bound is caught; the stretched wait is also a phase-duration violation (p_timing 1) |
+| tx_bound_late | 1 | p_completion | 1 | A DONE 3 cycles late is caught, and nothing else fires — the wires are untouched, so the completion check alone carries the fault |
+
+Three fault behaviours are worth naming because they are easy to misread. First, tx_tunnel_bad's p_lasm 1 is not a second fault: the fault rewrites the recorded link-before state to Disabled, so the checker's session simulation disagrees with the record by construction — the two violations are the one fault seen from both sides. Second, tx_bandwidth_bad's two p_bandwidth violations are the one fault counted twice by design: the allocations-after record disagrees with the simulated session, and the same record's sum exceeds the pool — the checker states both because a real over-allocation would show up in both places. Third, tx_route_bad's, tx_packet_bad's, tx_tmu_bad's, and tx_bound_late's totals of 1 are not weak catches: each fault touches exactly one property's evidence — the route width, the delivered byte, the TMU mode, the DONE cycle — and the single violation is the complete catch.
+
+### 9. Reading an SBY verdict
+
+Run `run_sby_usb4.sh` where SBY 0.71 and Yosys 0.71 are installed. SBY prints one line per assert: `PASS` means the property holds to the depth; `FAIL` means the solver found a counterexample, and the trace names the cycle and the values — read the trace from the failing property backwards (the wrapper's reference registers say which op the link was on). `UNKNOWN` means the solver ran out of time or memory at that depth: raise the depth in steps (the bound span is 301 cycles, so depth 1000 already covers it three times over) or narrow the design, and do not read `UNKNOWN` as a pass. If `p_completion` fails, check the DONE cycle against the timing note first (accept + 169 for a bring-up, accept + 300 for a training failure, accept + 10 for an accepted tunnel, accept + 6 for a refused tunnel, accept + 7 for a teardown or reset, accept + 6 + n for a packet of n bytes, accept + 9 / 14 / 19 for a CL0s / CL1 / CL2 sleep, accept + 69 for a wake-up, in both the SV and the Python model) before suspecting the bound. If `p_timing` fails, check the phase durations first: the lane-init phases are 10, 20, 30, and 40 cycles, LOCK1 is 25, LOCK2 is 15, bonding is 20, CL0 entry is 5, the fallback wait is 6 — a checker that expects the fallback wait to be 25 cycles, or the setup to be 2 cycles, has the value confused with the bound. If `p_tunnel` fails, check the preconditions first: a tunnel needs the link in CL0 and its adapter DOWN — a checker that sets up a tunnel on a Disabled link, or on an adapter that is already UP, has the setup rule backwards. If `p_bandwidth` fails, check the refusal rule first: a tunnel is refused iff its need exceeds the remaining pool (or the link is not in CL0, or the adapter is not DOWN) — a checker that squeezes a tunnel that does not fit, or that treats a refusal as an error, has the rule backwards. If `p_roundtrip` fails, check the byte order first: packet bytes are forwarded one per cycle, byte 0 first — a checker that reads them last-byte-first delivers every byte to the wrong index.
+
+### 10. Common pitfalls
+
+- A tunnel is refused iff it does not fit — never silently squeezed. A router that allocates 77.37 Gbps of DisplayPort against a 73.88 pool by trimming the stream has not saved the tunnel; it has corrupted it. Refusal is the correct behaviour, and the testbench must expect it.
+- DisplayPort is set up first, then PCIe, then USB 3.2 — and DisplayPort gets priority and reserved bandwidth. A Connection Manager that sets up USB3 first and then finds no room for DisplayPort has the order backwards.
+- The TMU is OFF by default on a USB4 router when it is plugged in — unlike Thunderbolt, where it defaults to bi-directional HiFi mode. A Connection Manager that assumes time sync is already running will never configure it, and DisplayPort tunneling will drift.
+- CL1 and CL2 are refused while a DisplayPort tunnel is active — a link must not enter a low-power state that breaks time synchronization while a DP tunnel is active. CL0s is allowed, because the TMU in HiFi uni-directional keeps time sync. A testbench that sleeps to CL1 with DP up is testing a state the link must never enter.
+- A Gen 4 training failure falls back to Gen 3, and the fallback re-derives the budget: tunnels that no longer fit must be torn down or renegotiated. A testbench that keeps a 77.37 Gbps DisplayPort tunnel up after falling back to a 38.79 pool is testing a link that cannot exist.
+- Gen 2 is 64b/66b, not 128b/132b. One public cheat sheet lists USB4 Gen 2x2 as 128b/132b — it carried the USB 3.2 Gen 2 encoding across to USB4 Gen 2. A testbench that frames Gen 2 with 128b/132b will never lock.
+- Gen 4 is 11b/7t, not 11 bit/17 trit. One public article writes "11 bit/17 trit" once and "11 bit/7 trit" a paragraph later; the twin uses 11b/7t (2048 data values, 2187 patterns, 139 unused).
+- The Gen 4 lane rate is 40.23 Gbps of binary capacity (25.6 Gbaud × 11/7), rounded to the nominal 40 Gbps — and 40.58 Gbps per lane in one public table is the same figure carried through a different framing accounting, not a different rate. A testbench that budgets 40.58 per lane has 0.35 Gbps per lane it does not have.
+- Daisy-chaining "six devices" vs "five devices" is a counting convention, not a contradiction: the mechanism is the route string's five tiers (20 bits, one nibble per tier). A testbench that routes six tiers deep has a route string it cannot write.
+- The link-up budget figures 1200–1500 ms (whole link-up with retimers) and 1000 ms (Phase 5 alone) could not be verified from a public source first-hand — the twin's phase durations are model parameters in abstract cycles, not spec timeouts. A testbench that asserts those figures as spec numbers is asserting an unverified claim.
+- The PCIe+USB3 symmetric shortfall is 9.13 Gbps exact (83.0154 − 73.8816), while the rounded components 83.02 − 73.88 give 9.14. The twin's integer milli-Gbps allocator reports 9140 mGbps, and the 0.01 rounding gap is recorded here rather than hidden.
+- The SV proves one link plus one router with three adapters: a second router / multi-hop fabric, the USB 3.2 LTSSM inside a tunnel, Gen 4 TS1–TS4 field layouts, TxFFE preset search, retimers, SKP insertion, scrambling/precoding, and the transport-layer packet format are proved by nothing here.
+
+### Summary
+
+Formal USB4 verification proves a USB4 link and router end to end: LASM legality, lane initialization, training order and presets, bonding and pool, tunnel setup, the bandwidth budget and refusal rule, route strings, the payload round-trip, the TMU rule, the fallback ladder, phase timing, the public anchor, the rate goldens, the error flag, and a completion bound — fifteen properties, 749 checks and 0 violations on the clean run, 385 checks and 0 violations on the stress run, and nine fault runs each caught at its target property.
+
+### Sources
+
+The wiki's own background topics `usb3-usb4-verification` and `usb4-gen4-verification` — generations, encodings, LTSSM, LFPS, link packets and flow control, USB4 architecture, lane initialization, LASM, Gen 4 PAM3/RS-FEC/asymmetric, tunnel deltas; checked field by field. USB4 — Wikipedia — versions and dates (v1.0 Aug 2019, v2.0 18 Oct 2022), Gen 4 PAM3 11b/7t, 25.6 Gbaud, symmetric 80 / asymmetric 120/40 Gbps, DP 2.1 UHBR20, Thunderbolt 3-compatible rates. USB-IF announcement coverage (Hot Hardware, 19 Oct 2022; Keysight, 8 Nov 2022; Signal Integrity Journal) — USB4 v2.0 published 18 Oct 2022, PAM3 25.6 Gbaud, 40 Gbps/lane, existing 40 Gbps passive cables to 1 m, new 80 Gbps active cables, DP 2.1 / PCIe 4.0 tunneling. Linux kernel thunderbolt driver (drivers/thunderbolt/tmu.c, tb.c, switch.c; LKML patch series Dec 2019; openwall linux-kernel thread Nov 2026) — TMU off by default on USB4 routers, HiFi 16 µs / Normal 1 ms TSNOS rates, TMU to HiFi uni-directional once a DisplayPort tunnel is created, CL0s/CL1 low-power states, lane adapter in CLd through Phases 2–4 until LT_Resume enters Training, no spec overall maximum timeout for Phases 2–4, CLx only first-hop and only if both sides support it. Intel EDC USB4 router datasheets (Alder Lake, Raptor Lake, Arrow Lake) — Gen 2/Gen 3 rates 10.0 / 10.3125 / 20.0 / 20.625 Gbps per lane, daisy-chaining, USB3 and DP tunneling. Fabien Sanglard, "USB Cheat Sheet" (May 2022) — Gen rates and encodings table; the Gen 2 128b/132b entry is recorded below as the outlier. Signal Integrity Journal, "USB4 Version 2.0 from Simulation to Tx, Rx, and Interconnect Test" — Gen 4 25.6 Gbaud PAM3, 11b/7t (and the one "11 bit/17 trit" typo recorded below). The USB4 specification itself (v1.0 and v2.0; USB-IF members/adopters only; not read). All spec-numbered facts come from the background topics, the Linux kernel thunderbolt driver, Intel public docs, or the public articles above. Five corrections were made during this run: the `fn_end_lasm` parameter named `before` collided with the SystemVerilog reserved keyword (renamed to `prev_state`, caught by Verilator lint); the kind assume was vacuous because all eight 3-bit kind values are valid kinds (removed); the link's `done_t` wire duplicated `span_end` (removed, caught by Verilator lint); the `fn_rate_ok` function did not use the UHBR13.5, UHBR10, and USB3 Gen 2 need constants (they are now checked as rate goldens); and the link error flag's route-width term was constant-false because the route is a 20-bit port (removed — the port width enforces it, and the depth check remains). Six discrepancies are recorded here rather than smoothed over. First, Gen 2 encoding: the background topic and the Gen4 draft say USB4 Gen 2 uses 64b/66b; Fabien Sanglard's USB cheat sheet lists USB4 Gen 2x2 as 128b/132b. The twin follows 64b/66b and records the cheat sheet as the outlier — the author lists USB 3.2 Gen 2 as 128b/132b correctly, and appears to have carried that encoding across to USB4 Gen 2. Second, "11 bit/17 trit": Signal Integrity Journal writes "11 bit/17 trit encoding" once; the same article writes "11 bit/7 trit" elsewhere, and 11b/7t is confirmed by Wikipedia, Keysight, and the Gen4 draft. The twin uses 11b/7t; the "17" is a typo. Third, the exact Gen 4 lane rate: Wikipedia's USB4 table gives ~40.58 Gbps per lane for Gen 4 symmetric (its accounting includes the 128b/132b framing in the "per wire-pair" figure), while the Gen4 draft and Keysight give 25.6 Gbaud × 11/7 = 40.23 Gbps of binary capacity. Both are consistent once the accounting is stated: 40.23 is the binary capacity of the PAM3 code; 40.58 is the same figure carried through the draft's framing convention. The twin uses 40.23 (binary capacity) and the nominal 40, and records the 40.58 figure as a different accounting, not a different rate. Fourth, daisy-chain depth: older Intel EDC router datasheets say a USB4 domain "can daisy-chain up to six devices"; newer Core Ultra datasheets say "up to five devices". The twin proves neither number: it proves the route string's five-tier limit (20 bits, one nibble per tier), which is the mechanism both counts derive from. The device-count difference is a host-vs-device counting convention, recorded here rather than resolved. Fifth, link bring-up time budget: the background topic (§10) says "the specification allows the whole link-up to take 1200–1500 ms or more when retimers are present" and "Phase 5 alone is allowed up to 1000 ms". Neither figure could be verified from a public source first-hand: the Linux thunderbolt thread says Phases 2–4 take tens of milliseconds at the protocol level with ~100–200 ms empirical totals, and that the spec defines no overall maximum timeout for Phases 2–4. The twin does NOT assert the 1200–1500 ms or 1000 ms figures; its phase durations are model parameters in abstract cycles, and the two figures are recorded here as unverified. Sixth, the PCIe+USB3 symmetric shortfall is 9.13 Gbps exact (83.0154 − 73.8816 = 9.1338) while the rounded components 83.02 − 73.88 give 9.14; the twin's integer milli-Gbps allocator reports 9140 mGbps, and the 0.01 rounding gap is recorded here rather than hidden. The SBY/Yosys versions are reused from the AXI4-Lite slave topic's first-hand verification (2026-12-03), restated with attribution. The USB 3.x / USB4 Verification and USB4 Gen 4 Verification background topics on this wiki describe the same link and router in simulation; this topic proves them formally. All other numbers in this article (check counts, violation counts, DONE cycles, state bits) are the Python model's own output, recomputed by the independent checker from the op programs.
+## Formal CXL verification — proving flit integrity, link training, CXL.cache coherency, CXL.mem bias, and a completion bound for a CXL link and home agent with SymbiYosys (SBY)
+
+*Area: testbench · Added: 2026-12-07*
+
+### What it is / when you reach for it
+
+Formal CXL verification is the proof for the CXL side of the wiki that the background topic explicitly leaves unproved: a CXL link and home agent, proved end to end — every link-state transition a legal one, the Flex Bus training phases in order (detect, Flex Bus, NULL flits, SDS) and at their durations, the negotiated flit mode and rate matching the bring-up, every flit's CRC-16 checked with a retry on failure and a duplicate sequence number dropped, the CXL.cache MESI copies legal after every request with the snoop before the GO it pushes, the CXL.mem HDM decode refusing exactly the wrong-device addresses with completions matched by tag, the bias handshake refusing exactly while a dirty copy is held, poison carried through the HDM to the completion, a viral flit contained by forcing the link to RETRAIN, and every op completing on its expected DONE cycle inside its bound. You reach for it when you have the CXL link and home agent described — the background topic covers the CXL 2.0 / 3.x protocol in prose, and the sibling topics prove SPI, UART, I2C, classic CAN, CAN FD, FlexRay, LIN, J1939, UDS, SOME/IP, SOME/IP-SD, Ethernet MAC, I3C, MIPI CSI-2/DSI, PCIe TLP, NVMe queues, C-PHY, D-PHY, and USB4 formally — and the CXL link and home agent themselves are still unproved: a link that trains in the wrong order, forwards a flit with a bad CRC, grants GO before its snoop, flips bias while a dirty copy is held, or completes a read with the wrong data can still pass a simulation that only checks the delivered bytes, and only the training, CRC, MESI, snoop, GO, bias, HDM, completion, poison, and bound properties watch the home agent's decisions. The DUT is `cxl_formal`, an original link, home agent, and wrapper written for the wiki — no copied IP — and the proof is written, model-checked, and waiting on its SBY run (see the honesty note in section 6). This topic is the direct sibling of the Formal USB4 verification topic (#429), which proves the USB4 router/link side; this topic proves the CXL link/home-agent side. Three scope limits are stated up front and matter for everything that follows: the proof covers one link (x16) plus one home agent plus one Type 2 device (a CXL.cache caching agent and a CXL.mem memory target) with a 4-line HDM — a second device / switch / fabric is not modelled, and the HDM decode and the MLD/PBR limits are arithmetic, not routing; the CXL.io TLP/DLLP layer is stated as context, not modelled — the twin proves the flit layer, and the TLP ending exactly on a flit boundary still needing a following IDLE/DLLP flit is the contract the I/O layer must carry; and the 256B FEC is a mode property, not encoded or decoded — the twin checks the CRC, and the FEC presence is what the flit mode records. NOT proved: the exact per-phase training timeouts of Flex Bus (their values were not verified from a public source), the TS1/TS2 field layouts, CXL IDE / TSP, FastGO, GO-I / GO-Err (named as the error variants; the twin proves GO-S and GO-E), and the CXL 4.0 rate (128 GT/s, PCIe 7.0 PHY) — recorded in Sources, not proved. The model parameters are the phase durations in abstract cycles (one model clock = one abstract cycle), the first op's start (cycle 1000), the gap between ops (10 cycles), and the completion bound margin (1 cycle).
+
+### 1. Versions pinned: SBY 0.71 / Yosys 0.71
+
+| Tool | Version | Released / tagged | Age on 2026-12-07 |
+| --- | --- | --- | --- |
+| SymbiYosys (SBY) | 0.71 | tagged 2026-11-10 | 27 days |
+| Yosys | 0.71 | released 2026-11-12 | 25 days |
+| Yosys | 0.70 | released 2026-10-13 | 55 days |
+
+These versions are REUSED from the sibling formal topics, not re-verified here: they were verified first-hand against primary sources in the AXI4-Lite slave topic on 2026-12-03 (SBY v0.71 tagged 2026-11-10, GitHub release page; Yosys 0.71 released 2026-11-12, fpgaguide.com; Yosys 0.70 released 2026-10-13, yowasp-yosys PyPI history, corroborated by openhwexplorer's Oct 13, 2026 Yosys 0.70 note), and the SPI, UART, I2C, classic CAN, CAN FD, FlexRay, LIN, J1939, UDS, SOME/IP, SOME/IP-SD, Ethernet MAC, I3C, MIPI CSI-2/DSI, PCIe TLP, NVMe queue, C-PHY, D-PHY, and USB4 siblings reuse them. The ages above were computed two ways (date subtraction and ordinal difference) and agree: SBY 0.71 is 27 days old, Yosys 0.71 is 25 days old, Yosys 0.70 is 55 days old, all as of 2026-12-07. The matching-releases rule still holds: SBY and Yosys must be upgraded together — a Yosys 0.71 with an older SBY, or the reverse, is the configuration that produced the `KeyError: 'asserts'` failure in the formal.org tutorial the wiki's SBY topic cites, restated here with attribution. The CXL topic adds nothing to that rule; it inherits it.
+
+### 2. What formal proves about a CXL link and home agent — and what it does not
+
+A CXL link is a Flex Bus state machine in exactly one of five states, and a CXL home agent is a cache-coherence and memory agent with MESI copies, bias regions, and a 4-line HDM, and the proof is end to end: the properties read the wrapper's own reference (the expected phase durations, the expected flit mode and rate, the expected MESI copies, the expected bias, the expected HDM contents, the expected completion, the expected flit bytes, and the expected DONE cycle), never the DUT's registers alone — that is the only way to state them for this link and home agent, because a link state carries no phase tag on the interface, and the DUT's own counter cannot say which phase it was meant to be in. The seventeen properties below are stated in SystemVerilog Assertions in `cxl_formal.sv` (thirty-five asserts, three assumes) and checked every cycle by the Python model against the same op programs.
+
+- The proof covers link legality: every link-state transition while an op is active is one of the nine legal Flex Bus pairs — so a link that jumps from L0 straight to TRAIN, or from L1 straight to DISABLED, is caught at that transition. A hold (the same state twice) is exempt, as in the model.
+- The proof covers training: the phases run in order (detect, Flex Bus, NULL flits, SDS, L0 entry) on every bring-up, training failure, and retrain, NULL flits come before the SDS, and the negotiated rate is at least the 8 GT/s CXL minimum — so a link that starts traffic before the NULL flits, or that negotiates 4 GT/s, is caught at that op.
+- The proof covers flit modes: after a bring-up or a training failure the flit mode and rate match the negotiation (68B at 32 GT/s, 256B and 256B latency-optimized at 64 GT/s), and a training failure lands on 68B with the fallback wait visited inside the 10-cycle bound — so a 256B bring-up recorded at 32 GT/s, or a fallback that lands on 256B, is caught at that op.
+- The proof covers the CRC: a flit's good CRC was seen on the delivering pass; a corrupt flit raised a CRC error and was retried once and delivered once on the replay, and a good flit never raised either — so a corrupt flit accepted first time, or a good flit retried, is caught at that flit. Every delivered byte equals the byte that was sent, so a byte corrupted in the link is caught at that byte too.
+- The proof covers dedup: a duplicate sequence number delivers zero bytes, and any other flit delivers exactly its payload — so a lost-Retry.Ack duplicate delivered a second time is caught at that flit. A flit's sequence number is the next expected one, or the last delivered one for a duplicate, wrapping every 1024 flits — so a flit with a skipped sequence number is caught at accept.
+- The proof covers MESI: after a cache request the device and host copies match the reference (RdShared to Shared, RdOwn to Exclusive, ItoMWr to Modified, RdCurr unchanged), and the MESI invariant (M or E on the device forces I on the host; S on the device forbids M on the host) holds every cycle — so a RdOwn that leaves the device Shared, or a device Modified with the host still Shared, is caught at that op.
+- The proof covers the snoop: a snoop is seen before the GO it pushes, and no snoop is seen when none was needed — so a GO granted before its snoop, or a snoop issued for a RdCurr, is caught at that op.
+- The proof covers the GO: the GO granted matches the opcode's GO (RdShared to GO-S, RdOwn to GO-E, RdCurr to GO-S, ItoMWr to GO-E) — so a RdOwn answered with GO-S is caught at that op.
+- The proof covers bias: the bias regions match the reference after a flip, and the refusal flag is exactly the dirty-copy rule recomputed from the pre-op MESI copies — so a flip to device bias recorded as accepted while the host still holds a Modified copy is caught at that op.
+- The proof covers the HDM: the decode refuses exactly the wrong-device addresses (bits [12:10] select the device; the local address drops those bits), and an accepted write lands in the HDM — so a mem op to device 3 recorded as accepted, or a write that never lands, is caught at that op.
+- The proof covers completions: a read completion carries the tag, the HDM data, and the poison bit, and a refused op carries no completion — so a MemRd completion with the wrong data, or a refused op that still completes, is caught at that op.
+- The proof covers poison and viral containment: a viral flit ends with the link in RETRAIN and the viral flag set, a retrain clears the flag and returns the link to L0, and a sleep is refused exactly when the link is not in L0 — so a viral flit that leaves the link in L0, or a sleep accepted while the link is in L1, is caught at that op.
+- The proof covers phase timing: every link and agent phase lasts exactly its specified cycle count — so a fallback wait stretched to 25 cycles against 6, or a snoop cut to 2 cycles against 6, is caught at that phase.
+- The proof covers the public anchor: the CXL 2.0 CRC-16 test vectors (bytes 0x00..0x3F to 0x6BBD, 64 bytes of 0xA5 to 0xBE29), the single/double/triple-bit detection property (all 512 single-bit syndromes distinct, 130,816 double-bit and 22,238,720 triple-bit patterns detected, 0 undetected), and the HDM example (host 0x12345678 to device 5, local 0x2468A78) equal the checker's re-derived anchor — so the one public test vector the community can check without the members-only spec is proved, not just asserted.
+- The proof covers the rates: the twelve bandwidth goldens (x16 PCIe 5.0 63.02 GB/s, 68B-flit payload 59.31 GB/s, x16 PCIe 6.0 raw 128.00 GB/s, flit 121.00 GB/s, CXL 256B payload 120.00 GB/s, 68B serialization 1.08 ns, 256B serialization 2.13 ns, 64B line 0.53 ns, 468.75M 256B flits/s, 1.875G 64B lines/s, 1 MiB in 8.74 µs, 1 GiB in 8.95 ms) — so a rate claim that does not reproduce from the symbol rate and the framing/FEC fractions is caught at that golden.
+- The proof covers the error flag: no error flag is raised on a completed op — so an op that fails silently, or flags an error it did not have, is caught at that op.
+- The proof covers the completion bound: on every DONE pulse, the DONE cycle is the reference's expected DONE cycle (accept + DONE, DONE = max timeline end + 1 from the op start), inside the bound accept + DONE + 1 — so an op that completes early or late is caught at DONE.
+
+The twin-proven figures the proof's numbers rest on are the five link states, the nine legal transitions, the three flit modes (68B, 256B standard, 256B latency-optimized) with their rates and FEC presence, the CXL 2.0 CRC-16 (poly 0x1F053, MSB-first, init 0x0000) with its two test vectors, the bandwidth goldens, the 10-bit sequence number wrapping every 1024 flits (2.18 µs at full rate), the retry rates (0.504/s at x16 PCIe 5.0, 2343.75/s at x16 CXL 3.0), the six CXL.cache channels and the MESI/GO/snoop rules, the CXL.mem channels and the bias handshake, the HDM 8-way / 1 KiB interleave, MLD up to 16 logical devices, and PBR 12-bit Port IDs up to 4096 edge ports. The honesty note: the CXL specification itself is a members-only document and was NOT read — every spec-numbered fact here comes from the wiki's own background topic `draft-cxl-protocol-verification` or the public sources in Sources. Where a figure could not be verified from a public source first-hand (notably the per-phase training timeouts), the twin uses model parameters in abstract cycles and says so. One coverage note: neither op program includes a train_fail op — the fallback is proved by the link-level Verilator smoke test (DONE span 115) and the SV's `p_fallback` assert, not by the programs; see section 7.
+
+| Link state | Meaning |
+| --- | --- |
+| DISABLED | Link off, no training |
+| TRAIN | Flex Bus negotiation (detect, Flex Bus, NULL, SDS) |
+| L0 | Active state |
+| L1 | Low-power state, returns through retrain |
+| RETRAIN | Recovery after a viral flit (NULL, SDS, L0 entry) |
+
+| Flit mode | Rate | CRC | FEC | Payload efficiency |
+| --- | --- | --- | --- | --- |
+| 68B (CXL 2.0) | 32 GT/s | 16b, poly 0x1F053 | No | 64/68 = 94.12% |
+| 256B standard (CXL 3.0) | 64 GT/s | 8B CRC | 6B FEC | 240/256 = 93.75% |
+| 256B latency-optimized (CXL 3.0) | 64 GT/s | 6B CRC per 128B half | 6B FEC | 236/256 = 92.1875% |
+| CXL.io 256B | 64 GT/s | 8B CRC + 4B DLLP | 6B FEC | 236/256 = 92.1875% |
+| CXL.io latency-optimized | 64 GT/s | — | — | 232/256 = 90.625% |
+
+| Phase | Model cycles | What it is |
+| --- | --- | --- |
+| detect | 10 | Flex Bus detect |
+| flexbus | 20 | Flex Bus negotiation |
+| null | 10 | NULL flits |
+| sds | 5 | Start of Data Stream |
+| l0_entry | 5 | Entry to L0 |
+| fail | 25 | Training failure wait |
+| fb_wait | 6 | Fallback wait inside the 10-cycle bound |
+| recovery | 15 | LTSSM recovery |
+| req | 4 | Cache / mem request |
+| snoop | 6 | Snoop of the host copy |
+| go | 2 | GO grant |
+| data | 2 | Data phase |
+| rsp | 4 | Mem response / completion |
+| bisnp | 4 | Back-invalidate snoop |
+| birsp | 2 | Back-invalidate response |
+| refuse | 2 | Refusal (correct behaviour, not an error) |
+| forward | 2 + 1 per payload byte | Flit forwarding |
+| l1_entry | 5 | L1 entry |
+| reset | 3 | Reset |
+
+| Quantity | Value |
+| --- | --- |
+| x16 PCIe 5.0 raw | 64.00 GB/s |
+| x16 PCIe 5.0 (128b/130b) | 63.02 GB/s |
+| x16 68B-flit payload | 59.31 GB/s |
+| x16 PCIe 6.0 raw | 128.00 GB/s |
+| x16 PCIe 6.0 flit (242/256) | 121.00 GB/s |
+| x16 CXL 256B payload (240/256) | 120.00 GB/s |
+| 68B flit serialization | 1.08 ns |
+| 256B flit serialization | 2.13 ns |
+| 64B line serialization | 0.53 ns |
+| 256B flits/s | 468.75M |
+| 64B lines/s | 1.875G |
+| 1 MiB transfer | 8.74 µs |
+| 1 GiB transfer | 8.95 ms |
+| 10-bit sequence wrap | 1024 flits, 2.18 µs at full rate |
+| Retry rate, x16 PCIe 5.0 | 0.504/s |
+| Retry rate, x16 CXL 3.0 | 2343.75/s |
+| Snoop filter, 8 MiB cache | 131,072 lines = 32 KiB |
+
+| Opcode | GO | Snoop needed |
+| --- | --- | --- |
+| RdShared | GO-S | Host holds M |
+| RdOwn | GO-E | Host holds S or M |
+| RdCurr | GO-S (state unchanged) | Never |
+| ItoMWr | GO-E | Host holds S or M |
+
+### 3. The DUT: a CXL link, home agent, and wrapper on one abstract clock
+
+The DUT is `cxl_formal`, an original link, home agent, and wrapper written for the wiki. It contains three pieces: `cxl_link`, a new design (it waits idle, takes an op on accept — kind, flit mode, payload, byte count, CRC, corrupt/dup/viral flags, refusal verdict, link-before state, snoop flag, and mem op — then walks a master counter through the op's phase sequence — detect, Flex Bus, NULL flits, SDS, and L0 entry for a bring-up; the same sequence twice with a failure wait and a fallback wait for a training failure; a forward (and a retry for a corrupt flit) for a flit; a CL0 hold for cache requests, mem ops, and bias flips; a sleep entry for an accepted sleep; recovery, NULL flits, SDS, and L0 entry for a retrain; a reset phase for a reset — one abstract cycle per cycle, and pulses DONE on the expected cycle); `cxl_home`, a new design (it latches the op at accept and applies the op's end effects when the link signals done: a bring-up sets the flit mode, rate, sequence numbers, MESI seed, bias, and viral flag; a training failure falls back to 68B / 32 GT/s; a flit advances the sequence numbers and, if viral, forces the link to RETRAIN; a cache request applies the snoop effect and the GO; a mem write lands in the HDM with its poison bit and a mem read returns a completion matched by tag; a bias flip moves the region's bias; an accepted sleep moves the link to L1; a retrain clears the viral flag; a reset clears everything); and the wrapper `cxl_formal`, which connects the link to the home agent, computes the refusal verdict from the home agent's session at accept, holds the reference, and states the assumes and the thirty-five asserts. There is no bridge: the link drives the home agent directly on the op interface, because this topic proves the link and home agent themselves. A reset at any cycle clears the link, the home agent, and the reference, abandoning the in-flight op; a partially completed op never completes. One model clock cycle carries one abstract cycle: every phase duration is a cycle count, and the DONE and bound cycles take one cycle each with no phase on the wire. The CXL.io TLP/DLLP layer, the 256B FEC encode/decode, FastGO, GO-I / GO-Err, CXL IDE / TSP, and the TS1/TS2 field layouts are not in the SV: the link and home agent prove the training order, the flit-mode negotiation, the CRC and retry, the dedup, the MESI transitions, the snoop-pushes-GO order, the GO correctness, the bias handshake, the HDM decode, the completion matching, the poison and viral containment, and the completion bound, and the Python model proves the same properties plus the anchor and the rate goldens. After a reset the SV holds the flit mode at 68B (the power-on default); the Python model records it as unset until the next bring-up — a representation difference, not a behavioural one, and the wrapper's reference uses the SV's value.
+
+| Signal | Direction | Width | Meaning |
+| --- | --- | --- | --- |
+| clk | in | 1 | Single clock for the link and the home agent (one abstract cycle per model cycle) |
+| rst_n | in | 1 | Active-low reset (asynchronous) |
+| req_valid | in | 1 | Op request present (wrapper drives; assumed only while the link can take it) |
+| kind_i | in | 4 | Op kind (0 bring-up, 1 training failure, 2 flit, 3 cache request, 4 mem op, 5 bias flip, 6 sleep, 7 retrain, 8 reset) |
+| flit_mode_i | in | 2 | Flit mode for a bring-up (0 68B, 1 256B, 2 256B latency-optimized) |
+| opcode_i | in | 2 | CXL.cache opcode (0 RdShared, 1 RdOwn, 2 RdCurr, 3 ItoMWr) |
+| line_i | in | 2 | Cache line for a cache request (0..3) |
+| region_i | in | 1 | Bias region for a bias flip (0 lines 0–1, 1 lines 2–3) |
+| target_i | in | 1 | Bias target for a bias flip (0 host, 1 device) |
+| memop_i | in | 1 | CXL.mem op (0 MemRd, 1 MemWr) |
+| addr_i | in | 48 | HDM host address for a mem op |
+| data_i | in | 64 | Write data for a MemWr |
+| tag_i | in | 8 | Completion tag for a mem op |
+| poison_i | in | 1 | Poison bit for a MemWr |
+| corrupt_i | in | 1 | This flit's CRC is corrupt (first forward only) |
+| dup_i | in | 1 | This flit is a duplicate sequence number |
+| viral_i | in | 1 | This flit is viral (forces RETRAIN) |
+| seq_i | in | 10 | Flit sequence number |
+| payload_i | in | 128 | Up to 16 bytes, byte 0 in the low 8 bits |
+| nbytes_i | in | 5 | Number of payload bytes in this op, 0..16 |
+| lasm_o | out | 3 | Link state this cycle |
+| flit_mode_o / rate_o | out | 2 / 7 | Negotiated flit mode / rate in GT/s |
+| seq_next_o / last_seq_o | out | 10 / 10 | Next expected / last delivered sequence number |
+| dev_mesi_o / host_mesi_o | out | 8 / 8 | Device / host MESI copies, 2 bits per line |
+| bias_o | out | 2 | Bias per region (0 host, 1 device) |
+| hdm_data_o / hdm_poison_o | out | 256 / 4 | HDM data (4 × 64 bits) / poison per line |
+| viral_o | out | 1 | Viral flag |
+| go_o | out | 2 | GO granted by the last cache request |
+| cpl_data_o / cpl_tag_o / cpl_poison_o / cpl_valid_o | out | 64 / 8 / 1 / 1 | Read completion |
+| byte_o / byte_valid_o | out | 8 / 1 | Forwarded byte / byte valid this cycle |
+| done_o | out | 1 | DONE pulse, one cycle, on the expected cycle |
+
+The timing note, derived first-hand from the link's master counter: an op accepted on cycle A0 has its first phase on the wire on A0+3 (the model's FIRST_OFFSET), and DONE on A0+54 for a bring-up (3 + 50 + 1), A0+115 for a training failure with 68B fallback (3 + 111 + 1), A0+10 for a good 4-byte flit (3 + 2 + 4 + 1) and A0+16 for a corrupt one (3 + 2 × 6 + 1), A0+12 for a cache request without a snoop and A0+18 with one (3 + 4 + 6 + 2 + 2 + 1), A0+12 for a MemRd and A0+10 for a MemWr (3 + 4 + 4 + 1 / 3 + 4 + 2 + 1) and A0+6 for a refused mem op (3 + 2 + 1), A0+10 for an accepted bias flip and A0+6 for a refused one (3 + 4 + 2 + 1 / 3 + 2 + 1), A0+9 for an accepted sleep and A0+6 for a refused one (3 + 5 + 1 / 3 + 2 + 1), A0+39 for a retrain (3 + 35 + 1), and A0+7 for a reset (3 + 3 + 1) — each inside its bound of one cycle later. The Python model lands its DONE at the same cycle (start + max timeline end + 1) and its bound at start + max timeline end + 2; the checker verifies the model's numbers and the article records the SV derivation separately. A Verilator simulation smoke test of the RTL (not part of the article's code) drives six ops through the link alone — bring-up, a 4-byte good flit, a duplicate flit, a corrupt flit, a training failure, a reset — and passes: DONE spans 54, 10, 10, 16, 115, and 7 cycles exactly as the model predicts, all bytes deliver correctly (the duplicate delivers zero), the corrupt flit raises a CRC error, is retried, and delivers once, and the end link states match. A second Verilator run with `--assert` drives the `cxl_formal` wrapper itself over thirty-six ops (the clean program's C0–C32 plus the C43–C45 tail: three bring-ups, the flit/corrupt/dup cases, eight cache requests, six mem ops, five bias flips, three sleeps, three retrains, two resets) and passes with no assert firing — the wrapper's thirty-five asserts were executed, not just elaborated — and the session checks pass: the 256B bring-up negotiates 64 GT/s with the host seed (line 0 I, line 1 S, lines 2–3 M), the RdOwn on line 1 snoops the host from S to I and grants GO-E with the device Exclusive, the MemWr lands 0xDEADBEEFCAFEBABE in HDM line 0 and the MemRd completes with the same data and tag 0x11, the wrong-device MemRd is refused with no completion, the poisoned write/read pair carries the poison bit through to the completion, the bias flip to device on region 1 is refused while the host holds line 3 Modified and allowed after the RdOwn clears it, the viral flit forces RETRAIN with the viral flag set and the retrain clears it, the second sleep while in L1 is refused, and the reset clears the HDM so the MemRd after the 68B bring-up completes with 0. The SV state count is 1746 bits — the link holds the 32-bit master counter, the 128-bit latched payload, and the kind/corrupt/dup/refusal/snoop/memop registers; the home agent holds the session (link state, flit mode, rate, sequence numbers, MESI copies, bias, HDM, viral flag) and the latched op plus the GO and completion registers; the wrapper holds the cycle trackers, the latched op, the expected-after session, the pre-op MESI copies, the snoop/GO/NULL/SDS first-seen cycles, the CRC/retry flags, and the phase-duration counters. That total was counted first-hand from the registers assigned in `always_ff` blocks in `cxl_formal.sv` and verified by hand: every declaration assigned inside a clocked block, including output ports — the combinational next-state signals (`*_n`) are not counted. The hand count agrees exactly: link 2 + 32 + 4 + 1 + 1 + 1 + 128 + 5 + 3 + 3 + 1 + 1 = 182; home 311 + 147 + 76 = 534; wrapper 128 + 272 + 19 + 376 + 235 = 1030.
+
+| Block | State bits |
+| --- | --- |
+| cxl_link | 182 |
+| cxl_home | 534 |
+| cxl_formal (wrapper: reference plus trackers) | 1030 |
+| Total | 1746 |
+
+The full formal file — link, home agent, wrapper with all thirty-five asserts and the assumes — is:
+
+```systemverilog
+<!-- CXL-FORMAL-VERBATIM -->
+```
+
+### 4. The properties: proving a CXL link and home agent end to end — seventeen properties, three assumes
+
+The formal wrapper is `cxl_formal`: it instantiates the link and the home agent (no bridge), holds the reference (the expected phase durations, the expected flit mode and rate, the expected MESI copies, the expected bias, the expected HDM contents, the expected completion, the expected flit bytes, and the expected DONE cycle), tracks the expected op from the op acceptance and the observed interface only (never from the DUT's registers — the DUT's own counter cannot say which phase it was meant to be in), and states the properties. The wrapper tracks the expected op itself because the DUT's counter is internal — a link state carries no phase tag on the interface — so the wrapper recomputes the expectation from the accepted op and the observed interface: every op acceptance latches the expected op (kind, flit mode, opcode, line, region, target, mem op, address, data, tag, poison, CRC, sequence number, payload, DONE cycle, and the expected post-op session), every delivered byte is compared against the expected byte at that index, every phase change is timed against the expected duration, and one cycle after DONE the home agent's session is compared against the expected post-op session. The environment assumptions are the load-bearing ones, stated as `assume` so the engine only considers executions a real environment can produce: an op holds at most 16 payload bytes (`a_nbytes`), because the payload register is 128 bits wide; a bring-up names a valid flit mode (`a_mode`); and a reset is presented only with the link in L0 (`a_reset_l0`) — the twin does not prove reset from L1, and the op programs reset from L0 only. There is NO termination-fairness assume, and that absence is the point: the link's master counter always terminates within DONE cycles, so the bound is a property of the DUT alone given the byte-count bound. There is NO assumption that the home agent ever accepts a particular op, and NO assumption about which phase a link state belongs to — the phase decoding is what `p_training`, `p_timing`, and `p_roundtrip` prove, and the completion timing is what `p_completion` proves. If a property fails, the fault is in the link or home agent, never in the stimulus — the assume is what makes that sentence true. Two splits are stated here so neither is misread: the phase durations are model parameters, assumed in the wrapper's reference, while `p_timing` proves each phase lasts exactly its specified count; and reset is handled by `disable iff (!rst_n)` on every assert, not by a reset-first assume, because the DONE arithmetic uses cycle differences and needs no absolute cycle anchor. The properties table states each one in words, with the model's clean-run check count; the SystemVerilog listing carries the exact operators. The counts in section 7 are the model's counts. The thirty-five SV asserts are written as single assert statements with boolean logic (no sequence operators), because the sequence AND operator is unsupported by Verilator SVA. The DONE sampling convention: the wrapper samples done at the posedge ending the done cycle, and its cycle counter at that edge reads accept + DONE — the same DONE the Python model states — so the wrapper expects accept + DONE and bounds it at accept + DONE + 1. The thirty-five asserts cover the seventeen properties with finer splits: `p_seq` (sequence numbers) and `p_roundtrip` (byte equality) are SV-only asserts under `p_dedup` and `p_crc`; `p_link_end`, `p_completion`, `p_fallback`, `p_viral_clear`, `p_sleep_refused`, `p_hdm_refused`, `p_cpl_refused`, `p_snoop_absent`, and `p_mesi_invariants` are the finer splits of their parent properties.
+
+| Property | Checks (clean run) | What it states |
+| --- | --- | --- |
+| p_link | 116 | Every link-state transition while an op is active is one of the nine legal pairs, and the link-after state agrees with the checker's simulated session (one check per link phase plus one per op) |
+| p_crc | 16 | A flit's good CRC was seen on the delivering pass; a corrupt flit raised a CRC error and was retried, and a good flit never raised either (one check per flit) |
+| p_dedup | 16 | A duplicate sequence number delivers zero bytes; any other flit delivers exactly its payload (one check per flit) |
+| p_training | 9 | The training label order is detect, FlexBus, NULL, SDS, L0 entry on every bring-up, training failure, and retrain, with NULL before SDS and the rate at least 8 GT/s (two checks per bring-up — label order and rate — two per training failure — label order and the fallback wait — one per retrain) |
+| p_flitmode | 50 | The flit mode and rate match the negotiation after every bring-up and training failure, and the FEC table (68B none, 256B modes present) holds (one check per op for the config agreement, one per bring-up / training failure for the mode-rate match, plus one per run for the FEC table) |
+| p_mesi | 54 | The device and host MESI copies after each op agree with the checker's simulated session, and the MESI invariant holds (one check per op for the invariants, one per cache request for the end states) |
+| p_snoop | 12 | A snoop is seen before the GO it pushes, and no snoop is seen when none was needed (one check per cache request, one more when a snoop is needed for the order) |
+| p_go | 16 | The GO granted matches the opcode's GO (two checks per cache request: the GO value and the end states) |
+| p_bias | 13 | The bias regions after each op agree with the checker's simulated session, and the refusal flag is exactly the dirty-copy rule (three checks per accepted flip — refusal flag, BISnp/BIRsp order, bias after — two per refused flip) |
+| p_hdm | 7 | The HDM contents after each op agree with the checker's simulated session, and the decode refuses exactly the wrong-device addresses (one check per mem op, one more per refused op) |
+| p_cpl | 5 | A read completion carries the tag, the HDM data, and the poison bit; a refused op carries no completion (one check per accepted mem op) |
+| p_poison | 51 | The viral flag and the link state after each op agree with the checker's simulated session, and the poison bit is carried through the HDM (one check per op for the viral handling, one per accepted mem op for the poison bit) |
+| p_timing | 306 | Every link and agent phase lasts its expected cycle count and the timelines are contiguous from offset 3 (two checks per phase) |
+| p_bound | 46 | DONE on the expected cycle and within the bound (one check per op) |
+| p_anchor | 1 | The anchor record equals the re-derived CRC / bandwidth / retry / HDM anchor (one check per run) |
+| p_rate | 12 | The twelve bandwidth goldens (twelve checks per run) |
+| p_error | 46 | No error flag is raised on a completed op (one check per op) |
+
+### 5. The .sby file: one clock, prove, smtbmc
+
+The proof file is `cxl.sby`: one task (`prove`), `mode prove`, `depth 1000`, engine `smtbmc`, reading `cxl_formal.sv` with `read_verilog -sv -formal` and preparing the top `cxl_formal`. Depth 1000 is more than eight times the longest bound span (116 cycles: a training failure with 68B fallback, DONE at accept + 115, bound at accept + 116), so it covers the longest op with margin — exceeding the 3x rule the sibling topics use (the D-PHY topic uses depth 12000, about three times its 3913-cycle bound span). The model commands live as trailing comments in the `.sby` file (bare lines would be read as Yosys script commands) and in `run_sby_cxl.sh`, as the sibling topics do.
+
+```text
+<!-- SBY-VERBATIM -->
+```
+
+```sh
+<!-- RUN-SBY-VERBATIM -->
+```
+
+### 6. Engines, depth, and what "proved" means here
+
+The engine is `smtbmc` (the SMT-based bounded model checker) in `prove` mode: it unrolls the design to the depth and asks the solver whether any property can fail within that unrolling. Depth 1000 is a starting depth, not a claim about what the solver will finish: SBY has not been run in this environment (SBY/Yosys are not installed here), so the verdicts in this article are the Python model's, not SBY's — the honesty note the sibling topics carry, restated here because it matters more than the numbers. What the Python model proves is the same seventeen properties, checked against the same op programs, with an independent checker that re-derives every expectation from the program itself (the link transitions, the training phase order and durations, the flit-mode negotiation, the CRC and retry, the dedup, the MESI transitions, the snoop-pushes-GO order, the GO correctness, the bias handshake, the HDM decode, the completion matching, the poison and viral containment, the error flags, and the completion bound). The SBY run is the remaining step: run `run_sby_cxl.sh` where SBY 0.71 and Yosys 0.71 are installed, and the thirty-five asserts either all hold to depth 1000 or the solver returns a counterexample trace naming the failing cycle. The depth covers the longest op in the programs (a training failure, bound span 116 cycles) more than eight times over; a longer op cannot appear because the assume bounds the byte count to 16 and the kind to a known kind. The 3-cycle first-phase offset and the 1-cycle bound margin are model parameters, not DUT work: the Python model's completion bound counts the phases one abstract cycle per clock, while the SV bound counts the master-counter cycles — the article states both bounds separately so neither is misread as the other.
+
+### 7. Worked example 1: the clean program — forty-six ops, zero violations
+
+The clean program is built by `build_ops_cxl.py` and run through the model and the checker in one command; it is the worked example because it exercises every op kind and every property. The program opens with a 256B bring-up, then a good flit and a corrupt flit (the retry case), then the cache-request sequence — RdShared on line 0 (no snoop, GO-S), RdOwn on line 1 (snoop, GO-E), RdShared on line 2 (snoop, GO-S), RdOwn on line 2 (snoop, GO-E), ItoMWr on line 0 (no snoop, GO-E, device Modified), RdCurr on line 1 (no snoop, GO-S) — then the mem sequence — MemWr to line 0, MemRd from line 0, a refused MemRd to the wrong device, a poisoned MemWr to line 1, a MemRd from the poisoned line 1 — then a good flit, then the bias sequence — region 0 to device (allowed), region 1 to device (refused while the host holds line 3 Modified), RdOwn on line 3 (snoop, GO-E), region 1 to device (allowed), region 1 to host (allowed), region 0 to host (refused while the device holds line 0 Modified) — then a viral flit (link to RETRAIN), a retrain, a sleep to L1, another retrain, a reset, a 68B bring-up, a good flit, RdShared on line 0, a MemRd from line 0 (the reset cleared the HDM, so the completion carries 0), a sleep to L1, a refused sleep (already in L1), a retrain, ten seeded-random flits (seed 20261210, with duplicates at C37 sequence 4 and C41 sequence 7), a reset, a 256B latency-optimized bring-up, and a final good flit. Composition: 3 bring-ups, 16 flits, 8 cache requests, 6 mem ops, 5 bias flips, 3 sleeps, 3 retrains, 2 resets — 46 ops, 41 flit bytes, 153 phases, spanning cycles 1000–2145. The checker reports 776 checks, 0 violations: p_link 116, p_crc 16, p_dedup 16, p_training 9, p_flitmode 50, p_mesi 54, p_snoop 12, p_go 16, p_bias 13, p_hdm 7, p_cpl 5, p_poison 51, p_timing 306, p_bound 46, p_anchor 1, p_rate 12, p_error 46. The stress program (26 ops, seed 20261211: a 256B bring-up, three 16-byte flits, a duplicate, a five-request cache storm, a MemWr/MemRd pair on line 2, a refused wrong-device op, a refused bias flip, an RdOwn, two accepted bias flips, a viral flit, a retrain, a sleep, another retrain, six seeded-random flits) spans cycles 1000–1710 and reports 444 checks, 0 violations: p_link 63, p_crc 11, p_dedup 11, p_training 4, p_flitmode 28, p_mesi 31, p_snoop 9, p_go 10, p_bias 8, p_hdm 4, p_cpl 2, p_poison 28, p_timing 170, p_bound 26, p_anchor 1, p_rate 12, p_error 26. Neither op program includes a training-failure op, so the fallback is proved by the link-level Verilator smoke test (DONE span 115) and the SV's `p_fallback` assert, not by the programs — the coverage note the article carries honestly.
+
+| Op | Kind | Phases | DONE (cycle) | Bound (cycle) |
+| --- | --- | --- | --- | --- |
+| C0 | bringup (256B) | 7 | 1054 | 1055 |
+| C1 | flit (good, seq 0, 4B: 01 02 03 04) | 2 | 1074 | 1075 |
+| C2 | flit (corrupt, seq 1, 4B: 05 06 07 08) | 4 | 1100 | 1101 |
+| C4 | cache_req (RdOwn L1, snoop, GO-E) | 5 | 1150 | 1151 |
+| C9 | mem_op (MemWr L0) | 3 | 1270 | 1271 |
+| C16 | bias_flip (region 1 → DEVICE, refused) | 2 | 1404 | 1405 |
+| C21 | flit (viral, seq 3, 1B: 77) | 2 | 1505 | 1506 |
+| C26 | bringup (68B) | 7 | 1703 | 1704 |
+
+The Python model is the program runner:
+
+```python
+<!-- CXL-MODEL-VERBATIM -->
+```
+
+The harness is the op-program runner:
+
+```python
+<!-- HARNESS-VERBATIM -->
+```
+
+The checker is the independent checker:
+
+```python
+<!-- CHECKER-VERBATIM -->
+```
+
+The op-program builder is:
+
+```python
+<!-- BUILD-OPS-VERBATIM -->
+```
+
+### 8. Fault injection: ten faults, each caught at its target property
+
+The checker takes the clean program, applies one fault at a time, and reports the violations each fault produces; a fault is caught when its target property fires at the faulted op. All ten faults are caught at their target property:
+
+| Fault | Target | Total violations | What the checker saw |
+| --- | --- | --- | --- |
+| tx_crc_bad | p_crc | 1 | The corrupt flit at C2 is accepted on the first pass with no retry — the CRC error and retry that a corrupt flit requires are missing |
+| tx_dedup_bad | p_dedup | 1 | The duplicate flit at C37 delivers its payload a second time — the lost-Retry.Ack duplicate is not dropped |
+| tx_training_bad | p_training | 2 | The bring-up at C0 has its NULL phase relabelled SDS — the label order is broken, and the NULL-before-SDS order is lost (the second violation is a p_timing timing mismatch on the relabelled phase) |
+| tx_flitmode_bad | p_flitmode | 2 | The bring-up at C0 negotiates 256B at 32 GT/s — the mode-rate table is broken, and the config agreement check also fires |
+| tx_snoop_bad | p_snoop | 1 | The RdOwn at C4 records no snoop though the host held line 1 Shared — the snoop the coherence order needs is missing |
+| tx_go_bad | p_go | 1 | The RdOwn at C4 grants GO-S instead of GO-E — the device is left Shared where the opcode requires Exclusive |
+| tx_bias_bad | p_bias | 4 | The refused flip at C16 is recorded as accepted — the refusal flag, the bias snapshot, and the bias-after checks all fire (the fourth is a p_timing mismatch: the hold phase lasts 2 cycles where the accepted flip expects 6) |
+| tx_hdm_bad | p_hdm | 2 | The wrong-device MemRd at C11 is recorded as accepted — the refusal-flag check fires (the second violation is a p_timing mismatch: the hold phase lasts 2 cycles where the accepted op expects 8) |
+| tx_completion_bad | p_cpl | 1 | The MemRd at C10 completes with 0x0BADF00D0BADF00D instead of the HDM data — the completion is not the data that was written |
+| tx_bound_late | p_bound | 1 | The bring-up at C0 lands DONE 3 cycles late — the completion bound is broken |
+
+### 9. Reading an SBY verdict
+
+Run `run_sby_cxl.sh` where SBY 0.71 and Yosys 0.71 are installed. The output to look for is the task status line: `status: PASS` means every one of the thirty-five asserts held to depth 1000 — no counterexample exists within the unrolling. `status: FAIL` means the solver found a counterexample: the failing assert name and the cycle are printed, and the trace (in the `cxl/` output directory) shows the stimulus that breaks it — read the trace from the cycle the assert fails, walking backwards to the op acceptance that set the expectation, and compare the expected phase durations, the expected MESI copies, the expected bias, the expected HDM contents, and the expected DONE cycle against what the DUT did. `status: ERROR` means the setup failed — a syntax error in the SV, a missing file, or an engine that cannot start — and no property was checked. `status: UNKNOWN` means the solver timed out before deciding: raise the depth in the `.sby` file only after checking that the failing property is not the bound itself (a bound failure at a higher depth is a real failure, not a solver limit). A `PASS` at depth 1000 proves the properties within the unrolling, not for all time: the bound span of the longest op is 116 cycles, so depth 1000 covers it more than eight times, but an unbounded proof would need `depth` raised until the solver reports `PASS` with no unrolling limit, or a k-induction run. The Python model's clean, stress, and fault runs are the evidence that exists today; the SBY verdict is the step that turns them into a solver-checked proof.
+
+### 10. Pitfalls
+
+- The 68B flit has NO FEC — a flit-error model that assumes FEC protection on every flit misses the whole CXL 2.0 case, where the CRC-16 is the only protection and the retry is the only recovery.
+- The CRC is over the payload bytes in transmission order, byte 0 first, MSB-first from a zero seed — a model that feeds the bytes little-endian, or that seeds the CRC with 0xFFFF, computes a different CRC and passes its own wrong check.
+- A snoop must precede the GO it pushes — a checker that only verifies the final MESI state passes a GO issued before the snoop, and the ordering violation is the one that corrupts the host's copy.
+- A refused bias flip is correct behaviour, not an error — a checker that flags every refusal as a failure will fail the clean program, because the twin refuses a flip to device bias while the host holds a Modified copy in the region, and a flip to host bias while the device holds one.
+- The HDM decode uses address bits [12:10] for the device index — a decoder that uses bits [11:9] or [13:11] selects the wrong device and passes a mem op to a device that does not own the line.
+- A viral flit ends with the link in RETRAIN — a model that returns the link to L0 after a viral flit lets the next op run on a link that should be recovering, and the checker catches it at the op after the viral flit.
+- A duplicate flit delivers zero bytes — a model that delivers the payload again on a duplicate double-counts the data and breaks the dedup property, even though the CRC and the sequence number both look right.
+- A reset is proved from L0 only — the twin's `a_reset_l0` assume says so, and the op programs reset from L0 only; a reset from L1 or RETRAIN is out of scope and must not be claimed.
+- The CXL 3.2 exact day is December 3, 2024 per Wikipedia, while the background topic says December 2024 — the twin pins December 2024 and nothing depends on the day.
+- CXL 4.0 (November 18, 2025, 128 GT/s, PCIe 7.0 PHY, 256B flit retained) postdates the background topic and is recorded, not proved — the twin pins versions through 3.2 only.
+- The 3.0 "no added latency" / "latency-optimized flit saves 2–5 ns" is the consortium's claim (Cadence, Tom's Hardware), stated as a claim, not a measured number.
+- The phase durations are model parameters, not spec timeouts — the twin proves the completion bound against the model's own durations, and a reader who cites 10 cycles for DETECT as a CXL timeout is misreading the article.
+- The CXL specification itself was not read (members-only) — every protocol fact in this topic comes from the wiki's background topic and the public sources listed below, and a claim that cannot be traced to one of them is left out.
+- FEC is a mode property, not a proved encode/decode — the twin proves the mode and rate negotiation and the CRC, not the 256B FEC encode/decode itself.
+- FastGO, GO-I, and GO-Err are named only — the twin proves GO-S and GO-E; a GO-I or GO-Err grant is not in the programs and must not be claimed.
+
+### Summary
+
+Formal CXL verification proves a CXL link and home agent against seventeen properties — link-state legality, training order, flit-mode negotiation, CRC and retry, dedup, MESI legality, snoop-pushes-GO, GO correctness, the bias handshake, HDM decode, completion matching, poison and viral containment, phase timing, the public anchor, the rate goldens, the error flags, and the completion bound — over a clean program of 46 ops (776 checks, 0 violations) and a stress program of 26 ops (444 checks, 0 violations), with ten fault injections each caught at its target property, and a SystemVerilog model of 1746 state bits whose thirty-five asserts were executed clean in a Verilator smoke test. The SBY run is pending: run `run_sby_cxl.sh` where SBY 0.71 and Yosys 0.71 are installed.
+
+### Sources
+
+- The wiki's background topic, `draft-cxl-protocol-verification.md` (hidden_files, 799 lines, read fully) — the primary source for every protocol fact in this topic: the version history, the flit formats and CRC polynomial, the bandwidth and retry goldens, the CXL.cache and CXL.mem channel lists, the MESI and GO variants, the HDM interleave, the MLD and PBR limits, and the link-training order. The CXL specification itself is members-only and was NOT read.
+- Wikipedia, "Compute Express Link" — CXL 3.1 released November 14, 2023; CXL 3.2 released December 3, 2024; CXL 4.0 released November 18, 2025 (128 GT/s, PCIe 7.0 PHY, 256B flit retained). Public-source check done 2026-12-07.
+- Cadence, "CXL 3.0: What's New" — CXL 3.0 (August 2022), 64 GT/s PAM-4, 256B flit plus the latency-optimized flit, the "no added latency" claim. Public-source check done 2026-12-07.
+- Synopsys, CXL 3.0 overview — 64 GT/s, PAM-4, the 256B flit. Public-source check done 2026-12-07.
+- Tom's Hardware, CXL 3.0 coverage — 64 GT/s, the latency-optimized flit saving 2–5 ns (stated as the consortium's claim). Public-source check done 2026-12-07.
+- Hot Chips 2022, CXL coherence deep dive — snoop-pushes-GO ordering. Public-source check done 2026-12-07.
+- Tan, Donaldson, Wickerson, ASPLOS '25 (arXiv:2410.15908) — snoop-pushes-GO ordering. Public-source check done 2026-12-07.
+- SymbiYosys 0.71 and Yosys 0.71 — versions reused from the AXI4-Lite slave topic's first-hand verification (2026-12-03), exactly as the sibling formal topics do; the SBY run for this topic is pending, not claimed.
+- Corrections made while building this topic: (1) the checker's `p_rate` goldens were in GB/s but were divided by 1e9 — the scaling was fixed and the clean/stress runs went from 12 violations each to 0; (2) a refused sleep drove the link to L0 and corrupted the session link state — fixed with a `hold` phase carrying the pre-op link state; (3) the SV host seed transposed two bits (`8'b11011000` seeded line 2 as Shared and line 1 as Exclusive) — corrected to `8'b11110100` (line 0 I, line 1 S, lines 2–3 M) in the home agent and the wrapper's expected-after computation; (4) the link's idle LASM showed the stale before-state — fixed so the idle LASM shows the last op's end state; (5) the SV HDM local-address concat was 45 bits — fixed to 48 bits; (6) the SV wrap-interval integer division gave 2 ns instead of 2184 ns — fixed; (7) the testbench's CRC-flag sampling at the posedge read stale values under Verilator `--timing` — moved into the negedge polling loop; (8) the state-bit total was 1650 — corrected to 1746 after a first-hand count from the `always_ff` registers.
+- Discrepancies recorded: (1) CXL 3.2's exact day — the background topic says December 2024, Wikipedia gives December 3, 2024; the twin pins December 2024 and nothing depends on the day; (2) CXL 4.0 released November 18, 2025, after the background topic was written — the twin pins versions through 3.2 only and records 4.0 without proving it; (3) the 3.0 "no added latency / latency-optimized flit saves 2–5 ns" is the consortium's claim, stated as a claim, not a measured number; (4) no other discrepancy was found among the checked facts.
+## Formal DisplayPort verification — proving link training, AUX/DPCD, main-link framing, DSC slices, and a completion bound for a DisplayPort source and sink with SymbiYosys (SBY)
+
+*Area: testbench · Date: 2026-12-07*
+
+### What it is / when you reach for it
+
+Formal DisplayPort verification is the proof for the DisplayPort side of the wiki that the background topic explicitly leaves unproved: a DisplayPort source and sink, proved end to end — every link-state transition a legal one, the link-training phases in order (capability read, program rate and lanes, TPS1 clock recovery, TPS2/3/4 equalization with adjust requests, channel-data-stream phase for UHBR, align, video idle) and at their durations, the negotiated rate, lane count, and coding matching the bring-up, every AUX transaction answered with exactly the reply the DPCD register map requires, every frame's MSA carrying an Mvid/Nvid ratio that reproduces the pixel clock exactly, every delivered pixel equal to the pixel that was sent, a bad-framing frame forcing the link to RETRAIN, the DSC slice model refusing exactly the slice-width and bandwidth violations, the MST slot accounting refusing exactly the over-limit allocation, the power and HPD state machines moving only on their legal transitions, the fallback ladder dropping exactly one rate on a training failure, and every op completing on its expected DONE cycle inside its bound. You reach for it when you have the DisplayPort source and sink described — the background topic covers the DisplayPort 2.1 protocol in prose, and the sibling topics prove SPI, UART, I2C, classic CAN, CAN FD, FlexRay, LIN, J1939, UDS, SOME/IP, SOME/IP-SD, Ethernet MAC, I3C, MIPI CSI-2/DSI, PCIe TLP, NVMe queues, C-PHY, D-PHY, USB4, and CXL formally — and the DisplayPort source and sink themselves are still unproved: a link that trains in the wrong order, programs TPS4 for a UHBR rate, answers an illegal DPCD write with an ACK, streams a frame whose Mvid/Nvid does not reproduce the pixel clock, or allocates a 64th MST slot under 8b/10b can still pass a simulation that only checks the delivered pixels, and only the training, rate, AUX, MSA, frame, DSC, MST, power, HPD, CDS, fallback, timing, and bound properties watch the source's decisions. The DUT is `dp_formal`, an original link, sink, and wrapper written for the wiki — no copied IP — and the proof is written, model-checked, and waiting on its SBY run (see the honesty note in section 6). This topic is the direct sibling of the Formal CXL verification topic (#430), which proves the CXL link/home-agent side; this topic proves the DisplayPort source/sink side. Three scope limits are stated up front and matter for everything that follows: the proof covers one source plus one DP 2.1 sink (DPCD_REV 0x21, MAX_LINK_RATE UHBR20, MAX_LANE_COUNT 4, DSC supported, at most 4 slices), 1–4 lanes, one SST stream plus MST accounting for up to 4 streams — a second sink, a branch device, or a full MST topology is not modelled, and the MST accounting is slot arithmetic, not routing; the AUX Manchester bit layer, the 128b/132b FEC encode/decode, and the DSC encoder/decoder are stated as context, not modelled — the twin proves the AUX reply rule, the DSC slice model, and the main-link framing, and the bit-level encoding is the contract the PHY and the DSC codec must carry; and the per-phase training timeouts are model parameters in abstract cycles, not spec timeouts — the twin proves the completion bound against its own durations. NOT proved: HDCP, audio SDPs, fast training, non-transparent LTTPR hops, eDP PSR/ALPM, Panel Replay (named only), the DP 2.1b additions (DP80LL active cables, UHBR20 up to 3 m — recorded, not proved), and the DSC DPCD addresses beyond 0x00060 (recorded, not proved). The model parameters are the phase durations in abstract cycles (one model clock = one abstract cycle), the first op's start (cycle 1000), the gap between ops (10 cycles), and the completion bound margin (1 cycle).
+
+### 1. Versions pinned: SBY 0.71 / Yosys 0.71
+
+| Tool | Version | Released / tagged | Age on 2026-12-07 |
+| --- | --- | --- | --- |
+| SymbiYosys (SBY) | 0.71 | tagged 2026-11-10 | 27 days |
+| Yosys | 0.71 | released 2026-11-12 | 25 days |
+| Yosys | 0.70 | released 2026-10-13 | 55 days |
+
+These versions are REUSED from the sibling formal topics, not re-verified here: they were verified first-hand against primary sources in the AXI4-Lite slave topic on 2026-12-03 (SBY v0.71 tagged 2026-11-10, GitHub release page; Yosys 0.71 released 2026-11-12, fpgaguide.com; Yosys 0.70 released 2026-10-13, yowasp-yosys PyPI history, corroborated by openhwexplorer's Oct 13, 2026 Yosys 0.70 note), and the SPI, UART, I2C, classic CAN, CAN FD, FlexRay, LIN, J1939, UDS, SOME/IP, SOME/IP-SD, Ethernet MAC, I3C, MIPI CSI-2/DSI, PCIe TLP, NVMe queue, C-PHY, D-PHY, USB4, and CXL siblings reuse them. The ages above were computed two ways (date subtraction and ordinal difference) and agree: SBY 0.71 is 27 days old, Yosys 0.71 is 25 days old, Yosys 0.70 is 55 days old, all as of 2026-12-07. The matching-releases rule still holds: SBY and Yosys must be upgraded together — a Yosys 0.71 with an older SBY, or the reverse, is the configuration that produced the `KeyError: 'asserts'` failure in the formal.org tutorial the wiki's SBY topic cites, restated here with attribution. The DisplayPort topic adds nothing to that rule; it inherits it.
+
+### 2. What formal proves about a DisplayPort source and sink — and what it does not
+
+A DisplayPort link is a state machine in exactly one of five states, and a DisplayPort sink is a DPCD register map with a DSC slice model and MST slot accounting, and the proof is end to end: the properties read the wrapper's own reference (the expected phase durations, the expected rate, lane count, and coding, the expected AUX reply and value, the expected MSA ratio, the expected pixels, the expected DSC verdict, the expected MST totals, the expected power and HPD states, and the expected DONE cycle), never the DUT's registers alone — that is the only way to state them for this source and sink, because a link state carries no phase tag on the interface, and the DUT's own counter cannot say which phase it was meant to be in. The seventeen properties below are stated in SystemVerilog Assertions in `dp_formal.sv` (thirty-eight asserts, three assumes) and checked every cycle by the Python model against the same op programs.
+
+- The proof covers link legality: every link-state transition while an op is active is one of the eleven legal pairs — so a link that jumps from OFF straight to VIDEO, or from D3 straight to VIDEO, is caught at that transition. A hold (the same state twice) is exempt, as in the model.
+- The proof covers training: the phases run in order (capability read, program rate and lanes, TPS1 clock recovery, equalization, align, video idle) on every bring-up, training failure, and retrain, clock recovery comes before equalization, the sink adjust request is honoured (lane 0 swing 1 / pre-emphasis 0, lanes 1–3 swing 0 / pre-emphasis 0), and the negotiated rate is at least the RBR minimum — so a link that starts video before equalization, or that negotiates a rate above the sink's UHBR20 maximum, is caught at that op.
+- The proof covers the rate: after a bring-up or a training failure the rate, lane count, and coding match the negotiation (8b/10b for RBR through HBR3, 128b/132b for UHBR10/13.5/20), and the config agreement check also fires — so a UHBR20 bring-up recorded at HBR3, or a 128b/132b rate recorded as 8b/10b, is caught at that op.
+- The proof covers AUX: a read of an implemented DPCD address is ACKed with the register's value, a read of an unimplemented address is NACKed, a write to a capability or status register is NACKed, a write with an illegal LINK_BW_SET code is NACKed, a write to LINK_BW_SET, LANE_COUNT_SET, or TRAINING_PATTERN_SET while the link is not OFF is NACKed, a write to SET_POWER_STATE is NACKed, and a DEFER is answered once and then ACKed on the retry — so an illegal write answered with an ACK, or a MAX_LINK_RATE read returning the HBR3 code 0x1E where the sink's UHBR20 code 0x02 belongs, is caught at that op. A NACK is a refusal, not an error.
+- The proof covers the MSA: a frame's Mvid/Nvid ratio reproduces the pixel clock from the symbol clock exactly (4K60: 594 MHz = HBR3 810 MHz × 22000/30000; 1080p60: 148.5 MHz = HBR2 540 MHz × 11000/40000, checked as exact Fraction equality in 64-bit arithmetic) — so a frame whose Mvid is off by one, recorded as passing, is caught at that frame.
+- The proof covers the frame: every delivered pixel equals the pixel that was sent, a corrupt frame flips exactly the last pixel, and a bad-framing frame (BS/BE misplaced) ends with the link in RETRAIN — so a pixel corrupted in the link, or a bad-framing frame that leaves the link in VIDEO, is caught at that frame.
+- The proof covers DSC: the slice model refuses exactly the slice-width violation (picture width not divisible by the slice count) and the bandwidth violation (width × height × 60 Hz × bpp above the negotiated link payload), and an accepted DSC configuration records its slices, bpp, and slice width — so a 16K60 configuration at 16 bpp recorded as accepted against a UHBR20 payload, or a refused configuration recorded as enabled, is caught at that op.
+- The proof covers MST: the slot accounting refuses exactly the over-limit allocation (63 slots under 8b/10b, 64 under 128b/132b), a removal of an empty stream is refused, and every allocation or removal carries an ACT phase — so a 64th slot allocated under HBR3, or a removal that changes the totals, is caught at that op.
+- The proof covers power: VIDEO to D3 is allowed (link to D3, video stops), D3 to D0 is allowed (link to OFF, config preserved, retrain brings it back), and every other power op is refused with the link unchanged — so a D3 request accepted while already in D3, or a D0 request that clears the stored config, is caught at that op. No video runs while in D3.
+- The proof covers HPD: a plug sets HPD with the link staying OFF until bring-up, an IRQ re-reads SINK_COUNT with no retrain, an unplug tears the link down (link OFF, config cleared, streams cleared, HPD 0), and a wrong-state event is refused — so an unplug that leaves the config behind, or an IRQ that retrains the link, is caught at that op.
+- The proof covers CDS: the channel-data-stream phase runs exactly on UHBR bring-ups, training failures, and retrains, and never on RBR/HBR/HBR2/HBR3 — so a UHBR20 bring-up without a CDS phase, or an HBR3 bring-up with one, is caught at that op.
+- The proof covers the fallback: a training failure drops exactly one rate down the next-highest-bandwidth ladder (RBR, HBR, HBR2, HBR3, UHBR10, UHBR13.5, UHBR20) with the fallback wait visited inside the 10-cycle bound — so a UHBR20 failure that lands on UHBR10, or a fallback wait stretched past the bound, is caught at that op.
+- The proof covers phase timing: every link and agent phase lasts exactly its specified cycle count — so a fallback wait stretched to 25 cycles against 6, or an equalization phase cut to 6 cycles against 8, is caught at that phase.
+- The proof covers the public anchor: the seven rate codes (RBR 0x06, HBR 0x0A, HBR2 0x14, HBR3 0x1E, UHBR10 0x01, UHBR13.5 0x04, UHBR20 0x02), the EQ pattern rule (TPS2 for RBR/HBR, TPS3 for HBR2, TPS4 for HBR3, TPS2 plus CDS for UHBR), the swing levels (400/600/800/1200 mV) and pre-emphasis levels (0/3.5/6/9.5 dB) with the drive envelope swing plus pre-emphasis at most 3, the HPD windows (IRQ 0.5–1.0 ms, disconnect over 2 ms, source detects 250 µs–2 ms), the DSC anchors (PPS 128 bytes, minimum 6 bpp, at most 4 slices in the model), and the MST limits (63 under 8b/10b, 64 under 128b/132b) equal the checker's re-derived anchor — so the public numbers the community can check without the members-only spec are proved, not just asserted.
+- The proof covers the rate goldens: the seven 4-lane payloads (RBR 5.18, HBR 8.64, HBR2 17.28, HBR3 25.92 Gbps at 8b/10b × 0.8, with RBR rounded 518.4 to 518; UHBR10 38.69, UHBR13.5 52.22, UHBR20 77.37 Gbps at 128b/132b, scaled from the VESA-published 77.37) and the three format fits (4K240 10-bit 68.56 Gbps fits UHBR20 only; 8K60 DSC 8 bpp 15.93 Gbps fits HBR3; 16K60 DSC 8 bpp 63.70 Gbps fits UHBR20) — so a rate claim that does not reproduce from the symbol rate and the framing fractions is caught at that golden.
+- The proof covers the error flag: no error flag is raised on a completed op — so an op that fails silently, or flags an error it did not have, is caught at that op.
+- The proof covers the completion bound: on every DONE pulse, the DONE cycle is the reference's expected DONE cycle (accept + DONE, DONE = max timeline end + 1 from the op start), inside the bound accept + DONE + 1 — so an op that completes early or late is caught at DONE.
+
+The twin-proven figures the proof's numbers rest on are the five link states, the eleven legal transitions, the seven link rates with their DPCD codes, codings, EQ patterns, and CDS presence, the DPCD register map (DPCD_REV 0x00000, MAX_LINK_RATE 0x00001, MAX_LANE_COUNT 0x00002, DSC_SUPPORT 0x00060, LINK_BW_SET 0x00100, LANE_COUNT_SET 0x00101, TRAINING_PATTERN_SET 0x00102, TRAINING_LANE0_SET 0x00103, SINK_COUNT 0x00200, DEVICE_SERVICE_IRQ_VECTOR 0x00201, SET_POWER_STATE 0x00600, LTTPR base 0xF0000 named only), the swing and pre-emphasis levels with the drive envelope, the HPD windows, the Mvid/Nvid anchors, the DSC slice model, the MST slot limits, and the format-fit goldens. The honesty note: the DisplayPort specification itself is a VESA members-only document and was NOT read — every spec-numbered fact here comes from the wiki's own background topic `draft-displayport-verification` or the public sources in Sources. Where a figure could not be verified from a public source first-hand (notably the per-phase training timeouts and the AMD 5-retry / 100-poll figures), the twin uses model parameters in abstract cycles and says so. Two coverage notes: neither op program includes a slice-width-refused DSC op — the slice-width divisibility rule is proved by the checker's contract recomputation (`p_dsc` re-derives the DSC verdict, which includes it), not by an op; and the clean program DOES include a training-failure op (C41, UHBR20 to UHBR13.5, DONE span 77, bound 78) — the longest bound span in the topic, which sets the SBY depth argument.
+
+| Link state | Meaning |
+| --- | --- |
+| OFF | Link off, no training |
+| TRAIN | Link training (caps, program, TPS1 CR, EQ, CDS, align) |
+| VIDEO | Active video (BS, MSA, active pixels, BE) |
+| D3 | Low-power state, returns through OFF and retrain |
+| RETRAIN | Recovery after a bad-framing frame (TPS1 CR, EQ, align, video idle) |
+
+| Rate | DPCD code | Raw per lane | Coding | 4-lane payload | EQ pattern | CDS |
+| --- | --- | --- | --- | --- | --- | --- |
+| RBR | 0x06 | 1.62 Gbps | 8b/10b | 5.18 Gbps | TPS2 | No |
+| HBR | 0x0A | 2.70 Gbps | 8b/10b | 8.64 Gbps | TPS2 | No |
+| HBR2 | 0x14 | 5.40 Gbps | 8b/10b | 17.28 Gbps | TPS3 | No |
+| HBR3 | 0x1E | 8.10 Gbps | 8b/10b | 25.92 Gbps | TPS4 | No |
+| UHBR10 | 0x01 | 10.00 Gbps | 128b/132b | 38.69 Gbps | TPS2 | Yes |
+| UHBR13.5 | 0x04 | 13.50 Gbps | 128b/132b | 52.22 Gbps | TPS2 | Yes |
+| UHBR20 | 0x02 | 20.00 Gbps | 128b/132b | 77.37 Gbps | TPS2 | Yes |
+
+| Phase | Model cycles | What it is |
+| --- | --- | --- |
+| caps | 4 | Capability read (DPCD_REV, MAX_LINK_RATE, MAX_LANE_COUNT) |
+| prog | 4 | Program rate and lanes (LINK_BW_SET, LANE_COUNT_SET) |
+| tps1_cr | 6 | TPS1 clock recovery (2 polls) |
+| eq | 8 | TPS2/3/4 equalization with adjust requests (2 polls) |
+| cds | 4 | Channel data stream phase (UHBR only) |
+| align | 4 | Lane alignment |
+| idle | 2 | Video idle |
+| fail | 25 | Training failure wait |
+| fb_wait | 6 | Fallback wait inside the 10-cycle bound |
+| bs | 2 | Blanking start |
+| msa | 4 | Main stream attribute |
+| active | 2 + 1 per pixel | Active pixels |
+| be | 2 | Blanking end |
+| aux_tx | 4 | AUX transaction |
+| aux_retry | 4 | AUX retry after a DEFER |
+| dsc_cfg | 4 | DSC configuration |
+| dsc_refuse | 2 | DSC refusal (correct behaviour, not an error) |
+| mst_act | 4 | MST allocation / removal with ACT |
+| mst_refuse | 2 | MST refusal (correct behaviour, not an error) |
+| pwr | 4 | Power-state change |
+| pwr_refuse | 2 | Power refusal (correct behaviour, not an error) |
+| hpd_ev | 4 | HPD plug / IRQ / unplug |
+| hpd_refuse | 2 | HPD refusal (correct behaviour, not an error) |
+| reset | 3 | Reset |
+
+| Quantity | Value |
+| --- | --- |
+| 4-lane RBR payload (× 0.8) | 5.18 Gbps |
+| 4-lane HBR payload (× 0.8) | 8.64 Gbps |
+| 4-lane HBR2 payload (× 0.8) | 17.28 Gbps |
+| 4-lane HBR3 payload (× 0.8) | 25.92 Gbps |
+| 4-lane UHBR10 payload (× 128/132) | 38.69 Gbps |
+| 4-lane UHBR13.5 payload (× 128/132) | 52.22 Gbps |
+| 4-lane UHBR20 payload (× 128/132) | 77.37 Gbps |
+| 4K240 10-bit uncompressed | 68.56 Gbps (UHBR20 only) |
+| 8K60 DSC 8 bpp | 15.93 Gbps (fits HBR3) |
+| 16K60 DSC 8 bpp | 63.70 Gbps (fits UHBR20) |
+| 4K60 Mvid/Nvid | 22000/30000 (594 MHz = 810 MHz × 11/15) |
+| 1080p60 Mvid/Nvid | 11000/40000 (148.5 MHz = 540 MHz × 11/40) |
+| DSC PPS | 128 bytes |
+| DSC minimum bpp | 6 |
+| MST slot limit, 8b/10b | 63 |
+| MST slot limit, 128b/132b | 64 |
+| HPD IRQ | 0.5–1.0 ms |
+| HPD disconnect | over 2 ms |
+| Swing levels | 400 / 600 / 800 / 1200 mV |
+| Pre-emphasis levels | 0 / 3.5 / 6 / 9.5 dB |
+| Drive envelope | swing + pre-emphasis ≤ 3 |
+
+| DPCD address | Register | Access |
+| --- | --- | --- |
+| 0x00000 | DPCD_REV | Read-only (0x21) |
+| 0x00001 | MAX_LINK_RATE | Read-only (0x02, UHBR20) |
+| 0x00002 | MAX_LANE_COUNT | Read-only (0x04) |
+| 0x00060 | DSC_SUPPORT | Read-only (0x01) |
+| 0x00100 | LINK_BW_SET | Write, OFF only, legal code only |
+| 0x00101 | LANE_COUNT_SET | Write, OFF only |
+| 0x00102 | TRAINING_PATTERN_SET | Write, OFF only |
+| 0x00103 | TRAINING_LANE0_SET | Write, OFF only |
+| 0x00200 | SINK_COUNT | Read-only |
+| 0x00201 | DEVICE_SERVICE_IRQ_VECTOR | Read-only |
+| 0x00600 | SET_POWER_STATE | Write refused (NACK) |
+
+### 3. The DUT: a DisplayPort source, sink, and wrapper on one abstract clock
+
+The DUT is `dp_formal`, an original link, sink, and wrapper written for the wiki. It contains three pieces: `dp_link`, a new design (it waits idle, takes an op on accept — kind, rate, lanes, mode, pixels, Mvid/Nvid, variant, AUX address/data/write/defer, DSC width/height/slices/bpp, MST stream/slots/action, power target, HPD event — then walks a master counter through the op's phase sequence — caps, program, TPS1 clock recovery, equalization, CDS for UHBR, align, and video idle for a bring-up; the same sequence twice with a failure wait and a fallback wait for a training failure; blanking start, MSA, active pixels, and blanking end for a frame; an AUX transaction (and a retry after a DEFER) for an AUX op; a DSC configuration for a DSC op; an MST action for an MST op; a power change for a power op; an HPD event for an HPD op; TPS1 clock recovery, equalization, CDS for UHBR, align, and video idle for a retrain; a reset phase for a reset — one abstract cycle per cycle, and pulses DONE on the expected cycle); `dp_sink`, a new design (it latches the op at accept and applies the op's end effects when the link signals done: a bring-up sets the rate, lane count, coding, and EQ pattern; a training failure falls back one rate; a frame records the MSA verdict and, if bad-framing, forces the link to RETRAIN; an AUX op records the reply and value; a DSC op records the configuration or the refusal; an MST op moves the slot totals; a power op moves the link to D3 or OFF; an HPD op sets or clears HPD and tears the link down on unplug; a retrain returns the link to VIDEO at the stored rate and lanes; a reset clears everything); and the wrapper `dp_formal`, which connects the link to the sink, computes the refusal verdicts from the sink's session at accept, holds the reference, and states the assumes and the thirty-eight asserts. There is no bridge: the link drives the sink directly on the op interface, because this topic proves the source and sink themselves. A reset at any cycle clears the link, the sink, and the reference, abandoning the in-flight op; a partially completed op never completes. One model clock cycle carries one abstract cycle: every phase duration is a cycle count, and the DONE and bound cycles take one cycle each with no phase on the wire. The AUX Manchester bit layer, the 128b/132b FEC encode/decode, the DSC encoder/decoder, HDCP, audio SDPs, fast training, non-transparent LTTPR hops, eDP PSR/ALPM, and Panel Replay are not in the SV: the link and sink prove the training order, the rate/lane/coding negotiation, the EQ pattern and CDS rules, the AUX reply rule, the MSA ratio, the frame delivery, the DSC slice model, the MST slot accounting, the power and HPD state machines, the fallback ladder, and the completion bound, and the Python model proves the same properties plus the anchor and the rate goldens. After a reset the SV holds the rate at 0 (no rate programmed); the Python model records it as unset until the next bring-up — a representation difference, not a behavioural one, and the wrapper's reference uses the SV's value.
+
+| Signal | Direction | Width | Meaning |
+| --- | --- | --- | --- |
+| clk | in | 1 | Single clock for the link and the sink (one abstract cycle per model cycle) |
+| rst_n | in | 1 | Active-low reset (asynchronous) |
+| req_valid | in | 1 | Op request present (wrapper drives; assumed only while the link can take it) |
+| kind_i | in | 4 | Op kind (0 HPD, 1 bring-up, 2 training failure, 3 frame, 4 AUX, 5 DSC, 6 MST, 7 power, 8 retrain, 9 reset) |
+| rate_i | in | 5 | Rate code for a bring-up / training failure (0x06 RBR, 0x0A HBR, 0x14 HBR2, 0x1E HBR3, 0x01 UHBR10, 0x04 UHBR13.5, 0x02 UHBR20) |
+| lanes_i | in | 3 | Lane count for a bring-up (1, 2, or 4) |
+| mode_i | in | 2 | Video mode for a frame (0 1080p60, 1 4K60) |
+| pixels_i | in | 128 | Up to 16 pixels, pixel 0 in the low 8 bits |
+| npix_i | in | 5 | Number of pixels in this frame, 0..16 |
+| mvid_i / nvid_i | in | 24 / 24 | Mvid / Nvid for a frame |
+| variant_i | in | 2 | Frame variant (0 good, 1 corrupt, 2 bad MSA, 3 bad framing) |
+| aux_addr_i | in | 20 | DPCD address for an AUX op |
+| aux_data_i | in | 8 | Write data for an AUX write |
+| aux_write_i | in | 1 | AUX op is a write (0 read) |
+| aux_defer_i | in | 1 | This AUX transaction is deferred once |
+| dsc_width_i / dsc_height_i | in | 13 / 13 | Picture width / height for a DSC op |
+| dsc_slices_i | in | 3 | Slice count for a DSC op (1..4) |
+| dsc_bpp_i | in | 5 | Bits per pixel for a DSC op (6..16) |
+| stream_i | in | 2 | MST stream for an MST op (0..3) |
+| slots_i | in | 7 | Slots for an MST op (1..64) |
+| mst_action_i | in | 1 | MST action (0 allocate, 1 remove) |
+| target_i | in | 1 | Power target for a power op (0 D0, 1 D3) |
+| event_i | in | 2 | HPD event (0 plug, 1 IRQ, 2 unplug) |
+| link_o | out | 3 | Link state this cycle |
+| rate_o / lanes_o / coding_o | out | 5 / 3 / 1 | Negotiated rate / lanes / coding (0 8b/10b, 1 128b/132b) |
+| eq_pat_o | out | 3 | EQ pattern (2 TPS2, 3 TPS3, 4 TPS4) |
+| msa_ok_o | out | 1 | MSA verdict of the last frame |
+| pixel_o / pixel_valid_o | out | 8 / 1 | Delivered pixel / pixel valid this cycle |
+| err_o | out | 1 | Error flag |
+| done_o | out | 1 | DONE pulse, one cycle, on the expected cycle |
+
+The timing note, derived first-hand from the link's master counter: an op accepted on cycle A0 has its first phase on the wire on A0+3 (the model's FIRST_OFFSET), and DONE on A0+32 for an HBR3 x4 bring-up (3 + 28 + 1), A0+36 for a UHBR20 bring-up (3 + 32 + 1), A0+77 for a UHBR20 training failure with UHBR13.5 fallback (3 + 73 + 1), A0+18 for a good 4-pixel frame (3 + 14 + 1) and A0+18 for a corrupt one (the last pixel flips; the span is the same), A0+16 for a bad-framing 2-pixel frame (3 + 12 + 1), A0+24 for a retrain at HBR3 (3 + 20 + 1), A0+8 for an HPD event, an AUX transaction, a DSC configuration, an MST action, and an accepted power change (3 + 4 + 1), A0+12 for a DEFER-then-ACK AUX transaction (3 + 4 + 4 + 1), A0+6 for a refused DSC, MST, power, or HPD op (3 + 2 + 1), and A0+7 for a reset (3 + 3 + 1) — each inside its bound of one cycle later. The Python model lands its DONE at the same cycle (start + max timeline end + 1) and its bound at start + max timeline end + 2; the checker verifies the model's numbers and the article records the SV derivation separately. A Verilator simulation smoke test of the RTL (not part of the article's code) drives six ops through the link alone — an HBR3 x4 bring-up, a good 4K60 frame, a corrupt 1080p60 frame, a bad-framing frame, a UHBR20 training failure, a reset — and passes: DONE spans 32, 18, 18, 16, 77, and 7 cycles exactly as the model predicts, all pixels deliver correctly (the good frame 01 02 03 04, the corrupt frame 05 06 07 09 with the last pixel flipped, the bad-framing frame 77 88), the bad-framing frame ends with the link in RETRAIN, the training failure ends in VIDEO at the UHBR13.5 fallback, and the reset ends in OFF. A second Verilator run with `--assert` drives the `dp_formal` wrapper itself over all sixty-one clean ops (C0–C60) and passes with no assert firing — the wrapper's thirty-eight asserts were executed, not just elaborated — and the session checks pass: the HBR3 bring-up negotiates 8.10 Gbps x4 with TPS4 and no CDS, the good 4K60 frame carries Mvid 22000 / Nvid 30000, the bad-framing frame forces RETRAIN and the retrain returns the link to VIDEO, the MAX_LINK_RATE AUX read returns 0x02, the illegal LINK_BW_SET write while trained is NACKed, the DEFER-then-ACK read returns the value on the retry, the DSC configuration of 2 slices at 8 bpp is accepted and the 16K60 at 16 bpp configuration is refused on bandwidth, the MST allocation fills 63 slots under HBR3 and the 64th is refused, the power op moves the link to D3 and the D0 op returns it to OFF with the config preserved, the HPD IRQ re-reads SINK_COUNT with no retrain, the UHBR20 bring-up runs the CDS phase and fills 64 MST slots, the training failure falls back to UHBR13.5, and the reset clears the config so the final HBR3 bring-up re-negotiates from scratch. The SV state count is 1721 bits — the link holds the 32-bit master counter, the 128-bit latched pixel register, and the kind/variant/refusal registers; the sink holds the session (link state, rate, lanes, coding, EQ pattern, DPCD registers, DSC state, MST totals, power, HPD) and the latched op plus the MSA verdict; the wrapper holds the cycle trackers, the latched op, the expected-after session, the pre-op config and MST totals, the CDS/EQ first-seen cycles, the fallback flag, and the phase-duration counters. That total was counted first-hand from the registers assigned in `always_ff` blocks in `dp_formal.sv` and verified by hand: every declaration assigned inside a clocked block, including output ports — the combinational next-state signals (`*_n`) are not counted. The hand count agrees exactly: link 236; sink 448; wrapper 1037.
+
+| Block | State bits |
+| --- | --- |
+| dp_link | 236 |
+| dp_sink | 448 |
+| dp_formal (wrapper: reference plus trackers) | 1037 |
+| Total | 1721 |
+
+The full formal file — link, sink, wrapper with all thirty-eight asserts and the assumes — is:
+
+```systemverilog
+<!-- DP-FORMAL-VERBATIM -->
+```
+
+### 4. The properties: proving a DisplayPort source and sink end to end — seventeen properties, three assumes
+
+The formal wrapper is `dp_formal`: it instantiates the link and the sink (no bridge), holds the reference (the expected phase durations, the expected rate, lane count, and coding, the expected AUX reply and value, the expected MSA ratio, the expected pixels, the expected DSC verdict, the expected MST totals, the expected power and HPD states, and the expected DONE cycle), tracks the expected op from the op acceptance and the observed interface only (never from the DUT's registers — the DUT's own counter cannot say which phase it was meant to be in), and states the properties. The wrapper tracks the expected op itself because the DUT's counter is internal — a link state carries no phase tag on the interface — so the wrapper recomputes the expectation from the accepted op and the observed interface: every op acceptance latches the expected op (kind, rate, lanes, mode, pixels, Mvid/Nvid, variant, AUX address/data/write/defer, DSC width/height/slices/bpp, MST stream/slots/action, power target, HPD event, DONE cycle, and the expected post-op session), every delivered pixel is compared against the expected pixel at that index, every phase change is timed against the expected duration, and one cycle after DONE the sink's session is compared against the expected post-op session. The environment assumptions are the load-bearing ones, stated as `assume` so the engine only considers executions a real environment can produce: an op holds at most 16 pixels (`a_npix`), because the pixel register is 128 bits wide; a bring-up names a valid rate at or below the sink's UHBR20 maximum with 1, 2, or 4 lanes (`a_rate`); and a reset is presented only with the link in VIDEO (`a_reset_video`) — the twin does not prove reset from D3 or RETRAIN, and the op programs reset from VIDEO only. There is NO termination-fairness assume, and that absence is the point: the link's master counter always terminates within DONE cycles, so the bound is a property of the DUT alone given the pixel-count bound. There is NO assumption that the sink ever accepts a particular op, and NO assumption about which phase a link state belongs to — the phase decoding is what `p_training`, `p_timing`, and `p_roundtrip` prove, and the completion timing is what `p_completion` proves. If a property fails, the fault is in the link or sink, never in the stimulus — the assume is what makes that sentence true. Two splits are stated here so neither is misread: the phase durations are model parameters, assumed in the wrapper's reference, while `p_timing` proves each phase lasts exactly its specified count; and reset is handled by `disable iff (!rst_n)` on every assert, not by a reset-first assume, because the DONE arithmetic uses cycle differences and needs no absolute cycle anchor. The properties table states each one in words, with the model's clean-run check count; the SystemVerilog listing carries the exact operators. The counts in section 7 are the model's counts. The thirty-eight SV asserts are written as single assert statements with boolean logic (no sequence operators), because the sequence AND operator is unsupported by Verilator SVA. The DONE sampling convention: the wrapper samples done at the posedge ending the done cycle, and its cycle counter at that edge reads accept + DONE — the same DONE the Python model states — so the wrapper expects accept + DONE and bounds it at accept + DONE + 1. The thirty-eight asserts cover the seventeen properties with finer splits: `p_link_end`, `p_link_order`, `p_agent_order`, `p_training_order`, `p_retrain_order`, `p_training_rate`, `p_training_flags`, `p_aux_value`, `p_aux_refused`, `p_msa_after`, `p_frame_phases`, `p_frame_badframing`, `p_dsc_after`, `p_dsc_refused`, `p_mst_refused`, `p_mst_limit`, `p_power_refused`, `p_hpd_refused`, `p_roundtrip`, `p_timing_link`, `p_timing_agent`, `p_timing_fn`, and `p_completion` are the finer splits of their parent properties.
+
+| Property | Checks (clean run) | What it states |
+| --- | --- | --- |
+| p_link | 217 | Every link-state transition while an op is active is one of the eleven legal pairs, and the link-before and link-after states agree with the checker's simulated session (one check per link phase, one per op for the link-before agreement, one per op for the link-after agreement) |
+| p_training | 13 | The training label order is caps, program, TPS1 CR, EQ, align, idle on every bring-up, training failure, and retrain, with clock recovery before equalization and the rate at least RBR (two checks per bring-up — label order and rate — two per training failure — label order and the fallback wait — one per retrain) |
+| p_rate | 122 | The rate, lane count, and coding after every op agree with the checker's simulated session (two checks per op: the config agreement and the link-after rate/lanes/coding) |
+| p_aux | 28 | The AUX reply, value, refused flag, and retry presence agree with the checker's simulated session (four checks per AUX op) |
+| p_msa | 115 | The MSA ratio reproduces the pixel clock exactly and the MSA snapshot after every op agrees with the checker's simulated session (three checks per frame — the Mvid/Nvid echo, the ratio verdict, the mode and clocks echo — plus one per op for the MSA-after snapshot) |
+| p_frame | 36 | Every delivered pixel equals the pixel that was sent (two checks per frame: the delivered pixels and the variant/mode/pixels echo) |
+| p_dsc | 69 | The DSC verdict, slice width, and refusal reason agree with the checker's simulated session, and the DSC snapshot after every op agrees (two checks per DSC op — the verdict and refused flag, the slice width and reason — plus one per op for the DSC-after snapshot) |
+| p_mst | 79 | The MST totals after every op agree with the checker's simulated session, and the refusal flag is exactly the over-limit rule (two checks per MST op — the refused flag, the totals-before and limit — plus one per op for the MST-after snapshot) |
+| p_power | 71 | The power state after every op agrees with the checker's simulated session, and the refusal flag is exactly the pre-op link-state rule (two checks per power op — the refused flag, the link-before — plus one per op for the power-after snapshot) |
+| p_hpd | 77 | The HPD state after every op agrees with the checker's simulated session, and the refusal flag is exactly the wrong-state rule (two checks per HPD op — the refused flag, the sink count — plus one per op for the HPD-after snapshot) |
+| p_cds | 69 | The CDS phase runs exactly on UHBR bring-ups, training failures, and retrains, and the EQ pattern after every op agrees with the checker's simulated session (one check per bring-up / training failure / retrain for the CDS presence, plus one per op for the EQ-pattern-after snapshot) |
+| p_fallback | 2 | A training failure drops exactly one rate down the ladder with the fallback wait inside the bound (two checks per training failure) |
+| p_timing | 626 | Every link and agent phase lasts its expected cycle count and the timelines are contiguous from offset 3 (two checks per phase) |
+| p_bound | 61 | DONE on the expected cycle and within the bound (one check per op) |
+| p_anchor | 1 | The anchor record equals the re-derived rate-code / EQ-pattern / CDS / DPCD / swing / pre-emphasis / HPD / DSC / MST / Mvid-Nvid anchor (one check per run) |
+| p_goldens | 12 | The seven 4-lane payload goldens and the three format fits, plus the two Mvid/Nvid anchors (twelve checks per run) |
+| p_error | 61 | No error flag is raised on a completed op (one check per op) |
+
+### 5. The .sby file: one clock, prove, smtbmc
+
+The proof file is `dp.sby`: one task (`prove`), `mode prove`, `depth 1000`, engine `smtbmc`, reading `dp_formal.sv` with `read_verilog -sv -formal` and preparing the top `dp_formal`. Depth 1000 is more than twelve times the longest bound span (78 cycles: a UHBR20 training failure with UHBR13.5 fallback, DONE at accept + 77, bound at accept + 78), so it covers the longest op with margin — exceeding the 3x rule the sibling topics use (the D-PHY topic uses depth 12000, about three times its 3913-cycle bound span). The model commands live as trailing comments in the `.sby` file (bare lines would be read as Yosys script commands) and in `run_sby_dp.sh`, as the sibling topics do.
+
+```text
+<!-- SBY-VERBATIM -->
+```
+
+```sh
+<!-- RUN-SBY-VERBATIM -->
+```
+
+### 6. Engines, depth, and what "proved" means here
+
+The engine is `smtbmc` (the SMT-based bounded model checker) in `prove` mode: it unrolls the design to the depth and asks the solver whether any property can fail within that unrolling. Depth 1000 is a starting depth, not a claim about what the solver will finish: SBY has not been run in this environment (SBY/Yosys are not installed here), so the verdicts in this article are the Python model's, not SBY's — the honesty note the sibling topics carry, restated here because it matters more than the numbers. What the Python model proves is the same seventeen properties, checked against the same op programs, with an independent checker that re-derives every expectation from the program itself (the link transitions, the training phase order and durations, the rate/lane/coding negotiation, the EQ pattern and CDS rules, the AUX reply rule, the MSA ratio, the frame delivery, the DSC slice model, the MST slot accounting, the power and HPD state machines, the fallback ladder, the error flags, and the completion bound). The SBY run is the remaining step: run `run_sby_dp.sh` where SBY 0.71 and Yosys 0.71 are installed, and the thirty-eight asserts either all hold to depth 1000 or the solver returns a counterexample trace naming the failing cycle. The depth covers the longest op in the programs (a training failure, bound span 78 cycles) more than twelve times over; a longer op cannot appear because the assume bounds the pixel count to 16 and the kind to a known kind. The 3-cycle first-phase offset and the 1-cycle bound margin are model parameters, not DUT work: the Python model's completion bound counts the phases one abstract cycle per clock, while the SV bound counts the master-counter cycles — the article states both bounds separately so neither is misread as the other.
+
+### 7. Worked example 1: the clean program — sixty-one ops, zero violations
+
+The clean program is built by `build_ops_dp.py` and run through the model and the checker in one command; it is the worked example because it exercises every op kind and every property. The program opens with an HPD plug, then an HBR3 x4 bring-up, then four frames — a good 4K60 frame, a corrupt frame, a bad-MSA frame, a bad-framing frame (link to RETRAIN) — then a retrain, then the AUX sequence — a MAX_LINK_RATE read (0x02), a LINK_BW_SET write while trained (NACK), an unimplemented-address read (NACK), a DEFER-then-ACK read, a read-only DPCD_REV write (NACK), a TRAINING_AUX_RD_INTERVAL write (ACK), an illegal-code LINK_BW_SET write while OFF (NACK) — then the DSC sequence — 2 slices at 8 bpp accepted, 3 slices at 8 bpp accepted, 16K60 at 16 bpp refused on bandwidth, 8K60 at 4 slices accepted — then the MST sequence — allocations filling 63 slots under HBR3, a 64th-slot allocation refused, a removal, a refill to 63 — then the power sequence — VIDEO to D3, a refused D3 while already in D3, D3 to D0, a retrain — then an HPD IRQ, an unplug, a plug, a UHBR20 x4 bring-up with the CDS phase, a UHBR frame, a UHBR DSC configuration, MST allocations filling 64 slots under 128b/132b, a 65th-slot allocation refused, a power cycle, a retrain, a reset, an illegal-code LINK_BW_SET write while OFF (NACK), a plug, a training failure from UHBR20 to UHBR13.5, a frame, an HPD unplug and plug, an HBR2 x2 bring-up, a frame, ten seeded-random frames (seed 20261210, good / corrupt / bad-MSA only), a reset, a plug, an HBR3 bring-up, and a tail frame. Composition: 4 bring-ups, 1 training failure, 18 frames, 7 AUX ops, 4 DSC ops, 9 MST ops, 5 power ops, 8 HPD ops, 3 retrains, 2 resets — 61 ops, 68 frame pixels, 313 phases, spanning cycles 1000–2479. The checker reports 1659 checks, 0 violations: p_link 217, p_training 13, p_rate 122, p_aux 28, p_msa 115, p_frame 36, p_dsc 69, p_mst 79, p_power 71, p_hpd 77, p_cds 69, p_fallback 2, p_timing 626, p_bound 61, p_anchor 1, p_goldens 12, p_error 61. The stress program (26 ops, seed 20261211: a plug, a UHBR10 bring-up, 16-pixel frames, a bad-MSA frame, a bad-framing frame plus retrain, an AUX status read and interval write, a DSC minimum-bpp configuration accepted and a 16K bandwidth-refused configuration, MST allocations to 64 slots, a refused 65th, a removal, a power cycle, a retrain, an HPD IRQ, six seeded-random frames) spans cycles 1000–1669 and reports 754 checks, 0 violations: p_link 99, p_training 4, p_rate 52, p_aux 8, p_msa 59, p_frame 22, p_dsc 30, p_mst 34, p_power 30, p_hpd 30, p_cds 29, p_fallback 0, p_timing 292, p_bound 26, p_anchor 1, p_goldens 12, p_error 26. Neither op program includes a slice-width-refused DSC op, so the slice-width divisibility rule is proved by the checker's contract recomputation, not by an op — the coverage note the article carries honestly.
+
+| Op | Kind | Phases | DONE (cycle) | Bound (cycle) |
+| --- | --- | --- | --- | --- |
+| C0 | hpd (plug, sink count 1) | 2 | 1008 | 1009 |
+| C1 | bringup (HBR3 x4, TPS4, no CDS) | 12 | 1050 | 1051 |
+| C2 | frame (good 4K60, 4 px: 10 20 30 40) | 8 | 1078 | 1079 |
+| C5 | frame (bad framing 4K60, 2 px: 77 88) | 8 | 1160 | 1161 |
+| C13 | dsc (2 slices, 8 bpp, accepted) | 2 | 1324 | 1325 |
+| C18 | mst (alloc stream 2, 23 slots, total 40 → 63) | 2 | 1412 | 1413 |
+| C29 | bringup (UHBR20 x4, TPS2 + CDS) | 14 | 1650 | 1651 |
+| C41 | train_fail (UHBR20 → UHBR13.5) | 22 | 1966 | 1967 |
+
+The Python model is the program runner:
+
+```python
+<!-- DP-MODEL-VERBATIM -->
+```
+
+The harness is the op-program runner:
+
+```python
+<!-- HARNESS-VERBATIM -->
+```
+
+The checker is the independent checker:
+
+```python
+<!-- CHECKER-VERBATIM -->
+```
+
+The op-program builder is:
+
+```python
+<!-- BUILD-OPS-VERBATIM -->
+```
+
+### 8. Fault injection: ten faults, each caught at its target property
+
+The checker takes the clean program, applies one fault at a time, and reports the violations each fault produces; a fault is caught when its target property fires at the faulted op. All ten faults are caught at their target property:
+
+| Fault | Target | Total violations | What the checker saw |
+| --- | --- | --- | --- |
+| tx_training_bad | p_training | 2 | The bring-up at C1 has its TPS1 clock-recovery phase relabelled EQ — the label order is broken (the second violation is a p_timing timing mismatch on the relabelled phase: the EQ phase lasts 6 cycles where 8 are expected) |
+| tx_rate_bad | p_rate | 3 | The bring-up at C1 negotiates HBR2 (rate 20) where HBR3 (rate 30) was programmed — the rate match and the config agreement both fire (the third violation is a p_error flag raised on the faulted op) |
+| tx_aux_bad | p_aux | 1 | The MAX_LINK_RATE read at C7 returns 0x1E (the HBR3 code) instead of 0x02 (the sink's UHBR20 code) — the AUX value check fires |
+| tx_msa_bad | p_msa | 2 | The good frame at C2 carries Mvid 22001 instead of 22000 — the ratio check fires, and the MSA verdict check fires because the frame is recorded as passing |
+| tx_frame_bad | p_frame | 1 | The corrupt frame at C3 delivers [AA 55 11 22] instead of [AA 55 11 23] — the last pixel is not the flipped pixel |
+| tx_dsc_bad | p_dsc | 2 | The bandwidth-refused DSC configuration at C13 is recorded as accepted — the verdict check fires, and the slice-width check fires because the refused configuration reports a slice width with no refusal reason |
+| tx_mst_bad | p_mst | 2 | The MST allocation at C18 records the totals [20, 20, 22, 0] instead of [20, 20, 23, 0] — one slot is lost (the second violation is a p_error flag raised on the faulted op) |
+| tx_power_bad | p_power | 2 | The power op at C22 records the link still in D0 (power 0) instead of D3 (power 1) — the power-after check fires (the second violation is a p_error flag raised on the faulted op) |
+| tx_hpd_bad | p_hpd | 2 | The HPD plug at C26 records HPD still clear instead of set — the HPD-after check fires (the second violation is a p_error flag raised on the faulted op) |
+| tx_bound_late | p_bound | 1 | The bring-up at C1 lands DONE at cycle 1053, 3 cycles late — the completion bound is broken (DONE 1050, bound 1051) |
+
+### 9. Reading an SBY verdict
+
+Run `run_sby_dp.sh` where SBY 0.71 and Yosys 0.71 are installed. The output to look for is the task status line: `status: PASS` means every one of the thirty-eight asserts held to depth 1000 — no counterexample exists within the unrolling. `status: FAIL` means the solver found a counterexample: the failing assert name and the cycle are printed, and the trace (in the `dp/` output directory) shows the stimulus that breaks it — read the trace from the cycle the assert fails, walking backwards to the op acceptance that set the expectation, and compare the expected phase durations, the expected rate, lane count, and coding, the expected AUX reply and value, the expected MSA ratio, the expected pixels, the expected DSC verdict, the expected MST totals, the expected power and HPD states, and the expected DONE cycle against what the DUT did. `status: ERROR` means the setup failed — a syntax error in the SV, a missing file, or an engine that cannot start — and no property was checked. `status: UNKNOWN` means the solver timed out before deciding: raise the depth in the `.sby` file only after checking that the failing property is not the bound itself (a bound failure at a higher depth is a real failure, not a solver limit). A `PASS` at depth 1000 proves the properties within the unrolling, not for all time: the bound span of the longest op is 78 cycles, so depth 1000 covers it more than twelve times, but an unbounded proof would need `depth` raised until the solver reports `PASS` with no unrolling limit, or a k-induction run. The Python model's clean, stress, and fault runs are the evidence that exists today; the SBY verdict is the step that turns them into a solver-checked proof.
+
+### 10. Pitfalls
+
+- TPS4 is NOT the UHBR pattern — TPS4 is the HBR3 (8b/10b) equalization pattern, mandatory for HBR3-capable sinks; TPS3 is for HBR2, TPS2 otherwise, and UHBR uses TPS1 then TPS2 plus the CDS phase. A model that programs TPS4 for UHBR20 trains the wrong pattern and passes its own wrong check.
+- The UHBR rate codes are non-monotonic — UHBR10 is 0x01, UHBR20 is 0x02, UHBR13.5 is 0x04. A decoder that orders rates by code value puts UHBR20 below UHBR13.5 and falls back to the wrong rate.
+- The MST slot limit depends on the coding — 63 slots under 8b/10b, 64 under 128b/132b, because under 128b/132b the metadata moves to a separate LLCP packet and all 64 slots are allocatable. A model that applies 63 everywhere refuses a legal 64th slot on a UHBR link.
+- A NACK is a refusal, not an error — a checker that flags every NACK as a failure will fail the clean program, because the twin NACKs illegal DPCD writes, unimplemented-address reads, and wrong-state LINK_BW_SET writes, and refuses over-limit MST allocations and wrong-state power and HPD ops.
+- The MSA ratio is exact — Mvid/Nvid must reproduce the pixel clock from the symbol clock as an exact fraction (22000/30000 for 4K60, 11000/40000 for 1080p60). A model that checks the ratio in floating point, or that rounds, passes a Mvid off by one.
+- A bad-framing frame forces RETRAIN — a model that returns the link to VIDEO after a bad-framing frame lets the next op run on a link that should be recovering, and the checker catches it at the op after the bad-framing frame.
+- A corrupt frame flips exactly the last pixel — a model that flips a middle pixel, or that flips the pixel and still records the frame as good, breaks the frame property even though the delivered byte count looks right.
+- A reset is proved from VIDEO only — the twin's `a_reset_video` assume says so, and the op programs reset from VIDEO only; a reset from D3 or RETRAIN is out of scope and must not be claimed.
+- DP 2.1a was announced January 8, 2024 (DP54 replaces DP40, UHBR13.5 over a 2 m passive cable), while a VESA October 2025 workshop deck dates its release December 2023 — the twin pins the announcement date and nothing depends on the release day.
+- DP 2.1b was announced January 6, 2025 (DP80LL active cables, UHBR20 up to 3 m) and the VESA FAQ says it supersedes 2.1a, but VESA's October 2025 deck still lists 2.1a as the latest active version — the twin pins versions through 2.1a only and records 2.1b without proving it.
+- The AMD "5 training retries and 100 clock-recovery polls per attempt" figure could not be verified first-hand and is stated as the background topic's example, not as a proved number — the twin uses its own model-parameter retry caps.
+- The phase durations are model parameters, not spec timeouts — the twin proves the completion bound against the model's own durations, and a reader who cites 6 cycles for TPS1 clock recovery as a DisplayPort timeout is misreading the article.
+- The DisplayPort specification itself was not read (VESA members-only) — every protocol fact in this topic comes from the wiki's background topic and the public sources listed below, and a claim that cannot be traced to one of them is left out.
+- The 128b/132b FEC encode/decode and the DSC encoder/decoder are not proved — the twin proves the coding negotiation, the DSC slice model, and the main-link framing, not the FEC or the DSC bitstream itself.
+- HDCP, audio SDPs, fast training, non-transparent LTTPR hops, eDP PSR/ALPM, and Panel Replay are named only — none is in the programs and none must be claimed.
+
+### Summary
+
+Formal DisplayPort verification proves a DisplayPort source and sink against seventeen properties — link-state legality, training order, rate/lane/coding negotiation, the AUX reply rule, the MSA ratio, frame delivery, the DSC slice model, MST slot accounting, power states, HPD states, the CDS rule, the fallback ladder, phase timing, the public anchor, the rate goldens, the error flags, and the completion bound — over a clean program of 61 ops (1659 checks, 0 violations) and a stress program of 26 ops (754 checks, 0 violations), with ten fault injections each caught at its target property, and a SystemVerilog model of 1721 state bits whose thirty-eight asserts were executed clean in a Verilator smoke test. The SBY run is pending: run `run_sby_dp.sh` where SBY 0.71 and Yosys 0.71 are installed.
+
+### Sources
+
+- The wiki's background topic, `draft-displayport-verification.md` (hidden_files, 38,415 bytes, read fully) — the primary source for every protocol fact in this topic: the version history, the link rates and codings, the DPCD register map, the training sequence, the swing and pre-emphasis levels, the HPD windows, the MSA and Mvid/Nvid anchors, the DSC slice model, the MST slot accounting, and the power states. The DisplayPort specification itself is VESA members-only and was NOT read.
+- VESA, DisplayPort 2.0 press release (June 26, 2019) and DisplayPort 2.1 press release (October 17, 2022) — the version dates. Public-source check done 2026-12-07.
+- VESA, DisplayPort 2.1a announcement (January 8, 2024) — DP54 replaces DP40, UHBR13.5 over a 2 m passive cable; DP 2.1b announcement (January 6, 2025) — DP80LL active cables, UHBR20 up to 3 m, recorded not proved. Public-source check done 2026-12-07.
+- VESA, DisplayPort FAQ and October 2025 workshop deck — the UHBR payloads (77.37 Gbps for UHBR20), the DSC mandate in DP 2.1, Panel Replay in DP 2.1, and the 2.1a/2.1b dating note. Public-source check done 2026-12-07.
+- Linux kernel DRM drivers (i915, AMD dc_link_dp.c, drm_dp_helper, drm_dsc.h) — the DPCD register map, the training sequence, the MST 63/64 slot rule, the Mvid/Nvid model, and the DSC slice model. Public-source check done 2026-12-07.
+- AMD, PG299 / PG300 / PG233 — the sink capability model. Public-source check done 2026-12-07.
+- TI, E2E FAQ TDP142 — the swing and pre-emphasis levels and the drive envelope. Public-source check done 2026-12-07.
+- Cadence blog and billauer.se — the link-training sequence and the AUX transaction model. Public-source check done 2026-12-07.
+- Wikipedia, "Display Stream Compression" — the DSC slice model and the PPS size. Public-source check done 2026-12-07.
+- SymbiYosys 0.71 and Yosys 0.71 — versions reused from the AXI4-Lite slave topic's first-hand verification (2026-12-03), exactly as the sibling formal topics do; the SBY run for this topic is pending, not claimed.
+- Corrections made while building this topic: (1) the link transitions are eleven, not nine — the checker caught RETRAIN to TRAIN and D3 to OFF missing from the legal-transition table; (2) the AUX reply rule was strengthened — LINK_BW_SET, LANE_COUNT_SET, and TRAINING_PATTERN_SET writes are NACKed while the link is not OFF, and SET_POWER_STATE writes are NACKed; (3) the anchor max_rate was corrected from 0x1E to 0x02 — the sink is UHBR20, whose code is 0x02, and the UHBR codes are non-monotonic; (4) the model session MSA holds the RECEIVED Mvid (Mvid + 1 for a bad-MSA frame); (5) the power refusal is decided from the pre-op link state; (6) MST remove ops carry slots = 0; (7) the selftest rate-table check tests real relationships, and the golden helpers were added; (8) the state-bit map was corrected — rate fields are 5 bits, the sink DPCD is 96 bits, a dict key collision on the latched-op DSC keys was fixed, the link latches the HPD event (2 bits) and derives the power target from the before-state, and the wrapper `fb_seen` tracker was added (1 bit, wrapper 1036 to 1037, total 1720 to 1721); (9) the SV timing function was corrected — the UHBR20 training-failure span is 73 cycles (not 79), a 4-pixel frame spans 14 cycles (not 12), the HBR3 bring-up spans 28, the UHBR20 bring-up spans 32, a retrain at HBR3 spans 20, the fallback wait of 6 cycles sits inside the 10-cycle bound, and AUX_TX plus AUX_RETRY is 8 cycles; (10) the SV `fn_end_link` parameter `event` was renamed to `evt` (reserved keyword); (11) the wrapper's `fn_end_link` call passed the 2-bit variant as the 1-bit bad-framing flag, so a corrupt frame (variant 1, LSB 1) would have been treated as bad-framing — fixed to an explicit bad-framing comparison; (12) the sink lane-status for a retrain used the op's lanes instead of the stored lanes — fixed with a stored-lanes register; (13) the SV golden check for UHBR13.5 overflowed 17 bits (7737 × 1350 = 10,444,950 wrapped, so the golden read 45 instead of 5222) — recomputed in 32 bits with explicit widening; (14) the wrapper's expected-HPD-after computation returned 0 for an HPD IRQ (treating every non-plug as an unplug) — fixed so an IRQ leaves HPD unchanged; (15) the wrapper's expected-lanes-after computation for a training failure used the stored lanes — fixed, because the sink and the model take the op's lanes; (16) the wrapper's expected-MSA-ok computation cleared on an HPD unplug, but the sink persists the last frame's verdict — fixed to persist except on a frame or a reset; (17) the lint fixes were made as fixes, not suppressions — MST refusal comparisons use 9-bit operands, the coding function uses named constants, the link error output names the frame variants, the MST remove action is used in the expected-MST combinational, the TPS1 pattern clear uses the named constant, and the SET_POWER_STATE DPCD read returns the power register; (18) the `p_training_flags` assert was missing one close parenthesis — fixed.
+- Discrepancies recorded: (1) TPS4 is NOT the UHBR pattern — the background topic says TPS4 is the UHBR pattern, but TPS4 is the HBR3 (8b/10b) equalization pattern, mandatory for HBR3-capable sinks; UHBR uses TPS1 then TPS2 plus the CDS phase; the twin models the corrected rule; (2) MST 63 slots is the 8b/10b rule only — under 128b/132b the metadata goes in a separate LLCP packet, so all 64 slots are allocatable; the twin models 63 for 8b/10b and 64 for 128b/132b; (3) DP 2.1a dating — announced January 8, 2024, but a VESA October 2025 workshop deck dates its release December 2023; the twin pins the announcement date; (4) DP 2.1b announced January 6, 2025, and the VESA FAQ says it supersedes 2.1a, but VESA's October 2025 deck still lists 2.1a as the latest active version; the twin pins versions through 2.1a and records 2.1b without proving it; (5) the background topic's AMD-driver claim of 5 training retries and 100 clock-recovery polls per attempt could NOT be verified first-hand; the twin states it as the background's example and uses its own model-parameter retry caps; the DP 1.4 spec maximum for clock-recovery retries is 10 (i915 comment); (6) the 4K240 / 8K60 / 16K60 figures were verified with no discrepancy; (7) no other discrepancy was found among the checked facts (rates, encodings, DPCD map, training sequence, HPD windows, Mvid/Nvid, DSC, MST ACT, D0/D3, LTTPR 0xF0000).
+- Claims left out as unverifiable: the DisplayPort specification itself (VESA members-only, not read); DP 2.1b; the DP 2.1a release day; the per-phase training timeouts; the AMD 5/100 retry figures; the DP 2.1 link-layer CTS since 2021; the DSC DPCD addresses beyond 0x00060; HDCP, audio, fast training, non-transparent LTTPR, eDP PSR/ALPM, and Panel Replay (named only); the 128b/132b FEC encode/decode and the DSC bitstream.
+## Formal Thunderbolt verification — proving link training, tunneling, security levels, bandwidth allocation, and a completion bound for a Thunderbolt router with SymbiYosys (SBY)
+
+*Area: testbench · Date: 2026-12-07*
+
+### What it is / when you reach for it
+
+Formal Thunderbolt verification is the proof for the Thunderbolt side of the wiki that the background topic explicitly leaves unproved: a Thunderbolt host router and device router, proved end to end — every lane-adapter state transition a legal one, the link bring-up phases in order (sideband discovery, five-phase lane initialization, training, lane bonding, idle) and at their durations, the negotiated generation, lane count, and coding matching the cable and the partner's caps, every config-space transaction answered with exactly the reply the router configuration map requires, every authorization decided by the security level and the challenge-response arithmetic, every path setup and teardown moving the path table and the credit budget exactly, every tunnel setup and teardown moving the tunnel table and the DisplayPort reservation exactly, every delivered packet equal to the packet that was sent, a corrupt packet flipping exactly the last byte, a held packet delivering nothing new, the power and TMU state machines moving only on their legal transitions, the fallback ladder dropping exactly one generation on a training failure, and every op completing on its expected DONE cycle inside its bound. You reach for it when you have the Thunderbolt router described — the background topic covers the Thunderbolt 3/4/5 protocol in prose, and the sibling topics prove SPI, UART, I2C, classic CAN, CAN FD, FlexRay, LIN, J1939, UDS, SOME/IP, SOME/IP-SD, Ethernet MAC, I3C, MIPI CSI-2/DSI, PCIe TLP, NVMe queues, C-PHY, D-PHY, USB4, CXL, and DisplayPort formally — and the Thunderbolt router itself is still unproved: a link that trains in the wrong order, negotiates Gen 4 over a 2 m passive cable, answers an illegal route write with an ACK, builds a PCIe tunnel before authorization, reserves a third 4K60 stream against an HBR3 ceiling, or delivers a held packet as new can still pass a simulation that only checks the delivered bytes, and only the link, training, rate, config, authorization, path, tunnel, packet, power, TMU, security, fallback, timing, and bound properties watch the router's decisions. The DUT is `tb_formal`, an original link, router, and wrapper written for the wiki — no copied IP — and the proof is written, model-checked, and waiting on its SBY run (see the honesty note in section 6). This topic is the direct sibling of the Formal USB4 verification topic, which proves the USB4 router side; this topic proves the Thunderbolt router side, and the two twins disagree in exactly the places the protocols do (see the discrepancies in Sources). Three scope limits are stated up front and matter for everything that follows: the proof covers one host router plus one device router plus one link (path and tunnel tables of 4 entries each) — a second device router, a branch device, or a retimer hop is not modelled, and a retimer is named, not trained; the sideband AT/RT transaction bit layer, the Gen 4 TS1–TS4 bit patterns, RS-FEC encode/decode, and the DP/PCIe/USB3 payload codecs are stated as context, not modelled — the twin proves the config-space reply rule, the training sequence, the tunnel contract, and the bandwidth reservation, and the bit-level encoding is the contract the PHY and the codecs must carry; and the per-phase training timeouts are model parameters in abstract cycles, not spec timeouts — the twin proves the completion bound against its own durations. NOT proved: HDCP, audio, Bandwidth Boost (named only — the twin proves the symmetric 80 Gbps link), CL2 (named only — the twin proves the seven Gen 2/3 states), the exact per-phase training timeouts, and the 20-bit route-string wire format (the twin proves the decode logic; the USB4 wire format is wider — see the discrepancies in Sources). The model parameters are the phase durations in abstract cycles (one model clock = one abstract cycle), the first op's start (cycle 1000), the gap between ops (10 cycles), the first-phase offset (3 cycles), and the completion bound margin (1 cycle).
+
+### 1. Versions pinned: SBY 0.71 / Yosys 0.71
+
+| Tool | Version | Released / tagged | Age on 2026-12-07 |
+| --- | --- | --- | --- |
+| SymbiYosys (SBY) | 0.71 | tagged 2026-11-10 | 27 days |
+| Yosys | 0.71 | released 2026-11-12 | 25 days |
+| Yosys | 0.70 | released 2026-10-13 | 55 days |
+
+These versions are REUSED from the sibling formal topics, not re-verified here: they were verified first-hand against primary sources in the AXI4-Lite slave topic on 2026-12-03 (SBY v0.71 tagged 2026-11-10, GitHub release page; Yosys 0.71 released 2026-11-12, fpgaguide.com; Yosys 0.70 released 2026-10-13, yowasp-yosys PyPI history, corroborated by openhwexplorer's Oct 13, 2026 Yosys 0.70 note), and the SPI, UART, I2C, classic CAN, CAN FD, FlexRay, LIN, J1939, UDS, SOME/IP, SOME/IP-SD, Ethernet MAC, I3C, MIPI CSI-2/DSI, PCIe TLP, NVMe queue, C-PHY, D-PHY, USB4, CXL, and DisplayPort siblings reuse them. The ages above were computed two ways (date subtraction and ordinal difference) and agree: SBY 0.71 is 27 days old, Yosys 0.71 is 25 days old, Yosys 0.70 is 55 days old, all as of 2026-12-07. The matching-releases rule still holds: SBY and Yosys must be upgraded together — a Yosys 0.71 with an older SBY, or the reverse, is the configuration that produced the `KeyError: 'asserts'` failure in the formal.org tutorial the wiki's SBY topic cites, restated here with attribution. The Thunderbolt topic adds nothing to that rule; it inherits it.
+
+### 2. What formal proves about a Thunderbolt router — and what it does not
+
+A Thunderbolt link is a lane-adapter state machine in exactly one of seven states, and a Thunderbolt router is a configuration space with a path table, a tunnel table, a security level, and a TMU, and the proof is end to end: the properties read the wrapper's own reference (the expected phase durations, the expected generation, lane count, and coding, the expected config reply and value, the expected authorization verdict, the expected path and tunnel tables, the expected packets, the expected power and TMU states, and the expected DONE cycle), never the DUT's registers alone — that is the only way to state them for this router, because a link state carries no phase tag on the interface, and the DUT's own counter cannot say which phase it was meant to be in. The seventeen properties below are stated in SystemVerilog Assertions in `tb_formal.sv` (forty asserts, twelve assumes) and checked every cycle by the Python model against the same op programs.
+
+- The proof covers link legality: every lane-adapter state transition while an op is active is one of the eighteen legal pairs — so a link that jumps from Training straight to CL0, or from CL0s straight to CL0, is caught at that transition. A hold (the same state twice) is exempt, as in the model.
+- The proof covers training: the phases run in order (discovery, lane initialization, training, bonding, idle) on every bring-up, training failure, and retrain, the Gen 4 training runs TS1–TS4 in order, and the negotiated generation is within the cable and partner caps with 1 or 2 lanes — so a link that bonds before training, or that negotiates Gen 4 over a 2 m passive cable, is caught at that op.
+- The proof covers the rate: after a bring-up or a training failure the generation, lane count, and coding match the negotiation (64b/66b for Gen 2/Gen 3, PAM-3 with RS-FEC for Gen 4), and the config agreement check also fires — so a Gen 4 bring-up recorded at Gen 3, or a PAM-3 link recorded as 64b/66b, is caught at that op.
+- The proof covers config space: a read of an implemented address is ACKed with the register's value, a read of an unimplemented address is NACKed, a write to a read-only register is NACKed, a write of a security level above SL4 is NACKed, a write of a route above the 20-bit maximum is NACKed, a write to an adapter register while that adapter's tunnel is active is NACKed, and a DEFER is answered once and then ACKed on the retry — so a route write of 135168 answered with an ACK, or a security-level write of 9 answered with an ACK, is caught at that op. A NACK is a refusal, not an error.
+- The proof covers authorization: an authorize records the UUID, a challenge presents the challenge value, a respond with the matching response authorizes and saves the key, a respond with the wrong response is refused, and a revoke clears the authorization — so a PCIe tunnel built before authorization, or a wrong-response authorize recorded as authorized, is caught at that op.
+- The proof covers paths: a path setup records the hop, ports, protocol, and 16-credit budget, a path teardown refuses while credits are still held, and a credit return zeroes the used credits — so a path that keeps its credits after teardown, or a setup that records the wrong hop, is caught at that op.
+- The proof covers tunnels: a tunnel setup records the type, path, and reservation, a DP tunnel reserves exactly 12.8 Gbps per stream against the link's DP ceiling, a third stream against an HBR3 ceiling is refused, a teardown refuses while the path still holds credits, and every tunnel's reservation adds exactly to the allocated total — so a DP tunnel that reserves 40001 Mbps on top of 37370 already allocated against the 77370 ceiling, or a teardown that forgets its reservation, is caught at that op.
+- The proof covers packets: every delivered packet equals the packet that was sent, a corrupt packet flips exactly the last byte, and a held packet delivers nothing new — so a packet corrupted in the tunnel, or a held packet delivered as new, is caught at that packet.
+- The proof covers power: CL0 to CL0s is allowed (link to CL0s, config preserved), CL0s or CL1 to wake is allowed (link back to CL0), and every other power op is refused with the link unchanged — so a wake requested while already in CL0, or a CL0s entry that clears the stored config, is caught at that op.
+- The proof covers TMU: the TMU starts off, HiFi is required while a DP tunnel is active, Normal is refused while a DP tunnel is active, and the mode after every op agrees with the checker's session — so a Normal-mode request accepted under an active DP tunnel, or a DP tunnel built while the TMU is still off, is caught at that op.
+- The proof covers security: a PCIe or networking tunnel needs PCIe allowed at setup time (never under SL3/SL4, after authorization under SL1/SL2, always under SL0), a DP or USB3 tunnel needs DP/USB allowed, and no PCIe tunnel is ever set up at SL3/SL4 — so a PCIe tunnel built under SL4, or a DP tunnel built before authorization under SL1, is caught at that op.
+- The proof covers the fallback: a training failure drops exactly one generation down the ladder (Gen 4 to Gen 3) with the fallback wait inside the 10-cycle bound — so a Gen 4 failure that lands on Gen 2, or a fallback wait stretched past the bound, is caught at that op.
+- The proof covers phase timing: every link and agent phase lasts exactly its specified cycle count and the timelines are contiguous from offset 3 — so a training phase cut to 6 cycles against 8, or a fallback wait stretched to 25 cycles against 6, is caught at that phase.
+- The proof covers the public anchor: the three generation rows (Gen 2 20 Gbps 64b/66b, Gen 3 40 Gbps 64b/66b, Gen 4 80 Gbps PAM-3 with RS-FEC), the fallback ladder, the five cable limits, the five security levels, the 20-bit route parameters, the TMU modes, the six-device chain limit, the link-up budget, and the networking and DP-stream reservations equal the checker's re-derived anchor — so the public numbers the community can check without the members-only spec are proved, not just asserted.
+- The proof covers the rate goldens: the three PCIe x4 data rates (Gen 2 16000, Gen 3 31507, Gen 4 63015 Mbps), the Thunderbolt 5 total (80 + 80 = 120 + 40 = 160 Gbps both ways), the HBR3 payload (25920 Mbps), the two-streams-fit / three-streams-refused reservation arithmetic, the 4K60 visible-pixel rate (11943 Mbps), and the stress over-ceiling arithmetic (57370 − 20000 + 40001 = 77371 against the 77370 ceiling) — so a rate claim that does not reproduce from the link rate and the framing fractions is caught at that golden.
+- The proof covers the error flag: the recorded error flag agrees with the violations the checker derived for that op — so an op that fails silently, or flags an error it did not have, is caught at that op.
+- The proof covers the completion bound: on every DONE pulse, the DONE cycle is the reference's expected DONE cycle (accept + 3 + phase durations + 1) and the bound cycle is one later — so an op that completes early or late is caught at DONE.
+
+The twin-proven figures the proof's numbers rest on are the seven lane-adapter states, the eighteen legal transitions, the three generations with their codings and PCIe x4 data rates, the five cable limits, the five security levels with their PCIe and DP/USB gates, the 20-bit route parameters, the TMU modes, the six-device chain limit, the link-up budget, the 16-credit path budget, the 12.8 Gbps DP-stream reservation, and the format-fit goldens. The honesty note: the Thunderbolt specification itself is not public and was NOT read — every spec-numbered fact here comes from the wiki's own background topics `draft-thunderbolt-verification` and `draft-thunderbolt5-verification`, the USB4 v2.0 specification (publicly mirrored, read first-hand for the LASM states and the route string — see Sources), or the public sources in Sources. Where a figure could not be verified from a public source first-hand (notably the per-phase training timeouts and the 1200–1500 ms link-up total), the twin uses model parameters in abstract cycles and says so. Two coverage notes: the clean program includes a refused packet op only in stress (S11, credits exhausted) — the packet refusal rule is proved by the checker's contract recomputation on the clean run and by the S11 op on the stress run; and the clean program DOES include a training-failure op (C35, Gen 4 to Gen 3, DONE span 75, bound 76) — the longest bound span in the topic, which sets the SBY depth argument.
+
+| LASM state | Meaning |
+| --- | --- |
+| Disabled | Link off (Lane Disable set) |
+| CLd | Transmitter and receiver inactive |
+| Training | Symbol synchronization and lane-parameter transfer (Gen 2/3 LOCK1/LOCK2/TS1/TS2; Gen 4 TS1–TS4) |
+| Bonding | Bonds two single-lane links into a symmetric link (Gen 2/3 only) |
+| CL0 | Can transmit and receive transport layer packets |
+| CL0s | Low-power state |
+| CL1 | Low-power state |
+
+| Generation | Link rate | Coding | PCIe x4 data | DP ceiling |
+| --- | --- | --- | --- | --- |
+| Gen2 | 20000 Mbps | 64b/66b | 16000 Mbps | 17280 Mbps |
+| Gen3 | 40000 Mbps | 64b/66b | 31507 Mbps | 25920 Mbps |
+| Gen4 | 80000 Mbps | PAM-3 + RS-FEC | 63015 Mbps | 77370 Mbps |
+
+| Cable | Negotiated generation |
+| --- | --- |
+| tb3_passive_0.8m | Gen3 |
+| tb3_passive_2m | Gen2 |
+| tb3_active_2m | Gen3 |
+| tb4_univ_2m | Gen3 |
+| tb5_passive_1m | Gen4 |
+
+| Security level | Kernel name | PCIe | DP / USB3 |
+| --- | --- | --- | --- |
+| SL0 | none | always | always |
+| SL1 | user | after_auth | after_auth |
+| SL2 | secure | after_auth | after_auth |
+| SL3 | dponly | never | always |
+| SL4 | usbonly | never | always |
+
+| Phase | Model cycles | What it is |
+| --- | --- | --- |
+| disc | 4 | Sideband / cable discovery |
+| init | 10 | Lane initialization, phases 1–5 (2 cycles each) |
+| train | 8 / 12 | Training ordered sets (8 Gen 2/3, 12 Gen 4 TS1–TS4) |
+| bond | 4 | Lane bonding |
+| idle | 2 | CL0 idle |
+| fail | 25 | Training failure wait |
+| fb_wait | 6 | Fallback wait inside the 10-cycle bound |
+| train_b | 8 | Second training at the fallback generation |
+| bond_b | 4 | Second bonding at the fallback generation |
+| idle_b | 2 | Second idle at the fallback generation |
+| cr_ret | 2 | Credit return |
+| hdr | 2 | Packet header |
+| data | 2 + 1 per packet | Packet data |
+| tail | 2 | Packet tail / CRC |
+| hold | 4 | Packet hold, or a refused op (2 for a TMU refusal) |
+| cfg_tx | 4 | Config-space transaction (8 with a DEFER retry) |
+| auth | 4 | Authorize |
+| chall | 4 | Challenge |
+| resp | 4 | Respond |
+| path_adap | 4 | Path setup: adapter check |
+| path_cfg | 4 | Path setup: path configure |
+| path_en | 2 | Path setup: enable |
+| path_down | 4 | Path teardown |
+| tun_cfg | 4 | Tunnel setup: configure |
+| tun_en | 2 | Tunnel setup: enable |
+| tun_down | 4 | Tunnel teardown |
+| tmu_cfg | 4 | TMU configuration |
+| pwr | 4 | Power-state entry |
+| pwr_wake | 4 | Power-state wake |
+| down | 4 | Link down (unplug) |
+| reset | 3 | Reset |
+
+| Quantity | Value |
+| --- | --- |
+| Gen2 link / PCIe x4 / DP ceiling | 20000 / 16000 / 17280 Mbps |
+| Gen3 link / PCIe x4 / DP ceiling | 40000 / 31507 / 25920 Mbps |
+| Gen4 link / PCIe x4 / DP ceiling | 80000 / 63015 / 77370 Mbps |
+| Thunderbolt 5 total (both ways) | 160 Gbps (80 + 80, or 120 + 40 asymmetric) |
+| Networking (ThunderboltIP) | 10000 Mbps |
+| DP stream reservation | 12800 Mbps |
+| Path credit budget | 16 |
+| Route string | 20 bits, five 4-bit fields, most significant nibble first |
+| Daisy-chain limit | 6 devices |
+| Link-up budget | Phase 5 up to 1000 ms, total 1200–1500 ms (derived allowance) |
+| TMU modes | off (default) / HiFi / Normal; DP requires HiFi |
+
+| Config address | Register | Access |
+| --- | --- | --- |
+| 0x0 | VENDOR | Read-only (0x1234) |
+| 0x1 | DEVICE | Read-only (0x5678) |
+| 0x2 | UUID_LO | Read-only |
+| 0x3 | UUID_HI | Read-only |
+| 0x4 | PORTS | Read-only (4) |
+| 0x5 | SEC_LEVEL | Write, SL0–SL4 only |
+| 0x6 | ROUTE | Write, at most 0xFFFFF |
+| 0x7 | TMU | Read-only |
+| 0x8 | ADAP_PCIE | Write, refused while a PCIe tunnel is active |
+| 0x9 | ADAP_DP | Write, refused while a DP tunnel is active |
+| 0xA | ADAP_USB3 | Write, refused while a USB3 tunnel is active |
+| 0xB | ADAP_NET | Write, refused while a networking tunnel is active |
+| 0xC | LINK_GEN | Read-only |
+| 0xD | LINK_STATUS | Read-only |
+| 0xE | TUNNEL_COUNT | Read-only |
+| 0xF | DP_RESERVED | Read-only |
+
+### 3. The DUT: a Thunderbolt link, router, and wrapper on one abstract clock
+
+The DUT is `tb_formal`, an original link, router, and wrapper written for the wiki. It contains three pieces: `tb_link`, a new design (it waits idle, takes an op on accept — kind, generation, lanes, cable, config address/data/write/defer, authorization action/UUID/response, path/tunnel ids and types, reservation, hop/ports, packets, variant, power target, TMU mode, hot-plug event — then walks a master counter through the op's phase sequence — discovery, lane initialization, training, bonding, and idle for a bring-up; the same sequence twice with a failure wait and a fallback wait for a training failure; a header, data, and tail for a packet; a config transaction (and a retry after a DEFER) for a config op; an authorize, challenge, or respond phase for an authorization op; adapter check, configure, and enable for a path setup; configure and enable for a tunnel setup; a power entry or wake for a power op; a TMU configuration for a TMU op; a reset phase for a reset — one abstract cycle per cycle, and pulses DONE on the expected cycle); `tb_router`, a new design (it latches the op at accept and applies the op's end effects when the link signals done: a bring-up sets the generation, lane count, and coding; a training failure falls back one generation; a config op records the reply and value; an authorization op records the authorization state and the saved key; a path op moves the path table and the credit budget; a tunnel op moves the tunnel table and the DP reservation; a packet op records the delivered packets; a power op moves the link to CL0s/CL1 or wakes it; a TMU op moves the TMU mode; a hot-plug op sets or clears HPD and tears the link down on unplug; a retrain returns the link to CL0 at the stored generation and lanes; a reset clears everything); and the wrapper `tb_formal`, which connects the link to the router, computes the refusal verdicts from the router's session at accept, holds the reference, and states the assumes and the forty asserts. There is no bridge: the link drives the router directly on the op interface, because this topic proves the router itself. A reset at any cycle clears the link, the router, and the reference, abandoning the in-flight op; a partially completed op never completes. One model clock cycle carries one abstract cycle: every phase duration is a cycle count, and the DONE and bound cycles take one cycle each with no phase on the wire. The sideband AT/RT bit layer, the Gen 4 TS1–TS4 bit patterns, RS-FEC encode/decode, HDCP, audio, and the DP/PCIe/USB3 payload codecs are not in the SV: the link and router prove the training order, the generation/lane/coding negotiation, the config reply rule, the authorization rule, the path and tunnel tables, the packet delivery, the power and TMU state machines, the security gate, the fallback ladder, and the completion bound, and the Python model proves the same properties plus the anchor and the rate goldens. After a reset the SV holds the generation at 0 (no generation programmed); the Python model records it as unset until the next bring-up — a representation difference, not a behavioural one, and the wrapper's reference uses the SV's value.
+
+| Signal | Direction | Width | Meaning |
+| --- | --- | --- | --- |
+| clk | in | 1 | Single clock for the link and the router (one abstract cycle per model cycle) |
+| rst_n | in | 1 | Active-low reset (asynchronous) |
+| req_valid | in | 1 | Op request present (wrapper drives; assumed only while the link can take it) |
+| req_ready | out | 1 | Link can take an op |
+| kind_i | in | 4 | Op kind (0 hotplug, 1 bringup, 2 train_fail, 3 retrain, 4 cfg, 5 auth, 6 path, 7 tunnel, 8 packet, 9 credit, 10 power, 11 tmu, 12 reset) |
+| gen_i | in | 2 | Generation for a bring-up / training failure (0 Gen2, 1 Gen3, 2 Gen4) |
+| lanes_i | in | 2 | Lane count for a bring-up (1 or 2) |
+| cable_kind_i | in | 3 | Cable kind (0 tb3_passive_0.8m, 1 tb3_passive_2m, 2 tb3_active_2m, 3 tb4_univ_2m, 4 tb5_passive_1m) |
+| cable_len_i | in | 5 | Cable length in decimetres |
+| addr_i | in | 8 | Config-space address for a cfg op |
+| data_i | in | 20 | Write data for a cfg op |
+| is_write_i | in | 1 | Cfg op is a write (0 read) |
+| defer_i | in | 1 | This cfg transaction is deferred once |
+| auth_action_i | in | 2 | Auth action (0 authorize, 1 challenge, 2 respond, 3 revoke) |
+| uuid_i | in | 32 | UUID for an auth op |
+| response_i | in | 32 | Challenge response for an auth respond |
+| path_id_i | in | 2 | Path id for a path / credit op |
+| tun_id_i | in | 2 | Tunnel id for a tunnel / packet op |
+| tun_type_i | in | 2 | Tunnel type (0 PCIe, 1 DP, 2 USB3, 3 networking) |
+| res_i | in | 17 | Reservation in Mbps for a tunnel setup |
+| hop_i | in | 4 | Hop count for a path setup |
+| in_port_i / out_port_i | in | 3 / 3 | Ports for a path setup |
+| action_i | in | 1 | Path / tunnel action (0 setup, 1 teardown) |
+| packets_i | in | 128 | Up to 16 packets, packet 0 in the low 8 bits |
+| npackets_i | in | 5 | Number of packets in this op, 0..16 |
+| variant_i | in | 2 | Packet variant (0 good, 1 corrupt, 2 hold) |
+| target_i | in | 2 | Power target for a power op (0 CL0s, 1 CL1, 2 wake) |
+| mode_i | in | 2 | TMU mode for a tmu op (0 off, 1 HiFi, 2 Normal) |
+| event_i | in | 1 | Hot-plug event (0 plug, 1 unplug) |
+| lasm_o | out | 3 | Lane-adapter state this cycle |
+| lphase_o / aphase_o | out | 5 / 4 | Link phase / agent phase this cycle |
+| refused_o | out | 1 | Op refused (a refusal, not an error) |
+| gen_o / lanes_o / coding_o | out | 2 / 2 / 1 | Negotiated generation / lanes / coding (0 64b/66b, 1 PAM-3 + RS-FEC) |
+| sec_o | out | 3 | Security level (0 SL0 … 4 SL4) |
+| auth_o / key_saved_o | out | 1 / 1 | Authorized / key saved |
+| tmu_o | out | 2 | TMU mode (0 off, 1 HiFi, 2 Normal) |
+| route_o | out | 20 | Route string |
+| hpd_o | out | 1 | Hot-plug detect |
+| dp_res_o / alloc_o | out | 17 / 17 | DP reserved / total allocated Mbps |
+| path_state_o | out | 8 | Path states, 2 bits per path |
+| path_credits_used_o | out | 20 | Path credits used, 5 bits per path |
+| tun_state_o | out | 8 | Tunnel states, 2 bits per tunnel |
+| tun_res_o | out | 68 | Tunnel reservations, 17 bits per tunnel |
+| cfg_reply_o / cfg_value_o | out | 2 / 20 | Config reply (0 ACK, 1 NACK, 2 DEFER) / value |
+| packet_o / packet_valid_o | out | 8 / 1 | Delivered last packet byte / packet valid this cycle |
+| err_o | out | 1 | Error flag (hardwired 0 in the DUT) |
+| done_o | out | 1 | DONE pulse, one cycle, on the expected cycle |
+
+The timing note, derived first-hand from the link's master counter: an op accepted on cycle A0 has its first phase on the wire on A0+3 (the model's FIRST_OFFSET), and DONE on A0+8 for a hot-plug event (3 + 4 + 1), A0+32 for a Gen 3 x2 bring-up (3 + 28 + 1), A0+36 for a Gen 4 x2 bring-up (3 + 32 + 1), A0+75 for a Gen 4 training failure with Gen 3 fallback (3 + 71 + 1), A0+14 for a good 4-packet op (3 + 10 + 1) and A0+14 for a hold 4-packet op (the held packets deliver nothing new; the span is the same), A0+10 for a tunnel setup (3 + 6 + 1), A0+8 for a refused op (3 + 4 + 1) and A0+6 for a refused TMU op (3 + 2 + 1), A0+12 for a DEFER-then-ACK config transaction (3 + 8 + 1), and A0+7 for a reset (3 + 3 + 1) — each inside its bound of one cycle later. The Python model lands its DONE at the same cycle (start + 3 + phase durations + 1) and its bound at start + 3 + phase durations + 2; the checker verifies the model's numbers and the article records the SV derivation separately. A Verilator simulation smoke test of the RTL drives thirteen ops through the wrapper — a hot-plug, a Gen 3 bring-up, an adapter config write, a path setup, a PCIe tunnel setup, a good packet, a corrupt packet, a hold packet, a credit return, an unplug, a plug, a Gen 4 training failure, and a reset — and passes: 276 driver checks, 0 SVA asserts fired, DONE spans 8, 32, 8, 14, 10, 14, 14, 14, 6, 8, 8, 75, and 7 cycles exactly as the model predicts. A second Verilator run with `--assert` drives the `tb_formal` wrapper itself over all seventy-eight clean ops (C0–C77) and passes with no assert firing — the wrapper's forty asserts were executed, not just elaborated — with 1649 driver checks and every DONE span matching the trace exactly, including the C35 training failure at 75 cycles, the C62 Gen 4 bring-up at 36, the seeded packets at 12 and 11, the C74 DEFER at 12, and the C77 reset at 7. The smoke run found one genuine DUT bug first-hand and it was fixed, not worked around: the config reply and value registers were latched at every op accept, so a non-config op overwrote the last config transaction's reply and value with ACK/0; the fix latches them only on a config op, so the last config reply and value persist (sticky) as the wrapper's reference and the driver expect. The SV state count is 2213 bits — the link holds the 32-bit master counter and the latched op; the router holds the session (LASM, generation, lanes, coding, security level, authorization, challenge, key, route, TMU, adapters, paths, tunnels, DP reservation, packets) and the config space; the wrapper holds the cycle trackers, the latched op, the before snapshots, the expected-after session, the phase trackers, and the shadows. The model map counts 2142 bits (link 73, router 1033, wrapper 1036); the SV wrapper counts 1107 bits, 71 more than the map, and every deviation is named in the `tb_formal.sv` header: +32 challenge, +1 challenge-valid, +1 expected-generation-valid, +4 adapters, +8 tunnel-to-path table, +8 tunnel-type table, +16 UUID low half, +1 expected-key-saved, +1 expected-HPD-after, −1 wrapper-packets-ok-seen (absent in the SV). That total was counted first-hand from the registers assigned in `always_ff` blocks in `tb_formal.sv` and `tb_dut.sv` and verified by hand: every declaration assigned inside a clocked block, including output ports — the combinational next-state signals (`*_n`) are not counted.
+
+| Block | State bits (model map) | State bits (SV) |
+| --- | --- | --- |
+| tb_link | 73 | 73 |
+| tb_router | 1033 | 1033 |
+| tb_formal (wrapper: reference plus trackers) | 1036 | 1107 |
+| Total | 2142 | 2213 |
+
+The full formal file — link, router, wrapper with all forty asserts and the assumes — is:
+
+```systemverilog
+<!-- TB-FORMAL-VERBATIM -->
+```
+
+### 4. The properties: proving a Thunderbolt router end to end — seventeen properties, twelve assumes
+
+The formal wrapper is `tb_formal`: it instantiates the link and the router (no bridge), holds the reference (the expected phase durations, the expected generation, lane count, and coding, the expected config reply and value, the expected authorization verdict, the expected path and tunnel tables, the expected packets, the expected power and TMU states, and the expected DONE cycle), tracks the expected op from the op acceptance and the observed interface only (never from the DUT's registers — the DUT's own counter cannot say which phase it was meant to be in), and states the properties. The wrapper tracks the expected op itself because the DUT's counter is internal — a link state carries no phase tag on the interface — so the wrapper recomputes the expectation from the accepted op and the observed interface: every op acceptance latches the expected op (kind, generation, lanes, cable, config address/data/write/defer, authorization action/UUID/response, path/tunnel ids and types, reservation, hop/ports, packets, variant, power target, TMU mode, hot-plug event, DONE cycle, and the expected post-op session), every delivered packet is compared against the expected packet at that index, every phase change is timed against the expected duration, and one cycle after DONE the router's session is compared against the expected post-op session. The environment assumptions are the load-bearing ones, stated as `assume` so the engine only considers executions a real environment can produce: an op names a known kind (`a_kind`); a packet op holds at most 16 packets (`a_npackets`), because the packet register is 128 bits wide; a bring-up names a valid generation within the cable and partner caps with 1 or 2 lanes (`a_bringup`); a training failure names a generation above Gen 2 (`a_train_fail`); a retrain is presented only with the link in CL0 (`a_retrain`) — the twin does not prove retrain from CL0s or CL1, and the op programs retrain from CL0 only; a config op names an implemented address with a legal write (`a_cfg`); a path op names a valid path and ports (`a_path`); a tunnel op names a valid tunnel, type, and path (`a_tunnel`); a packet op names an active tunnel (`a_packet`); a power op names a legal target for the current link state (`a_power`); a TMU op names a legal mode for the current tunnels (`a_tmu`); and the handshake holds the op stable until accept (`a_handshake`). There is NO termination-fairness assume, and that absence is the point: the link's master counter always terminates within DONE cycles, so the bound is a property of the DUT alone given the packet-count bound. There is NO assumption that the router ever accepts a particular op, and NO assumption about which phase a link state belongs to — the phase decoding is what `p_training`, `p_timing`, and `p_link` prove, and the completion timing is what `p_completion` proves. If a property fails, the fault is in the link or router, never in the stimulus — the assume is what makes that sentence true. Two splits are stated here so neither is misread: the phase durations are model parameters, assumed in the wrapper's reference, while `p_timing` proves each phase lasts exactly its specified count; and reset is handled by `disable iff (!rst_n)` on every assert, not by a reset-first assume, because the DONE arithmetic uses cycle differences and needs no absolute cycle anchor. The properties table states each one in words, with the model's clean-run check count; the SystemVerilog listing carries the exact operators. The counts in section 7 are the model's counts. The forty SV asserts are written as single assert statements with boolean logic (no sequence operators), because the sequence AND operator is unsupported by Verilator SVA. The DONE sampling convention: the wrapper samples done at the posedge ending the done cycle, and its cycle counter at that edge reads accept + DONE — the same DONE the Python model states — so the wrapper expects accept + DONE and bounds it at accept + DONE + 1. The forty asserts cover the seventeen properties with finer splits: `p_link_end`, `p_link_hpd`, `p_link_hp_refused`, `p_link_order`, `p_agent_order`, `p_training_order`, `p_retrain_order`, `p_training_neg`, `p_training_fb_gen`, `p_training_lanes`, `p_cfg_refused`, `p_auth_refused`, `p_path_refused`, `p_tunnel_refused`, `p_tunnel_sum`, `p_packet_valid`, `p_packet_refused`, `p_power_refused`, `p_tmu_refused`, `p_timing_link`, `p_timing_agent`, `p_timing_fn`, `p_timing_consts`, `p_completion`, and `p_error_refused` are the finer splits of their parent properties.
+
+| Property | Checks (clean run) | What it states |
+| --- | --- | --- |
+| p_link | 596 | Every LASM transition while an op is active is one of the eighteen legal pairs, and the link-before and link-after states agree with the checker's simulated session (one check per link phase, one per op for the link-before agreement, one per op for the link-after agreement; power ops are p_power's, not p_link's) |
+| p_training | 13 | The training label order is disc, init, train, bond, idle on every bring-up, training failure, and retrain, with the train_fail inserting fail + fb_wait + a second training at the fallback generation, and the negotiated generation within the cable and partner caps with lanes in range |
+| p_rate | 234 | The generation, lane count, and coding after every op agree with the checker's simulated session (two checks per op: the config agreement and the link-after generation/lanes/coding) |
+| p_cfg | 80 | The config reply, value, refused flag, and retry presence agree with the checker's simulated session (four checks per cfg op: the reply, the value, the refused flag, and the retry phase) |
+| p_auth | 330 | The authorization verdict, challenge/response arithmetic, and the authorization and key-saved state after every op agree with the checker's simulated session (two checks per auth op plus one per op for the auth-after and key-saved agreements) |
+| p_path | 189 | The path refusal and reason, the credit budget and hop/ports echo, and the path table after every op agree with the checker's simulated session (two checks per path op plus one per op for the paths-after agreement) |
+| p_tunnel | 514 | The tunnel refusal and reason, the DP and allocated totals before, and the tunnel table and reservations after every op agree with the checker's simulated session (two checks per tunnel op plus one per op for the tunnels-after and the reservations-after agreements) |
+| p_packet | 44 | The delivered packets match the variant (good and hold deliver unchanged, corrupt flips the last packet), the credits before and total match, and the variant, tunnel, and packets echo the program (three checks per packet op, plus one per op for the delivered-packet agreement) |
+| p_power | 4 | The power refusal matches the LASM rule and the end LASM state matches the rule (two checks per power op) |
+| p_tmu | 160 | The TMU refusal matches the rule and the TMU mode after every op agrees with the checker's simulated session (one check per tmu op plus one per op for the tmu-after agreement) |
+| p_security | 22 | The security gate holds at every tunnel setup (PCIe/networking needs PCIe allowed, DP/USB3 needs DP/USB allowed) and no PCIe tunnel was ever set up at SL3/SL4 (two checks per tunnel setup) |
+| p_fallback | 2 | A training failure drops exactly one generation down the ladder with the fallback wait inside the bound (two checks per training failure) |
+| p_timing | 570 | Every link and agent phase lasts its expected cycle count and the timelines are contiguous from offset 3 (two checks per phase) |
+| p_bound | 234 | DONE on the expected cycle and within the bound (three checks per op: the DONE cycle, the bound cycle, and DONE at most the bound) |
+| p_anchor | 15 | The anchor record equals the re-derived generation table, cable limits, security table, route parameters, TMU modes, chain limit, link-up budget, networking and DP-stream reservations, and path credit budget (fifteen field checks per run) |
+| p_goldens | 12 | The three PCIe x4 data rates, the Thunderbolt 5 total, the HBR3 payload, the two-streams-fit / three-streams-refused reservation arithmetic, the 4K60 visible-pixel rate, and the stress over-ceiling arithmetic (twelve checks per run) |
+| p_error | 156 | The recorded error flag agrees with the violations the checker derived for that op, and the refused flag agrees with the derived refusal (two checks per op) |
+
+### 5. The .sby file: one clock, prove, smtbmc
+
+The proof file is `tb.sby`: one task (`prove`), `mode prove`, `depth 1000`, engine `smtbmc`, reading `tb_dut.sv` and `tb_formal.sv` with `read_verilog -sv -formal` and preparing the top `tb_formal`. Depth 1000 is more than thirteen times the longest bound span (76 cycles: a Gen 4 training failure with Gen 3 fallback, DONE at accept + 75, bound at accept + 76), so it covers the longest op with margin — exceeding the 3x rule the sibling topics use (the D-PHY topic uses depth 12000, about three times its 3913-cycle bound span). The model commands live as trailing comments in the `.sby` file (bare lines would be read as Yosys script commands) and in `run_sby_tb.sh`, as the sibling topics do.
+
+```text
+<!-- SBY-VERBATIM -->
+```
+
+```sh
+<!-- RUN-SBY-VERBATIM -->
+```
+
+### 6. Engines, depth, and what "proved" means here
+
+The engine is `smtbmc` (the SMT-based bounded model checker) in `prove` mode: it unrolls the design to the depth and asks the solver whether any property can fail within that unrolling. Depth 1000 is a starting depth, not a claim about what the solver will finish: SBY has not been run in this environment (SBY/Yosys are not installed here), so the verdicts in this article are the Python model's, not SBY's — the honesty note the sibling topics carry, restated here because it matters more than the numbers. What the Python model proves is the same seventeen properties, checked against the same op programs, with an independent checker that re-derives every expectation from the program itself (the LASM transitions, the training phase order and durations, the negotiated generation/lanes/coding, the config-space replies and values, the authorization and challenge-response rules, the path setup/teardown and credit accounting, the tunnel setup/teardown and DP reservation arithmetic, the packet delivery, the power and TMU state machines, the security gate, the fallback ladder, the error flags, and the completion bound). The SBY run is the remaining step: run `run_sby_tb.sh` where SBY 0.71 and Yosys 0.71 are installed, and the forty asserts either all hold to depth 1000 or the solver returns a counterexample trace naming the failing cycle. The depth covers the longest op in the programs (a training failure, bound span 76 cycles) more than thirteen times over; a longer op cannot appear because the assume bounds the packet count to 16 and the kind to a known kind. The 3-cycle first-phase offset and the 1-cycle bound margin are model parameters, not DUT work: the Python model's completion bound counts the phases one abstract cycle per clock, while the SV bound counts the master-counter cycles — the article states both bounds separately so neither is misread as the other.
+
+### 7. Worked example 1: the clean program — seventy-eight ops, zero violations
+
+The clean program is built by `build_ops_tb.py` and run through the model and the checker in one command; it is the worked example because it exercises every op kind and every property. The program opens with a hot-plug, then a Gen 3 x2 bring-up over a 2 m active cable, then the config sequence — a LINK_GEN read, a SEC_LEVEL read, a SEC_LEVEL write to SL1, a ROUTE write of 135168 (refused, over the 20-bit maximum), an ADAP_PCIE write — then a path setup, a PCIe tunnel setup refused before authorization, an authorize, the PCIe tunnel setup, a good 4-packet op, a corrupt 4-packet op, an ADAP_PCIE write refused while the tunnel is active, an ADAP_DP write, a HiFi TMU op, a DP path and tunnel setup reserving 12800 Mbps, a good DP packet op, a second DP path and tunnel, a third DP path with its tunnel refused on the DP ceiling (25600 already reserved, a third 12800 would pass the 25920 Gen 3 ceiling), the third path torn down, an ADAP_USB3 write, a USB3 path and tunnel, a good 8-packet USB3 op, a hold 4-packet op, a credit return, a CL0s power entry, a wake, a retrain, an unplug and plug, a Gen 4 training failure falling back to Gen 3, a LINK_GEN read, a SEC_LEVEL write to SL2, a challenge, a respond with the wrong response (refused), a respond with the right response, an ADAP_PCIE write, a path and tunnel rebuild, a revoke, the tunnel and path torn down, a SEC_LEVEL write to SL3, an ADAP_DP write, a HiFi TMU op, a DP path and tunnel, a Normal TMU request refused while the DP tunnel is active, a PCIe path with its tunnel refused (authorization revoked), a SEC_LEVEL write to SL4, the DP tunnel torn down, the DP path torn down, a PCIe tunnel refused at SL4, an off TMU op, a reset, a plug, a Gen 4 x2 bring-up over a 1 m passive cable, a LINK_GEN read, a SEC_LEVEL write to SL0, an ADAP_PCIE write, a PCIe path and tunnel, six seeded-random packet ops (seed 20261214, good and corrupt), a TMU config read with a DEFER-then-ACK retry, a SEC_LEVEL write of 9 (refused, above SL4), a read of unimplemented address 0x10 (refused), and a tail reset. Composition: 4 hotplugs, 2 bring-ups, 20 cfgs, 12 paths, 13 tunnels, 5 auths, 11 packets, 4 tmus, 1 credit, 2 powers, 1 retrain, 1 train_fail, 2 resets — 78 ops, 33 packets, 285 phases, spanning cycles 1000–2644. The checker reports 3175 checks, 0 violations: p_link 596, p_training 13, p_rate 234, p_cfg 80, p_auth 330, p_path 189, p_tunnel 514, p_packet 44, p_power 4, p_tmu 160, p_security 22, p_fallback 2, p_timing 570, p_bound 234, p_anchor 15, p_goldens 12, p_error 156. The stress program (38 ops: a plug, a Gen 4 bring-up, config writes, a HiFi TMU op, a PCIe path and tunnel, three 16-packet ops — good, corrupt, hold — a packet op refused on exhausted credits, a credit return, three DP paths and tunnels reserving 20000 Mbps each, a teardown and rebuild of the third tunnel at 17370 Mbps, a DP tunnel refused on the ceiling (37370 already allocated, 40001 more would pass 77370 by 1 Mbps), an adapter write refused while a DP tunnel is active, a CL1 power entry, a wake, a retrain, a Normal TMU request refused while a DP tunnel is active, and six seeded-random packet ops) spans cycles 1000–1862 and reports 1617 checks, 0 violations: p_link 310, p_training 6, p_rate 114, p_cfg 16, p_auth 152, p_path 98, p_tunnel 254, p_packet 40, p_power 4, p_tmu 78, p_security 12, p_fallback 0, p_timing 316, p_bound 114, p_anchor 15, p_goldens 12, p_error 76. No clean packet op is refused; the ten refused clean ops are C5, C8, C13, C22, C39, C52, C54, C58, C75, and C76, and a refusal is correct behaviour, not an error — the checker proves each refusal matches the rule.
+
+| Op | Kind | Phases | DONE (cycle) | Bound (cycle) |
+| --- | --- | --- | --- | --- |
+| C0 | hotplug (plug) | 2 | 1008 | 1009 |
+| C1 | bringup (Gen3 x2, active 2 m cable) | 10 | 1050 | 1051 |
+| C11 | packet (good, 4 px: 10 20 30 40) | 6 | 1244 | 1245 |
+| C17 | tunnel (DP setup, res 12800) | 4 | 1366 | 1367 |
+| C28 | packet (hold, 4 px: 01 01 01 01) | 6 | 1608 | 1609 |
+| C35 | train_fail (Gen4 → Gen3) | 16 | 1809 | 1810 |
+| C62 | bringup (Gen4 x2, passive 1 m cable) | 10 | 2342 | 2343 |
+| C74 | cfg (TMU read, DEFER then ACK) | 3 | 2591 | 2592 |
+
+The Python model is the program runner:
+
+```python
+<!-- TB-MODEL-VERBATIM -->
+```
+
+The harness is the op-program runner:
+
+```python
+<!-- HARNESS-VERBATIM -->
+```
+
+The checker is the independent checker:
+
+```python
+<!-- CHECKER-VERBATIM -->
+```
+
+The op-program builder is:
+
+```python
+<!-- BUILD-OPS-VERBATIM -->
+```
+
+### 8. Fault injection: ten faults, each caught at its target property
+
+The checker takes the clean program, applies one fault at a time, and reports the violations each fault produces; a fault is caught when its target property fires at the faulted op. All ten faults are caught at their target property:
+
+| Fault | Target | Total violations | What the checker saw |
+| --- | --- | --- | --- |
+| tx_link_bad | p_link | 2 | The bring-up at C1 has its bond phase recorded in state 4 (CL0) instead of 3 (Bonding) — the phase-state check fires, and the transition 2→4 (Training to CL0, skipping Bonding) fires |
+| tx_training_bad | p_training | 1 | The bring-up at C1 has its link phase order broken — the phase-label-order check fires |
+| tx_rate_bad | p_rate | 3 | The bring-up at C1 negotiates the wrong generation — the negotiated-generation check fires under p_training, and the config-after and the link-after generation/lanes/coding checks fire under p_rate |
+| tx_cfg_bad | p_cfg | 1 | The config read at C2 returns the wrong value — the value check fires |
+| tx_auth_bad | p_auth | 2 | The authorize at C9 records the wrong authorization state — the auth-after check fires twice, once for the op and once for the session agreement |
+| tx_path_bad | p_path | 1 | The path setup at C7 records the wrong path table — the paths-after check fires |
+| tx_tunnel_bad | p_tunnel | 3 | The DP tunnel setup at C17 records the wrong tunnel table, DP reservation, and allocated total — all three after-agreement checks fire |
+| tx_packet_bad | p_packet | 1 | The packet op at C12 delivers the wrong packets — the delivered-packets check fires |
+| tx_power_bad | p_power | 1 | The power op at C30 ends in the wrong LASM state — the power end-state check fires |
+| tx_bound_late | p_bound | 3 | The bring-up at C1 lands DONE 3 cycles late — the DONE-cycle, bound-cycle, and DONE-at-most-bound checks all fire |
+
+### 9. Reading an SBY verdict
+
+Run `run_sby_tb.sh` where SBY 0.71 and Yosys 0.71 are installed. The output to look for is the task status line: `status: PASS` means every one of the forty asserts held to depth 1000 — no counterexample exists within the unrolling. `status: FAIL` means the solver found a counterexample: the failing assert name and the cycle are printed, and the trace (in the `tb/` output directory) shows the stimulus that breaks it — read the trace from the cycle the assert fails, walking backwards to the op acceptance that set the expectation, and compare the expected phase durations, the expected generation, lane count, and coding, the expected config reply and value, the expected authorization verdict, the expected path and tunnel tables, the expected packets, the expected power and TMU states, and the expected DONE cycle against what the DUT did. `status: ERROR` means the setup failed — a syntax error in the SV, a missing file, or an engine that cannot start — and no property was checked. `status: UNKNOWN` means the solver timed out before deciding: raise the depth in the `.sby` file only after checking that the failing property is not the bound itself (a bound failure at a higher depth is a real failure, not a solver limit). A `PASS` at depth 1000 proves the properties within the unrolling, not for all time: the bound span of the longest op is 76 cycles, so depth 1000 covers it more than thirteen times, but an unbounded proof would need `depth` raised until the solver reports `PASS` with no unrolling limit, or a k-induction run. The Python model's clean, stress, and fault runs are the evidence that exists today; the SBY verdict is the step that turns them into a solver-checked proof.
+
+### 10. Pitfalls
+
+- A NACK is a refusal, not an error — a checker that flags every NACK as a failure will fail the clean program, because the twin NACKs illegal config writes, unimplemented-address reads, and adapter writes while a tunnel is active, and refuses tunnels on authorization and on the DP ceiling, and refuses power and TMU ops in the wrong state.
+- The config reply and value are sticky — they hold the last config transaction's reply and value across non-config ops; a model that re-latches them at every op accept overwrites them with ACK/0 after the first path op. The Verilator smoke run caught exactly this bug in the DUT.
+- The generations are not interchangeable — Gen 2 is 64b/66b at 20 Gbps, Gen 3 is 64b/66b at 40 Gbps, Gen 4 is PAM-3 with RS-FEC at 80 Gbps; a model that applies the Gen 3 coding to Gen 4, or the Gen 4 training length (12 cycles) to Gen 3, trains the wrong link.
+- The cable decides the generation — a 2 m passive cable negotiates Gen 2, a 0.8 m passive cable negotiates Gen 3, a 1 m passive cable negotiates Gen 4; a model that negotiates Gen 4 over a 2 m passive cable proves a link the cable cannot carry.
+- The DP ceiling is per link, not per tunnel — two 12.8 Gbps streams fit the 25.92 Gbps HBR3 ceiling and three do not; a model that checks each tunnel against the ceiling alone accepts a third stream that starves the first two.
+- The security gate is checked at setup time — a PCIe tunnel built before authorization, or under SL3/SL4, is a bypass even if the authorization arrives later; a model that checks the security level only at the end of the program misses it.
+- A held packet delivers nothing new — a model that delivers a held packet's bytes as new traffic breaks the packet property even though the byte count looks right.
+- A corrupt packet flips exactly the last byte — a model that flips a middle byte, or that flips the byte and still records the packet as good, breaks the packet property even though the delivered byte count looks right.
+- A training failure drops exactly one generation — Gen 4 falls back to Gen 3, never to Gen 2; a model that falls back two rungs, or that skips the fallback wait, breaks the fallback property.
+- The route string in this twin is 20 bits, five 4-bit fields — the USB4 wire format is wider (64-bit route string, seven 8-bit adapter numbers); a reader who cites the twin's 20-bit layout as the USB4 format is misreading the article.
+- The link-up budget is a derived allowance, not a spec total — Phase 5 alone is allowed up to 1000 ms and the whole link-up 1200–1500 ms, but no public source states the total as one number; the twin proves the completion bound against its own durations, and a reader who cites 1200 ms as a spec timeout is misreading the article.
+- The phase durations are model parameters, not spec timeouts — the twin proves the completion bound against the model's own durations, and a reader who cites 8 cycles for Gen 2/3 training as a Thunderbolt timeout is misreading the article.
+- The Thunderbolt specification itself was not read (not public) — every protocol fact in this topic comes from the wiki's background topics, the public USB4 v2.0 specification, and the public sources listed below, and a claim that cannot be traced to one of them is left out.
+- Bandwidth Boost, CL2, HDCP, and audio are named only — none is in the programs and none must be claimed.
+- The sideband AT/RT bit layer, the Gen 4 TS1–TS4 bit patterns, RS-FEC encode/decode, and the payload codecs are not proved — the twin proves the training sequence, the config reply rule, the tunnel contract, and the bandwidth reservation, not the bit layer itself.
+
+### Summary
+
+Formal Thunderbolt verification proves a Thunderbolt host router and device router against seventeen properties — link-state legality, training order, rate negotiation, the config reply rule, authorization, path accounting, tunnel accounting and DP reservation, packet delivery, power states, TMU states, the security gate, the fallback ladder, phase timing, the public anchor, the rate goldens, the error flags, and the completion bound — over a clean program of 78 ops (3175 checks, 0 violations) and a stress program of 38 ops (1617 checks, 0 violations), with ten fault injections each caught at its target property, and a SystemVerilog model of 2213 state bits whose forty asserts were executed clean in Verilator smoke and full runs. The SBY run is pending: run `run_sby_tb.sh` where SBY 0.71 and Yosys 0.71 are installed.
+
+### Sources
+
+- The wiki's background topics, `draft-thunderbolt-verification.md` (hidden_files, 100,553 bytes, read fully) and `draft-thunderbolt5-verification.md` (hidden_files, 78,975 bytes, read fully) — the primary sources for every protocol fact in this topic: the generations and dates, the link rates and codings, the router and tunnel architecture, the route string, link bring-up and lane training, the security levels, the TMU, the link-up budget, and the cable limits. The Thunderbolt specification itself is not public and was NOT read. The published versions of these topics are the thunderbolt-verification and thunderbolt5-verification articles in `assets/part-03.js`.
+- USB4 Specification Version 2.0 (June 2023, with errata and ECNs through June 2023), publicly mirrored — read first-hand for the lane-adapter states (§4.2.1, Figures 4-9/4-10), the low-power states (§4.2.1.6), and the route string (§6.2, Figure 6-5) and the TBT3-compatible router addressing (§13.4.2). Public-source check done 2026-12-07.
+- Linux kernel, `Documentation/admin-guide/thunderbolt.rst` (kernel.org) — the SL0–SL4 security levels and the SL4 wording ("all PCIe links downstream of the dock are removed"), the software Connection Manager advertising only "user" and expecting IOMMU-based DMA protection. Public-source check done 2026-12-07.
+- Linux kernel, `drivers/thunderbolt/tb.h` and `tmu.c` — the TMU rates (`TB_SWITCH_TMU_RATE_HIFI = 16` µs, `TB_SWITCH_TMU_RATE_NORMAL = 1000` µs; `tmu_rates`: OFF 0, LOWRES 1000, HIFI_UNI 16, HIFI_BI 16), TMU to HiFi when the first DP tunnel is established, TMU to Normal when CL1 is enabled. Public-source check done 2026-12-07.
+- Linux kernel, `drivers/thunderbolt/switch.c` (`get_switch_at_route`) — route strings use an 8-bit stride ("Routes use a stride of 8 bits, eventhough a port index has 6 bits at most"), and the route string is carried as a 64-bit route_hi/route_lo pair. Public-source check done 2026-12-07.
+- USB-IF announcement (September 1, 2022) — USB3 Gen T tunneling exceeds 20 Gbps (up to 80 Gbps symmetric, 120/40 asymmetric); the 20 Gbps cap belongs to classic Gen X tunneling. Public-source check done 2026-12-07.
+- Intel, Thunderbolt 5 Technology Brief — TB5 required up to 140 W, available up to 240 W; TB4 required up to 100 W, available up to 140 W; PC speed 80 and 120 Gbps; PCIe 64 Gbps; dual 6K; 15 W accessory minimum; announced September 12, 2023. Public-source check done 2026-12-07.
+- Intel NUC11PH Technical Product Specification and Maple Ridge JHL8540 (DisplayPort 1.4a support) — Thunderbolt 4 mandates DP 1.4a (HBR3). Public-source check done 2026-12-07.
+- Ruytenberg, Thunderspy (2020) — seven vulnerabilities in systems shipped before 2019; Intel: the researchers did not demonstrate successful DMA attacks against systems with Kernel DMA Protection enabled. Public-source check done 2026-12-07.
+- Cadence blog, "USB4 Version 2.0 – Low Power with Gen4 Link" — CL1 and CL2 can be entered only from CL0s; the low power can be symmetric (CL1 or CL2) or asymmetric (CL0s). Public-source check done 2026-12-07.
+- Multiple public sources (Wikipedia, "Thunderbolt (interface)"; cable vendors) — TB3 passive 40 Gbps only to 0.8 m, 20 Gbps at 1–2 m, active restores 40 Gbps at 2 m; TB4 passive certified to 2 m at 40 Gbps; TB5 passive to 1 m at 80 Gbps. Public-source check done 2026-12-07.
+- The sibling topic, `formal-usb4-verification.corpus.md` (hidden_files, read fully) — the USB4 twin's LASM model (eight states including CL2), TMU model, route-string notes, and the five-vs-six-device chain discrepancy. Public-source check done 2026-12-07.
+- SymbiYosys 0.71 and Yosys 0.71 — versions reused from the AXI4-Lite slave topic's first-hand verification (2026-12-03), exactly as the sibling formal topics do; the SBY run for this topic is pending, not claimed.
+- Corrections made while building this topic: (1) the background topic's USB3 Gen T claim (Gen 2x2 up to 20 Gbps) is WRONG — Gen T is the USB4 v2.0 variant that EXCEEDS 20 Gbps; the 20 Gbps cap belongs to classic Gen X tunneling; the twin proves the tunnel rules for both, without the wrong cap; (2) Thunderbolt 4 requires DP 1.4a (not plain 1.4); (3) SL4's kernel wording is "all PCIe links downstream of the dock are removed"; (4) Thunderbolt 5's 240 W is the available maximum (140 W required for PC charging), and Thunderbolt 4's 100 W is the required figure (140 W available); (5) Thunderspy's DMA attacks were demonstrated on systems WITHOUT Kernel DMA Protection; (6) TB3 passive 40 Gbps holds only to 0.8 m (20 Gbps at 1–2 m), and TB5 1 m is the PASSIVE limit (2 m active cables exist); (7) the model header's claim that the TMU intervals "could NOT be verified first-hand" is WRONG — the Linux kernel driver states them (`TB_SWITCH_TMU_RATE_HIFI = 16` µs, `TB_SWITCH_TMU_RATE_NORMAL = 1000` µs); the twin proves the TMU MODE rules only, and never asserts the interval numbers; (8) the model header's claim that "Disabled" and "CL2" "appear in no public source found" and that Lane Bonding is "a transition, not a steady state" is WRONG — USB4 v2.0 §4.2.1 documents Disabled (§4.2.1.1), Lane Bonding as a state for Gen 2/3 links, and CL2 as a low-power state (§4.2.1.6, with CL2_REQ/CL2_ACK ordered sets); the twin still does not model CL2 (scope limit); (9) the Verilator smoke run found a genuine DUT bug first-hand — the config reply and value registers were latched at every op accept, overwriting the last config transaction's reply/value with ACK/0 on non-config ops; fixed to latch only on a config op (sticky last config reply/value); (10) the smoke run's session expectations were derived by running the model on the smoke subsequence, not hand-typed; (11) the state-bit map was corrected — the SV wrapper counts 1107 bits against the model map's 1036, with every deviation named (challenge, challenge-valid, expected-generation-valid, adapters, tunnel-to-path, tunnel-type, UUID low half, expected-key-saved, expected-HPD-after, minus wrapper-packets-ok-seen), total 2213 bits.
+- Discrepancies recorded: (1) the route string — the twin uses the background topic's 20-bit layout (five 4-bit fields, most significant nibble first, strip one nibble per tier), but USB4 v2.0 §6.2 and Figure 6-5 define a 64-bit Route String carrying a 56-bit TopologyID of seven 8-bit adapter numbers, and the Linux kernel's `get_switch_at_route` states routes use an 8-bit stride; the twin proves the route decode LOGIC (strip one field per tier, zero means "this router", depth limit), not the USB4 wire format — the twin's route string is the Thunderbolt 3 form, and must not be cited as the USB4 format; (2) the daisy-chain depth — USB4 v2.0 §6.2 caps device depth at 5, while §13.4.2 (TBT3-compatible routers) allows depth 1–6; the twin proves the six-device Thunderbolt 3 chain, and the USB4 twin records the same five-vs-six discrepancy (older Intel datasheets: six devices; newer Core Ultra USB4 hosts: five); (3) CL2 — the USB4 twin models CL2 (sleep ops, CL2 sleep span 15 cycles) and the Thunderbolt twin does not; CL2 is a real spec state (§4.2.1.6), and the difference is scope, not verifiability; (4) the TMU intervals (16 µs HiFi, 1 ms Normal) are kernel-verified but proved by neither twin — both twins prove the TMU mode rules only; (5) the link-up budget (Phase 5 up to 1000 ms, total 1200–1500 ms) is a derived allowance, not a single spec-stated total — the USB4 twin records the same; (6) the twin-vs-twin shape differs — the USB4 twin models eight LASM states, fifteen properties, twenty-seven asserts, five assumes, 749 clean checks and 385 stress checks with nine faults, while this twin models seven states, seventeen properties, forty asserts, twelve assumes, 3175 clean checks and 1617 stress checks with ten faults; (7) no other discrepancy was found among the checked facts (generations, codings, PCIe x4 rates, DP ceilings, security levels, TMU modes, cable limits, chain limit, reservations).
+- Claims left out as unverifiable: the Thunderbolt specification itself (not public, not read); the 20-bit route-string layout's provenance in the Thunderbolt 3 specification (the twin uses it as a model parameter from the background topic); the per-phase training timeouts; the link-up total as a single spec-stated number; Bandwidth Boost (named only); CL2 (named only); HDCP and audio; the sideband AT/RT bit layer; the Gen 4 TS1–TS4 bit patterns; RS-FEC encode/decode; the DP/PCIe/USB3 payload codecs.
