@@ -488383,3 +488383,3530 @@ Topic #474 proves the NVMe-MI Commands Supported and Effects log page (LID 13h) 
 - The wiki topic #117 in this wiki's training corpus — the MI opcode table.
 - Topic #473 (Formal NVMe FID Supported and Effects Log verification) — the twin-checker pattern, the op-program structure and the SBY depth rule this topic carries, and the FID numbering correction per NVMe 2.0d Figure 317.
 - Topic #472 (Formal NVMe Command Effects Log verification) — the CSE bits 18:16 and Namespace Attachment 15h corrections.
+
+## Formal NVMe Supported Log Pages verification — proving the 4096-byte Supported Log Pages log page (Log Identifier 00h), the 32-bit DWORD entry decode, the LSUPP/IOS/LIDSP fields, the grounded LID assignments, and the decode findings for an NVMe supported-log-pages checker with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Supported Log Pages verification · Date: 2026-12-09*
+
+### What it is / when you reach for it
+
+Formal NVMe Supported Log Pages verification (topic #475) is the twelfth topic of the formal NVMe log-page family after #464 (Firmware Update Download/Commit), #465 (SMART / Health Information), #466 (Error Information Log), #467 (Persistent Event Log), #468 (Firmware Slot Information Log), #469 (Changed Namespace List Log 04h), #470 (Changed Allocated Namespace List Log 1Ch), #471 (Device Self-test Log 06h), #472 (Command Effects Log 05h), #473 (FID Supported and Effects Log 12h) and #474 (MI Commands Supported and Effects Log 13h); it proves the rules of the Supported Log Pages log page (Log Identifier 00h) — the 4096-byte page that is the controller's own index of which log pages it supports: one 32-bit little-endian DWORD per Log Identifier (bytes 0-1023, the entry for Log ID N at byte 4N — the entries are DWORDS, not bytes) and 3072 reserved bytes (1024-4095) that always read zero — the entry decode (LSUPP bit 0, IOS bit 1, the 16-bit LIDSP field at bits 31:16, reserved bits 15:2, and no IOP bit anywhere in the decode), the grounded LID assignments (20 supported LIDs, each LSUPP=1 with IOS=0 and LIDSP=0, every other entry zero), the LIDSP sub-bit decode (defined only for four LIDs — MCDAS on Telemetry Host-Initiated 07h bit 16, ECRH on Persistent Event 0Dh bit 16, EXTDLPES/PLEOS/ALLSUBES on Discovery 70h bits 16/17/18, ALLHOSTES on Host Discovery 71h bit 16), the absence of an LPA gate on this page (the deliberate twin choice shared with #473/#474 — a host must not require LPA bit 1 before reading LID 00h), the Get Log Page legality rules, and the decode findings — for a supported-log-pages checker. The DUT is `nvme_supported_log_pages`, an original supported-log-pages checker written for the wiki — no copied IP — that holds the log (256 32-bit entries plus the LPA byte), the latched setup of the op in flight, and the verdict registers, and answers three op kinds: `GET_LOG` (Get Log Page, opcode 02h, one read — the full page or a slice — per op), `CONFIG` (test-only presets: reset to the worked table, plant one entry value, set the LPA byte) and `SUMMARY` (the discovery dump: Identify fields, LPA, the namespace list, the live entries, without a command). Every op costs 3 cycles except a successful `GET_LOG`, which costs 3 plus the dword count (a full-page read streams 1024 dwords, so span 1027; a 4-byte entry read streams 1 dword, so span 4), so the longest span is 1027 cycles, proved at SBY depth 3081. The clean program runs 24 ops (2132 cycles: the discovery dump, the full-page read, the grounded-assignment spot reads — Supported Log Pages 00h at byte 0, Telemetry Host-Initiated 07h at byte 28, Persistent Event 0Dh at byte 52, Boot Partition 15h at byte 84, Changed Allocated Namespace List 1Ch at byte 112, FID Supported and Effects 12h at byte 72, a vendor LID C0h at byte 768, the unsupported Discovery 70h at byte 448 — the reserved-region and last-dword reads, the no-LPA-gate read with LPA cleared and status 0000h, the full-page read again, and the error cases — wrong LID, wrong CSI, misaligned LPO, LPO past the end, NUMD past the end, bad NSID, and the final summary); the stress program runs 40 deterministic ops (1498 cycles, seed 475) with 20 successes and 20 raises of 02h; the fault program runs 77 ops in 21 sequences (12028 cycles), of which 64 complete with code 00h and 13 raise 02h — and the code-00h faults are the ones that prove the state rules (the findings, the geometry slices, the planted known assignments, the LIDSP sub-bit decode, the RAE no-effect rule and the reads-never-clear rule) rather than merely failing loudly. You reach for it when a driver that reads the page but never decodes it is not enough: a decoder that treats the entries as single bytes reads Log ID N at byte N instead of byte 4N and reports the wrong page for every LID above 00h; a decoder that reads an IOP bit — as the nvme-cli manpage's verbose description mentions one — has invented a field the libnvme enum does not define, and will misclassify entries that carry a set bit 16 as index-offset-capable instead of reading MCDAS or ECRH; a host that interprets a nonzero LIDSP on an ordinary LID as meaningful sub-bits will act on unassigned bits the spec never defined; a host that reads IOS=1 on a base-spec page at face value will route a base-spec log page through an I/O-command-set path that does not exist; a controller whose entry 00h reads LSUPP=0 is claiming it does not support the very page that says so, and a host that trusts that claim can never discover anything; a host that gates LID 00h on LPA bit 1 will refuse to read the page on a controller that never set that bit, and will misread the page as unsupported; and a decoder that reads Boot Partition at 14h has confused it with Command and Feature Lockdown, which is 14h, while Boot Partition is 15h. The proof is written, model-checked, and waiting on its SBY run (see the honesty note in section 6). This topic carries the family corrections it inherits and does not reintroduce: CSE is bits 18:16 (the #472 correction to the background topic — "bits 6:5" never appears in this topic), Namespace Attachment is opcode 15h, not 11h, and the FID numbering of #473's run brief was wrong (NVMe 2.0d Figure 317 is authoritative — Software Progress Marker is 80h, not 1Ch). It adds the LID 00h corrections verified first-hand this run: the entries are DWORDS, not bytes; there is no IOP bit in the decode; Boot Partition is 15h, not 14h; Discovery is 70h and Host Discovery is 71h; ZNS Changed Zone List is BFh. One honesty note on the page's standing: "LSUPP=0 implies the whole dword is zero" is the TWIN's structural decode rule (from the LSUPP definition plus nvme-cli skipping unsupported LIDs entirely), never presented as a verbatim spec sentence, and the per-LID LSUPP/IOS/LIDSP values in the worked table are TWIN choices — only the entry format, the bit positions, the LID numbers/names, and the structural rules are spec-grounded. This topic builds on the background NVMe protocol verification topic (#57), which states the admin and NVM opcode tables, the LPA byte-261 bit table and the log-page list, on #474 (Formal NVMe-MI Commands Supported and Effects Log), which established the twin-checker pattern, the op-program structure and the SBY depth rule this topic carries, on #470 (Changed Allocated Namespace List Log 1Ch) and #473 (FID Supported and Effects Log 12h), whose LIDs this page reports as supported; this topic proves the same class of rules as a cycle-level checker, plus the DWORD entry decode, the LIDSP sub-bit rules, the no-LPA-gate rule, the grounded LID assignments, the self-description rule and the decode findings no earlier formal topic proves.
+
+### 1. Versions pinned: SBY 0.71 / Yosys 0.71
+
+| Tool | Version | Where it is pinned |
+| --- | --- | --- |
+| SBY | 0.71 | Family-staged version; the `.sby` file pins mode, depth and engines, not a version string (see below) |
+| Yosys | 0.71 | Family-staged version; same `.sby` file (the `read_verilog -sv` and `prep` steps) |
+| Python | 3.12.3 | Verified first-hand this run (`python3 --version`) |
+| iverilog | 12.0 | Verified first-hand this run; compiles the DUT, wrapper and sim TB with 14 `sorry` constant-select notes per build |
+| Verilator | 5.020 | Verified first-hand this run; default lint clean on the DUT and the wrapper; `-Wall` counts in section 6 |
+| Node | v24.22.1 | Verified first-hand this run (`node --version`) |
+
+The `.sby` file pins mode `prove`, depth 3081 and engines `smtbmc`; it carries no SBY/Yosys version string, and neither does #474's — the 0.71 figure is the version the family stages against, stated here as the family convention, not as a string the file pins (correcting #474's section 1, which claimed the version was pinned in the `.sby` comments). iverilog and Verilator were reinstalled first-hand this run from the local apt archive cache (`verilator_5.020-1_amd64.deb`, `iverilog_12.0-2build2_amd64.deb` via `sudo dpkg -i`) because the Dec 7 `/usr/bin` installs did not survive the VM replacement — `command -v iverilog verilator node` all resolve now, and `command -v sby yosys` returns nothing. Do not trust a worker claim that the tools are installed — check with `command -v` first-hand.
+
+### 2. What formal proves about an NVMe supported-log-pages checker — and what it does not
+
+| Property | What it proves | Witness |
+| --- | --- | --- |
+| `p_geometry` | A successful `GET_LOG` returns exactly (`numd` + 1) times 4 bytes; a full-page read returns exactly 4096 | Clean op 1 (full page) |
+| `p_entry_offset` | Log ID `N` is at byte 4`N`, checked on LIDs 00h, 07h, 0Dh and 15h | Clean op 6 (Boot Partition at byte 84) |
+| `p_reserved_zero` | The reserved region bytes 1024-4095 always read zero | Clean op 11 (reserved region read) |
+| `p_findings_match` | The seven finding flags match the page exactly | Fault `fault-findings-unsupported-nonzero` |
+| `p_no_lpa_gate` | LID 00h with LPA cleared still completes with success — there is no LPA gate on this page | Clean op 14 |
+| `p_csi_reject` | A `GET_LOG` with CSI != 00h completes with Invalid Field 02h | Clean op 18 |
+| `p_lidsp_flag` | The LIDSP-nonzero flag is set exactly when some entry carries a nonzero LIDSP | Fault `lidsp-flag-full-read` (flag set) |
+| `p_stream_dword` | Each streamed dword equals the page dword at that index | Clean op 1 (1024 dwords) |
+| `p_stream_last` | `data_last` asserts on the last dword and no other | Clean op 1 |
+| `p_stream_valid` | `data_valid` is high only during a `GET_LOG` stream | Clean op 1 |
+| `p_stream_count` | The stream delivers exactly the requested dword count | Clean op 1 |
+| `p_outputs_match` | Every DUT output matches the done-time snapshot, including the page, its length, the LPA byte, the findings, and the nonzero-entry count | Clean ops 0 to 23 |
+| `p_done_exact` | `done_o` pulses exactly at `op_start` + span | Clean op 1 (span 1027, DONE 1030) |
+| `p_reset_state` | Reset restores the worked table: 20 nonzero entries, LPA 22h | Wrapper-drive sim reset |
+| `p_span_bound` | Every span is 3 to 1027 (the full page is the longest) | Clean op 1 (span 1027) |
+| `p_summary_unchanged` | A `SUMMARY` changes no state | Clean op 0 |
+
+What formal does **not** prove: no SBY verdict exists yet (the engines are not installed — see section 6), so the universal claims above are proved by the Python twin, the independent checker, and the wrapper-drive simulation, and the SBY proof is still to be run. The page is static — there is no running-test state, no TICK op and no FAULT op in this twin: reading the page never changes it, and RAE has no effect on it. The twin models one command set only (NVM, CSI 00h); a `GET_LOG` with CSI != 00h is rejected with 02h, labelled TWIN scope in the code and the article, and CSI is taken from CDW10 bits 31:24 per NVMe 2.0. There is no 09h (Invalid Log Page) outcome for this page at all — no gate exists — and the article says so wherever the legality rules are stated. The per-LID LSUPP/IOS/LIDSP values in the worked table are TWIN choices, labelled as such in the code and the article: the spec-grounded facts are the entry format (LSUPP bit 0, IOS bit 1, LIDSP bits 31:16, reserved bits 15:2), the LID numbers/names, the LIDSP sub-bit definitions for 07h/0Dh/70h/71h, and the structural rules (LSUPP = 0 implies the entry is zero per the twin's rule, reserved bits zero, the entry offsets, and the page geometry). The seven decode rules are proved as findings, not page-wide asserts: `f_unsupported_nonzero`, `f_reserved_bits`, `f_self_missing`, `f_ios_on_unsupported`, `f_lidsp_on_unsupported`, `f_lidsp_undefined` and `f_ios_on_base` are intentionally not asserts, because `CONFIG` can plant a violation of each (an unsupported entry with a nonzero dword, a reserved bit set, entry 00h cleared, an unsupported entry with IOS set, an unsupported entry with LIDSP set, an LIDSP set on a LID with no defined sub-bits, an IOS set on a base-spec LID) and a page-wide assert would fail on the planted violation — each rule is proved instead by `p_findings_match` plus its named fault sequence, which plants the violation and checks the flag. The `assume` is `a_stable_inputs`: the driver holds the setup stable from `op_start` until `done_o`, drives `data_valid` high for exactly the unit's dword count on a `GET_LOG` success with `data_last` on the last word and no data phase at all for any other op, and presents `op_start` only in IDLE or DONE. No legality is assumed except the op shape itself — formal may drive any op, legal or not; the DUT must answer `done_o` with the verdict the rules demand, including 02h for a bad LID, a bad CSI, a bad NSID, a bad NUMD or a bad LPO, and the correct page bytes for every other op — and it must never answer 09h, because no gate exists on this page.
+
+### 3. The DUT: an NVMe supported-log-pages checker on one abstract clock
+
+| Register group | Bits | What it holds |
+| --- | --- | --- |
+| Log state | 8200 | The 8192-bit `entries_q` (256 32-bit entries, Log ID order) and the 8-bit `lpa_q` |
+| Latched setup | 136 | `op_q`, `csi_q`, `nsid_q`, the `GET_LOG` fields (`lid_q`, `lpo_q`, `numd_q`, `rae_q`), the preset fields (`preset_kind_q`, `preset_set_q`, `preset_idx_q`, `preset_value_q`, `preset_byte_q`) |
+| Phase | 34 | `state_q`, `cnt_q`, `span_q` |
+| Verdict | 32817 | `err_q`, `err_code_q`, `err_sct_q`, `status_q`, `unit_len_q`, the 32768-bit `unit_q` |
+| DUT total | 41187 | Counted first-hand from the sequential assignments |
+| Wrapper mirror | 8200 | An independent copy of the log state (`m_entries`, `m_lpa`) |
+| Wrapper snapshot | 160 | The `s_*` latched op (`s_op`, `s_csi`, `s_nsid`, the `GET_LOG` fields, the preset fields, `s_span`, `s_lpa`) |
+| Wrapper check-copies | 175 | The `c_*` copies of the done-edge snapshot, kept because the done-time asserts fire one cycle after the done edge, when the `s_*` snapshot is already the next op's |
+| Wrapper phase | 35 | `state_w`, `cnt_w`, `span_w`, `exp_done_q` |
+| Wrapper verdict | 48 | `w_err_code_q`, `w_err_sct_q`, `w_status_q`, `w_unit_len_q` |
+| Wrapper stream | 32784 | `stream_cnt_w`, the 32768-bit `stream_page_w` |
+| Wrapper prev | 1 | `reset_checked_w` |
+| Wrapper total | 41403 | Counted first-hand from the sequential assignments |
+| SV total | 82590 | DUT 41187 plus wrapper 41403 |
+
+The DUT is a two-phase machine (`IDLE`, `RUN`) on one abstract clock. `IDLE` latches the op; `RUN` applies the state update and latches the verdict at the execute edge (`cnt == 1`) and pulses `done_o` at `cnt == span - 1`. Zero-gap back-to-back ops share the done edge: the DUT accepts `op_start` at the done edge via a `latch_setup` task, and the testbench presents the next op at the negedge before the done edge. A successful `GET_LOG` streams the page one dword per cycle after `DONE` — the span counts the setup plus the stream, so a full-page read is 3 + 1024 = 1027 cycles. `page_o` is combinational (`build_page(entries_q)`), and `data_valid_o`, `data_last_o` and `entry_dword_o` are combinational assigns from the phase counters — the verdict registers hold only the unit bytes (`unit_q`), not a second copy of the page. The wrapper is a second, independent implementation of the same rules (a mirror, not a copy of the DUT's code): it re-derives the expected verdict, page, findings and stream from the latched op and the pre-op mirror state, and the asserts compare the DUT against it at `done_o`.
+
+### 4. Properties and SVA: the asserts, the one assume, and what each catches
+
+The one assume is `a_stable_inputs`: the driver holds the setup stable from `op_start` until `done_o`, drives `data_valid` high for exactly the unit's dword count on a `GET_LOG` success with `data_last` on the last word and no data phase at all for any other op, and presents `op_start` only in IDLE or DONE. The wrapper uses immediate assertions in `always` blocks, not concurrent `assert property`: iverilog 12 does not elaborate concurrent `assert property` (verified first-hand with test files — it errors), so the asserts are immediate and the covers and the assume's concurrent forms are `ifdef FORMAL`-guarded (Yosys defines `FORMAL` with `-formal`). The wrapper has 25 `assert (` statements, of which 17 sit in the done-time block — the "seventeen asserts" the `.sby` file proves. The covers are `c_get_log_full`, `c_get_log_partial`, `c_get_log_header`, `c_get_log_abort_lid`, `c_get_log_abort_lpo`, `c_get_log_abort_numd`, `c_get_log_abort_csi`, `c_no_lpa_gate`, `c_get_log_upper_lid`, `c_get_log_reserved`, `c_config`, `c_config_lpa`, `c_summary`, `c_finding_unsupported_nonzero`, `c_finding_reserved_bits`, `c_finding_self_missing`, `c_finding_ios_on_unsupported`, `c_finding_lidsp_on_unsupported`, `c_finding_lidsp_undefined`, `c_finding_ios_on_base`, `c_lidsp_nonzero`, `c_entry_self`, `c_entry_telemetry_host`, `c_entry_persistent_event`, `c_entry_boot_partition`, `c_entry_changed_alloc` and `c_unsupported_zero`: one per `GET_LOG` outcome, one per gate (the no-gate), one per finding, one per grounded assignment, a `CONFIG` op, a `CONFIG` LPA op and a `SUMMARY` op, so a cover report that misses one names the unexercised path exactly. Every cover is exercised by the three programs, checked first-hand by `cover-check-nvme-supported-log-pages.py` over the model JSON: the full-page read by clean op 1, the partial read by stress op `stress-getlog-13`, the header read by clean op 2, the LID abort by clean op 17, the LPO abort by clean op 19, the NUMD abort by clean op 21, the CSI abort by clean op 18, the no-LPA-gate read by clean op 14, the vendor-LID read by clean op 9, the reserved-region read by clean op 11, the `CONFIG` and the `CONFIG` LPA op both by clean op 13, the `SUMMARY` by clean op 0, the unsupported-nonzero finding by stress op `stress-plant-1`, the reserved-bits finding by stress op `stress-plant-11`, the self-missing finding by fault op `plant-clear-entry-00`, the IOS-on-unsupported finding by stress op `stress-plant-1`, the LIDSP-on-unsupported finding by stress op `stress-plant-9`, the LIDSP-undefined finding by stress op `stress-plant-2`, the IOS-on-base finding by fault op `plant-unsupported-ios`, the LIDSP-nonzero flag by stress op `stress-plant-2`, the self entry by clean op 3, the Telemetry Host entry by clean op 4, the Persistent Event entry by clean op 5, the Boot Partition entry by clean op 6, the Changed Allocated entry by clean op 7, and the unsupported-zero read by clean op 12.
+
+### 5. The .sby file
+
+```systemverilog
+<!-- NVME-SUPPORTED-LOG-PAGES-VERBATIM:tb_formal_nvme_supported_log_pages.sv -->
+```
+
+```systemverilog
+<!-- NVME-SUPPORTED-LOG-PAGES-VERBATIM:tb_nvme_supported_log_pages.sby -->
+```
+
+```sh
+<!-- NVME-SUPPORTED-LOG-PAGES-VERBATIM:run_sby_nvme_supported_log_pages.sh -->
+```
+
+```python
+<!-- NVME-SUPPORTED-LOG-PAGES-VERBATIM:nvme_supported_log_pages_model.py -->
+```
+
+```python
+<!-- NVME-SUPPORTED-LOG-PAGES-VERBATIM:formal_nvme_supported_log_pages_verification_model.py -->
+```
+
+```python
+<!-- NVME-SUPPORTED-LOG-PAGES-VERBATIM:nvme_supported_log_pages_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-SUPPORTED-LOG-PAGES-VERBATIM:tb_dut_nvme_supported_log_pages.sv -->
+```
+
+```systemverilog
+<!-- NVME-SUPPORTED-LOG-PAGES-VERBATIM:tb_sim_nvme_supported_log_pages.sv -->
+```
+
+### 6. Engines, depth, and the honesty note
+
+The `.sby` file runs mode `prove` at depth 3081 — three times the 1027-cycle longest span, the same 3x rule #470 uses (its depth 3081 is 3x its 1027-cycle longest span), the firmware-slot topic #468 uses (depth 393, 3x its 131-cycle longest span), the SMART topic #465 uses (depth 390, 3x its 130-cycle longest span) and the error-log topic #466 uses (depth 54, 3x its 18-cycle longest span) — with the default engines. The depth is the bound, not the proof: an op needs 1027 cycles to complete, so a proof at depth 3081 covers an op plus the two ops around it, and the `p_done_exact` property pins the completion cycle exactly. Yosys and SBY are NOT installed in this environment (`command -v sby yosys` returns nothing), so **no SBY verdict is claimed anywhere in this topic** — the `.sby` file and the run script are staged, the run script fails honestly with exit 1 and "sby is not installed; no proof was run", and the properties are verified instead by the Python twin (the independent checker re-derives all 141 ops: 2855 assert executions, 0 violations), the iverilog replay (clean, stress, faults), and the Verilator simulation and wrapper-drive simulation (clean, stress, faults, zero assertion failures, run with `--assert`). Do not claim an SBY verdict unless you run it yourself. The wrapper-drive simulation is the closest available stand-in: it drives the formal wrapper with the same op programs and checks the DUT outputs against the model at every `done_o`, with the wrapper's own SVA live — a corrupted DUT must trip an assertion, and the negative control proves it does (see below).
+
+No DUT bug was found by the sims — the DUT, the Python model, the independent checker, iverilog and Verilator all agree on all 141 ops. No model bug was found in this run either: the model, the checker and the three sim replays agreed on the first full pass. Two environment facts were checked first-hand in this run: `command -v iverilog verilator node` all resolve only after reinstalling iverilog 12.0 and Verilator 5.020 from the local apt archive cache (the Dec 7 `/usr/bin` installs did not survive the VM replacement), and `command -v sby yosys` returns nothing. One brief correction was caught first-hand in this run: the run brief said Discovery 70h is at byte 1792, but 4 times 0x70 is 448, not 1792 — 1792 is 4 times 448, which would be Log ID 1C0h, out of range — so the clean program, the fault program, the checker and the article all read Discovery 70h at byte 448 (0x1C0) and Host Discovery 71h at byte 452 (0x1C4). Seven decode rules are intentionally not page-wide asserts and are recorded, not hidden: the unsupported-nonzero, reserved-bits, self-missing, IOS-on-unsupported, LIDSP-on-unsupported, LIDSP-undefined and IOS-on-base rules are findings, not asserts (see section 2). The negative control proves the assertions are live: a deliberately corrupted DUT copy (`tb_dut_nvme_supported_log_pages_neg.sv`, in `hidden_files`; the real DUT is untouched) that shifts the Log Identifier entries by one dword in `build_page` — LID N lands at byte 4N+4 instead of 4N — fails the CLEAN iverilog sim with 93 `$error` firings (`p_entry_offset` 46 times, `p_outputs_match` 23 times, `p_stream_dword` 22 times, `p_reset_state` once, `p_summary_unchanged` once) and a SIM FAIL with 6 mismatches (the six entry spot reads whose streamed unit checksums differ: ops 2, 3, 6, 7, 8 and 14 — the reads at bytes 0, 84, 112, 72 and 0 again, whose predecessor entries are unsupported and read zero after the shift, while the reads at bytes 28 and 52 still match because their predecessors are supported entries carrying the same value 1), and the CLEAN Verilator run with `--assert`, where `p_reset_state` fails at time 35000 and `$stop`s; the real DUT passes all three programs. (`p_reserved_zero` does not fire on the negative control: the spilled LID FFh dword is zero, since FFh is unsupported. The page byte-sum checksum does not fire either: the shift permutes the same bytes, so the sum is unchanged — the entry-offset assert is the detector, not the checksum.)
+
+Lint: Verilator default lint is clean on the DUT alone and on the wrapper plus DUT (exit 0). Verilator `-Wall` on the DUT alone reports 4 warnings (1 `DECLFILENAME` — the file name does not match the module name, the wiki's `tb_` prefix convention; 1 `UNUSEDPARAM` — `OACS_GOLDEN`, the Identify golden kept for documentation; 2 `UNUSEDSIGNAL` — `preset_set_q`, because the single-table design accepts preset_set but ignores it, and `rae_q`, because RAE has no effect on this log page). Verilator `-Wall` on the wrapper plus DUT reports 13 warnings (the same 1 `DECLFILENAME`, 1 `UNUSEDPARAM` and 2 `UNUSEDSIGNAL`, plus 9 more `UNUSEDSIGNAL`: `err_o` and `unit_o` which the wrapper does not need, the check-copies `c_preset_kind`, `c_preset_set`, `c_preset_idx`, `c_preset_value`, `c_preset_byte` and `c_span` kept for debugging, and `m_v_span` which the wrapper tracks via `span_w`). All are waived explicitly; none is a real error. One lint fix was made in this run and is recorded honestly: the first `-Wall` pass reported 2 extra `VARHIDDEN` warnings (the `reset_entry` function parameter and the `reset_entries` local were both named `lid`, hiding the module port) — a warning class #474 never introduced — so both were renamed to `lid_i`, restoring the family's 4/13 `-Wall` profile. The Verilator sim replays must be run with `--assert`: a build without it silently skips the wrapper's immediate assertions (the negative control then shows only the 6 SIM FAIL mismatches and no `$error` firings), while a build with `--assert` fires `p_reset_state` at time 35000 and `$stop`s, exactly as #474's negative control did.
+
+### 7. Worked example: a clean run, the expected DONE cycles, and the model
+
+The worked controller is the effects-test controller, defined by this topic's clean program: NVMe 2.0, VID 15B7h, serial `S5H2NX0T000002`, model "NVMe Effects Test Drive", firmware 1.2.4C, OACS 0x001F (security, format, firmware, namespace management, self-test — topic #57's example value), LPA 22h (bit 1 — the Command Effects log is supported — and bit 5 — scope reporting for LIDs 05h/12h/13h is supported), two namespaces NSID 1 and 2, each NSZE 0x100000 4 KiB LBAs. Its reset table has 20 nonzero entries, each carrying LSUPP only (`00000001h`): Supported Log Pages 00h, Error Information 01h, SMART / Health Information 02h, Firmware Slot Information 03h, Changed Namespace List 04h, Command Effects 05h, Device Self-test 06h, Telemetry Host-Initiated 07h, Telemetry Controller-Initiated 08h, Endurance Group Information 09h, Predictable Latency Per NVM Set 0Ah, Predictable Latency Event Aggregate 0Bh, Asymmetric Namespace Access 0Ch, Persistent Event 0Dh, LBA Status Information 0Eh, Endurance Group Event Aggregate 0Fh, FID Supported and Effects 12h, MI Commands Supported and Effects 13h, Boot Partition 15h, Changed Allocated Namespace List 1Ch. Every other LID reads zero. Two LIDs were dropped from the worked table as ungrounded after the corpus check: Media Unit Status 10h (the corpus mentions "Media Units Written" counters only, never the log page) and Supported Capability Configuration List 11h (no mention in the corpus at all). Discovery 70h and Host Discovery 71h are not supported on this worked controller because they are discovery-controller-only, not supported on a local PCIe controller; ZNS Changed Zone List BFh is not supported because it is ZNS-only and carries IOS=1 by definition, not implemented on this NVM-only controller; Command and Feature Lockdown 14h, Rotational Media Information 16h, the FDP pages 20h-23h, the fabrics discovery pages 72h-73h and Reservation Notification 80h/Sanitize Status 81h are not implemented on this worked controller. No IOS bit is set anywhere in the reset table and no LIDSP sub-bit is set anywhere — including MCDAS on 07h and ECRH on 0Dh, which are defined but not set here (the fault program plants them to prove the sub-bit decode). The per-LID LSUPP/IOS/LIDSP values are TWIN choices (see section 2) — only the LID numbers/names and the structural rules are spec-grounded. The clean program reproduces this table from reset, one op at a time, and the model JSON records the full page after every op, so any replay can diff the page byte for byte. The expected DONE cycles are:
+
+| Op | Name | Span | DONE cycle | Code | Status | Unit bytes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | step1-discovery | 3 | 3 | 00 | 0000 | 0 |
+| 1 | step2-full-page | 1027 | 1030 | 00 | 0000 | 4096 |
+| 2 | step3-first-dword | 4 | 1034 | 00 | 0000 | 4 |
+| 3 | step4-self-entry | 4 | 1038 | 00 | 0000 | 4 |
+| 4 | step4-telemetry-host-entry | 4 | 1042 | 00 | 0000 | 4 |
+| 5 | step4-persistent-event-entry | 4 | 1046 | 00 | 0000 | 4 |
+| 6 | step4-boot-partition-entry | 4 | 1050 | 00 | 0000 | 4 |
+| 7 | step4-changed-alloc-entry | 4 | 1054 | 00 | 0000 | 4 |
+| 8 | step4-fid-entry | 4 | 1058 | 00 | 0000 | 4 |
+| 9 | step4-vendor-entry | 4 | 1062 | 00 | 0000 | 4 |
+| 10 | step4-discovery-entry | 4 | 1066 | 00 | 0000 | 4 |
+| 11 | step6-reserved-region | 4 | 1070 | 00 | 0000 | 4 |
+| 12 | step6-last-dword | 4 | 1074 | 00 | 0000 | 4 |
+| 13 | step7-clear-lpa | 3 | 1077 | 00 | 0000 | 0 |
+| 14 | step7-no-gate-read | 4 | 1081 | 00 | 0000 | 4 |
+| 15 | step7-restore-lpa | 3 | 1084 | 00 | 0000 | 0 |
+| 16 | step8-full-page-again | 1027 | 2111 | 00 | 0000 | 4096 |
+| 17 | step9-bad-lid-06 | 3 | 2114 | 02 | 0004 | 0 |
+| 18 | step9-bad-csi-01 | 3 | 2117 | 02 | 0004 | 0 |
+| 19 | step9-lpo-misaligned | 3 | 2120 | 02 | 0004 | 0 |
+| 20 | step9-lpo-past-end | 3 | 2123 | 02 | 0004 | 0 |
+| 21 | step9-numd-past-end | 3 | 2126 | 02 | 0004 | 0 |
+| 22 | step9-bad-nsid-1 | 3 | 2129 | 02 | 0004 | 0 |
+| 23 | step10-final-summary | 3 | 2132 | 00 | 0000 | 0 |
+
+The model is `nvme_supported_log_pages_model.py` (832 lines): the decode rules (`entry_encode`, `entry_decode`, `lidsp_subbits`, `entry_offset`, `status_word`, the reset table, the LIDSP sub-bit decode), the worked controller, the 24-step scenario as the clean program, the 40-op stress program (seed 475), and the 21 fault sequences. It emits `formal-nvme-supported-log-pages-verification-model.json` (1405263 bytes: 141 op records with the full 4096-byte page after every op, plus the goldens and the totals) and the three op text files the sim testbench reads (`nvme_supported_log_pages_ops_clean.txt`, `nvme_supported_log_pages_ops_stress.txt`, `nvme_supported_log_pages_ops_faults.txt`). The harness `formal_nvme_supported_log_pages_verification_model.py` runs the model and the checker and writes `formal-nvme-supported-log-pages-verification-trace.json` (87161 bytes, 141 records). The checksums in the op files are byte-sums mod 2^32, not SHA-256, so the SystemVerilog testbench can reproduce them exactly from the DUT outputs; the wrapper's SVA does the full byte comparison of the page.
+
+### 8. Fault injection: the twenty-one fault sequences and what catches them
+
+| Sequence | Ops | What it proves |
+| --- | --- | --- |
+| `fault-wrong-lid` | 3 | `GET_LOG` with a wrong LID fails 02h and returns no unit |
+| `fault-bad-csi` | 3 | `GET_LOG` with CSI 01h or FFh fails 02h (TWIN scope: NVM set only) |
+| `fault-lpo-misaligned` | 3 | `GET_LOG` with a non-dword-aligned LPO fails 02h |
+| `fault-lpo-past-end` | 3 | `GET_LOG` with LPO past the end of the page fails 02h |
+| `fault-numd-past-end` | 3 | `GET_LOG` with NUMD running past the end of the page fails 02h |
+| `fault-no-lpa-gate` | 7 | LID 00h with LPA cleared to 00h or set to FDh still succeeds — there is no LPA gate; restoring LPA 22h succeeds |
+| `fault-getlog-nsid` | 3 | `GET_LOG` with a bad NSID fails 02h |
+| `fault-findings-unsupported-nonzero` | 4 | An unsupported entry planted with a nonzero dword raises `f_unsupported_nonzero` |
+| `fault-findings-reserved-bits` | 4 | An entry planted with reserved bit 2 or bit 5 set raises `f_reserved_bits` |
+| `fault-findings-self-missing` | 3 | Entry 00h cleared to zero raises `f_self_missing` |
+| `fault-findings-ios-unsupported` | 3 | An unsupported entry planted with IOS set raises `f_ios_on_unsupported` |
+| `fault-findings-lidsp-unsupported` | 3 | An unsupported entry planted with LIDSP set raises `f_lidsp_on_unsupported` |
+| `fault-findings-lidsp-undefined` | 3 | An entry planted with LIDSP set on LID 02h, which has no defined sub-bits, raises `f_lidsp_undefined` |
+| `fault-findings-ios-base` | 3 | An entry planted with IOS set on LID 05h, a base-spec page, raises `f_ios_on_base` |
+| `fault-geometry-slices` | 6 | Entries-only, upper-LID, reserved-only, cross-boundary and last-dword reads return exactly the requested slice |
+| `fault-reset-table` | 2 | `CONFIG` reset restores the worked table (20 nonzero entries) |
+| `fault-plant-known` | 5 | Planted Telemetry Host-Initiated (MCDAS bit 16) and Persistent Event (ECRH bit 16) entries read back verbatim |
+| `fault-lidsp-flag` | 4 | The LIDSP-nonzero flag is clear at reset and set after a LIDSP plant, across a summary and a full-page read |
+| `fault-rae-no-effect` | 3 | The same slice read with RAE 0 and RAE 1 returns identical bytes |
+| `fault-reads-dont-clear` | 3 | Two full-page reads return identical page checksums — reading never clears |
+| `fault-lidsp-decode` | 6 | The Discovery entry decodes LIDSP ALLSUBES (bit 18) and the Host Discovery entry decodes ALLHOSTES (bit 16), while the Telemetry Host entry at reset decodes LIDSP 0 |
+
+Every sequence starts with a `CONFIG` reset op, so each proves its rule from a known state. The seven finding sequences are the ones that prove the decode rules as findings: each plants a violation the page-wide assert would have to fail on, and checks the flag instead.
+
+### 9. Reading an SBY verdict
+
+Run `./run_sby_nvme_supported_log_pages.sh` from `hidden_files`. It checks that `sby` is installed and exits 1 with "sby is not installed; no proof was run" if it is not (the state of this run). With SBY installed it runs mode `prove` at depth 3081 with the default engines and expects PASS: all seventeen asserts hold and all twenty-seven covers are hit. If SBY reports FAIL, the failing property name and the counterexample trace name the violated rule — re-run the Python twin on the same op to see whether the model or the DUT disagrees, and check the trace against the background topic's rule before touching the property. If SBY reports UNKNOWN (timeout at depth 3081), raise the depth in the `.sby` file — the 3x rule is a starting bound, not a ceiling — and re-run; do not lower the depth to make the run finish. If SBY reports a cover as unreachable, check the witness list in section 4 first: a cover the programs exercise is reachable, so an unreachable report points at a property or mirror bug, not at the cover.
+
+### 10. Pitfalls
+
+- The entries are DWORDS, not bytes — Log ID N is at byte 4N, and a decoder that reads Log ID N at byte N reports the wrong page for every LID above 00h (Discovery 70h is at byte 448, not 1792).
+- There is no IOP bit in this decode — the libnvme enum defines LSUPP shift 0, IOS shift 1 and LIDSP shift 16 and nothing else, and no IOP decode exists in the nvme-cli print code, whatever the manpage's verbose description mentions.
+- LIDSP sub-bits are defined only for 07h, 0Dh, 70h and 71h — a nonzero LIDSP on any other LID is a decode finding, and a decoder must not interpret unassigned sub-bits.
+- LSUPP = 0 means the whole dword is zero — any nonzero dword on an unsupported LID is a decode finding, not a declaration (the twin's structural decode rule, not a verbatim spec sentence).
+- IOS = 1 means I/O-command-set specific — an IOS set on a base-spec or fabrics LID (00h-23h, 70h-73h, 80h-81h) is a decode finding; IOS=1 is only meaningful on an I/O-command-set page such as BFh, the ZNS Changed Zone List.
+- The page describes itself — entry 00h must read LSUPP=1, because LID 00h is mandatory (M/M per Figure 203); a controller whose entry 00h reads LSUPP=0 is claiming it does not support the very page that says so.
+- There is no LPA gate on LID 00h — LPA bit 1 gates LID 05h only, and LPA bit 5 is scope-reporting support for 05h/12h/13h, not a gate; a host that requires LPA bit 1 before reading LID 00h will refuse a page the controller does support.
+- Boot Partition is 15h, not 14h — 14h is Command and Feature Lockdown, and the two are not interchangeable.
+- Discovery is 70h and Host Discovery is 71h — the two are not interchangeable, and neither is supported on a local PCIe controller.
+- The full-page Get Log Page NUMD is 1023, not 1024 — NUMD is the dword count minus one.
+- The reserved region (bytes 1024-4095) always reads zero — a nonzero byte there is a controller bug, not data.
+- CSI is CDW10 bits 31:24 — a `GET_LOG` with CSI != 00h is a different command set's log page, and this twin rejects it with 02h.
+- The reserved bits (15:2) always read zero — a set reserved bit is a decode finding.
+- The current nvme-cli command is `nvme log supported-pages` — the `supported-log-pages` spelling is a deprecated alias, and nvme-cli fetches only 1024 bytes (256 dwords) and prints only LSUPP=1 LIDs; the twin models the full 4096-byte page with the reserved tail zero, same as its sibling topics.
+- The page is static — reading it never clears anything, and RAE has no effect on it; a testbench that expects a read-and-clear rule here is thinking of another log page.
+- CSE is bits 18:16, not bits 6:5 — the #472 correction stands, and this topic never reintroduces "bits 6:5".
+- Namespace Attachment is opcode 15h, not 11h — 11h is Firmware Image Download; the #472 correction stands.
+- The FID numbering of #473's run brief was wrong — NVMe 2.0d Figure 317 is authoritative: Software Progress Marker is 80h, Host Identifier 81h, Reservation Notification Mask 82h, Reservation Persistence 83h, Namespace Write Protection Config 84h, Enhanced Controller Metadata 7Dh, Controller Metadata 7Eh, Namespace Metadata 7Fh.
+
+### Summary
+
+Topic #475 proves the NVMe Supported Log Pages log page (LID 00h) as a cycle-level checker: the 4096-byte page, the 32-bit DWORD entry decode with LSUPP bit 0, IOS bit 1 and LIDSP at bits 31:16, the grounded LID assignments (20 supported LIDs, 10h and 11h dropped as ungrounded), the LIDSP sub-bit rules for 07h/0Dh/70h/71h, the no-LPA-gate rule, the Get Log Page legality rules, and the seven decode findings. The Python twin runs 141 ops in 15658 cycles with 0 violations across 2855 checker assert executions; iverilog and Verilator replay all three programs with 0 mismatches and 0 SVA failures; the negative control proves the entry-offset assertion is live. The SBY proof is staged at depth 3081 and still to be run.
+
+### Sources
+
+- NVMe Base Specification 2.0d, §5.16.1.1 — the Supported Log Pages log page (Log Identifier 00h), the entry format, the LSUPP/IOS/LIDSP bit positions and the reserved bits (verified first-hand this run from nvme-cli master / vendored libnvme, based on NVMe Base Spec Rev 2.4).
+- NVMe Base Specification 2.0d, Figure 203 — the log-page list: LID 00h, mandatory (M/M).
+- libnvme, `nvme-types-base.h`, enum `nvme_log_lids` — LSUPP shift 0, IOS shift 1, LIDSP shift 16, and no IOP bit — and struct `nvme_supported_log_pages` — 256 `__le32 lid_support` entries (verified first-hand this run from vendored libnvme).
+- nvme-cli, `plugins/cmds-log/log-plugin.c` `get_supported_log_pages` and `log-print-stdout.c` `stdout_support_log_verbose_table` / `stdout_supported_log` — the LIDSP sub-bit decode (MCDAS, ECRH, EXTDLPES, PLEOS, ALLSUBES, ALLHOSTES), the `nvme log supported-pages` command name and its deprecated `supported-log-pages` alias, and the 1024-byte fetch that prints only LSUPP=1 LIDs (verified first-hand this run from nvme-cli master).
+- nvme-cli, `nvme-get-log` manpage LID table — 14h Command and Feature Lockdown, 15h Boot Partition, 1Ch Changed Allocated Namespace List, 70h Discovery, 71h Host Discovery, BFh ZNS Changed Zone List (verified first-hand this run).
+- The background NVMe protocol verification topic (#57) in this wiki's training corpus — the admin and NVM opcode tables, the LPA byte-261 bit table, the log-page list, and the Get Log Page CDW10 packing.
+- Topic #474 (Formal NVMe-MI Commands Supported and Effects Log verification) — the twin-checker pattern, the op-program structure and the SBY depth rule this topic carries.
+- Topic #473 (Formal NVMe FID Supported and Effects Log verification) — the FID numbering correction per NVMe 2.0d Figure 317.
+- Topic #472 (Formal NVMe Command Effects Log verification) — the CSE bits 18:16 and Namespace Attachment 15h corrections.
+- Topic #470 (Formal NVMe Changed Allocated Namespace List Log verification) — the Changed Allocated Namespace List LID 1Ch.
+
+## Formal NVMe Command and Feature Lockdown verification — proving the 512-byte Command and Feature Lockdown log page (Log Identifier 14h), the CFILA/CFIL list decode, the Lockdown command (opcode 24h) verdicts, the 23h prohibition enforcement, and the 2.4 persistence rule for an NVMe lockdown checker with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Command and Feature Lockdown verification · Date: 2026-12-09*
+
+### What it is / when you reach for it
+
+Formal NVMe Command and Feature Lockdown verification (topic #476) is the thirteenth topic of the formal NVMe log-page family after #464 (Firmware Update Download/Commit), #465 (SMART / Health Information), #466 (Error Information Log), #467 (Persistent Event Log), #468 (Firmware Slot Information Log), #469 (Changed Namespace List Log 04h), #470 (Changed Allocated Namespace List Log 1Ch), #471 (Device Self-test Log 06h), #472 (Command Effects Log 05h), #473 (FID Supported and Effects Log 12h), #474 (MI Commands Supported and Effects Log 13h) and #475 (Supported Log Pages Log 00h); it proves the rules of the Command and Feature Lockdown log page (Log Identifier 14h) — the 512-byte page that is the controller's own list of which commands and features can be prohibited and which are currently prohibited: byte 0 CFILA (Contents bits 5:4, Scope bits 3:0, bits 7:6 Reserved), bytes 1-2 Reserved, byte 3 LNGTH (length of the CFIL in bytes, 0 if empty), bytes 4..n+3 the CFIL (coded opcode/FID values in ascending order) and bytes n+4..511 Reserved — the Lockdown Admin command (opcode 24h) and its verdicts, the 23h prohibition enforcement on a prohibited command or feature, the CFLS gate on the page and the command, the 2.4 persistence rule (TP4222) and the LDPE guardrail, and the four decode findings — for a lockdown checker. The DUT is `nvme_cmd_feature_lockdown`, an original lockdown checker written for the wiki — no copied IP — that holds the lockdown state (four scopes — Admin opcodes, Set Features FIDs, MI opcodes, PCIe opcodes — each with a 256-bit prohibitable vector and a 256-bit prohibited vector), the OACS word (Identify Controller bytes 257:256; CFLS bit 10, CCFLS bit 13), the spec version (23 for NVMe 2.3, 24 for NVMe 2.4), the LDPE bit, the latched selection (Contents + Scope), the latched setup of the op in flight, and the verdict registers, and answers five op kinds: `GET_LOG` (Get Log Page, opcode 02h, one read — the full page or a slice — per op), `LOCKDOWN` (the Lockdown command, opcode 24h, prohibit or allow one opcode/FID), `EXEC` (test-only: submit an Admin opcode or a Set Features FID and take the verdict the prohibition state demands), `CONFIG` (test-only presets: reset to the worked table, plant or clear one prohibited value, plant one prohibitable value, set OACS, set the spec version, set LDPE, power cycle) and `SUMMARY` (the discovery dump: Identify fields, OACS, version, LDPE, the namespace list, the live lists, without a command). Every op costs 3 cycles except a successful `GET_LOG`, which costs 3 plus the dword count (a full-page read streams 128 dwords, so span 131; the longest span is 259 for NUMD 255), so the longest span is 259 cycles, proved at SBY depth 777. The clean program runs 62 ops (522 cycles: the discovery dump, the full-page Admin able read, the eight list reads — Admin able LNGTH 6, Admin prohibited LNGTH 1, FID able LNGTH 4, FID prohibited empty, MI able LNGTH 2, PCIe able empty — the EXEC verdicts at reset, the prohibit/allow lifecycle for Firmware Commit 10h and for the Number of Queues FID 07h, the self-lockdown trap, the CSI-ignored and RAE no-effect reads, the NUMD-past-end proof, the error cases, the LDPE guardrail, the CFLS gate, and the persistence proof across 2.4+LDPE, LDPE-clear and 2.3); the stress program runs 40 deterministic ops (120 cycles, seed 476) with 13 successes, 26 raises of 02h and 1 raise of 28h; the fault program runs 117 ops in 20 sequences (2364 cycles), of which 83 complete with code 00h, 4 raise 09h, 1 raises 01h, 17 raise 02h, 5 raise 28h and 7 raise 23h — and the code-00h faults are the ones that prove the state rules (the findings, the list reads, the planted known assignments, the CSI/RAE no-effect rules and the reads-never-clear rule) rather than merely failing loudly. You reach for it when a driver that reads the page but never enforces it is not enough: a host that treats the page as bitmaps instead of a list will read the CFIL bytes as a bitmask and prohibit the wrong commands; a host that reads CFILA as a single byte will confuse the Contents (bits 5:4) with the Scope (bits 3:0) and ask for the prohibited list when it meant the able list; a controller that lets a prohibited Firmware Image Download through has no lockdown at all, and a host that does not check for 23h cannot tell a prohibited command from a successful one; a host that prohibits the Lockdown command itself and then tries to allow it back has locked itself out, and only a reset of the prohibited set (or a power cycle under 2.3) recovers it; a host that assumes a prohibition survives a power cycle on an NVMe 2.3 controller will find its lockdown gone after the next boot, while a host that assumes it never survives will be surprised on an NVMe 2.4 controller with Lockdown Persistence enabled; and a driver that reads the page with NUMD past the end and treats the tail as an error will refuse a read the spec says succeeds. The proof is written, model-checked, and waiting on its SBY run (see the honesty note in section 6). This topic carries the family corrections it inherits and does not reintroduce: CSE is bits 18:16 (the #472 correction to the background topic — "bits 6:5" never appears in this topic), Namespace Attachment is opcode 15h, not 11h, and the FID numbering is per NVMe 2.0d Figure 317 (Software Progress Marker 80h, Host Identifier 81h, Reservation Notification Mask 82h, Reservation Persistence 83h, Namespace Write Protection Config 84h, Enhanced Controller Metadata 7Dh, Controller Metadata 7Eh, Namespace Metadata 7Fh). It adds the LID 14h corrections verified first-hand this run: the page is a LIST, not bitmaps; the lockdown status code is 23h generic (0x22 is Transient Transport Error, 0x24 is Admin Command Media Not Ready); Feature Not Changeable is 0x0E SCT 1, not 0x8E; Prohibition of Command Execution Not Supported is 0x28 SCT 1; a wrong LID aborts 09h Invalid Log Page SCT 1; there is no NVM (I/O) command scope — an I/O command can never abort with 23h via lockdown; lockdown did not exist in NVMe 1.4 (it arrived in 2.0); and the background topic #57's generic status table is off by one from 0x17 onward (it lists 0x17 Host ID, 0x22 Prohibited by Lockdown, 0x23 Media Not Ready — all one too low) and its command-specific range is off by one from 0x22 onward (it lists 0x22 Sanitize Prohibited While PMR Enabled and omits 0x28 Prohibition of Command Execution Not Supported entirely). This topic builds on the background NVMe protocol verification topic (#57), which states the admin and NVM opcode tables, the OACS bit table and the log-page list, on #475 (Formal NVMe Supported Log Pages verification), which established the twin-checker pattern, the op-program structure and the SBY depth rule this topic carries, on #473 (Formal NVMe FID Supported and Effects Log verification) and #474 (Formal NVMe-MI Commands Supported and Effects Log verification), whose scopes (Set Features FIDs, MI opcodes) this page selects between; this topic proves the same class of rules as a cycle-level checker, plus the list decode, the Lockdown command verdicts, the 23h enforcement, the persistence rule and the guardrail no earlier formal topic proves.
+
+### 1. Versions pinned: SBY 0.71 / Yosys 0.71
+
+| Tool | Version | Where it is pinned |
+| --- | --- | --- |
+| SBY | 0.71 | Family-staged version; the `.sby` file pins mode, depth and engines, not a version string (see below) |
+| Yosys | 0.71 | Family-staged version; same `.sby` file (the `read_verilog -sv` and `prep` steps) |
+| Python | 3.12.3 | Verified first-hand this run (`python3 --version`) |
+| iverilog | 12.0 | Verified first-hand this run; compiles the DUT, wrapper and sim TB with `sorry` constant-select notes per build |
+| Verilator | 5.020 | Verified first-hand this run; default lint clean on the DUT and on the wrapper plus DUT; `-Wall` counts in section 6 |
+| Node | v24.22.1 | Verified first-hand this run (`node --version`) |
+
+The `.sby` file pins mode `prove`, depth 777 and engines `smtbmc`; it carries no SBY/Yosys version string, and neither does #475's — the 0.71 figure is the version the family stages against, stated here as the family convention, not as a string the file pins. iverilog 12.0 and Verilator 5.020 were verified first-hand this run with `command -v` (both resolve; the Dec 7 `/usr/bin` installs survived this VM replacement), and `command -v sby yosys` returns nothing. Do not trust a worker claim that the tools are installed — check with `command -v` first-hand.
+
+### 2. What formal proves about an NVMe lockdown checker — and what it does not
+
+| Property | What it proves | Witness |
+| --- | --- | --- |
+| `p_geometry` | A successful `GET_LOG` returns exactly (`numd` + 1) times 4 bytes; a full-page read returns exactly 512 | Clean op 1 (full page) |
+| `p_cfila_layout` | Byte 0 CFILA decodes to the latched Contents/Scope, byte 3 LNGTH is the CFIL length, and every byte after the list reads zero | Clean op 1 |
+| `p_reserved_zero` | Bytes 1-2 always read zero | Clean op 1 |
+| `p_wrong_lid_09` | A `GET_LOG` with the wrong LID aborts 09h Invalid Log Page (SCT 1) | Clean op 26 |
+| `p_cfls_gate` | With CFLS clear, `GET_LOG` aborts 09h and the Lockdown command aborts 01h Invalid Opcode | Clean ops 45, 46 |
+| `p_elpf_02` | ELPF set aborts 02h (no enhanced format, CCFLS=0 on this controller) | Clean op 27 |
+| `p_cntts_02` | CNTTS 3h (Reserved) or 2h (no ME) aborts 02h | Clean ops 28, 29 |
+| `p_scp_sel_02` | A reserved scope select (1h, 5h-Fh) aborts 02h | Clean ops 30, 31 |
+| `p_lpo_02` | A misaligned LPO, an LPO past the end, or a bad NSID aborts 02h | Clean ops 32, 33, 34 |
+| `p_csi_ignored` | CSI has no effect on this page — an otherwise legal `GET_LOG` succeeds whatever CSI carries | Clean op 23 |
+| `p_numpastend_success` | A NUMD that runs past the end of the page succeeds (the tail is undefined, the twin returns zeros there) | Clean op 25 |
+| `p_lockdown_28` | An opcode/FID that is not in the able list aborts 28h (SCT 1), in either direction | Clean op 40 |
+| `p_lockdown_self_23` | Once the Lockdown command itself is prohibited, any Lockdown command aborts 23h | Clean op 18 |
+| `p_guardrail_28` | With LDPE set, prohibiting Set Features aborts 28h | Clean op 42 |
+| `p_exec_23` | An `EXEC` aborts 23h (SCT 0) exactly when its value was prohibited in the pre-op state | Clean op 7 |
+| `p_persist_23` | A power cycle clears the prohibitions under NVMe 2.3 | Clean op 59 |
+| `p_persist_24` | A power cycle retains the prohibitions under NVMe 2.4 with LDPE set | Clean op 52 |
+| `p_stream_dword` | Each streamed dword equals the page dword at that index; a word past the end streams as zero | Clean op 1 (128 dwords), clean op 25 (past-end words) |
+| `p_stream_last` | `data_last` asserts on the last dword and no other | Clean op 1 |
+| `p_stream_valid` | `data_valid` is high only during a `GET_LOG` stream | Clean op 1 |
+| `p_stream_count` | The stream delivers exactly the requested dword count | Clean op 1 |
+| `p_outputs_match` | Every DUT output matches the done-time snapshot, including the page, the OACS word, the version, LDPE, the latched selection, the findings, and the prohibited/prohibitable counts | Clean ops 0 to 61 |
+| `p_findings_match` | The four finding flags match the mirror state exactly | Fault `fault-findings-planted` |
+| `p_done_exact` | `done_o` pulses exactly at `op_start` + span | Clean op 1 (span 131, DONE 134) |
+| `p_reset_state` | Reset restores the worked table: 12 prohibitable values, 1 prohibited, OACS 041Fh, version 23, LDPE 0 | Wrapper-drive sim reset |
+| `p_span_bound` | Every span is 3 to 259 (NUMD 255 is the longest) | Clean op 25 (span 204) |
+| `p_summary_unchanged` | A `SUMMARY` changes no state | Clean op 0 |
+
+What formal does **not** prove: no SBY verdict exists yet (the engines are not installed — see section 6), so the universal claims above are proved by the Python twin, the independent checker, and the wrapper-drive simulation, and the SBY proof is still to be run. The twin models the NVMe 2.0e baseline in the classic format only, with a `ver` field (23/24) for the persistence rule; the enhanced format (NVMe 2.4, TP4222 — ELPF, CNTTS, the 16-byte header, the CFI/CFIA descriptors) is covered in the article as decode only, not modelled, and a `GET_LOG` with ELPF set aborts 02h on this controller. There is no NVM (I/O) command scope: the scopes are 0h Admin opcodes, 2h Set Features FIDs, 3h MI opcodes and 4h PCIe opcodes; 1h and 5h-Fh are Reserved, and an I/O command can never abort with 23h via lockdown. The per-value prohibitable sets are TWIN choices, labelled as such in the code and the article: the specification states the list format and the structural rules, not which opcodes or FIDs a given controller reports as prohibitable — including the Lockdown command itself (24h CAN be locked down on this controller) and whether Get Log Page LID 14h itself can be prohibited (vendor-specific; this controller reports 02h as not prohibitable). The twin returns zeros for the undefined tail of a NUMD-past-end read and for the reserved bytes of the page (TWIN choices, labelled — the spec leaves both undefined); the checker and the sim TB verify only the in-page prefix byte for byte. The twin models only the Set Features half of the LDPE guardrail (NVMe 2.4 §5.2.30.1.25.4.1); the Configurable Device Personality FID half is stated in the article, not modelled, because its FID number is not grounded in the corpus, and the frozen-personality qualifier is out of twin scope. `uuid_idx` is accepted and ignored (UUID selection is out of twin scope; the worked FIDs are all standard). The four findings are proved as findings, not page-wide asserts: `f_prohibited_not_prohibitable`, `f_lockdown_self_prohibited`, `f_getlog_prohibited` and `f_prohibited_without_cfls` are intentionally not asserts, because `CONFIG` can plant a violation of each (a prohibited value that is not prohibitable, the Lockdown command prohibited, Get Log Page prohibited, a prohibited set held without CFLS) and a page-wide assert would fail on the planted violation — each rule is proved instead by `p_findings_match` plus its named fault sequence, which plants the violation and checks the flag. The `assume` is `a_stable_inputs`: the driver holds the setup stable from `op_start` until `done_o`, drives `data_valid` high for exactly the unit's dword count on a `GET_LOG` success with `data_last` on the last word and no data phase at all for any other op, and presents `op_start` only in IDLE or DONE. No legality is assumed except the op shape itself — formal may drive any op, legal or not; the DUT must answer `done_o` with the verdict the rules demand, including 09h for a wrong LID or no CFLS, 01h for a Lockdown command without CFLS, 02h for a bad field, 28h for a non-prohibitable value or the guardrail, and 23h for a prohibited command — and it must never answer 09h for a legal read, because the page is supported whenever CFLS is set.
+
+### 3. The DUT: an NVMe lockdown checker on one abstract clock
+
+| Register group | Bits | What it holds |
+| --- | --- | --- |
+| Lockdown state | 2591 | The 1280-bit `able_q` and 1280-bit `prohib_q` (five 256-bit slots, scope value indexes the slot; slot 1 is the Reserved scope and is never used), the 16-bit `oacs_q`, the 8-bit `ver_q`, the 1-bit `ldpe_q`, the 2-bit `sel_cs_q` and the 4-bit `sel_ss_q` |
+| Latched setup | 165 | `op_q`, `csi_q`, `nsid_q`, the `GET_LOG` fields (`lid_q`, `lpo_q`, `numd_q`, `rae_q`, `elpf_q`, `cntts_q`, `scp_sel_q`), the Lockdown fields (`scp_q`, `ofi_q`, `prhbt_q`, `ifc_q`, `csel_q`, `css_q`, `uuid_idx_q`), the EXEC fields (`exec_kind_q`, `exec_value_q`), the preset fields (`preset_kind_q`, `preset_scope_q`, `preset_value_q`, `preset_byte_q`) |
+| Phase | 34 | `state_q`, `cnt_q`, `span_q` |
+| Verdict | 8241 | `err_q`, `err_code_q`, `err_sct_q`, `status_q`, `unit_len_q`, the 8192-bit `unit_q` |
+| DUT total | 11031 | Counted first-hand from the sequential assignments |
+| Wrapper mirror | 2591 | An independent copy of the lockdown state (`m_able`, `m_prohib`, `m_oacs`, `m_ver`, `m_ldpe`, `m_sel_cs`, `m_sel_ss`) |
+| Wrapper snapshot | 208 | The `s_*` latched op (`s_op`, `s_csi`, `s_nsid`, the `GET_LOG` fields, the Lockdown fields, the EXEC fields, the preset fields, `s_span`, `s_oacs`, `s_ver`, `s_ldpe`, `s_self_prohib`, `s_exec_prohibited`) |
+| Wrapper check-copies | 224 | The `c_*` copies of the done-edge snapshot, kept because the done-time asserts fire one cycle after the done edge, when the `s_*` snapshot is already the next op's |
+| Wrapper phase | 35 | `state_w`, `cnt_w`, `span_w`, `exp_done_q` |
+| Wrapper verdict | 48 | `w_err_code_q`, `w_err_sct_q`, `w_status_q`, `w_unit_len_q` |
+| Wrapper stream | 8240 | `stream_cnt_w`, the 4096-bit `stream_page_w`, the 4096-bit `sum_page_w`, the 32-bit `stream_byte_off_c` |
+| Wrapper prev | 1 | `reset_checked_w` |
+| Wrapper total | 11347 | Counted first-hand from the sequential assignments |
+| SV total | 22378 | DUT 11031 plus wrapper 11347 |
+
+The DUT is a two-phase machine (`IDLE`, `RUN`) on one abstract clock. `IDLE` latches the op; `RUN` applies the state update and latches the verdict at the execute edge (`cnt == 1`) and pulses `done_o` at `cnt == span - 1`. Zero-gap back-to-back ops share the done edge: the DUT accepts `op_start` at the done edge via a `latch_setup` task, and the testbench presents the next op at the negedge before the done edge. A successful `GET_LOG` streams the page one dword per cycle after `DONE` — the span counts the setup plus the stream, so a full-page read is 3 + 128 = 131 cycles. `page_o` is combinational (`build_page(able_q, prohib_q, sel_cs_q, sel_ss_q)`), and `data_valid_o`, `data_last_o` and `entry_dword_o` are combinational assigns from the phase counters — the verdict registers hold only the unit bytes (`unit_q`), not a second copy of the page. The selection moves at the execute edge (`cnt == 1`), not at `op_start`: the display page during an op's done cycle is still the completing op's page, not the next op's, and the returned unit is built from the op's own selection (`cntts`/`scp_sel`), so a `GET_LOG` that changes the selection still returns its own page. The wrapper is a second, independent implementation of the same rules (a mirror, not a copy of the DUT's code): it re-derives the expected verdict, page, findings and stream from the latched op and the pre-op mirror state, and the asserts compare the DUT against it at `done_o`.
+
+### 4. Properties and SVA: the asserts, the one assume, and what each catches
+
+The one assume is `a_stable_inputs`: the driver holds the setup stable from `op_start` until `done_o`, drives `data_valid` high for exactly the unit's dword count on a `GET_LOG` success with `data_last` on the last word and no data phase at all for any other op, and presents `op_start` only in IDLE or DONE. The wrapper uses immediate assertions in `always` blocks, not concurrent `assert property`: iverilog 12 does not elaborate concurrent `assert property` (verified first-hand with test files — it errors), so the asserts are immediate and the covers and the assume's concurrent forms are `ifdef FORMAL`-guarded (Yosys defines `FORMAL` with `-formal`). The wrapper has 40 `assert (` statements, of which 27 are the named properties the `.sby` file proves (geometry 3, gate 6, lockdown 4, persistence 2, stream 4, machine 5, plus `p_csi_ignored`, `p_numpastend_success` and `p_findings_match`). The covers are `c_get_log_full`, `c_get_log_partial`, `c_get_log_header`, `c_get_log_abort_lid`, `c_get_log_abort_cfls`, `c_get_log_abort_elpf`, `c_get_log_abort_cntts`, `c_get_log_abort_scp_sel`, `c_get_log_abort_lpo`, `c_get_log_past_end`, `c_get_log_csi_ignored`, `c_get_log_rae`, `c_lockdown_prohibit`, `c_lockdown_allow`, `c_lockdown_abort_28`, `c_lockdown_abort_23`, `c_lockdown_abort_01`, `c_lockdown_guardrail`, `c_exec_prohibited`, `c_exec_allowed`, `c_exec_fid_prohibited`, `c_config`, `c_config_ver`, `c_config_ldpe`, `c_power_cycle_clear`, `c_power_cycle_retain`, `c_summary`, `c_finding_prohibited_not_prohibitable`, `c_finding_lockdown_self`, `c_finding_getlog_prohibited`, `c_finding_prohibited_without_cfls`, `c_list_admin_able`, `c_list_admin_prohibited`, `c_list_fid_able` and `c_list_empty`: one per `GET_LOG` outcome, one per Lockdown verdict, one per EXEC verdict, one per persistence outcome, one per finding, one per worked list, a `CONFIG` op, a `CONFIG` version op, a `CONFIG` LDPE op and a `SUMMARY` op, so a cover report that misses one names the unexercised path exactly. Every cover is exercised by the three programs, checked first-hand by `cover-check-nvme-cmd-feature-lockdown.py` over the model JSON: the full-page read by clean op 1, the partial read by clean op 25, the header read by clean op 2, the LID abort by clean op 26, the CFLS abort by clean op 45, the ELPF abort by clean op 27, the CNTTS abort by clean op 28, the scope-select abort by clean op 30, the LPO abort by clean op 32, the past-end read by clean op 25, the CSI-ignored read by clean op 23, the RAE read by clean op 24, the prohibit by clean op 10, the allow by clean op 12, the 28h abort by clean op 40, the 23h abort by clean op 18, the 01h abort by clean op 46, the guardrail by clean op 42, the prohibited EXEC by clean op 7, the allowed EXEC by clean op 8, the prohibited FID EXEC by clean op 15, the `CONFIG` by clean op 21, the version `CONFIG` by clean op 49, the LDPE `CONFIG` by clean op 41, the power-cycle clear by clean op 55, the power-cycle retain by clean op 52, the `SUMMARY` by clean op 0, the prohibited-not-prohibitable finding by stress op `stress-plant-8`, the self-lockdown finding by clean op 17, the Get-Log-prohibited finding by fault op `plant-prohibited-getlog`, the prohibited-without-CFLS finding by fault op `plant-prohibited-no-cfls`, the Admin able list by clean op 1, the Admin prohibited list by clean op 2, the FID able list by clean op 3, and the empty list by clean op 4.
+
+### 5. The .sby file
+
+```systemverilog
+<!-- NVME-CMD-FEATURE-LOCKDOWN-VERBATIM:tb_formal_nvme_cmd_feature_lockdown.sv -->
+```
+
+```systemverilog
+<!-- NVME-CMD-FEATURE-LOCKDOWN-VERBATIM:tb_nvme_cmd_feature_lockdown.sby -->
+```
+
+```sh
+<!-- NVME-CMD-FEATURE-LOCKDOWN-VERBATIM:run_sby_nvme_cmd_feature_lockdown.sh -->
+```
+
+```python
+<!-- NVME-CMD-FEATURE-LOCKDOWN-VERBATIM:nvme_cmd_feature_lockdown_model.py -->
+```
+
+```python
+<!-- NVME-CMD-FEATURE-LOCKDOWN-VERBATIM:formal_nvme_cmd_feature_lockdown_verification_model.py -->
+```
+
+```python
+<!-- NVME-CMD-FEATURE-LOCKDOWN-VERBATIM:nvme_cmd_feature_lockdown_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-CMD-FEATURE-LOCKDOWN-VERBATIM:tb_dut_nvme_cmd_feature_lockdown.sv -->
+```
+
+```systemverilog
+<!-- NVME-CMD-FEATURE-LOCKDOWN-VERBATIM:tb_sim_nvme_cmd_feature_lockdown.sv -->
+```
+
+### 6. Engines, depth, and the honesty note
+
+The `.sby` file runs mode `prove` at depth 777 — three times the 259-cycle longest span, the same 3x rule #475 uses (its depth 3081 is 3x its 1027-cycle longest span), the firmware-slot topic #468 uses (depth 393, 3x its 131-cycle longest span), the SMART topic #465 uses (depth 390, 3x its 130-cycle longest span) and the error-log topic #466 uses (depth 54, 3x its 18-cycle longest span) — with the default engines. The depth is the bound, not the proof: an op needs 259 cycles to complete, so a proof at depth 777 covers an op plus the two ops around it, and the `p_done_exact` property pins the completion cycle exactly. Yosys and SBY are NOT installed in this environment (`command -v sby yosys` returns nothing), so **no SBY verdict is claimed anywhere in this topic** — the `.sby` file and the run script are staged, the run script fails honestly with exit 1 and "SBY NOT INSTALLED: no proof run, no verdict claimed", and the properties are verified instead by the Python twin (the independent checker re-derives all 219 ops: 7243 assert executions, 0 violations), the iverilog replay (clean, stress, faults), and the Verilator simulation and wrapper-drive simulation (clean, stress, faults, zero assertion failures, run with `--assert`). Do not claim an SBY verdict unless you run it yourself. The wrapper-drive simulation is the closest available stand-in: it drives the formal wrapper with the same op programs and checks the DUT outputs against the model at every `done_o`, with the wrapper's own SVA live — a corrupted DUT must trip an assertion, and the negative control proves it does (see below).
+
+No DUT bug was found by the sims — the DUT, the Python model, the independent checker, iverilog and Verilator all agree on all 219 ops. Two wrapper bugs were found and fixed first-hand in this run, and both are recorded honestly: the stream-dword assert compared past-end words against the mirror page, where the part-select reads out of range and returns X, so a NUMD-past-end stream failed `p_stream_dword` on every word past the page end (words 128 and up on clean op 25) — the assert now checks in-page words against the page and past-end words against zero, which is the twin's stated rule; and the summary-unchanged assert compared the done-cycle page against `stream_page_w`, which the next op's latch at the done edge had already overwritten with its own selection's page, so a `SUMMARY` followed by a `GET_LOG` with a different selection failed `p_summary_unchanged` three times in the stress program — the wrapper now latches a separate `sum_page_w` only at a `SUMMARY` op's start. No model bug was found in this run: the model, the checker and the three sim replays agreed on the first full pass, apart from one twin display rule that had to be fixed before the first run — the model's `selected_list` raised `KeyError` on a reserved scope select (SS 1h/5h-Fh) because the page is built for the last-requested selection even when the read aborts, so a reserved scope now reads as an empty list. Two environment facts were checked first-hand in this run: `command -v iverilog verilator node` all resolve (the Dec 7 `/usr/bin` installs survived this VM replacement), and `command -v sby yosys` returns nothing. Four decode rules are intentionally not page-wide asserts and are recorded, not hidden: the prohibited-not-prohibitable, self-lockdown, Get-Log-prohibited and prohibited-without-CFLS rules are findings, not asserts (see section 2). The negative control proves the assertions are live: a deliberately corrupted DUT copy (in `/tmp`, not in `hidden_files`; the real DUT is untouched) that answers 02h instead of 23h for a prohibited `EXEC` fails the CLEAN iverilog sim with 15 `$error` firings and a SIM FAIL with 10 mismatches (the five prohibited EXECs, each failing the error-code and the status-word check: ops 7, 11, 15, 19 and 53); a second corrupted copy that shifts the CFIL list by one byte in `build_page` fires 84 `$error` firings (`p_outputs_match`, `p_stream_dword`, `p_cfila_layout`, `p_reset_state`) but still reports SIM PASS with 0 mismatches, because the sim testbench compares page and unit checksums and a byte sum cannot see a permutation — the byte-sum checksum is order-insensitive, so the list-order assert is the detector, not the checksum, and the article says so here rather than claiming the checksum caught it.
+
+Lint: Verilator default lint is clean on the DUT alone and on the wrapper plus DUT (exit 0). Verilator `-Wall` on the DUT alone reports 4 warnings (1 `DECLFILENAME` — the file name does not match the module name, the wiki's `tb_` prefix convention; 3 `UNUSEDSIGNAL` — `csi_q`, because CSI is ignored on this page, `rae_q`, because RAE has no effect on it, and `uuid_idx_q`, because UUID selection is out of twin scope). Verilator `-Wall` on the wrapper plus DUT reports 16 warnings (the same 1 `DECLFILENAME` and 3 `UNUSEDSIGNAL`, plus 12 more `UNUSEDSIGNAL`: `err_o` and `unit_o` which the wrapper does not need, the check-copies `c_rae`, `c_uuid_idx`, `c_exec_kind`, `c_exec_value`, `c_preset_scope`, `c_preset_value`, `c_preset_byte` and `c_span` kept for debugging, the unused bits of `c_oacs`, and `m_v_span` which the wrapper tracks via `span_w`). All are waived explicitly; none is a real error. Two lint fixes were made in this run and are recorded honestly: the first default-lint pass reported 5 `WIDTHEXPAND`/`WIDTHTRUNC` warnings (8-bit indices into the 1280-bit able/prohibited vectors, which need 11-bit indices, and 12-bit `{4'd0, value}` concatenations, which truncate to 11) — a warning class #475 never introduced — so the indices were widened to 11 bits (`prohib_q[11'd36]`, `{3'd0, exec_value_q}`), restoring default-lint-clean on both builds.
+
+### 7. Worked example: a clean run, the expected DONE cycles, and the model
+
+The worked controller is the effects-test controller, defined by this topic's clean program: NVMe 2.0e, VID 15B7h, serial `S5H2NX0T000002`, model "NVMe Effects Test Drive", firmware 1.2.4C, OACS 0x041F (topic #57's example 0x001F plus CFLS bit 10), CCFLS=0, two namespaces NSID 1 and 2, each NSZE 0x100000 4 KiB LBAs. Its reset table has 12 prohibitable values — Admin able {09h Set Features, 10h Firmware Commit, 11h Firmware Image Download, 24h Lockdown, 80h Format NVM, 84h Sanitize}, FID able {02h Power Management, 07h Number of Queues, 0Bh Asynchronous Event Configuration, 80h Software Progress Marker}, MI able {05h VPD Read, 07h Reset}, PCIe able {} — and 1 prohibited value at reset: Admin {11h} (the Firmware Image Download is prohibited out of the box). Get Log Page 02h is deliberately NOT prohibitable here (vendor-specific question left open). The per-value prohibitable sets are TWIN choices (see section 2) — only the list format, the bit positions, the scope/contents values, and the structural rules are spec-grounded. The clean program reproduces this table from reset, one op at a time, and the model JSON records the full page after every op, so any replay can diff the page byte for byte. The expected DONE cycles are:
+
+| Op | Name | Span | DONE cycle | Code | Status | Unit bytes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | step1-discovery | 3 | 3 | 00 | 0000 | 0 |
+| 1 | step2-admin-able-full | 131 | 134 | 00 | 0000 | 512 |
+| 2 | step3-admin-prohibited-header | 4 | 138 | 00 | 0000 | 4 |
+| 3 | step3-fid-able | 4 | 142 | 00 | 0000 | 4 |
+| 4 | step3-fid-prohibited | 4 | 146 | 00 | 0000 | 4 |
+| 5 | step3-mi-able | 4 | 150 | 00 | 0000 | 4 |
+| 6 | step3-pcie-able | 4 | 154 | 00 | 0000 | 4 |
+| 7 | step4-exec-fw-download | 3 | 157 | 23 | 0046 | 0 |
+| 8 | step4-exec-fw-commit | 3 | 160 | 00 | 0000 | 0 |
+| 9 | step4-exec-fid-queues | 3 | 163 | 00 | 0000 | 0 |
+| 10 | step5-prohibit-fw-commit | 3 | 166 | 00 | 0000 | 0 |
+| 11 | step5-exec-fw-commit-now | 3 | 169 | 23 | 0046 | 0 |
+| 12 | step5-allow-fw-commit | 3 | 172 | 00 | 0000 | 0 |
+| 13 | step5-exec-fw-commit-again | 3 | 175 | 00 | 0000 | 0 |
+| 14 | step6-prohibit-fid-queues | 3 | 178 | 00 | 0000 | 0 |
+| 15 | step6-exec-fid-queues-now | 3 | 181 | 23 | 0046 | 0 |
+| 16 | step6-allow-fid-queues | 3 | 184 | 00 | 0000 | 0 |
+| 17 | step7-prohibit-lockdown-self | 3 | 187 | 00 | 0000 | 0 |
+| 18 | step7-lockdown-while-self-prohibited | 3 | 190 | 23 | 0046 | 0 |
+| 19 | step7-exec-lockdown-self | 3 | 193 | 23 | 0046 | 0 |
+| 20 | step7-allow-lockdown-self | 3 | 196 | 23 | 0046 | 0 |
+| 21 | step7-config-clear-lockdown-self | 3 | 199 | 00 | 0000 | 0 |
+| 22 | step7-prohibit-format | 3 | 202 | 00 | 0000 | 0 |
+| 23 | step8-csi-ignored | 4 | 206 | 00 | 0000 | 4 |
+| 24 | step8-rae-ignored | 4 | 210 | 00 | 0000 | 4 |
+| 25 | step8-numd-past-end | 204 | 414 | 00 | 0000 | 804 |
+| 26 | step9-bad-lid-00 | 3 | 417 | 09 | 0212 | 0 |
+| 27 | step9-elpf-1 | 3 | 420 | 02 | 0004 | 0 |
+| 28 | step9-cntts-3 | 3 | 423 | 02 | 0004 | 0 |
+| 29 | step9-cntts-2-me | 3 | 426 | 02 | 0004 | 0 |
+| 30 | step9-scp-sel-1 | 3 | 429 | 02 | 0004 | 0 |
+| 31 | step9-scp-sel-5 | 3 | 432 | 02 | 0004 | 0 |
+| 32 | step9-lpo-misaligned | 3 | 435 | 02 | 0004 | 0 |
+| 33 | step9-lpo-past-end | 3 | 438 | 02 | 0004 | 0 |
+| 34 | step9-bad-nsid-1 | 3 | 441 | 02 | 0004 | 0 |
+| 35 | step10-lockdown-bad-scp | 3 | 444 | 02 | 0004 | 0 |
+| 36 | step10-lockdown-ifc-3 | 3 | 447 | 02 | 0004 | 0 |
+| 37 | step10-lockdown-ifc-1 | 3 | 450 | 02 | 0004 | 0 |
+| 38 | step10-lockdown-csel-1 | 3 | 453 | 02 | 0004 | 0 |
+| 39 | step10-lockdown-css-1 | 3 | 456 | 02 | 0004 | 0 |
+| 40 | step10-lockdown-not-prohibitable | 3 | 459 | 28 | 0250 | 0 |
+| 41 | step11-set-ldpe | 3 | 462 | 00 | 0000 | 0 |
+| 42 | step11-guardrail-set-features | 3 | 465 | 28 | 0250 | 0 |
+| 43 | step11-clear-ldpe | 3 | 468 | 00 | 0000 | 0 |
+| 44 | step12-clear-cfls | 3 | 471 | 00 | 0000 | 0 |
+| 45 | step12-getlog-no-cfls | 3 | 474 | 09 | 0212 | 0 |
+| 46 | step12-lockdown-no-cfls | 3 | 477 | 01 | 0002 | 0 |
+| 47 | step12-exec-no-cfls | 3 | 480 | 00 | 0000 | 0 |
+| 48 | step12-restore-cfls | 3 | 483 | 00 | 0000 | 0 |
+| 49 | step13-set-ver-24 | 3 | 486 | 00 | 0000 | 0 |
+| 50 | step13-set-ldpe-24 | 3 | 489 | 00 | 0000 | 0 |
+| 51 | step13-prohibit-format-24 | 3 | 492 | 00 | 0000 | 0 |
+| 52 | step13-power-cycle-retain | 3 | 495 | 00 | 0000 | 0 |
+| 53 | step13-exec-format-retained | 3 | 498 | 23 | 0046 | 0 |
+| 54 | step13-clear-ldpe-24 | 3 | 501 | 00 | 0000 | 0 |
+| 55 | step13-power-cycle-clear | 3 | 504 | 00 | 0000 | 0 |
+| 56 | step13-exec-format-cleared | 3 | 507 | 00 | 0000 | 0 |
+| 57 | step13-set-ver-23 | 3 | 510 | 00 | 0000 | 0 |
+| 58 | step13-prohibit-format-23 | 3 | 513 | 00 | 0000 | 0 |
+| 59 | step13-power-cycle-23 | 3 | 516 | 00 | 0000 | 0 |
+| 60 | step13-exec-format-23-cleared | 3 | 519 | 00 | 0000 | 0 |
+| 61 | step14-final-summary | 3 | 522 | 00 | 0000 | 0 |
+
+The model is `nvme_cmd_feature_lockdown_model.py` (1147 lines): the decode rules (`cfila_encode`, `cfila_decode`, `status_word`, the reset tables, the worked controller), the worked scenario as the clean program, the 40-op stress program (seed 476), and the 20 fault sequences. It emits `formal-nvme-command-feature-lockdown-verification-model.json` (486973 bytes: 219 op records with the full 512-byte page after every op, plus the goldens and the totals) and the three op text files the sim testbench reads (`nvme_cmd_feature_lockdown_ops_clean.txt`, `nvme_cmd_feature_lockdown_ops_stress.txt`, `nvme_cmd_feature_lockdown_ops_faults.txt`). The harness `formal_nvme_cmd_feature_lockdown_verification_model.py` runs the model and the checker and writes `formal-nvme-command-feature-lockdown-verification-trace.json` (144597 bytes, 219 records). The checksums in the op files are byte-sums mod 2^32, not SHA-256, so the SystemVerilog testbench can reproduce them exactly from the DUT outputs; the unit checksum covers the in-page prefix only, and the wrapper's SVA does the full byte comparison of the page.
+
+### 8. Fault injection: the twenty fault sequences and what catches them
+
+| Sequence | Ops | What it proves |
+| --- | --- | --- |
+| `fault-wrong-lid` | 3 | `GET_LOG` with a wrong LID (00h, 15h) fails 09h and returns no unit |
+| `fault-cfls-gate` | 7 | With CFLS cleared, `GET_LOG` fails 09h, the Lockdown command fails 01h, and `EXEC` still succeeds — then restoring CFLS restores the page |
+| `fault-elpf` | 3 | `GET_LOG` with ELPF set fails 02h; ELPF clear succeeds |
+| `fault-cntts` | 4 | `GET_LOG` with CNTTS 3h or 2h fails 02h; CNTTS 1h succeeds |
+| `fault-scp-sel` | 4 | `GET_LOG` with scope select 1h, 5h or 15h fails 02h |
+| `fault-lpo` | 5 | `GET_LOG` with LPO 2, 6, 512 or 1024 fails 02h |
+| `fault-numd-past-end` | 4 | `GET_LOG` with NUMD 128, 200 or 255 succeeds — reading past the end is not an abort |
+| `fault-csi-ignored` | 4 | `GET_LOG` with CSI 1, 2 or FFh succeeds — CSI is ignored on this page |
+| `fault-rae-no-effect` | 3 | The same slice read with RAE 0 and RAE 1 returns identical bytes |
+| `fault-lockdown-28` | 12 | A non-prohibitable opcode/FID (Admin 06h, FID 01h, MI 00h, PCIe 00h), a reserved scope (1h, 5h), IFC 3h/1h/2h, CSEL 1h or CSS 1h each fail 28h or 02h as the legality order demands |
+| `fault-lockdown-self` | 7 | Prohibiting the Lockdown command itself succeeds, then every Lockdown command aborts 23h including the allow, and a `CONFIG` clear rescues it |
+| `fault-exec-23` | 8 | An `EXEC` of a prohibited Admin opcode or FID aborts 23h; an allowed one succeeds |
+| `fault-guardrail` | 7 | With LDPE set, prohibiting Set Features aborts 28h while prohibiting another command and allowing Set Features both succeed; clearing LDPE removes the guardrail |
+| `fault-persistence-23` | 5 | Under NVMe 2.3, a power cycle clears the prohibitions |
+| `fault-persistence-24` | 9 | Under NVMe 2.4 with LDPE set, a power cycle retains the prohibitions; clearing LDPE loses them |
+| `fault-findings-planted` | 11 | Planting a prohibited-not-prohibitable value, prohibiting Get Log Page, prohibiting the Lockdown command itself, and holding a prohibited set without CFLS each raise their finding |
+| `fault-lists` | 9 | All eight list reads return the worked lists: Admin able LNGTH 6, Admin prohibited LNGTH 1, FID able LNGTH 4, FID prohibited empty, MI able LNGTH 2, MI prohibited empty, PCIe able empty, PCIe prohibited empty |
+| `fault-reads-dont-clear` | 3 | Two full-page reads return identical page checksums — reading never clears |
+| `fault-reset-table` | 4 | `CONFIG` reset restores the worked table (12 prohibitable, 1 prohibited) |
+| `fault-summary-unchanged` | 5 | A `SUMMARY` changes no state — the page and the counts are identical before and after |
+
+Every sequence starts with a `CONFIG` reset op, so each proves its rule from a known state. The four finding sequences are the ones that prove the decode rules as findings: each plants a violation the page-wide assert would have to fail on, and checks the flag instead.
+
+### 9. Reading an SBY verdict
+
+Run `./run_sby_nvme_cmd_feature_lockdown.sh` from `hidden_files`. It checks that `sby` is installed and exits 1 with "SBY NOT INSTALLED: no proof run, no verdict claimed" if it is not (the state of this run). With SBY installed it runs mode `prove` at depth 777 with the default engines and expects PASS: all twenty-seven asserts hold and all thirty-five covers are hit. If SBY reports FAIL, the failing property name and the counterexample trace name the violated rule — re-run the Python twin on the same op to see whether the model or the DUT disagrees, and check the trace against the background topic's rule before touching the property. If SBY reports UNKNOWN (timeout at depth 777), raise the depth in the `.sby` file — the 3x rule is a starting bound, not a ceiling — and re-run; do not lower the depth to make the run finish. If SBY reports a cover as unreachable, check the witness list in section 4 first: a cover the programs exercise is reachable, so an unreachable report points at a property or mirror bug, not at the cover.
+
+### 10. Pitfalls
+
+- The page is a LIST, not bitmaps — byte 0 is CFILA, byte 3 is LNGTH, and the CFIL bytes are coded opcode/FID values in ascending order; a decoder that reads the page as a bitmask will prohibit the wrong commands.
+- CFILA packs Contents in bits 5:4 and Scope in bits 3:0 — a decoder that reads the whole byte as one field will confuse the able list with the prohibited list, or the Admin scope with the FID scope.
+- The lockdown status code is 23h generic — 0x22 is Transient Transport Error and 0x24 is Admin Command Media Not Ready; a driver that checks for 22h will never see a prohibited command.
+- Feature Not Changeable is 0x0E SCT 1, not 0x8E — there is no 0x8E status code, and a Set Features on a locked-down FID aborts 23h, not 0Eh (0Eh is for FIDs that are inherently not changeable).
+- Prohibition of Command Execution Not Supported is 0x28 SCT 1 — a Lockdown command for a non-prohibitable opcode/FID aborts 28h, and the code is easy to confuse with 0x28 in the generic table, which does not exist there.
+- A wrong LID aborts 09h Invalid Log Page (SCT 1), not 02h — 02h is Invalid Field, and the two are not interchangeable on this page (the deliberate difference from #475's 02h choice for a wrong LID).
+- There is no NVM (I/O) command scope — the scopes are Admin, Set Features FID, MI and PCIe only, and an I/O command can never abort with 23h via lockdown; a testbench that expects an NVM scope is thinking of another mechanism.
+- The Lockdown command itself CAN be locked down — prohibiting 24h succeeds, and then every Lockdown command aborts 23h, including the allow; only a `CONFIG` clear (or a power cycle under 2.3) recovers it.
+- A prohibition does not survive a power cycle under NVMe 2.3 — it lasts only until a power cycle or a follow-on allowing Lockdown command; under NVMe 2.4 it persists across a power cycle only when Lockdown Persistence is enabled (LDPE) and only for CSEL=0h prohibitions.
+- With LDPE enabled, prohibiting Set Features aborts 28h — the 2.4 guardrail; a host that enables persistence and then tries to prohibit Set Features will fail, by design.
+- Without CFLS (OACS bit 10), the page is unsupported and the Lockdown command is unsupported — `GET_LOG` aborts 09h and Lockdown aborts 01h, while `EXEC` still succeeds, because there is nothing to enforce.
+- NUMD past the end succeeds — the controller returns the complete page with undefined results for dwords beyond the end; a driver that treats the tail as an error will refuse a read the spec says succeeds, and the twin returns zeros there (TWIN choice, labelled).
+- CSI is ignored on this page — a `GET_LOG` with CSI != 00h succeeds, because the page defines no CSI-dependent content and CC.CSS is not 110b here; a testbench that rejects a nonzero CSI is thinking of #475's NVM-only twin.
+- RAE has no effect on this page — LID 14h is associated with no asynchronous event, so RAE should be 0 and changes nothing.
+- The enhanced format (NVMe 2.4) is a different page layout, not a different LID — it is selected by ELPF in CDW10 LSP, with a 16-byte header (VER, CFIA, CNTLID, SZE, NCFID, CFIDS) and descriptors from byte 16; this twin models the classic format only, and ELPF set aborts 02h here.
+- The descriptor byte offsets of the enhanced format are unverified — CFI byte 0, CFIA byte 1, CFIDS=2 is an inference, and must not be stated as fact.
+- Lockdown did not exist in NVMe 1.4 — it arrived in NVMe 2.0, so a 1.4-era controller has no LID 14h and no Lockdown command.
+- CSE is bits 18:16, not bits 6:5 — the #472 correction stands, and this topic never reintroduces "bits 6:5".
+- Namespace Attachment is opcode 15h, not 11h — 11h is Firmware Image Download; the #472 correction stands.
+- The FID numbering of #473's run brief was wrong — NVMe 2.0d Figure 317 is authoritative: Software Progress Marker is 80h, Host Identifier 81h, Reservation Notification Mask 82h, Reservation Persistence 83h, Namespace Write Protection Config 84h, Enhanced Controller Metadata 7Dh, Controller Metadata 7Eh, Namespace Metadata 7Fh.
+- Boot Partition is 15h, not 14h — 14h is Command and Feature Lockdown, and the two are not interchangeable.
+- The background topic #57's generic status table is off by one from 0x17 onward and its command-specific range is off by one from 0x22 onward — it lists 0x22 Prohibited by Lockdown and omits 0x28 entirely; this topic's table is verified first-hand from libnvme master `src/nvme/types.h`.
+
+### Summary
+
+Topic #476 proves the NVMe Command and Feature Lockdown log page (LID 14h) as a cycle-level checker: the 512-byte classic-format page, the CFILA/CFIL list decode, the Lockdown command (opcode 24h) verdicts, the 23h prohibition enforcement, the CFLS gate, the 2.4 persistence rule and the LDPE guardrail, and the four decode findings. The Python twin runs 219 ops in 3006 cycles with 0 violations across 7243 checker assert executions; iverilog and Verilator replay all three programs with 0 mismatches and 0 SVA failures; the negative control proves the 23h assertion is live. The SBY proof is staged at depth 777 and still to be run.
+
+### Sources
+
+- NVMe Base Specification 2.4 (ratified 2026-07-31), §5.2.30.1.25 — the Command and Feature Lockdown log page (Log Identifier 14h), the classic-format layout, the CFILA/CFIL decode, the Lockdown command (opcode 24h, CDW10/CDW14 fields), the 2.4 persistence rule (TP4222, §5.2.30.1.25.4) and the LDPE guardrail (§5.2.30.1.25.4.1).
+- NVMe Base Specification 2.0e (2024-07-29), §5.2.13 and Figure 203/204/206/208 — the Get Log Page legality rules (unsupported LID 09h, reading past the end, LPO past the end 02h, CSI ignored), the classic-format page layout and the scope/contents values.
+- NVMe Base Specification 2.3, ECN126 §2.1.2.2 — the mandatory 2.3 clarifications: "able to be prohibited" means on an Admin SQ, a Management Endpoint, or both; the 28h expansion; the Management Endpoint Access Denied response; the host command-ordering requirements.
+- libnvme master, `src/nvme/types.h` — the status codes verified first-hand this run (generic 0x23 Command Prohibited by Command and Feature Lockdown, 0x22 Transient Transport Error, 0x24 Admin Command Media Not Ready; command-specific 0x09 Invalid Log Page, 0x0E Feature Not Changeable, 0x28 Prohibition of Command Execution Not Supported), the OACS enum (CFLS bit 10, CCFLS bit 13), struct `nvme_lockdown_log` (CFILA, LNGTH, CFIL) and struct `nvme_lockdown_log_enhanced`.
+- libnvme man pages — the OACS enum order, the `nvme_lockdown_log` / `nvme_lockdown_log_enhanced` field layouts and the status field (verified first-hand this run).
+- nvme-cli, `nvme-lockdown` man page — the Lockdown command's user-visible form and the 28h error.
+- The background NVMe protocol verification topic (#57) in this wiki's training corpus — the admin and NVM opcode tables, the OACS bit table, the log-page list, and the Get Log Page CDW10 packing (its generic and command-specific status tables carry the off-by-one errors this topic corrects).
+- Topic #475 (Formal NVMe Supported Log Pages verification) — the twin-checker pattern, the op-program structure and the SBY depth rule this topic carries.
+- Topic #474 (Formal NVMe-MI Commands Supported and Effects Log verification) — the MI opcode scope this page selects.
+- Topic #473 (Formal NVMe FID Supported and Effects Log verification) — the FID numbering correction per NVMe 2.0d Figure 317 and the Set Features FID scope this page selects.
+- Topic #472 (Formal NVMe Command Effects Log verification) — the CSE bits 18:16 and Namespace Attachment 15h corrections.
+- EE Times, NVMe 2.4 update — press characterization of the per-controller lockdown controls (TP4222); the per-controller mechanism itself is spec-verified, the press phrasing is not spec language.
+
+## Formal NVMe Boot Partition verification — proving the 16-byte-header Boot Partition log page (Log Identifier 15h), the BPID/BPINFO header decode, the Firmware Commit (opcode 10h) boot actions, the 1Eh write-prohibited enforcement, and the read-only cross-check for an NVMe boot-partition checker with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Boot Partition verification · Date: 2026-12-09*
+
+### What it is / when you reach for it
+
+Formal NVMe Boot Partition verification (topic #477) is the fourteenth topic of the formal NVMe log-page family after #464 (Firmware Update Download/Commit), #465 (SMART / Health Information), #466 (Error Information Log), #467 (Persistent Event Log), #468 (Firmware Slot Information Log), #469 (Changed Namespace List Log 04h), #470 (Changed Allocated Namespace List Log 1Ch), #471 (Device Self-test Log 06h), #472 (Command Effects Log 05h), #473 (FID Supported and Effects Log 12h), #474 (MI Commands Supported and Effects Log 13h), #475 (Supported Log Pages Log 00h) and #476 (Command and Feature Lockdown Log 14h); it proves the rules of the Boot Partition log page (Log Identifier 15h) — the page that is a 16-byte header plus the partition contents, not a fixed 512-byte page: byte 0 is the BPID (Boot Partition Identifier, 0 or 1) of the partition whose contents follow, bytes 1-3 Reserved, bytes 4-7 bpinfo (ABPID at bit 31, BPSZ in bits 14:0, bits 30:15 zero — there is no BRS field in the log page's bpinfo), bytes 8-15 Reserved, bytes 16+ the partition data — the Firmware Commit boot actions (opcode 10h, CA 6 replace boot partition, CA 7 activate boot partition), the 1Eh Boot Partition Write Prohibited enforcement on a locked replace, the CAP.BPS gate on the page, and the read-only cross-check (a Get Log Page never touches BPINFO, BPRSEL or BPMBL) — for a boot-partition checker. The DUT is `nvme_boot_partition`, an original boot-partition checker written for the wiki — no copied IP — that holds the boot state (the active partition ABPID, BPSZ in 128 KiB units, CAP.BPS, the image id per partition — 0 erased (0xFF bytes), 1 image A, 2 image B — the staged image with its complete flag, the per-partition lock bits, the latched LSP selection, and the planted-finding state), the latched setup of the op in flight, and the verdict registers, and answers four op kinds: `GET_LOG` (Get Log Page, opcode 02h, one read — the 16-byte header or a slice of the 1 MiB partition — per op), `COMMIT` (the Firmware Commit command, opcode 10h, CA 6 replace, CA 7 activate, slot CAs 0-3, reserved CA 4/5), `CONFIG` (test-only presets: reset, stage an image, clear the staged image, set ABPID, set BPSZ, set BPS, lock/unlock a partition, plant a header-BPID, header-BPINFO or data-corrupt finding, power cycle, clear the plants) and `SUMMARY` (the discovery dump: Identify fields, CAP.BPS, the BPINFO register mirror with BRS 00b, the header bytes, the image ids, the locks — no state change). Every op costs 3 cycles except a successful `GET_LOG`, which costs 3 plus the dword count (a full-partition read streams 65,536 dwords, so span 65,539; the longest span is 65,539), so the longest span is 65,539 cycles, proved at SBY depth 196,617. The clean program runs 57 ops (265,451 cycles: the discovery dump, the BPID 0/1 header reads, the erased 4 KiB slice, the full-partition read in five ops — four NUMD 65535 reads at LPO 0/262144/524288/786432 plus the NUMD 3 tail at LPO 1048576 — a 4 KiB data slice, the commit lifecycle (stage B, commit 6 to BPID 1, read-back, activate 7, ABPID 1, re-read header), the lock lifecycle (lock BPID 1, commit 6 → 1Eh, activate 7 → success, unlock, commit 6 → success), the error cases (wrong LID, BPS gate, LSP, LPO, NSID, CSI, RAE, NUMD past end, reserved CA, unstaged commit), the power-cycle staged-clear proof, the BPSZ 16/8 round trip, the ABPID 0/1 round trip, and the final SUMMARY); the stress program runs 40 deterministic ops (66,513 cycles, seed 477) with 31 successes, 2 raises of 09h and 7 raises of 02h; the fault program runs 104 ops in 20 sequences (398,728 cycles), of which 85 complete with code 00h, 4 raise 09h, 11 raise 02h, 1 raises 1Eh and 3 raise 07h — and the code-00h faults are the ones that prove the state rules (the findings, the commit lifecycle, the planted known assignments, the CSI/RAE no-effect rules and the reads-never-change rule) rather than merely failing loudly. You reach for it when a driver that reads the page as a fixed 512-byte buffer is not enough: a host that reads only the first 512 bytes of a 1 MiB partition will never see the image it is supposed to boot; a host that reads byte 0 as the constant 0x15 will misidentify which partition's data follows, and will boot the wrong image; a decoder that copies the BPINFO register layout into the log page will read BRS bits that do not exist there and misjudge the boot readiness; a controller that lets a Firmware Commit replace a locked boot partition has no write protection at all, and a host that checks for 0x1D instead of 0x1E will never see a prohibited write; a host that assumes a staged image survives a power cycle will commit a partial image after the next boot, while a host that assumes an activate needs a reset will wait for a reboot that never comes; and a driver that reads the page with NUMD past the end and treats the tail as an error will refuse a read the spec says succeeds. The proof is written, model-checked, and waiting on its SBY run (see the honesty note in section 6). This topic carries the family corrections it inherits and does not reintroduce: CSE is bits 18:16 (the #472 correction to the background topic — "bits 6:5" never appears in this topic), Namespace Attachment is opcode 15h, not 11h, and the FID numbering is per NVMe 2.0d Figure 317. It adds the LID 15h corrections verified first-hand this run: byte 0 of the page is the BPID (0 or 1), not the constant 0x15 — libnvme names the struct field `lid`, and the BPID reading is the spec-figure reading (NVMe 2.0 Figure 262), so a decoder that reads byte 0 as 0x15 misidentifies the partition; the log page's bpinfo carries BPSZ in bits 14:0 and ABPID at bit 31 with bits 30:15 zero and no BRS field — BRS (bits 25:24) lives only in the BPINFO register; Boot Partition Write Prohibited is 0x1E SCT 1 (status word 0x023C), not 0x1D — 0x1D is Device Self-test In Progress, and the background topic #57's command-specific table listing 0x1D for Boot Partition Write Prohibited is WRONG (its generic status table is off by one from 0x17 onward); and the Boot Partition log page is 15h, not 14h (14h is Command and Feature Lockdown). This topic builds on the background NVMe protocol verification topic (#57), which states the admin and NVM opcode tables, the OACS bit table and the log-page list, on the Nov 27 boot-partitions topic in this wiki's corpus, which established the worked controller, the register encodings and the commit CDW10 goldens this topic reuses verbatim, on #476 (Formal NVMe Command and Feature Lockdown verification), which established the twin-checker pattern, the op-program structure and the SBY depth rule this topic carries, and on #475 (Formal NVMe Supported Log Pages verification), whose Get Log Page legality rules this topic follows; this topic proves the same class of rules as a cycle-level checker, plus the header decode, the Firmware Commit boot actions, the 1Eh enforcement and the read-only cross-check no earlier formal topic proves.
+
+### 1. Versions pinned: SBY 0.71 / Yosys 0.71
+
+| Tool | Version | Where it is pinned |
+| --- | --- | --- |
+| SBY | 0.71 | Family-staged version; the `.sby` file pins mode, depth and engines, not a version string (see below) |
+| Yosys | 0.71 | Family-staged version; same `.sby` file (the `read_verilog -sv` and `prep` steps) |
+| Python | 3.12.3 | Verified first-hand this run (`python3 --version`) |
+| iverilog | 12.0 | Verified first-hand this run; compiles the DUT, wrapper and sim TB with `sorry` constant-select notes per build; replays clean and stress (0 mismatches) but stalls on the faults program — see section 6 |
+| Verilator | 5.020 | Verified first-hand this run; default lint clean on the DUT and on the wrapper plus DUT; `-Wall` counts in section 6 |
+| Node | v24.22.1 | Verified first-hand this run (`node --version`) |
+
+The `.sby` file pins mode `prove`, depth 196617 and engines `smtbmc`; it carries no SBY/Yosys version string, and neither does #476's — the 0.71 figure is the version the family stages against, stated here as the family convention, not as a string the file pins. iverilog 12.0 and Verilator 5.020 were verified first-hand this run with `command -v` (both resolve; the Dec 7 `/usr/bin` installs survived this VM replacement), and `command -v sby yosys` returns nothing. Do not trust a worker claim that the tools are installed — check with `command -v` first-hand.
+
+### 2. What formal proves about an NVMe boot-partition checker — and what it does not
+
+| Property | What it proves | Witness |
+| --- | --- | --- |
+| `p_geometry` | A successful `GET_LOG` returns exactly (`numd` + 1) times 4 bytes; a header read NUMD 3 returns exactly 16 | Clean op 1 (header read) and clean op 4 (full read, 262144 bytes) |
+| `p_header_layout` | Byte 0 is the BPID, bytes 1-3 and 8-15 always read zero, bytes 4-7 are the bpinfo | Clean op 1 |
+| `p_bpinfo_bits` | Header bpinfo bits 30:15 always read zero (the log page carries no BRS) | Clean op 1 (bpinfo 00000008h) and clean op 49 (bpinfo 80000010h, BPSZ 16) |
+| `p_bpid_echo` | Header byte 0 echoes the LSP-selected BPID | Clean op 2 (BPID 1 header) |
+| `p_data_bytes` | Each streamed data byte equals the image function of its partition byte offset | Clean op 4 (image A, 65536 dwords) and clean op 13 (image B slice) |
+| `p_wrong_lid_09` | A `GET_LOG` with the wrong LID aborts 09h Invalid Log Page (SCT 1) | Clean ops 23, 24 |
+| `p_bps_gate_09` | With BPS clear, `GET_LOG` aborts 09h (the page is unsupported without Boot Partition capability) | Clean op 26 |
+| `p_lsp_02` | LSP bits other than bit 0 set abort 02h Invalid Field | Clean ops 28, 29 |
+| `p_lpo_02` | A misaligned LPO or an LPO past the end of the page aborts 02h | Clean ops 30, 31 |
+| `p_nsid_02` | A bad NSID aborts 02h | Clean op 32 |
+| `p_numpastend_success` | A NUMD that runs past the end of the page succeeds (the tail streams as zero) | Clean op 36 |
+| `p_csi_ignored` | CSI has no effect on this page — an otherwise legal `GET_LOG` succeeds whatever CSI carries | Clean op 34 |
+| `p_rae_no_effect` | RAE has no effect on this page — LID 15h is associated with no asynchronous event | Clean op 35 |
+| `p_commit_1e` | A replace (CA 6) to a locked partition aborts 1Eh Boot Partition Write Prohibited (SCT 1) | Clean op 19 |
+| `p_commit_07` | A replace (CA 6) with no complete staged image aborts 07h Invalid Firmware Image (SCT 1) | Clean ops 39, 46 |
+| `p_commit_activate` | CA 7 flips ABPID at once, with no reset | Clean op 15 |
+| `p_commit_reserved_02` | A reserved CA (4/5) aborts 02h | Clean ops 37, 38 |
+| `p_power_cycle_clears_staged` | A power cycle clears the staged image but keeps ABPID, the images and the locks | Clean ops 45, 46 |
+| `p_outputs_match` | Every DUT output matches the done-time snapshot, including the header, the ABPID/BPSZ/BPS, the image ids, the locks, the staged image, the selection and the findings | Clean ops 0 to 56 |
+| `p_findings_match` | The four finding flags match the mirror state exactly | Fault `fault-findings-planted` |
+| `p_done_exact` | `done_o` pulses exactly at `op_start` + span | Clean op 4 (span 65539, DONE 66583) |
+| `p_reset_state` | Reset restores the worked state: ABPID 0, BPSZ 8, BPS 1, image A/erased, locks clear, staged incomplete | Wrapper-drive sim reset |
+| `p_span_bound` | Every span is 3 to 65539 (NUMD 65535 is the longest) | Clean op 4 (span 65539) |
+| `p_summary_unchanged` | A `SUMMARY` changes no state | Clean op 0 |
+| `p_reads_no_side_effect` | A `GET_LOG` changes no boot state — including the BPINFO register mirror | Fault `fault-reads-no-side-effect` |
+| `p_stream_dword` | Each streamed dword equals the page dword at that index; a word past the end streams as zero | Clean op 4 (65536 dwords) and clean op 36 (past-end words) |
+| `p_stream_last` | `data_last` asserts on the last dword and no other | Clean op 4 |
+| `p_stream_valid` | `data_valid` is high only during a `GET_LOG` stream | Clean op 4 |
+| `p_stream_count` | The stream delivers exactly the requested dword count | Clean op 4 |
+
+What formal does **not** prove: no SBY verdict exists yet (the engines are not installed — see section 6), so the universal claims above are proved by the Python twin, the independent checker, and the wrapper-drive simulation, and the SBY proof is still to be run. The twin models the NVMe 2.0 baseline: the BPINFO register mirror carries BRS 00b (the worked controller never sets BRS), and the BPRSEL/BPMBL registers are stated as encodings, not modelled as writable state — a `GET_LOG` never touches any register, which is the property. The twin models only the boot half of Firmware Commit (CA 6/7); the slot CAs 0-3 succeed with no boot-state change (the slot side is out of twin scope, labelled). The twin does not model RPMB: the per-partition lock bits survive a power cycle in the twin (the Nov 27 topic records locks as RPMB-persistent), and a reset between download and commit discards the staged image, which the twin does model. The model JSON does **not** record the full 1 MiB page per op — this is the deviation from #475/#476, recorded here and in section 6: each record carries the 16 header bytes, the image ids, the lock bits, the unit checksum (byte-sum mod 2^32 over the in-page prefix only), the unit length, the status, the span and the DONE cycle, never the full page. The checker re-derives every op from its own state; the sim testbench compares unit checksums from the streamed dwords, while the wrapper's SVA checks every streamed dword against the algorithmic image function. The twin returns zeros for the undefined tail of a NUMD-past-end read (TWIN choice, labelled — the spec leaves the tail undefined); the checker and the sim TB verify only the in-page prefix byte for byte. The four findings are proved as findings, not page-wide asserts: `f_header_bpid_wrong`, `f_header_bpinfo_wrong`, `f_data_wrong` and `f_page_without_bps` are intentionally not asserts, because `CONFIG` can plant a violation of each (a wrong header BPID, a wrong header bpinfo, a corrupt data byte, a page held while BPS is clear) and a page-wide assert would fail on the planted violation — each rule is proved instead by `p_findings_match` plus its named fault sequence, which plants the violation and checks the flag. The `assume` is `a_stable_inputs`: the driver holds the setup stable from `op_start` until `done_o`, drives `data_valid` high for exactly the unit's dword count on a `GET_LOG` success with `data_last` on the last word and no data phase at all for any other op, and presents `op_start` only in IDLE or DONE. No legality is assumed except the op shape itself — formal may drive any op, legal or not; the DUT must answer `done_o` with the verdict the rules demand, including 09h for a wrong LID or no BPS, 02h for a bad field, 1Eh for a locked replace, and 07h for an unstaged replace — and it must never answer 09h for a legal read, because the page is supported whenever BPS is set.
+
+### 3. The DUT: an NVMe boot-partition checker on one abstract clock
+
+| Register group | Bits | What it holds |
+| --- | --- | --- |
+| Boot state | 104 | `abpid_q`, `bpsz_q`, `bps_q`, the image ids `image0_q`/`image1_q`, the staged image `staged_img_q`/`staged_complete_q`, the lock bits `lock0_q`/`lock1_q`, the selection `sel_bpid_q`, and the planted-finding state (`plant_bpid_active_q`/`plant_bpid_q`, `plant_bpinfo_active_q`/`plant_bpinfo_q`, `plant_data_active_q`/`plant_data_bpid_q`/`plant_data_off_q`/`plant_data_byte_q`) |
+| Latched setup | 163 | `op_q`, `csi_q`, `nsid_q`, `lid_q`, `lpo_q`, `numd_q`, `rae_q`, `lsp_q`, `ca_q`, `fs_q`, `bpid_q`, `preset_kind_q`, `preset_scope_q`, `preset_value_q`, `preset_byte_q` |
+| Phase | 66 | `state_q`, `cnt_q`, `span_q` |
+| Verdict | 65 | `err_q`, `err_code_q`, `err_sct_q`, `status_q`, `unit_len_q` |
+| DUT total | 398 | Counted first-hand from the sequential assignments |
+| Wrapper mirror | 104 | An independent copy of the boot state (`m_abpid`, `m_bpsz`, `m_bps`, `m_image0`, `m_image1`, `m_staged_img`, `m_staged_complete`, `m_lock0`, `m_lock1`, `m_sel_bpid`, `m_plant_bpid_active`, `m_plant_bpid`, `m_plant_bpinfo_active`, `m_plant_bpinfo`, `m_plant_data_active`, `m_plant_data_bpid`, `m_plant_data_off`, `m_plant_data_byte`) |
+| Wrapper snapshot | 224 | The `s_*` latched op (`s_op`, `s_csi`, `s_nsid`, the `GET_LOG` fields, the commit fields, the preset fields, `s_span`, `s_staged_complete`, `s_lock_bpid`, and the `s_pre_*` pre-op state) |
+| Wrapper check-copies | 256 | The `c_*` copies of the done-edge snapshot, kept because the done-time asserts fire one cycle after the done edge, when the `s_*` snapshot is already the next op's |
+| Wrapper phase | 67 | `state_w`, `cnt_w`, `span_w`, `exp_done_q` |
+| Wrapper verdict | 64 | `w_err_code_q`, `w_err_sct_q`, `w_status_q`, `w_unit_len_q` |
+| Wrapper stream | 96 | `stream_cnt_w`, the 64-bit `stream_byte_off_c` |
+| Wrapper prev | 1 | `reset_checked_w` |
+| Wrapper total | 812 | Counted first-hand from the sequential assignments |
+| SV total | 1210 | DUT 398 plus wrapper 812 |
+
+The DUT is a two-phase machine (`IDLE`, `RUN`) on one abstract clock. `IDLE` latches the op; `RUN` applies the state update and latches the verdict at the execute edge (`cnt == 1`) and pulses `done_o` at `cnt == span - 1`. Zero-gap back-to-back ops share the done edge: the DUT accepts `op_start` at the done edge via a `latch_setup` task, and the testbench presents the next op at the negedge before the done edge. A successful `GET_LOG` streams the page one dword per cycle after the execute edge — the span counts the setup plus the stream, so a full-partition read is 3 + 65536 = 65539 cycles. `header_o` is combinational (`build_header(sel_bpid_q, abpid_q, bpsz_q, ...)`), and `data_valid_o`, `data_last_o` and `entry_dword_o` are combinational assigns from the phase counters — the verdict registers hold only the unit length, not a second copy of the page. The data bytes are generated ALGORITHMICALLY from (partition, image id, byte offset) — the DUT never stores 1 MiB: erased = 0xFF, image A byte i = i & 0xFF, image B byte i = (7*i+3) & 0xFF. The selection moves at the execute edge (`cnt == 1`), not at `op_start`: the display header during an op's done cycle is still the completing op's header, not the next op's, and a `GET_LOG` that aborts still latches the selection (twin display convention — clean op 29, a failed LSP FF read, shows the BPID 1 header after it). The wrapper is a second, independent implementation of the same rules (a mirror, not a copy of the DUT's code): it re-derives the expected verdict, header, findings and stream from the latched op and the pre-op mirror state, and the asserts compare the DUT against it at `done_o`.
+
+### 4. Properties and SVA: the asserts, the one assume, and what each catches
+
+The one assume is `a_stable_inputs`: the driver holds the setup stable from `op_start` until `done_o`, drives `data_valid` high for exactly the unit's dword count on a `GET_LOG` success with `data_last` on the last word and no data phase at all for any other op, and presents `op_start` only in IDLE or DONE. The wrapper uses immediate assertions in `always` blocks, not concurrent `assert property`: iverilog 12 does not elaborate concurrent `assert property` (verified first-hand with test files — it errors), so the asserts are immediate and the covers are `ifdef FORMAL`-guarded (Yosys defines `FORMAL` with `-formal`). The wrapper has 41 `assert (` statements, of which 29 are the named properties the `.sby` file proves (geometry 5, gate 8, commit 5, machine 7, stream 4). The covers are `c_get_log_header`, `c_get_log_big`, `c_get_log_tail`, `c_get_log_data_slice`, `c_get_log_abort_lid`, `c_get_log_abort_bps`, `c_get_log_abort_lsp`, `c_get_log_abort_lpo`, `c_get_log_abort_nsid`, `c_get_log_past_end`, `c_get_log_csi_ignored`, `c_get_log_rae`, `c_get_log_bpid1`, `c_commit_replace`, `c_commit_activate`, `c_commit_slot`, `c_commit_1e`, `c_commit_07`, `c_commit_reserved_02`, `c_commit_activate_locked`, `c_config`, `c_config_stage`, `c_config_lock`, `c_config_bpsz`, `c_config_bps`, `c_config_abpid`, `c_config_power_cycle`, `c_summary`, `c_finding_header_bpid`, `c_finding_header_bpinfo`, `c_finding_data`, `c_finding_page_without_bps`, `c_data_erased`, `c_data_image_b`, `c_header_bpid0` and `c_header_bpid1`: one per `GET_LOG` outcome, one per Commit verdict, one per persistence/lock outcome, one per finding, a header/data/empty read, a `CONFIG` op, a `CONFIG` stage/lock/BPSZ/BPS/ABPID/power-cycle op and a `SUMMARY` op, so a cover report that misses one names the unexercised path exactly. Every cover is exercised by the three programs, checked first-hand by `cover-check-nvme-boot-partition.py` over the model JSON: the header read by clean op 1, the big read by clean op 4, the tail read by clean op 8, the data slice by clean op 3, the LID abort by clean op 23, the BPS abort by clean op 26, the LSP abort by clean op 28, the LPO abort by clean op 30, the NSID abort by clean op 32, the past-end read by clean op 36, the CSI-ignored read by clean op 34, the RAE read by clean op 35, the BPID 1 read by clean op 2, the replace by clean op 11, the activate by clean op 15, the slot commit by clean op 40, the 1Eh abort by clean op 19, the 07h abort by clean op 39, the reserved-CA abort by clean op 37, the locked activate by clean op 20, the `CONFIG` by clean op 10, the stage `CONFIG` by clean op 10, the lock `CONFIG` by clean op 17, the BPSZ `CONFIG` by clean op 48, the BPS `CONFIG` by clean op 25, the ABPID `CONFIG` by clean op 52, the power-cycle `CONFIG` by clean op 45, the `SUMMARY` by clean op 0, the header-BPID finding by fault op `plant-header-bpid`, the header-BPINFO finding by fault op `plant-header-bpinfo`, the data finding by fault op `plant-data-corrupt`, the page-without-BPS finding by clean op 25, the erased data by clean op 2, the image-B data by clean op 12, the BPID 0 header by clean op 0, and the BPID 1 header by clean op 2.
+
+### 5. The .sby file
+
+```systemverilog
+<!-- NVME-BOOT-PARTITION-VERBATIM:tb_formal_nvme_boot_partition.sv -->
+```
+
+```systemverilog
+<!-- NVME-BOOT-PARTITION-VERBATIM:tb_nvme_boot_partition.sby -->
+```
+
+```sh
+<!-- NVME-BOOT-PARTITION-VERBATIM:run_sby_nvme_boot_partition.sh -->
+```
+
+```python
+<!-- NVME-BOOT-PARTITION-VERBATIM:nvme_boot_partition_model.py -->
+```
+
+```python
+<!-- NVME-BOOT-PARTITION-VERBATIM:formal_nvme_boot_partition_verification_model.py -->
+```
+
+```python
+<!-- NVME-BOOT-PARTITION-VERBATIM:nvme_boot_partition_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-BOOT-PARTITION-VERBATIM:tb_dut_nvme_boot_partition.sv -->
+```
+
+```systemverilog
+<!-- NVME-BOOT-PARTITION-VERBATIM:tb_sim_nvme_boot_partition.sv -->
+```
+
+### 6. Engines, depth, and the honesty note
+
+The `.sby` file runs mode `prove` at depth 196617 — three times the 65539-cycle longest span, the same 3x rule #476 uses (its depth 777 is 3x its 259-cycle longest span), #475 uses (its depth 3081 is 3x its 1027-cycle longest span), the firmware-slot topic #468 uses (depth 393, 3x its 131-cycle longest span), the SMART topic #465 uses (depth 390, 3x its 130-cycle longest span) and the error-log topic #466 uses (depth 54, 3x its 18-cycle longest span) — with the default engines. The depth is the bound, not the proof: an op needs 65539 cycles to complete, so a proof at depth 196617 covers an op plus the two ops around it, and the `p_done_exact` property pins the completion cycle exactly. Yosys and SBY are NOT installed in this environment (`command -v sby yosys` returns nothing), so **no SBY verdict is claimed anywhere in this topic** — the `.sby` file and the run script are staged, the run script fails honestly with exit 1 and "SBY NOT INSTALLED: no proof run, no verdict claimed", and the properties are verified instead by the Python twin (the independent checker re-derives all 201 ops: 6555 assert executions, 0 violations), the iverilog replay (clean and stress, 0 mismatches each — the faults replay stalls in iverilog, see below; it is NOT claimed here), and the Verilator simulation and wrapper-drive simulation (clean, stress and faults, 0 mismatches, zero assertion failures, run with `--assert`). Do not claim an SBY verdict unless you run it yourself. The wrapper-drive simulation is the closest available stand-in: it drives the formal wrapper with the same op programs and checks the DUT outputs against the model at every `done_o`, with the wrapper's own SVA live — a corrupted DUT must trip an assertion, and the negative control proves it does (see below).
+
+No DUT bug was found by the sims — the DUT, the Python model, the independent checker and Verilator agree on all 201 ops (iverilog agrees on the 97 clean/stress ops it ran; see the faults stall below). One wrapper bug was found and fixed first-hand in this run, and it is recorded honestly: the first Verilator build reported 1 `WIDTHEXPAND` warning — the `p_numpastend_success` assert added the 48-bit `{32'd0, c_numd}` to the 64-bit `64'd1`, and the same expression appeared in the `c_get_log_past_end` cover — so both were widened to `{48'd0, c_numd}`, a value-preserving zero-extension widening (a 16-bit NUMD is identical in 48 or 64 bits), restoring default-lint-clean on both builds. No model bug was found in this run: the model, the checker and the Verilator replays agreed on the first full pass. Two environment facts were checked first-hand in this run: `command -v iverilog verilator node` all resolve (the Dec 7 `/usr/bin` installs survived this VM replacement), and `command -v sby yosys` returns nothing. Four decode rules are intentionally not page-wide asserts and are recorded, not hidden: the header-BPID, header-BPINFO, data-corrupt and page-without-BPS rules are findings, not asserts (see section 2). The model JSON deviation from #475/#476 is recorded, not hidden: the model JSON carries per-op header bytes and a unit checksum only, never the full 1 MiB page (see section 2) — the 1 MiB page is never stored anywhere in this topic; the DUT, the wrapper, the checker and the testbench all generate its bytes algorithmically from (partition, image id, byte offset). The negative control proves the assertions are live: a deliberately corrupted DUT copy (workspace scratch, removed after the run; the real DUT is untouched) that answers success (00h) instead of 1Eh for a locked Firmware Commit replace fails the CLEAN iverilog sim with 1 `$error` firing (`p_commit_1e`) and a SIM FAIL with 2 mismatches (op 19, the error code and the status word). The iverilog FAULTS replay does NOT complete in this environment, and it is not claimed here: iverilog 12.0 stalls deterministically in the faults program — sim time freezes (last progress at 1.2 ms, fault op 25, ~54,364 of 65,536 streamed dwords) while the process spins at ~100% CPU (a 44-CPU-minute run and a 5-CPU-minute rerun both never finished; a 300 s timeout kill confirms it). Bisection pins the trigger to fault op 65, the GET_LOG (LPO 16, NUMD 3) that streams data bytes while the data-corrupt plant is active: truncated iverilog runs pass through op 64 (plant set) and through ops 0–62 (the header-plant reads), but stall on op 65, and a 3-op minimal repro (clear-plants, plant-data-corrupt, GET_LOG LPO 16 NUMD 3) stalls the same way while the same 3 ops with the GET_LOG replaced by clear-plants pass in 0.2 s. This is an iverilog-12.0 tool limitation, not a design defect: the design has no combinational loop (every `always_comb` block reads only flops, primary inputs, or other combinational outputs in a DAG — verified by inspection — and Verilator builds it with no `UNOPTFLAT` warning), and Verilator replays the full faults program with `--assert` in 0.25 s with 0 mismatches and zero assertion failures. Do not claim an iverilog faults replay unless you run it yourself and it finishes.
+
+Lint: Verilator default lint is clean on the DUT alone and on the wrapper plus DUT (exit 0). Verilator `-Wall` on the DUT alone reports 7 warnings (1 `DECLFILENAME` — the file name does not match the module name, the wiki's `tb_` prefix convention; 1 `UNUSEDPARAM` — `IMG_B`, a named image-id constant the DUT states for readability but compares by literal in `image_byte`; 2 `UNUSEDSIGNAL` bits — `p[31:8]` in `image_byte`, because only the low 8 bits of the byte offset decide the byte, and `off[63:32]` in `page_dword`, because the page is under 4 GiB; 3 `UNUSEDSIGNAL` — `csi_q`, because CSI is ignored on this page, `rae_q`, because RAE has no effect on it, and `fs_q`, because the Firmware Slot is out of twin scope for the boot actions). Verilator `-Wall` on the wrapper plus DUT reports 17 warnings (the same 1 `DECLFILENAME`, 1 `UNUSEDPARAM` and 5 `UNUSEDSIGNAL` from the DUT, plus 1 more `UNUSEDPARAM` — the wrapper's own `IMG_B` — 2 more `UNUSEDSIGNAL` bits — the wrapper's `p[31:8]` and `off[63:32]` — and 7 more `UNUSEDSIGNAL`: `err_o` which the wrapper does not need, the check-copies `c_fs`, `c_preset_scope`, `c_preset_value`, `c_preset_byte` and `c_span` kept for debugging, and `m_v_span` which the wrapper tracks via `span_w`). All are waived explicitly; none is a real error.
+
+### 7. Worked example: a clean run, the expected DONE cycles, and the model
+
+The worked controller is the boot-partition test controller, defined by this topic's clean program: NVMe 2.0, VID 15B7h, serial `S5P2NX0T000135`, model "NVMe Boot Part Test Drive", firmware 2.0.0A, one namespace NSID 1 (NSZE 1,000,000 LBAs of 512 bytes), CAP.BPS set, BPINFO.BPSZ 8 (1 MiB per partition), FWUG 1h (4 KiB download granularity). BPID 0 holds image A (byte i = i & 0xFF); BPID 1 starts erased (0xFF bytes); the worked update image B is byte i = (7*i+3) & 0xFF. The register encodings are `bpinfo_encode(abpid, brs, bpsz)` = (abpid << 31) | (brs << 24) | bpsz (BPINFO idle ABPID 0 = 0x00000008, ABPID 1 = 0x80000008); `bprsel_encode(bpid, bprof, bprsz)` = (bpid << 31) | (bprof << 10) | bprsz (full partition BPID 0 = 0x00000100, BPID 1 = 0x80000100); `bpmbl_encode(bmbba)` = bmbba << 12 (BMBBA 0x80000 = 0x80000000). The Firmware Commit CDW10 goldens are replace BPID 0 = 0x00000030, replace BPID 1 = 0x80000030, activate BPID 0 = 0x00000038, activate BPID 1 = 0x80000038, from `fw_commit_cdw10(ca, fs, bpid)` = (bpid << 31) | (ca << 3) | fs. The clean program reproduces this controller from reset, one op at a time, and the model JSON records the 16 header bytes after every op, so any replay can diff the header byte for byte and the unit checksum dword for dword. The expected DONE cycles are:
+
+| Op | Name | Span | DONE cycle | Code | Status | Unit bytes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | step1-discovery | 3 | 3 | 00 | 0000 | 0 |
+| 1 | step2-header-bpid0 | 7 | 10 | 00 | 0000 | 16 |
+| 2 | step3-header-bpid1 | 7 | 17 | 00 | 0000 | 16 |
+| 3 | step3b-erased-slice-bpid1 | 1027 | 1044 | 00 | 0000 | 4096 |
+| 4 | step4-full-read-0 | 65539 | 66583 | 00 | 0000 | 262144 |
+| 5 | step4-full-read-1 | 65539 | 132122 | 00 | 0000 | 262144 |
+| 6 | step4-full-read-2 | 65539 | 197661 | 00 | 0000 | 262144 |
+| 7 | step4-full-read-3 | 65539 | 263200 | 00 | 0000 | 262144 |
+| 8 | step4-full-read-tail | 7 | 263207 | 00 | 0000 | 16 |
+| 9 | step5-data-slice-4k | 1027 | 264234 | 00 | 0000 | 4096 |
+| 10 | step6-stage-image-b | 3 | 264237 | 00 | 0000 | 0 |
+| 11 | step6-commit-replace-bpid1 | 3 | 264240 | 00 | 0000 | 0 |
+| 12 | step6-readback-header-bpid1 | 7 | 264247 | 00 | 0000 | 16 |
+| 13 | step6-readback-slice-bpid1 | 1027 | 265274 | 00 | 0000 | 4096 |
+| 14 | step6-readback-tail-bpid1 | 7 | 265281 | 00 | 0000 | 16 |
+| 15 | step6-activate-bpid1 | 3 | 265284 | 00 | 0000 | 0 |
+| 16 | step6-header-after-activate | 7 | 265291 | 00 | 0000 | 16 |
+| 17 | step7-lock-bpid1 | 3 | 265294 | 00 | 0000 | 0 |
+| 18 | step7-stage-image-b-again | 3 | 265297 | 00 | 0000 | 0 |
+| 19 | step7-commit-locked-1e | 3 | 265300 | 1e | 023c | 0 |
+| 20 | step7-activate-locked-ok | 3 | 265303 | 00 | 0000 | 0 |
+| 21 | step7-unlock-bpid1 | 3 | 265306 | 00 | 0000 | 0 |
+| 22 | step7-commit-after-unlock | 3 | 265309 | 00 | 0000 | 0 |
+| 23 | step8-bad-lid-14 | 3 | 265312 | 09 | 0212 | 0 |
+| 24 | step8-bad-lid-00 | 3 | 265315 | 09 | 0212 | 0 |
+| 25 | step8-bps-clear | 3 | 265318 | 00 | 0000 | 0 |
+| 26 | step8-getlog-no-bps | 3 | 265321 | 09 | 0212 | 0 |
+| 27 | step8-bps-restore | 3 | 265324 | 00 | 0000 | 0 |
+| 28 | step8-lsp-02 | 3 | 265327 | 02 | 0004 | 0 |
+| 29 | step8-lsp-ff | 3 | 265330 | 02 | 0004 | 0 |
+| 30 | step8-lpo-misaligned | 3 | 265333 | 02 | 0004 | 0 |
+| 31 | step8-lpo-past-end | 3 | 265336 | 02 | 0004 | 0 |
+| 32 | step8-bad-nsid-1 | 3 | 265339 | 02 | 0004 | 0 |
+| 33 | step8-nsid-global-ok | 7 | 265346 | 00 | 0000 | 16 |
+| 34 | step8-csi-ignored | 7 | 265353 | 00 | 0000 | 16 |
+| 35 | step8-rae-ignored | 7 | 265360 | 00 | 0000 | 16 |
+| 36 | step8-numd-past-end | 11 | 265371 | 00 | 0000 | 32 |
+| 37 | step9-commit-reserved-ca4 | 3 | 265374 | 02 | 0004 | 0 |
+| 38 | step9-commit-reserved-ca5 | 3 | 265377 | 02 | 0004 | 0 |
+| 39 | step9-commit-unstaged | 3 | 265380 | 07 | 020e | 0 |
+| 40 | step9-commit-slot-ca0 | 3 | 265383 | 00 | 0000 | 0 |
+| 41 | step9-commit-slot-ca1 | 3 | 265386 | 00 | 0000 | 0 |
+| 42 | step9-commit-slot-ca2 | 3 | 265389 | 00 | 0000 | 0 |
+| 43 | step9-commit-slot-ca3 | 3 | 265392 | 00 | 0000 | 0 |
+| 44 | step10-stage-then-power-cycle | 3 | 265395 | 00 | 0000 | 0 |
+| 45 | step10-power-cycle | 3 | 265398 | 00 | 0000 | 0 |
+| 46 | step10-commit-after-power-cycle | 3 | 265401 | 07 | 020e | 0 |
+| 47 | step10-abpid-kept | 7 | 265408 | 00 | 0000 | 16 |
+| 48 | step11-set-bpsz-16 | 3 | 265411 | 00 | 0000 | 0 |
+| 49 | step11-header-bpsz-16 | 7 | 265418 | 00 | 0000 | 16 |
+| 50 | step11-set-bpsz-8 | 3 | 265421 | 00 | 0000 | 0 |
+| 51 | step11-header-bpsz-8 | 7 | 265428 | 00 | 0000 | 16 |
+| 52 | step12-set-abpid-0 | 3 | 265431 | 00 | 0000 | 0 |
+| 53 | step12-header-abpid-0 | 7 | 265438 | 00 | 0000 | 16 |
+| 54 | step12-activate-bpid1-again | 3 | 265441 | 00 | 0000 | 0 |
+| 55 | step12-header-abpid-1 | 7 | 265448 | 00 | 0000 | 16 |
+| 56 | step13-final-summary | 3 | 265451 | 00 | 0000 | 0 |
+
+The model is `nvme_boot_partition_model.py` (1189 lines): the decode rules (`bpinfo_encode`, `bprsel_encode`, `bpmbl_encode`, `fw_commit_cdw10`, `status_word`, the reset state, the worked controller), the worked scenario as the clean program, the 40-op stress program (seed 477), and the 20 fault sequences. It emits `formal-nvme-boot-partition-verification-model.json` (201473 bytes: 201 op records with the 16 header bytes after every op, plus the goldens and the totals — never the full 1 MiB page) and the three op text files the sim testbench reads (`nvme_boot_partition_ops_clean.txt`, `nvme_boot_partition_ops_stress.txt`, `nvme_boot_partition_ops_faults.txt`). The harness `formal_nvme_boot_partition_verification_model.py` runs the model and the checker and writes `formal-nvme-boot-partition-verification-trace.json` (144849 bytes, 201 records). The checksums in the op files are byte-sums mod 2^32, not SHA-256, so the SystemVerilog testbench can reproduce them exactly from the DUT outputs; the unit checksum covers the in-page prefix only, and the wrapper's SVA does the full dword comparison of the stream.
+
+### 8. Fault injection: the twenty fault sequences and what catches them
+
+| Sequence | Ops | What it proves |
+| --- | --- | --- |
+| `fault-wrong-lid` | 3 | `GET_LOG` with a wrong LID (00h, 14h) fails 09h and returns no unit |
+| `fault-bps-gate` | 5 | With BPS cleared, `GET_LOG` fails 09h; restoring BPS restores the page |
+| `fault-lsp` | 5 | `GET_LOG` with LSP 02h, 80h or FFh fails 02h; LSP 01h (BPID 1) succeeds |
+| `fault-lpo` | 5 | `GET_LOG` with LPO 2, 6, 1048592 (exactly the page end) or 2097152 (2 MiB) fails 02h |
+| `fault-nsid` | 4 | `GET_LOG` with NSID 1 or 2 fails 02h; NSID 0xFFFFFFFF (global) succeeds |
+| `fault-numd-past-end` | 4 | `GET_LOG` with NUMD 7 at the tail, and NUMD 65535 at LPO 0 and at the tail, succeeds — reading past the end is not an abort |
+| `fault-csi-ignored` | 4 | `GET_LOG` with CSI 1, 2 or FFh succeeds — CSI is ignored on this page |
+| `fault-rae-no-effect` | 3 | The same slice read with RAE 0 and RAE 1 returns identical bytes |
+| `fault-commit-1e` | 6 | A replace (CA 6) to a locked partition fails 1Eh; an activate (CA 7) to the same locked partition succeeds; unlocking restores replace |
+| `fault-commit-07` | 4 | A replace with no staged image fails 07h; a staged-but-incomplete image also fails 07h |
+| `fault-commit-reserved` | 3 | Commit CA 4/5 (Reserved) fails 02h |
+| `fault-commit-slot` | 5 | Commit CA 0-3 succeeds with no boot-state change |
+| `fault-commit-activate` | 6 | Stage B, replace BPID 1, read the header before activate (ABPID still 0), activate, read the header after (ABPID 1) |
+| `fault-findings-planted` | 13 | Planting a wrong header BPID, a wrong header bpinfo, a corrupt data byte, and a page held while BPS is clear each raise their finding |
+| `fault-reads-no-side-effect` | 3 | Two identical slice reads return identical unit checksums — reading never changes state |
+| `fault-power-cycle-staged` | 5 | A power cycle clears the staged image (a commit after it fails 07h) but keeps ABPID |
+| `fault-reset-state` | 9 | `CONFIG` reset restores the worked state (ABPID 0, BPSZ 8, BPS 1, images A/erased, locks clear); a staged image and a replace work after it |
+| `fault-header-layout` | 4 | Header reads for BPID 0 and BPID 1 and a data slice prove the 16-byte header layout |
+| `fault-summary-unchanged` | 5 | A `SUMMARY` changes no state — the header and a slice read are identical before and after |
+| `fault-full-partition-bpid1` | 8 | Stage B, replace BPID 1, read the full 1 MiB partition back in four NUMD 65535 reads plus the tail — every dword is image B |
+
+Every sequence starts with a `CONFIG` reset op, so each proves its rule from a known state. The four finding sequences are the ones that prove the decode rules as findings: each plants a violation the page-wide assert would have to fail on, and checks the flag instead.
+
+### 9. Reading an SBY verdict
+
+Run `./run_sby_nvme_boot_partition.sh` from `hidden_files`. It checks that `sby` is installed and exits 1 with "SBY NOT INSTALLED: no proof run, no verdict claimed" if it is not (the state of this run). With SBY installed it runs mode `prove` at depth 196617 with the default engines and expects PASS: all twenty-nine asserts hold and all thirty-six covers are hit. If SBY reports FAIL, the failing property name and the counterexample trace name the violated rule — re-run the Python twin on the same op to see whether the model or the DUT disagrees, and check the trace against the background topic's rule before touching the property. If SBY reports UNKNOWN (timeout at depth 196617), raise the depth in the `.sby` file — the 3x rule is a starting bound, not a ceiling — and re-run; do not lower the depth to make the run finish. If SBY reports a cover as unreachable, check the witness list in section 4 first: a cover the programs exercise is reachable, so an unreachable report points at a property or mirror bug, not at the cover.
+
+### 10. Pitfalls
+
+- Byte 0 of the page is the BPID (0 or 1), not the constant 0x15 — a decoder that reads byte 0 as 0x15 misidentifies which partition's data follows, and will boot the wrong image; libnvme names the struct field `lid`, and the BPID reading is the spec-figure reading (NVMe 2.0 Figure 262).
+- The page is a 16-byte header plus the partition contents, not a fixed 512-byte page — a host that reads only the first 512 bytes of a 1 MiB partition will never see the image it is supposed to boot.
+- The log page's bpinfo carries BPSZ in bits 14:0 and ABPID at bit 31 with bits 30:15 zero and no BRS field — BRS (bits 25:24) lives only in the BPINFO register (offset 40h); a decoder that copies the register layout into the log page will misread BRS.
+- Boot Partition Write Prohibited is 0x1E SCT 1 (status word 0x023C), not 0x1D — 0x1D is Device Self-test In Progress, and the background topic #57's command-specific table listing 0x1D for Boot Partition Write Prohibited is WRONG; a host that checks for 0x1D will never see a prohibited write.
+- A wrong LID aborts 09h Invalid Log Page (SCT 1), not 02h — 02h is Invalid Field, and the two are not interchangeable on this page.
+- Without BPS (CAP bit 45), the page is unsupported — `GET_LOG` aborts 09h, while the registers still read; a host that assumes the page exists on every controller will fail on one without Boot Partition capability.
+- LSP bit 0 selects the partition; every other LSP bit set aborts 02h — a host that packs a size or a flag into the upper LSP bits will fail every read.
+- LPO must be dword-aligned and inside the page — a misaligned LPO or an LPO past the end aborts 02h, while a NUMD that runs past the end succeeds (the tail streams as zero).
+- NSID must be 0 or 0xFFFFFFFF (global) — any other NSID aborts 02h, because the page is controller-scoped, not namespace-scoped.
+- A replace (CA 6) to a locked partition aborts 1Eh — but an activate (CA 7) to the same locked partition succeeds and flips ABPID at once, with no reset; a host that treats a locked partition as unbootable will refuse a legal activate.
+- A replace (CA 6) with no complete staged image aborts 07h Invalid Firmware Image — a staged-but-incomplete image counts as no image; a host that commits after a partial download will fail, by design.
+- A power cycle clears the staged image but keeps ABPID, the images and the locks — a host that assumes a staged image survives a power cycle will commit a partial image after the next boot.
+- A reset between download and commit discards the staged image — the download must be redone after any reset.
+- The slot CAs 0-3 succeed with no boot-state change — they act on firmware slots, not on boot partitions; a host that expects CA 0 to touch the boot partition is thinking of another mechanism.
+- Reserved CA 4/5 abort 02h — they are not synonyms for CA 6/7.
+- Reading the log page never touches BPINFO, BPRSEL or BPMBL — a host that re-reads the registers after a read to check for side effects will find them unchanged, by design.
+- NUMD past the end succeeds — the controller returns the page with zeros for the past-end tail (TWIN choice, labelled); a driver that treats the tail as an error will refuse a read the spec says succeeds, and the twin returns zeros there.
+- CSI is ignored on this page — a `GET_LOG` with CSI != 00h succeeds, because the page defines no CSI-dependent content; a testbench that rejects a nonzero CSI is thinking of another page.
+- RAE has no effect on this page — LID 15h is associated with no asynchronous event, so RAE should be 0 and changes nothing.
+- Boot Partition is 15h, not 14h — 14h is Command and Feature Lockdown, and the two are not interchangeable.
+- CSE is bits 18:16, not bits 6:5 — the #472 correction stands, and this topic never reintroduces "bits 6:5".
+- Namespace Attachment is opcode 15h, not 11h — 11h is Firmware Image Download; the #472 correction stands.
+- The FID numbering of #473's run brief was wrong — NVMe 2.0d Figure 317 is authoritative: Software Progress Marker is 80h, Host Identifier 81h, Reservation Notification Mask 82h, Reservation Persistence 83h, Namespace Write Protection Config 84h, Enhanced Controller Metadata 7Dh, Controller Metadata 7Eh, Namespace Metadata 7Fh.
+- The background topic #57's generic status table is off by one from 0x17 onward and its command-specific range is off by one from 0x22 onward — it lists 0x22 Prohibited by Lockdown and omits 0x28 entirely; this topic's table is verified first-hand from libnvme master `src/nvme/types.h`.
+
+### Summary
+
+Topic #477 proves the NVMe Boot Partition log page (LID 15h) as a cycle-level checker: the 16-byte-header page, the BPID/BPINFO header decode, the Firmware Commit (opcode 10h) boot actions, the 1Eh write-prohibited enforcement, the CAP.BPS gate and the read-only cross-check, and the four decode findings. The Python twin runs 201 ops in 730692 cycles with 0 violations across 6555 checker assert executions; Verilator replays all three programs with `--assert` with 0 mismatches and 0 SVA failures, and iverilog replays clean and stress with 0 mismatches (the iverilog faults replay stalls — see section 6 — and is not claimed); the negative control proves the 1Eh assertion is live. The SBY proof is staged at depth 196617 and still to be run.
+
+### Sources
+
+- NVMe Base Specification 2.0, §8.2 and Figure 262 — the Boot Partition log page (Log Identifier 15h), the 16-byte header plus partition contents, the BPID/BPINFO decode, the BPINFO/BPRSEL/BPMBL registers and the CAP.BPS bit.
+- NVMe Base Specification 2.0e (2024-07-29), §5.2.13 — the Get Log Page legality rules (unsupported LID 09h, reading past the end, LPO past the end 02h, CSI ignored).
+- NVMe Base Specification 2.0, §5.11/§5.12 — Firmware Commit (opcode 10h, CA 6 replace boot partition, CA 7 activate boot partition) and Firmware Image Download.
+- libnvme master, `src/nvme/types.h` — the status codes verified first-hand this run (`NVME_SC_BP_WRITE_PROHIBITED` 0x1e, `NVME_SC_SELF_TEST_IN_PROGRESS` 0x1d, `NVME_SC_INVALID_LOG_PAGE` 0x09, `NVME_SC_INVALID_FW_IMAGE` 0x07), `NVME_LOG_LID_BOOT_PARTITION` 0x15, struct `nvme_boot_partition` (the 16-byte header plus data), the bpinfo enum (BPSZ bits 14:0, ABPID bit 31, no BRS), the Firmware Commit actions (CA 6 replace, CA 7 activate), and the register offsets (BPINFO 0x0040, BPRSEL 0x0044, BPMBL 0x0048).
+- grantcurell.com, "Notes on NVMe Log Pages" (citing NVMe Base Spec 2.0, §8.2, Figure 262) — the Boot Partition Log page description, the Log Specific Field BPID bit, and the read-only cross-check (a host reading the log page has no effects on BPINFO, BPRSEL and BPMBL).
+- nvme-cli man pages — `nvme log boot-part` (deprecated alias `nvme-boot-part-log`), the `--lsp` log-specific field, and `nvme get-log` listing 0x15 boot-partition.
+- Microsoft Learn, STORAGE_HW_BOOT_PARTITION_INFO — IOCTL_STORAGE_BOOT_PARTITION_GET_INFO issuing a Get Log Page for NVME_LOG_PAGE_BOOT_PARTITION; BPSZ in bytes, ABPID 0 or 1, SlotCount 2.
+- The Nov 27 boot-partitions topic in this wiki's corpus — the worked controller (VID 15B7h, serial S5P2NX0T000135, model "NVMe Boot Part Test Drive", FW 2.0.0A, NSID 1, CAP.BPS set, BPINFO.BPSZ 8, FWUG 1h), the register encodings, the commit CDW10 goldens and the commit rules this topic reuses verbatim.
+- The background NVMe protocol verification topic (#57) in this wiki's training corpus — the admin and NVM opcode tables, the OACS bit table, the log-page list, and the Get Log Page CDW10 packing (its generic status table is off by one from 0x17 onward and its command-specific table lists 0x1D for Boot Partition Write Prohibited — both corrected here).
+- Topic #476 (Formal NVMe Command and Feature Lockdown verification) — the twin-checker pattern, the op-program structure and the SBY depth rule this topic carries.
+- Topic #475 (Formal NVMe Supported Log Pages verification) — the Get Log Page legality rules and the twin-checker pattern.
+- Topic #472 (Formal NVMe Command Effects Log verification) — the CSE bits 18:16 and Namespace Attachment 15h corrections.
+
+## Formal NVMe Endurance Group Information verification — proving the 512-byte Endurance Group Information log page (Log Identifier 09h), the per-group wear counters, the critical-warning bits, the Endurance Group Event Aggregate clear-on-read, and the testbench for proving per-group endurance accounting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Endurance Group Information verification · Date: 2026-12-09*
+
+### What it is / when you reach for it
+
+Formal NVMe Endurance Group Information verification (topic #478) is the fifteenth topic of the formal NVMe log-page family after #464 (Firmware Update Download/Commit), #465 (SMART / Health Information), #466 (Error Information Log), #467 (Persistent Event Log), #468 (Firmware Slot Information Log), #469 (Changed Namespace List Log 04h), #470 (Changed Allocated Namespace List Log 1Ch), #471 (Device Self-test Log 06h), #472 (Command Effects Log 05h), #473 (FID Supported and Effects Log 12h), #474 (MI Commands Supported and Effects Log 13h), #475 (Supported Log Pages Log 00h), #476 (Command and Feature Lockdown Log 14h) and #477 (Boot Partition Log 15h); it proves the rules of the Endurance Group Information log page (Log Identifier 09h) — the fixed 512-byte page that reports one endurance group's wear over its life: byte 0 the critical-warning byte (SPARE bit 0, DEGRADED bit 2, READ_ONLY bit 3, bit 1 reserved), byte 1 the Endurance Group Features byte carried opaquely, byte 3 the available spare, byte 4 the available-spare threshold, byte 5 the percentage used, bytes 6-7 the domain identifier, bytes 32-47 the 128-bit endurance estimate, bytes 48-63 the data units read, bytes 64-79 the data units written, bytes 80-95 the media units written, bytes 96-111 the host read commands, bytes 112-127 the host write commands, bytes 128-143 the media data integrity errors, bytes 144-159 the number of error information log entries, bytes 160-175 the total endurance group capacity, bytes 176-191 the unallocated endurance group capacity — the Endurance Group Event Aggregate log page (LID 0Fh), an ordered list of 16-bit EGIDs whose entry is removed only after a successful 09h Get Log Page with RAE cleared to 0 for that group, the SMART / Health log byte 6 Endurance Group Critical Warning Summary cross-check, and the Get Log Page legality rules — for an endurance-group checker. The DUT is `nvme_endurance_group`, an original endurance-group checker written for the wiki — no copied IP — that holds three endurance groups (EGID 0, 1, 2 with ENDGIDMAX 2, MEGCAP 2,000,000 data units; the total capacities sum to MEGCAP at reset), the per-group warning state (the SPARE bit is derived: set exactly when available spare is below the spare threshold, and tracks in both directions), the 0Fh aggregate list and the pending AERs, the Feature 18h per-group enable mask, the latched setup of the op in flight, and the verdict registers, and answers five op kinds: `GET_LOG` (Get Log Page, opcode 02h, one read — a slice of the 512-byte 09h page or of the 0Fh aggregate page — per op), `EVENT` (a wear or warning transition on one group: spare set, degraded set or clear, read-only set or clear, or a write burst), `FEATURE18` (Feature 18h Endurance Group Event Configuration, modelled as a per-group enable mask), `CONFIG` (test-only presets: reset, set spare / threshold / percent used / features byte / total / unallocated capacity / endurance estimate, plant a warning byte, set the reserved bit 1, clear the plants) and `SUMMARY` (the discovery dump: Identify fields, ENDGIDMAX, MEGCAP, the per-group counters, the aggregate list, the SMART byte 6 — no state change). Every op costs 3 cycles except a successful `GET_LOG`, which costs 3 plus the dword count (a NUMD 65535 read streams 65,536 dwords, so span 65,539; the longest span is 65,539), so the longest span is 65,539 cycles, proved at SBY depth 196,617. The clean program runs 59 ops (2,326 cycles: the discovery dump, the full-page reads of all three groups, the estimate/counter/capacity slices, the spare-drop event and its aggregate entry, the two-read proof that a 0Fh read never removes an entry, the RAE=1 retain and RAE=0 clear, the degraded and read-only events with the three-group aggregate, the spare recovery in both directions, the write bursts and the write-amplification cross-checks, the gate cases — wrong LID, LPO past the end and misaligned, EGID above ENDGIDMAX, bad NSID, the global-NSID success, CSI ignored, NUMD past the end — the opaque features byte, the reserved bit 1, and the final summary); the stress program runs 40 deterministic ops (263 cycles, seed 478) with 29 successes, 8 raises of 02h and 3 raises of 09h; the fault program runs 118 ops in 20 sequences (68,777 cycles), of which 105 complete with code 00h, 3 raise 09h and 10 raise 02h — and the code-00h faults are the ones that prove the state rules (the aggregate ordering, the RAE/AER rules, the Feature 18h mask, the spare tracking in both directions, the findings, the estimate floor and the reads-never-change rule) rather than merely failing loudly. You reach for it when a driver that reads the page as a SMART log is not enough: a decoder that copies the SMART critical-warning bit map into byte 0 of this page will misread bit 1 as a temperature warning; a host that reads the 0Fh aggregate twice and expects the second read to come back empty will fail a compliant controller, because only a 09h read with RAE=0 removes an entry; a host that assumes RAE=1 is harmless will leave stale entries and stale AERs behind; a host that treats the SPARE bit as a latched alarm will miss a group recovering above its threshold; a host that divides media units by data units and gets 1.25 for group 1 and 1.30 for group 2 has the write amplification right, and one that gets anything else has the counters wrong; and a driver that reads the page with NUMD past the end and treats the tail as an error will refuse a read the spec says succeeds. The proof is written, model-checked, and waiting on its SBY run (see the honesty note in section 6). This topic carries the family corrections it inherits and does not reintroduce: CSE is bits 18:16 (the #472 correction — "bits 6:5" never appears in this topic), Namespace Attachment is opcode 15h, not 11h, and the FID numbering is per NVMe 2.0d Figure 317. It adds the LID 09h corrections verified first-hand this run: the critical-warning byte defines SPARE bit 0, DEGRADED bit 2, READ_ONLY bit 3, and bit 1 has no defined meaning here — the SMART temperature bit does NOT carry over; the 0Fh aggregate is an ordered list of 16-bit EGIDs (a count plus entries, not a bitmap), and an entry is removed only after a successful 09h Get Log Page with RAE cleared to 0 for that group — reading the 0Fh aggregate itself removes nothing; EGID 0 is valid (ENDGIDMAX is the maximum valid identifier); and the background topic's aggregate sentence is wrong under the spec text (see the discrepancy finding in section 2). This topic builds on the background NVMe Endurance Groups and NVM Sets topic in this wiki's corpus, which established the endurance hierarchy, the write-amplification cross-checks (group 1 WA 1.25, group 2 WA 1.30), the data-units-to-bytes conversion (count × 1,000 × 512), the Feature 18h enable model and the SMART byte 6 summary rule this topic reuses as cross-checks, on the Nov 27 boot-partitions topic in this wiki's corpus, which established the worked-controller conventions this topic's twin follows, on #477 (Formal NVMe Boot Partition verification), which established the twin-checker pattern, the op-program structure and the SBY depth rule this topic carries, and on #475 (Formal NVMe Supported Log Pages verification), whose Get Log Page legality rules this topic follows; this topic proves the same class of rules as a cycle-level checker, plus the per-group wear accounting, the critical-warning decode, the aggregate clear-on-read rule and the SMART byte 6 cross-check no earlier formal topic proves.
+
+### 1. Versions pinned: SBY 0.71 / Yosys 0.71
+
+| Tool | Version | Where it is pinned |
+| --- | --- | --- |
+| SBY | 0.71 | Family-staged version; the `.sby` file pins mode, depth and engines, not a version string (see below) |
+| Yosys | 0.71 | Family-staged version; same `.sby` file (the `read_verilog -sv` and `prep` steps) |
+| Python | 3.12.3 | Verified first-hand this run (`python3 --version`) |
+| iverilog | 12.0 | Verified first-hand this run; compiles the DUT, wrapper and sim TB with no errors; replays clean, stress and faults (0 mismatches each) |
+| Verilator | 5.020 | Verified first-hand this run; default lint clean on the DUT and on the wrapper plus DUT; `-Wall` counts in section 6 |
+| Node | v24.22.1 | Verified first-hand this run (`node --version`) |
+
+The `.sby` file pins mode `prove`, depth 196617 and engines `smtbmc`; it carries no SBY/Yosys version string, and neither does #477's — the 0.71 figure is the version the family stages against, stated here as the family convention, not as a string the file pins. iverilog 12.0 and Verilator 5.020 were verified first-hand this run with `command -v` (both resolve; the Dec 7 `/usr/bin` installs survived this VM replacement), and `command -v sby yosys` returns nothing. Do not trust a worker claim that the tools are installed — check with `command -v` first-hand.
+
+### 2. What formal proves about an NVMe endurance-group checker — and what it does not
+
+| Property | What it proves | Witness |
+| --- | --- | --- |
+| `p_geometry` | A successful `GET_LOG` returns exactly (`numd` + 1) times 4 bytes; a full-page read NUMD 127 returns exactly 512 | Clean op 1 (512 bytes) and clean op 50 (516 bytes, NUMD 128) |
+| `p_page_layout` | Bytes 2, 8-31 and 192-511 always read zero; the page is exactly 512 bytes with the libnvme field layout | Clean op 1 (group 0 page, checksum 2117) |
+| `p_warn_byte_shape` | Warning-byte bits 4-7 always read zero | Clean op 1 (warning byte 00h) and clean op 8 (warning byte 01h) |
+| `p_page_decode` | The displayed page decodes from the DUT state outputs field by field | Clean op 1 (spare 100, threshold 10, pct 2, estimate 10000000) |
+| `p_spare_threshold_warn` | The SPARE bit is set exactly when available spare is below the spare threshold, in both directions | Clean op 8 (spare 40 to 15, threshold 20, bit sets) and clean op 33 (spare 15 to 40, bit clears) |
+| `p_smart_byte6_agrees` | The SMART byte 6 summary is set exactly when at least one group warns | Clean op 8 (summary 1) and clean op 35 (summary 0, all warnings clear) |
+| `p_wrong_lid_09` | A `GET_LOG` with the wrong LID aborts 09h Invalid Log Page (SCT 1) | Clean ops 40, 41 |
+| `p_nsid_02` | A bad NSID aborts 02h | Clean ops 46, 47 |
+| `p_egid_02` | An EGID above ENDGIDMAX aborts 02h | Clean ops 44, 45 |
+| `p_lpo_02` | A misaligned LPO or an LPO past the end of the page aborts 02h | Clean ops 42, 43 |
+| `p_csi_ignored` | CSI has no effect on this page — an otherwise legal `GET_LOG` succeeds whatever CSI carries | Clean op 49 |
+| `p_numpastend_success` | A NUMD that runs past the end of the page succeeds (the tail streams as zero) | Clean op 50 (NUMD 128 at LPO 0, unit 516 bytes) |
+| `p_rae_clears` | A successful 09h read with RAE=0 removes the entry and clears the AER | Clean op 14 (entry [2] gone) and clean op 15 (aggregate empty) |
+| `p_agg_read_no_remove` | A 0Fh read never removes entries | Clean ops 10, 11 (two reads, same list [2]) |
+| `p_event_adds_aggregate` | A warning-bit transition adds the EGID to the aggregate, in ascending order, with no duplicates | Clean op 8 (EGID 2 added) and fault `fault-aggregate-order` (entries 0, 1, 2) |
+| `p_aer_follows_mask` | The AER follows the Feature 18h enable mask: a masked group's event joins the aggregate but raises no AER | Fault `fault-feature18-mask` (masked EGID 1: aggregate, no AER; enabled EGID 0: AER) |
+| `p_agg_page_decode` | The aggregate page lists the entries in ascending EGID order after an 8-byte count | Fault `fault-aggregate-order` (aggregate [0, 1, 2]) |
+| `p_burst_monotonic` | A write burst only grows the wear counters and only shrinks the endurance estimate | Clean ops 36, 37 (group 1 estimate 8000000 to 7875000; group 2 estimate 5000000 to 4870000) |
+| `p_estimate_clamped` | The endurance estimate clamps at zero, never below | Fault `fault-estimate-floor` (burst over an estimate of 100 leaves 0) |
+| `p_findings_match` | The five finding flags match the mirror state exactly | Fault `fault-plant-warn-byte` |
+| `p_done_exact` | `done_o` pulses exactly at `op_start` + span | Clean op 1 (span 131, DONE 134) |
+| `p_span_bound` | Every span is 3 to 65539 (NUMD 65535 is the longest) | Faults op `numd-65535-lpo0` (span 65539) |
+| `p_reset_state` | Reset restores the worked state: spare 100/85/40, thresholds 10/10/20, pct used 2/12/45, estimates 10000000/8000000/5000000, no warnings, empty aggregate, mask all enabled | Fault `fault-reset-state` |
+| `p_summary_unchanged` | A `SUMMARY` changes no state | Fault `fault-summary-unchanged` |
+| `p_reads_no_side_effect` | A `GET_LOG` changes no group state — including the aggregate list and the pending AERs | Clean ops 10, 11 (identical aggregate reads, identical checksums) |
+| `p_stream_dword` | Each streamed dword equals the page dword at that index; a word past the end streams as zero | Clean op 1 (128 dwords) and faults op `numd-65535-lpo0` (65536 dwords) |
+| `p_stream_last` | `data_last` asserts on the last dword and no other | Clean op 1 |
+| `p_stream_valid` | `data_valid` is high only during a `GET_LOG` stream | Clean op 1 |
+| `p_stream_count` | The stream delivers exactly the requested dword count | Clean op 50 (129 dwords) |
+
+What formal does **not** prove: no SBY verdict exists yet (the engines are not installed — see section 6), so the universal claims above are proved by the Python twin, the independent checker, and the wrapper-drive simulation, and the SBY proof is still to be run. The twin models the NVMe 2.0 baseline: the Endurance Group Features byte (byte 1) is carried opaquely and never interpreted — its bit meanings were not verifiable from public headers this run (see the honesty note in section 6); the Endurance Estimate semantics are TWIN-ASSIGNED (the estimate falls by media-units-written increments and clamps at zero); the Feature 18h CDW11 layout is TWIN-ASSIGNED (a per-group enable mask, bit N enabling EGID N, default all enabled); an EGID above ENDGIDMAX aborts 02h as a TWIN choice (the spec's exact status for an out-of-range LSI was not verified this run); a NUMD past the end succeeds with zeros in the tail as a TWIN choice (the spec leaves the tail undefined); the domain identifier is 0 for all groups (single-domain subsystem, labelled); the 128-bit counters are kept in 64 bits in the DUT (every value the twin assigns fits — the largest is the 32-bit preset value). The twin does not model the Endurance Group List (CNS 19h) or the NVM Set List (CNS 04h) — those belong to the background endurance-groups topic; it models only the 09h page, the 0Fh aggregate, the Feature 18h mask and the SMART byte 6 summary. The twin returns zeros for the undefined tail of a NUMD-past-end read (TWIN choice, labelled — the spec leaves the tail undefined); the checker and the sim TB verify only the in-page prefix byte for byte. The five findings are proved as findings, not page-wide asserts: `f_spare_bit_wrong`, `f_bit1_set`, `f_capacity_over_megcap`, `f_unalloc_over_total` and `f_estimate_clamped` are intentionally not asserts, because `CONFIG` can plant a violation of each (a wrong spare bit in the warning byte, the reserved bit 1 set, a total capacity over MEGCAP, an unallocated capacity over the total, an estimate clamped at zero) and a page-wide assert would fail on the planted violation — each rule is proved instead by `p_findings_match` plus its named fault sequence, which plants the violation and checks the flag. The `assume` is `a_stable_inputs`: the driver holds the setup stable from `op_start` until `done_o`, drives `data_valid` high for exactly the unit's dword count on a `GET_LOG` success with `data_last` on the last word and no data phase at all for any other op, and presents `op_start` only in IDLE or DONE. No legality is assumed except the op shape itself — formal may drive any op, legal or not; the DUT must answer `done_o` with the verdict the rules demand, including 09h for a wrong LID, 02h for a bad field, and it must never answer 09h for a legal read, because the page is supported whenever the EGID is in range.
+
+The discrepancy finding this topic surfaces, with the two-read proof: the background NVMe Endurance Groups and NVM Sets topic in this wiki's corpus says "the aggregate log is cleared by reading it — a second read with no new events returns count 0. A testbench that reads the aggregate log twice and expects the same list on the second read will fail a compliant controller." That sentence is WRONG under the spec text (NVMe Base Specification 2.0, §5.14.1.9, as quoted by grantcurell: "A particular Endurance Group entry is removed from this log page after the Get Log Page is completed successfully with the Retain Asynchronous Event bit cleared to '0' for the Endurance Group Information log page for that Endurance Group"). The twin implements the spec-text rule and proves it with the two-read sequence in the clean program: clean op 8 drops group 2's spare to 15 (below its threshold 20), so EGID 2 joins the aggregate; clean op 10 reads the 0Fh aggregate and gets count 1, entry [2]; clean op 11 reads the 0Fh aggregate again and gets the same list [2] — the read removed nothing; clean op 12 reads the 09h page for group 2 with RAE=1 and the aggregate still holds [2]; clean op 13 reads the 0Fh aggregate again and it still holds [2]; clean op 14 reads the 09h page for group 2 with RAE=0 and the entry is gone; clean op 15 reads the 0Fh aggregate and gets count 0. The background topic is not asserted wrong about any other claim — only this sentence, which the twin's two-read proof disproves. The formal endurance-groups topic (#451) already implemented the not-clearing rule as twin decision E7; this topic grounds it in the spec text and proves it cycle by cycle.
+
+### 3. The DUT: an NVMe endurance-group checker on one abstract clock
+
+| Register group | Bits | What it holds |
+| --- | --- | --- |
+| Group state | 2115 | `spare_q`, `threshold_q`, `pct_used_q`, `features_q`, `domain_q`, the 128-bit counters `estimate_q`, `dur_q`, `duw_q`, `muw_q`, `hrc_q`, `hwc_q`, `mdie_q`, `neile_q`, `total_cap_q`, `unalloc_cap_q` (each 64 bits per group, three groups), the flags `degraded_q`, `readonly_q`, `bit1_q`, `aggregate_q`, `aer_pending_q`, `enable_mask_q`, the selection `sel_egid_q`, the plants `plant_active_q`/`plant_byte_q`, the clamp `estimate_clamped_q`, and the page view `page_agg_q`/`page_egid_q` |
+| Latched setup | 272 | `op_q`, `csi_q`, `nsid_q`, `lid_q`, `lpo_q`, `numd_q`, `rae_q`, `lsp_q`, `egid_q`, `ev_kind_q`, `ev_data_q`, `ev_media_q`, `ev_hostw_q`, `preset_kind_q`, `preset_scope_q`, `preset_value_q`, `preset_byte_q` |
+| Phase | 66 | `state_q`, `cnt_q`, `span_q` |
+| Verdict | 65 | `err_q`, `err_code_q`, `err_sct_q`, `status_q`, `unit_len_q` |
+| DUT total | 2518 | Counted first-hand from the sequential assignments |
+| Wrapper mirror | 2112 | An independent copy of the group state (`m_spare`, `m_threshold`, `m_pct_used`, `m_features`, `m_domain`, `m_estimate`, `m_dur`, `m_duw`, `m_muw`, `m_hrc`, `m_hwc`, `m_mdie`, `m_neile`, `m_total_cap`, `m_unalloc_cap`, `m_degraded`, `m_readonly`, `m_bit1`, `m_aggregate`, `m_aer_pending`, `m_enable_mask`, `m_sel_egid`, `m_plant_active`, `m_plant_byte`, `m_estimate_clamped`) |
+| Wrapper snapshot | 2419 | The `s_*` latched op (`s_op`, `s_csi`, `s_nsid`, the `GET_LOG` fields, the event fields, the preset fields, `s_span`, `s_page_agg`, `s_page_egid`, and the `s_pre_*` pre-op state) |
+| Wrapper check-copies | 2452 | The `c_*` copies of the done-edge snapshot, kept because the done-time asserts fire one cycle after the done edge, when the `s_*` snapshot is already the next op's, plus `c_stream_cnt` and `c_trans` |
+| Wrapper phase | 67 | `state_w`, `cnt_w`, `span_w`, `exp_done_q` |
+| Wrapper verdict | 65 | `w_err_code_q`, `w_err_sct_q`, `w_status_q`, `w_unit_len_q`, `w_trans_q` |
+| Wrapper stream | 96 | `stream_cnt_w`, the 64-bit `stream_byte_off_c` |
+| Wrapper prev | 1 | `reset_checked_w` |
+| Wrapper total | 7212 | Counted first-hand from the sequential assignments |
+| SV total | 9730 | DUT 2518 plus wrapper 7212 |
+
+The DUT is a two-phase machine (`IDLE`, `RUN`) on one abstract clock. `IDLE` latches the op; `RUN` applies the state update and latches the verdict at the execute edge (`cnt == 1`) and pulses `done_o` at `cnt == span - 1`. Zero-gap back-to-back ops share the done edge: the DUT accepts `op_start` at the done edge via a `latch_setup` task, and the testbench presents the next op at the negedge before the done edge. A successful `GET_LOG` streams the page one dword per cycle after the execute edge — the span counts the setup plus the stream, so a NUMD 65535 read is 3 + 65536 = 65539 cycles. `page_o` is the 512-byte page exposed whole (the selected group's page, or the zero-padded aggregate page after a successful 0Fh read), and the `GET_LOG` unit streams as dwords from that page. The page bytes are built ALGORITHMICALLY from the fields — the DUT never stores 512 bytes: the warning byte is `warn_byte_f(spare_bit_f(spare, threshold), bit1, degraded, readonly)`, the 128-bit counters are emitted little-endian from their 64-bit stores, and the reserved bytes read zero. The SPARE bit is DERIVED, not stored: `spare_bit_f(spare, threshold)` is true exactly when spare is below threshold, so a spare recovery clears the warning without any separate clear step, and a warning-bit transition in either direction is an Endurance Group Event. The selection moves at the execute edge (`cnt == 1`), not at `op_start`: the display page during an op's done cycle is still the completing op's page, not the next op's, and a `GET_LOG` that aborts still latches the selection (twin display convention — a failed EGID 3 read still shows the previous selection). The wrapper is a second, independent implementation of the same rules (a mirror, not a copy of the DUT's code): it re-derives the expected verdict, page, findings and stream from the latched op and the pre-op mirror state, and the asserts compare the DUT against it at `done_o`.
+
+The 512-byte page layout, from libnvme master `src/nvme/types.h` (`struct nvme_endurance_group_log`), is the one fact this whole topic turns on:
+
+| Bytes | Field | Worked value (group 0) |
+| --- | --- | --- |
+| 0 | `critical_warning` | `00h` (spare 100, threshold 10, no warning) |
+| 1 | `endurance_group_features` | `00h` (carried opaquely) |
+| 2 | Reserved | `00h` |
+| 3 | `avl_spare` | `100` |
+| 4 | `avl_spare_threshold` | `10` |
+| 5 | `percent_used` | `2` |
+| 6-7 | `domain_identifier` | `0` (single-domain subsystem) |
+| 8-31 | Reserved | all zero |
+| 32-47 | `endurance_estimate` (128-bit LE) | `10000000` data units |
+| 48-63 | `data_units_read` (128-bit LE) | `50000` |
+| 64-79 | `data_units_written` (128-bit LE) | `100000` |
+| 80-95 | `media_units_written` (128-bit LE) | `110000` |
+| 96-111 | `host_read_cmds` (128-bit LE) | `10000` |
+| 112-127 | `host_write_cmds` (128-bit LE) | `8000` |
+| 128-143 | `media_data_integrity_err` (128-bit LE) | `0` |
+| 144-159 | `num_err_info_log_entries` (128-bit LE) | `0` |
+| 160-175 | `total_end_grp_cap` (128-bit LE) | `1000000` |
+| 176-191 | `unalloc_end_grp_cap` (128-bit LE) | `900000` |
+| 192-511 | Reserved | all zero |
+
+The worked groups are group 0 (spare 100, threshold 10, percent used 2, estimate 10,000,000, data units read 50,000, data units written 100,000, media units written 110,000, host read commands 10,000, host write commands 8,000, media errors 0, error log entries 0, total capacity 1,000,000, unallocated 900,000), group 1 (spare 85, threshold 10, percent used 12, estimate 8,000,000, data units read 200,000, data units written 400,000, media units written 500,000, host read commands 50,000, host write commands 40,000, media errors 2, error log entries 3, total capacity 600,000, unallocated 120,000) and group 2 (spare 40, threshold 20, percent used 45, estimate 5,000,000, data units read 300,000, data units written 500,000, media units written 650,000, host read commands 60,000, host write commands 55,000, media errors 5, error log entries 7, total capacity 400,000, unallocated 50,000). The total capacities sum to 2,000,000, which is MEGCAP. The write amplifications are group 0 110,000 / 100,000 = 1.10, group 1 500,000 / 400,000 = 1.25 and group 2 650,000 / 500,000 = 1.30 — the group 1 and group 2 values are the background topic's cross-checks, reproduced exactly. The data-units-to-bytes conversion is count × 1,000 × 512: group 0 data units written 100,000 is 51,200,000,000 bytes, group 1 400,000 is 204,800,000,000 bytes, group 2 500,000 is 256,000,000,000 bytes. The Get Log Page encodings are `getlog_cdw10(numd, lsp, lid)` = (numd << 16) | (lsp << 8) | lid (a full-page read of group 0 is CDW10 `0x7F0009`, 8323081; an aggregate read is CDW10 `0x3000F`, 196623) and `getlog_cdw11(egid, rae)` = (egid << 16) | rae (group 2 with RAE=0 is CDW11 `0x20000`, 131072; group 1 with RAE=1 is CDW11 `0x10001`, 65537). The completion status words are: success `0x0000`; Invalid Field in Command `0x0004` (`SC 02h`, `SCT 0h`); Invalid Log Page `0x0212` (`SC 09h`, `SCT 1h`).
+
+### 4. Properties and SVA: the asserts, the one assume, and what each catches
+
+The one assume is `a_stable_inputs`: the driver holds the setup stable from `op_start` until `done_o`, drives `data_valid` high for exactly the unit's dword count on a `GET_LOG` success with `data_last` on the last word and no data phase at all for any other op, and presents `op_start` only in IDLE or DONE. The wrapper uses immediate assertions in `always` blocks, not concurrent `assert property`: iverilog 12 does not elaborate concurrent `assert property` (verified first-hand with test files — it errors), so the asserts are immediate and the covers are `ifdef FORMAL`-guarded (Yosys defines `FORMAL` with `-formal`). The wrapper has 54 `assert (` statements, of which 30 are the named properties the `.sby` file proves (machine 6, page 5, gate 6, aggregate 5, wear 2, findings 1, geometry 1, stream 4). The covers are `c_get_log_full`, `c_get_log_big`, `c_get_log_tail`, `c_get_log_estimate`, `c_get_log_counters`, `c_get_log_caps`, `c_get_log_agg`, `c_get_log_agg_partial`, `c_get_log_abort_lid`, `c_get_log_abort_nsid`, `c_get_log_abort_egid`, `c_get_log_abort_lpo_mis`, `c_get_log_abort_lpo_end`, `c_get_log_past_end`, `c_get_log_csi_ignored`, `c_get_log_rae1`, `c_get_log_rae0_clear`, `c_event_spare`, `c_event_degraded`, `c_event_readonly`, `c_event_burst`, `c_event_burst_clamp`, `c_event_masked_no_aer`, `c_feature18_off`, `c_feature18_on`, `c_config_reset`, `c_config_field`, `c_config_caps`, `c_config_plant`, `c_summary`, `c_finding_spare_bit_wrong`, `c_finding_bit1`, `c_finding_capacity`, `c_finding_clamped`, `c_smart_byte6_set` and `c_agg_all_three`: one per `GET_LOG` outcome, one per event outcome, one per Feature 18h outcome, one per `CONFIG` outcome, one per finding, a SMART-summary set, and the all-three aggregate, so a cover report that misses one names the unexercised path exactly. Every cover is exercised by the three programs, checked first-hand by `cover-check-nvme-endurance-group.py` over the model JSON: the full read by clean op 1, the big read by faults op `numd-65535-lpo0`, the tail read by clean op 7, the estimate slice by clean op 4, the counters slice by clean op 5, the capacities slice by clean op 6, the aggregate read by clean op 10, the aggregate partial read by faults op `agg-lpo8-partial`, the LID abort by clean op 40, the NSID abort by clean op 46, the EGID abort by clean op 44, the misaligned-LPO abort by clean op 43, the past-end-LPO abort by clean op 42, the past-end read by clean op 7, the CSI-ignored read by clean op 49, the RAE=1 read by clean op 12, the RAE=0 clear by clean op 14, the spare event by clean op 8, the degraded event by clean op 16, the read-only event by clean op 17, the burst by clean op 36, the burst clamp by faults op `burst-over-estimate`, the masked event by faults op `evt-g1-masked`, the Feature 18h off by stress op `stress-feat18-33`, the Feature 18h on by faults op `mask-all-on`, the `CONFIG` reset by faults op `fault-wrong-lid-reset`, the field `CONFIG` by clean op 51, the capacities `CONFIG` by stress op `stress-unalloc-cfg-1`, the plant `CONFIG` by clean op 53, the `SUMMARY` by clean op 0, the spare-bit finding by stress op `stress-plant-35`, the bit-1 finding by clean op 53, the capacity finding by faults op `total-over-megcap`, the clamped finding by faults op `burst-over-estimate`, the SMART byte 6 set by clean op 8, and the all-three aggregate by faults op `evt-g1-third`.
+
+### 5. The .sby file
+
+```systemverilog
+<!-- NVME-ENDURANCE-GROUP-VERBATIM:tb_formal_nvme_endurance_group.sv -->
+```
+
+```systemverilog
+<!-- NVME-ENDURANCE-GROUP-VERBATIM:tb_nvme_endurance_group.sby -->
+```
+
+```sh
+<!-- NVME-ENDURANCE-GROUP-VERBATIM:run_sby_nvme_endurance_group.sh -->
+```
+
+```python
+<!-- NVME-ENDURANCE-GROUP-VERBATIM:nvme_endurance_group_model.py -->
+```
+
+```python
+<!-- NVME-ENDURANCE-GROUP-VERBATIM:formal_nvme_endurance_group_verification_model.py -->
+```
+
+```python
+<!-- NVME-ENDURANCE-GROUP-VERBATIM:nvme_endurance_group_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-ENDURANCE-GROUP-VERBATIM:tb_dut_nvme_endurance_group.sv -->
+```
+
+```systemverilog
+<!-- NVME-ENDURANCE-GROUP-VERBATIM:tb_sim_nvme_endurance_group.sv -->
+```
+
+### 6. Engines, depth, and the honesty note
+
+The `.sby` file runs mode `prove` at depth 196617 — three times the 65539-cycle longest span, the same 3x rule #477 uses (its depth 196617 is 3x its 65539-cycle longest span), #476 uses (its depth 777 is 3x its 259-cycle longest span), #475 uses (its depth 3081 is 3x its 1027-cycle longest span), the firmware-slot topic #468 uses (depth 393, 3x its 131-cycle longest span), the SMART topic #465 uses (depth 390, 3x its 130-cycle longest span) and the error-log topic #466 uses (depth 54, 3x its 18-cycle longest span) — with the default engines. The depth is the bound, not the proof: an op needs 65539 cycles to complete, so a proof at depth 196617 covers an op plus the two ops around it, and the `p_done_exact` property pins the completion cycle exactly. Yosys and SBY are NOT installed in this environment (`command -v sby yosys` returns nothing), so **no SBY verdict is claimed anywhere in this topic** — the `.sby` file and the run script are staged, the run script fails honestly with exit 1 and "SBY NOT INSTALLED: no proof run, no verdict claimed", and the properties are verified instead by the Python twin (the independent checker re-derives all 217 ops: 10896 assert executions, 0 violations), the iverilog replay (clean, stress and faults, 0 mismatches each) and the Verilator simulation replay with `--assert` (clean, stress and faults, 0 mismatches, zero assertion failures). Do not claim an SBY verdict unless you run it yourself. The wrapper-drive simulation is the closest available stand-in: it drives the formal wrapper with the same op programs and checks the DUT outputs against the model at every `done_o`, with the wrapper's own SVA live — a corrupted DUT must trip an assertion, and the negative control proves it does (see below).
+
+No DUT bug was found by the sims — the DUT, the Python model, the independent checker, iverilog and Verilator agree on all 217 ops. One model bug was found and fixed first-hand in this run, and it is recorded honestly: the fault op `agg-lpo8-partial` was written with `lpo=0` while its name, its fault sequence (`fault-0fh-egid-ignored`, which reads the aggregate at LPO 0, then a partial read, then past the end at LPO 16) and the wrapper cover `c_get_log_agg_partial` (LPO 8, NUMD 1) all require LPO 8 — the cover-check found the cover unwitnessed, and the one-token fix (`lpo=0` to `lpo=8` in `nvme_endurance_group_model.py`) restores the witness: the read now returns the first entry (EGID 1, unit checksum 1) from bytes 8-9 of the 10-byte aggregate page, the checker still passes all 217 ops, and all three sim replays still pass with 0 mismatches. No wrapper bug and no checker bug was found in this run: the model, the checker and both sim replays agreed on the first full pass after the fix. Two environment facts were checked first-hand in this run: `command -v iverilog verilator node` all resolve (the Dec 7 `/usr/bin` installs survived this VM replacement), and `command -v sby yosys` returns nothing. Four decode rules are intentionally not page-wide asserts and are recorded, not hidden: the spare-bit, bit-1, capacity and estimate-clamp rules are findings, not asserts (see section 2). The model JSON carries the full 512-byte page hex after every op (1024 hex characters per record) plus the per-group state — unlike #477, whose 1 MiB page was never stored; the 512-byte page is small enough to record whole. The negative control proves the assertions are live: a deliberately corrupted wrapper copy (in `/tmp`, `spare_bit_f` flipped from `spare < threshold` to `spare >= threshold` — the spare-threshold warning property inverted) fails the CLEAN iverilog sim at once, with `p_page_decode` warning-byte mismatches, `p_outputs_match` page and SMART byte 6 mismatches, `p_stream_dword` word mismatches and a `p_reset_state` failure. The real wrapper is untouched. Unlike #477, the iverilog FAULTS replay completes in this environment (118 ops, 0 mismatches, 68,777 cycles) and IS claimed here; the Verilator sim replay also completes all three programs. One environment limitation was hit and worked around honestly: `/tmp` is a 512 MB tmpfs, and three concurrent Verilator builds filled it ("No space left on device" writing the precompiled header), so the stress and faults Verilator builds were re-run one at a time with the object directory removed between runs — both then passed.
+
+Lint: Verilator default lint is clean on the DUT alone and on the wrapper plus DUT (exit 0). Verilator `-Wall` on the DUT alone reports 5 warnings (1 `DECLFILENAME` — the file name does not match the module name, the wiki's `tb_` prefix convention; 2 `UNUSEDPARAM` — `CW_DEGRADED` and `CW_READ_ONLY`, named critical-warning constants the DUT states for readability but compares by bit position in `warn_byte_f`; 2 `UNUSEDSIGNAL` — `csi_q`, because CSI is ignored on this page, and `lsp_q`, because LSP is unused on this page — both latched for the snapshot and never read). Verilator `-Wall` on the wrapper plus DUT reports 19 warnings (the same 1 `DECLFILENAME`, 2 `UNUSEDPARAM` and 2 `UNUSEDSIGNAL` from the DUT, plus 2 more `UNUSEDPARAM` — the wrapper's own `CW_DEGRADED` and `CW_READ_ONLY` — and 12 more `UNUSEDSIGNAL`: `err_o` which the wrapper does not need, the check-copies `c_lsp`, `c_ev_data`, `c_ev_media`, `c_ev_hostw`, `c_preset_kind`, `c_preset_scope`, `c_preset_value`, `c_preset_byte` and `c_span` kept for debugging, and `m_nxt_page_agg` and `m_v_span` which the wrapper tracks elsewhere). All are waived explicitly; none is a real error.
+
+### 7. Worked example: a clean run, the expected DONE cycles, and the model
+
+The worked controller is the endurance-group test controller, defined by this topic's clean program: NVMe 2.0, three endurance groups with ENDGIDMAX 2 and MEGCAP 2,000,000 data units, the group values in section 3. The Endurance Group Features byte is 0 for all groups at reset (carried opaquely), the domain identifier is 0 for all groups, and the Feature 18h enable mask is all enabled (mask 7) at reset. The page checksums are group 0 2117, group 1 1832 and group 2 2362 (byte-sums mod 2^32 over the 512-byte page). The clean program reproduces this controller from reset, one op at a time, and the model JSON records the full 512-byte page hex after every op, so any replay can diff the page byte for byte and the unit checksum dword for dword. The expected DONE cycles are:
+
+| Op | Name | Span | DONE cycle | Code | Status | Unit bytes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | step1-discovery | 3 | 3 | 00 | 0000 | 0 |
+| 1 | step2-full-g0 | 131 | 134 | 00 | 0000 | 512 |
+| 2 | step2-full-g1 | 131 | 265 | 00 | 0000 | 512 |
+| 3 | step2-full-g2 | 131 | 396 | 00 | 0000 | 512 |
+| 4 | step3-estimate-g1 | 19 | 415 | 00 | 0000 | 64 |
+| 5 | step3-counters-g0 | 19 | 434 | 00 | 0000 | 64 |
+| 6 | step3-caps-g2 | 19 | 453 | 00 | 0000 | 64 |
+| 7 | step3-numd-tail-g0 | 11 | 464 | 00 | 0000 | 32 |
+| 8 | step4-spare-drop-g2 | 3 | 467 | 00 | 0000 | 0 |
+| 9 | step4-summary-after-drop | 3 | 470 | 00 | 0000 | 0 |
+| 10 | step5-agg-read-1 | 7 | 477 | 00 | 0000 | 16 |
+| 11 | step5-agg-read-2 | 7 | 484 | 00 | 0000 | 16 |
+| 12 | step5-g2-rae1-retains | 131 | 615 | 00 | 0000 | 512 |
+| 13 | step5-agg-after-rae1 | 7 | 622 | 00 | 0000 | 16 |
+| 14 | step5-g2-rae0-clears | 131 | 753 | 00 | 0000 | 512 |
+| 15 | step5-agg-after-rae0 | 7 | 760 | 00 | 0000 | 16 |
+| 16 | step6-degraded-g0 | 3 | 763 | 00 | 0000 | 0 |
+| 17 | step6-readonly-g1 | 3 | 766 | 00 | 0000 | 0 |
+| 18 | step6-spare-drop-g1 | 3 | 769 | 00 | 0000 | 0 |
+| 19 | step6-summary-two-warnings | 3 | 772 | 00 | 0000 | 0 |
+| 20 | step6-agg-01 | 7 | 779 | 00 | 0000 | 16 |
+| 21 | step6-clear-g0-rae0 | 131 | 910 | 00 | 0000 | 512 |
+| 22 | step6-agg-after-g0-clear | 7 | 917 | 00 | 0000 | 16 |
+| 23 | step6-clear-g1-rae0 | 131 | 1048 | 00 | 0000 | 512 |
+| 24 | step6-agg-empty | 7 | 1055 | 00 | 0000 | 16 |
+| 25 | step7-spare-recover-g1 | 3 | 1058 | 00 | 0000 | 0 |
+| 26 | step7-agg-after-recover | 7 | 1065 | 00 | 0000 | 16 |
+| 27 | step7-clear-g1-rae0 | 131 | 1196 | 00 | 0000 | 512 |
+| 28 | step7-degraded-clear-g0 | 3 | 1199 | 00 | 0000 | 0 |
+| 29 | step7-readonly-clear-g1 | 3 | 1202 | 00 | 0000 | 0 |
+| 30 | step7-agg-after-clears | 7 | 1209 | 00 | 0000 | 16 |
+| 31 | step7-clear-g0-rae0 | 131 | 1340 | 00 | 0000 | 512 |
+| 32 | step7-clear-g1-rae0b | 131 | 1471 | 00 | 0000 | 512 |
+| 33 | step7-spare-restore-g2 | 3 | 1474 | 00 | 0000 | 0 |
+| 34 | step7-clear-g2-rae0 | 131 | 1605 | 00 | 0000 | 512 |
+| 35 | step7-summary-all-clear | 3 | 1608 | 00 | 0000 | 0 |
+| 36 | step8-burst-g1 | 3 | 1611 | 00 | 0000 | 0 |
+| 37 | step8-burst-g2 | 3 | 1614 | 00 | 0000 | 0 |
+| 38 | step8-read-g1-after-burst | 131 | 1745 | 00 | 0000 | 512 |
+| 39 | step8-read-g2-after-burst | 131 | 1876 | 00 | 0000 | 512 |
+| 40 | step9-bad-lid-08 | 3 | 1879 | 09 | 0212 | 0 |
+| 41 | step9-bad-lid-00 | 3 | 1882 | 09 | 0212 | 0 |
+| 42 | step9-lpo-past-end | 3 | 1885 | 02 | 0004 | 0 |
+| 43 | step9-lpo-misaligned | 3 | 1888 | 02 | 0004 | 0 |
+| 44 | step9-egid-3 | 3 | 1891 | 02 | 0004 | 0 |
+| 45 | step9-egid-ffff | 3 | 1894 | 02 | 0004 | 0 |
+| 46 | step9-nsid-1 | 3 | 1897 | 02 | 0004 | 0 |
+| 47 | step9-nsid-2 | 3 | 1900 | 02 | 0004 | 0 |
+| 48 | step9-nsid-global-ok | 7 | 1907 | 00 | 0000 | 16 |
+| 49 | step9-csi-ignored | 7 | 1914 | 00 | 0000 | 16 |
+| 50 | step9-numd-past-end | 132 | 2046 | 00 | 0000 | 516 |
+| 51 | step10-set-features-g0 | 3 | 2049 | 00 | 0000 | 0 |
+| 52 | step10-read-features-g0 | 131 | 2180 | 00 | 0000 | 512 |
+| 53 | step10-set-bit1-g0 | 3 | 2183 | 00 | 0000 | 0 |
+| 54 | step10-read-bit1-g0 | 131 | 2314 | 00 | 0000 | 512 |
+| 55 | step10-summary-bit1-no-warning | 3 | 2317 | 00 | 0000 | 0 |
+| 56 | step10-clear-bit1-g0 | 3 | 2320 | 00 | 0000 | 0 |
+| 57 | step10-clear-features-g0 | 3 | 2323 | 00 | 0000 | 0 |
+| 58 | step11-final-summary | 3 | 2326 | 00 | 0000 | 0 |
+
+The model is `nvme_endurance_group_model.py` (1371 lines): the decode rules (`status_word`, `getlog_cdw10`, `getlog_cdw11`, `page_checksum`, `write_amplification`, `data_units_to_bytes`, `critical_warning_byte`, the reset state, the worked controller), the worked scenario as the clean program, the 40-op stress program (seed 478), and the 20 fault sequences. It emits `formal-nvme-endurance-group-information-verification-model.json` (662589 bytes: 217 op records with the full 512-byte page hex after every op, plus the goldens and the totals) and the three op text files the sim testbench reads (`nvme_endurance_group_ops_clean.txt`, `nvme_endurance_group_ops_stress.txt`, `nvme_endurance_group_ops_faults.txt`). The harness `formal_nvme_endurance_group_verification_model.py` runs the model and the checker and writes `formal-nvme-endurance-group-information-verification-trace.json` (302033 bytes, 217 records). The checksums in the op files are byte-sums mod 2^32, not SHA-256, so the SystemVerilog testbench can reproduce them exactly from the DUT outputs; the unit checksum covers the in-page prefix only, and the wrapper's SVA does the full dword comparison of the stream.
+
+### 8. Fault injection: the twenty fault sequences and what catches them
+
+| Sequence | Ops | What it proves |
+| --- | --- | --- |
+| `fault-wrong-lid` | 4 | `GET_LOG` with a wrong LID (00h, 08h, 10h) fails 09h and returns no unit |
+| `fault-lpo` | 5 | `GET_LOG` with LPO 2, 6, 512 (exactly the page end) or 2048 (2 KiB) fails 02h |
+| `fault-numd-past-end` | 4 | `GET_LOG` with NUMD 7 at the tail, and NUMD 65535 at LPO 0, succeeds — reading past the end is not an abort |
+| `fault-egid` | 6 | `GET_LOG` with EGID 3, 7 or 65535 fails 02h; EGID 0 and 2 succeed |
+| `fault-nsid` | 4 | `GET_LOG` with NSID 1 or 2 fails 02h; NSID 0xFFFFFFFF (global) succeeds |
+| `fault-csi-ignored` | 4 | `GET_LOG` with CSI 1, 2 or FFh succeeds — CSI is ignored on this page |
+| `fault-aggregate-order` | 13 | Events on groups 2, then 0, then 1 list the aggregate as [0, 1, 2] — ascending EGID order, no duplicates — and each entry clears only on its own 09h read with RAE=0 |
+| `fault-rae-retains-aer` | 4 | A 09h read with RAE=1 retains the aggregate entry and the pending AER; RAE=0 clears both |
+| `fault-feature18-mask` | 8 | With group 1 masked off (mask 5), its event joins the aggregate but raises no AER; group 0's event raises an AER; restoring the mask (7) restores AERs for group 2 |
+| `fault-spare-both-directions` | 7 | Spare 15 warns (below threshold 20), spare 25 clears, spare 19 warns again, spare 20 at the threshold clears, spare 21 clears — the SPARE bit tracks spare against threshold in both directions, and the threshold itself is not a warning |
+| `fault-degraded-readonly` | 8 | Degraded set and read-only set each add their group to the aggregate; clearing each removes it on the next 09h RAE=0 read; the SMART byte 6 follows both |
+| `fault-bit1-reserved` | 6 | Setting the reserved bit 1 stores it and reads it back verbatim, raises `f_bit1_set`, and never sets the SMART byte 6 — bit 1 is not a warning |
+| `fault-features-opaque` | 5 | Setting the features byte to A5h then 5Ah reads back verbatim and never changes a warning, a counter or a capacity |
+| `fault-capacity` | 7 | A total capacity over MEGCAP raises `f_capacity_over_megcap`; an unallocated capacity over the total raises `f_unalloc_over_total`; restoring both clears the findings |
+| `fault-write-amp` | 7 | Bursts on groups 1, 2 and 0 reproduce write amplification 1.25, 1.30 and 1.10 exactly, and the data-units-to-bytes counts match |
+| `fault-estimate-floor` | 4 | An estimate of 100 driven by a burst larger than 100 clamps at 0 and raises `f_estimate_clamped`; a read after it shows estimate 0 |
+| `fault-reset-state` | 7 | `CONFIG` reset restores the worked state (spare 100/85/40, thresholds 10/10/20, estimates 10000000/8000000/5000000, no warnings, empty aggregate, mask 7); a staged burst and a read work after it |
+| `fault-summary-unchanged` | 5 | A `SUMMARY` changes no state — the page checksum and a slice read are identical before and after |
+| `fault-0fh-egid-ignored` | 5 | A 0Fh read with EGID 7 in CDW11 still returns the aggregate for the pending entries; the LPO 8 partial read returns the first entry; LPO 16 (past the 10-byte page) fails 02h |
+| `fault-plant-warn-byte` | 5 | Planting a warning byte with the spare bit set raises `f_spare_bit_wrong` on the next read; clearing the plants restores the true byte |
+
+Every sequence starts with a `CONFIG` reset op, so each proves its rule from a known state. The five finding sequences are the ones that prove the decode rules as findings: each plants a violation the page-wide assert would have to fail on, and checks the flag instead.
+
+### 9. Reading an SBY verdict
+
+Run `./run_sby_nvme_endurance_group.sh` from `hidden_files`. It checks that `sby` is installed and exits 1 with "SBY NOT INSTALLED: no proof run, no verdict claimed" if it is not (the state of this run). With SBY installed it runs mode `prove` at depth 196617 with the default engines and expects PASS: all thirty asserts hold and all thirty-six covers are hit. If SBY reports FAIL, the failing property name and the counterexample trace name the violated rule — re-run the Python twin on the same op to see whether the model or the DUT disagrees, and check the trace against the background topic's rule before touching the property. If SBY reports UNKNOWN (timeout at depth 196617), raise the depth in the `.sby` file — the 3x rule is a starting bound, not a ceiling — and re-run; do not lower the depth to make the run finish. If SBY reports a cover as unreachable, check the witness list in section 4 first: a cover the programs exercise is reachable, so an unreachable report points at a property or mirror bug, not at the cover.
+
+### 10. Pitfalls
+
+- Bit 1 of the critical-warning byte is reserved here, not temperature — the SMART / Health log's bit 1 (temperature) does NOT carry over into the Endurance Group log; a decoder that copies the SMART bit map into byte 0 of this page will misread bit 1 as a temperature warning, and will raise a warning the SMART byte 6 summary never shows.
+- The SPARE bit is derived from spare against threshold, not stored — spare below threshold sets it, spare at or above threshold clears it; a host that treats it as a latched alarm will miss a group recovering above its threshold, and a host that clears it by writing the page will fail, because the page is read-only.
+- The 0Fh aggregate is an ordered list of 16-bit EGIDs (a count plus entries), not a bitmap — a decoder that reads it as a bitmask will invent groups that never warned and miss the ordering rule; entries arrive in ascending EGID order.
+- Reading the 0Fh aggregate never removes entries — only a successful 09h Get Log Page with RAE cleared to 0 for that group removes its entry; a host that reads the aggregate twice and expects the second read to come back empty will fail a compliant controller, and the background topic's sentence saying so is wrong (see section 2).
+- RAE=1 retains the entry and the AER — a host that reads with RAE=1 and then expects the AER to stop will wait forever; RAE=0 is the clear.
+- A wrong LID aborts 09h Invalid Log Page (SCT 1), not 02h — 02h is Invalid Field, and the two are not interchangeable on this page.
+- An EGID above ENDGIDMAX aborts 02h — EGID 0 is valid (ENDGIDMAX is the maximum valid identifier, and a drive with endgidmax 0 has one group); a host that treats EGID 0 as invalid will refuse the only group on such a drive.
+- LPO must be dword-aligned and inside the page — a misaligned LPO or an LPO past the end aborts 02h, while a NUMD that runs past the end succeeds (the tail streams as zero).
+- NSID must be 0 or 0xFFFFFFFF (global) — any other NSID aborts 02h, because the page is controller-scoped, not namespace-scoped.
+- CSI is ignored on this page — a `GET_LOG` with CSI != 00h succeeds, because the page defines no CSI-dependent content; a testbench that rejects a nonzero CSI is thinking of another page.
+- LSP is unused on this page — the EGID rides in CDW11 (the Log Specific Identifier), not in the Log Specific Field; a host that packs the EGID into LSP will read the wrong group.
+- The Endurance Group Features byte (byte 1) has no verifiable bit meanings in the public headers — a decoder that invents meanings for its bits is guessing; the twin carries it opaquely and reads it back verbatim.
+- The Endurance Estimate is a twin-assigned decrement model, not spec text — the estimate falls by media-units-written increments and clamps at zero; a host that reads the estimate as a spec-guaranteed countdown is reading a model, not the standard.
+- Feature 18h is a twin-assigned per-group enable mask — bit N enables EGID N, default all enabled; the CDW11 bit layout was not verified this run, so a host that assumes a different layout will enable the wrong groups.
+- The SMART byte 6 summary is set exactly when at least one group warns — a host that polls SMART must find the summary set exactly when at least one group's log shows a warning, and clear when no group does; bit 1 set on a group never sets the summary.
+- Write amplification is Media Units Written divided by Data Units Written — group 1 1.25 and group 2 1.30 are the background topic's cross-checks; a host that divides data units by media units gets the reciprocal and will misjudge wear.
+- Data units convert to bytes at count × 1,000 × 512 — group 1 data units written 400,000 is 204,800,000,000 bytes; a host that multiplies by 512 alone, or by 1,024 × 512, will be off by a factor of 1,000 or 1,024.
+- The 128-bit counters are little-endian — bytes 48-63 are data units read as a 128-bit little-endian integer; a host that reads them big-endian will see nonsense.
+- The total capacities sum to MEGCAP — group totals 1,000,000 + 600,000 + 400,000 = 2,000,000; a host that finds a different sum has a capacity accounting bug.
+- A warning-bit transition in either direction is an event — a spare recovery clears the warning and still adds the EGID to the aggregate; a host that only watches for warnings appearing will miss the recovery event.
+- NUMD past the end succeeds — the controller returns the page with zeros for the past-end tail (TWIN choice, labelled); a driver that treats the tail as an error will refuse a read the spec says succeeds, and the twin returns zeros there.
+- CSE is bits 18:16, not bits 6:5 — the #472 correction stands, and this topic never reintroduces "bits 6:5".
+- Namespace Attachment is opcode 15h, not 11h — 11h is Firmware Image Download; the #472 correction stands.
+- The FID numbering of #473's run brief was wrong — NVMe 2.0d Figure 317 is authoritative: Software Progress Marker is 80h, Host Identifier 81h, Reservation Notification Mask 82h, Reservation Persistence 83h, Namespace Write Protection Config 84h, Enhanced Controller Metadata 7Dh, Controller Metadata 7Eh, Namespace Metadata 7Fh.
+- The background topic #57's generic status table is off by one from 0x17 onward and its command-specific range is off by one from 0x22 onward — it lists 0x22 Prohibited by Lockdown and omits 0x28 entirely; this topic's table is verified first-hand from libnvme master `src/nvme/types.h`.
+
+### Summary
+
+Topic #478 proves the NVMe Endurance Group Information log page (LID 09h) as a cycle-level checker: the 512-byte page with the libnvme field layout, the per-group wear counters and write-amplification cross-checks, the critical-warning decode (SPARE bit 0, DEGRADED bit 2, READ_ONLY bit 3, bit 1 reserved), the Endurance Group Event Aggregate ordered list with its clear-on-read rule, the Feature 18h enable mask, the SMART byte 6 cross-check, and the five decode findings. The Python twin runs 217 ops in 71366 cycles with 0 violations across 10896 checker assert executions; iverilog and Verilator replay all three programs with 0 mismatches and 0 SVA failures; the negative control proves the spare-threshold assertion is live; and the two-read proof disproves the background topic's aggregate sentence. The SBY proof is staged at depth 196617 and still to be run.
+
+### Sources
+
+- NVMe Base Specification 2.0, §5.14.1.9 (Endurance Group Information), Figure 264; §3.2.3 (Endurance Groups) — the 512-byte Endurance Group Information log page, the per-group wear counters, the Endurance Group Event Aggregate ordered list and its clear-on-read rule, and the Endurance Group Identifier in the Log Specific Identifier field of Command Dword 11.
+- NVMe Base Specification 2.0e (2024-07-29), §5.2.13 — the Get Log Page legality rules (unsupported LID 09h, reading past the end, LPO past the end 02h, CSI ignored).
+- libnvme master, `src/nvme/types.h` — `NVME_LOG_LID_ENDURANCE_GROUP` 0x09, `NVME_LOG_LID_ENDURANCE_GRP_EVT` 0x0f, struct `nvme_endurance_group_log` (the 512-byte layout with exact byte offsets), enum `nvme_eg_critical_warning_flags` (SPARE 1 << 0, DEGRADED 1 << 2, READ_ONLY 1 << 3; bits 1 and 4-7 undefined), struct `nvme_aggregate_endurance_group_event` (`__le64 num_entries; __le16 entries[]`), `NVME_ID_ENDURANCE_GROUP_LIST_MAX` 2047, and the Identify Controller `endgidmax` / `megcap` fields.
+- grantcurell.com, "Notes on NVMe Log Pages" (citing NVMe Base Spec 2.0, §5.14.1.9, Figure 264, p. 193) — the Endurance Group Information log page description, the Endurance Group Event Aggregate ordered list ("if Endurance Group Events are pending for Endurance Group 2, 1, and 7, then the log page shall have entries in numerical order of 1, 2, and 7") and the removal rule ("A particular Endurance Group entry is removed from this log page after the Get Log Page is completed successfully with the Retain Asynchronous Event bit cleared to '0' for the Endurance Group Information log page for that Endurance Group").
+- nvme-cli man pages — `nvme log endurance <device> [--group-id=<group>]` (nvme-cli 3.x; the old top-level `nvme endurance-log` is a deprecated alias), `nvme endurance-event-agg-log` (the 0Fh aggregate), and `nvme get-feature` listing Feature 0x18 `endurance-evt-cfg`.
+- The background NVMe Endurance Groups and NVM Sets topic in this wiki's corpus — the endurance hierarchy, the write-amplification cross-checks (group 1 WA 1.25, group 2 WA 1.30), the data-units-to-bytes conversion (count × 1,000 × 512), the Feature 18h enable model, the SMART byte 6 summary rule, and the aggregate sentence this topic disproves ("the aggregate log is cleared by reading it — a second read with no new events returns count 0", which is WRONG under the spec text quoted above).
+- The Nov 27 boot-partitions topic in this wiki's corpus — the worked-controller conventions this topic's twin follows.
+- The background NVMe protocol verification topic (#57) in this wiki's training corpus — the admin and NVM opcode tables, the OACS bit table, the log-page list, and the Get Log Page CDW10 packing (its generic status table is off by one from 0x17 onward — corrected here).
+- Topic #477 (Formal NVMe Boot Partition verification) — the twin-checker pattern, the op-program structure and the SBY depth rule this topic carries.
+- Topic #475 (Formal NVMe Supported Log Pages verification) — the Get Log Page legality rules and the twin-checker pattern.
+- Topic #472 (Formal NVMe Command Effects Log verification) — the CSE bits 18:16 and Namespace Attachment 15h corrections.
+- Topic #451 (Formal NVMe Endurance Groups and NVM Sets verification) — the formal sibling that first implemented the aggregate not-clearing rule as twin decision E7 and the current libnvme log layout (counters +16 bytes from the NVMe 1.4 layout).
+
+## Formal NVMe Reservation Notification Log verification — proving the Reservation Notification log page (Log Identifier 80h), the notification types, and the testbench for proving reservation change reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Reservation Notification Log verification · Date: 2026-12-09*
+
+### What it is / when you reach for it
+
+Formal NVMe Reservation Notification Log verification (topic #479) is the sixteenth topic of the formal NVMe log-page family after #464 (Firmware Update Download/Commit), #465 (SMART / Health Information), #466 (Error Information Log), #467 (Persistent Event Log), #468 (Firmware Slot Information Log), #469 (Changed Namespace List Log 04h), #470 (Changed Allocated Namespace List Log 1Ch), #471 (Device Self-test Log 06h), #472 (Command Effects Log 05h), #473 (FID Supported and Effects Log 12h), #474 (MI Commands Supported and Effects Log 13h), #475 (Supported Log Pages Log 00h), #476 (Command and Feature Lockdown Log 14h), #477 (Boot Partition Log 15h) and #478 (Endurance Group Information Log 09h); it proves the rules of the Reservation Notification log page (Log Identifier 80h) — the fixed 64-byte page that reports one reservation notification at a time: bytes 0-7 the Log Page Count (LPC, the 64-bit little-endian sequence number of the notification), byte 8 the Reservation Notification Log Page Type (RNLPT: 0 Empty, 1 Registration Preempted, 2 Reservation Released, 3 Reservation Preempted), byte 9 the Number of Additional Log Pages (NALP, the unread entries behind this one), bytes 10-11 reserved, bytes 12-15 the Namespace Identifier (NSID), bytes 16-63 reserved — the per-host FIFO queue discipline (a Get Log Page pops the oldest unread entry; NALP is the remaining depth after the pop), the Reservation Notification Mask feature (82h, bits 1/2/3 suppressing the three notification types, bit 0 reserved), the NVMe 2.0 Get Log Page CDW packing (RAE at CDW10 bit 15, LSP bits 14:8, NUMDU in CDW11 bits 15:0), and the Get Log Page legality rules — for a reservation-notification checker. The DUT is `nvme_resv_notif`, an original reservation-notification checker written for the wiki — no copied IP — that holds three hosts (A/B/C, kl 1/2/3), each with a 64-bit LPC counter, a FIFO queue of up to 8 notification entries, a mask and a lost count, the selected host and the op counters, and answers seven op kinds: `NOP` (discovery dump, no state change), `NOTIFY` (a test-mode op injecting one notification: host 1-3, type 1-3, nsid 1-2; a masked type is suppressed — no queue entry, no LPC increment), `GET_LOG` (Get Log Page, one read — a slice of the 64-byte 80h page — per op; a read always pops the oldest entry, RAE ignored), `SET_FEATURE` (Feature 82h, the mask), `GET_FEATURE` (Feature 82h read-back, dw0 is the mask), `RESET` (clears queues, LPC counters and lost counts; masks survive; op counters persist) and `BAD_OPCODE` (plus unknown opcodes 6..62, both 01h Invalid Opcode). Every op costs its flat span (NOP 2, NOTIFY 4, GET_LOG 4, SET_FEATURE 6, GET_FEATURE 4, RESET 8, BAD_OPCODE 2, unknown 2), so the longest span is 8 cycles, proved at SBY depth 24. The clean program runs 86 ops (356 cycles: the discovery dump, the replay of #453's 13-step notification history as NOTIFY injections, the C drain oldest-first with the corrected empty read, the mask test, the partial reads, the CDW goldens, the illegal cases, the reset/mask-survival sequence, the queue-overflow drain, and the final summary); the stress program runs 40 deterministic ops (166 cycles, seed 479) with 24 successes, 4 raises of 09h, 7 raises of 02h and 5 raises of 01h; the fault program runs 211 ops in 22 sequences (1,086 cycles), of which 176 complete with code 00h, 4 raise 09h, 27 raise 02h and 4 raise 01h — and the code-00h faults are the ones that prove the state rules (the FIFO order, the overflow drop, the mask suppression, the RAE pop, the empty-read zero, the reset rules) rather than merely failing loudly. You reach for it when a driver that polls the Reservation Notification log as a single most-recent record is not enough: a host that reads the page once and expects the next notification to overwrite the same record will miss queued notifications; a host that treats an empty read as carrying the last LPC will invent notifications that never happened; a host that masks with bit 0 will suppress nothing and then fail the mask write; a host that packs RAE at CDW11 bit 0 (the 1.2 layout) will read the wrong page; a host that sets RAE=1 expecting the head entry to be retained will lose the notification it wanted to keep (under this twin's T-RAE rule — see the open question in section 8); and a host that addresses the page as LID 0Ah will get 09h Invalid Log Page, because 0Ah is Predictable Latency Per NVM Set, not this page. The proof is written, model-checked, and waiting on its SBY run (see the honesty note in section 6). This topic carries the family corrections it inherits and does not reintroduce: CSE is bits 18:16 (the #472 correction — "bits 6:5" never appears in this topic), Namespace Attachment is opcode 15h, not 11h, and the FID numbering is per NVMe 2.0d Figure 317. It adds the LID 80h corrections verified first-hand this run: the Reservation Notification log page is Log Identifier 80h, not 0Ah (0Ah is Predictable Latency Per NVM Set); an empty read returns an all-zero 64-byte page, correcting #453's E11 (cumulative LPC, NSID 1); the mask bits are 1/2/3 with bit 0 reserved; the Get Log Page CDW packing is the NVMe 2.0 layout (RAE at CDW10 bit 15, LSP bits 14:8, NUMDU in CDW11 bits 15:0), correcting #478's 1.2 layout; no asynchronous event is associated with reservation notifications, so the host learns only by polling 80h; and delivery is a per-controller FIFO queue, not one most-recent record (proved by #453 C4, credited here). This topic builds on the background NVMe Reservations topic in this wiki's corpus, which established the Register/Acquire/Preempt/Release/Report commands and the notification types this topic's page reports, on #453 (Formal NVMe Reservations verification), which proved the reservation commands, the notification-queue discipline and the mask feature this topic reuses, and on #478 (Formal NVMe Endurance Group Information verification), which established the twin-checker pattern, the op-program structure and the SBY depth rule this topic carries; this topic proves the same class of rules as a cycle-level checker, plus the 64-byte log-page decode, the per-host FIFO queue, the mask suppression, the 2.0 CDW packing and the empty-read rule no earlier formal topic proves.
+
+### 1. Versions pinned: SBY 0.71 / Yosys 0.71
+
+| Tool | Version | Where it is pinned |
+| --- | --- | --- |
+| SBY | 0.71 | Family-staged version; the `.sby` file pins mode, depth and engines, not a version string (see below) |
+| Yosys | 0.71 | Family-staged version; same `.sby` file (the `read_verilog -sv` and `prep` steps) |
+| Python | 3.12.3 | Verified first-hand this run (`python3 --version`) |
+| iverilog | 12.0 | Verified first-hand this run; compiles the DUT, wrapper and sim TB with no errors; replays clean, stress and faults (0 mismatches each) |
+| Verilator | 5.020 | Verified first-hand this run; default lint clean on the DUT and on the wrapper plus DUT; `-Wall` counts in section 6 |
+| Node | v24.22.1 | Verified first-hand this run (`node --version`) |
+
+The `.sby` file pins mode `prove`, depth 24 and engines `smtbmc`; it carries no SBY/Yosys version string, and neither does #478's — the 0.71 figure is the version the family stages against, stated here as the family convention, not as a string the file pins. iverilog 12.0 and Verilator 5.020 were verified first-hand this run with `command -v` (both resolve; the Dec 7 `/usr/bin` installs survived this VM replacement), and `command -v sby yosys` returns nothing. Do not trust a worker claim that the tools are installed — check with `command -v` first-hand.
+
+### 2. What formal proves about an NVMe reservation-notification checker — and what it does not
+
+| Property | What it proves | Witness |
+| --- | --- | --- |
+| `p_geometry` | A successful `GET_LOG` returns exactly (`numd` + 1) times 4 bytes; a full-page read NUMD 15 returns exactly 64 | Clean op 2 (64 bytes) and clean op 27 (68 bytes, NUMD 16) |
+| `p_page_layout` | Bytes 10-11 and 16-63 always read zero; the page is exactly 64 bytes with the libnvme field layout | Clean op 2 (B page, checksum 3) |
+| `p_page_decode` | The displayed page decodes from the DUT state outputs field by field | Clean op 2 (LPC 1, RNLPT 1, NALP 0, NSID 1) |
+| `p_rnlpt_shape` | The displayed RNLPT is 0..3 | Clean op 2 (RNLPT 1) and clean op 13 (RNLPT 0, empty) |
+| `p_nalp_bound` | NALP never exceeds the queue depth | Clean op 9 (NALP 3, depth 4) and clean op 76 (NALP 7, depth 8) |
+| `p_wrong_lid_09` | A `GET_LOG` with the wrong LID aborts 09h Invalid Log Page (SCT 1) | Clean ops 34, 35, 36 (LID 0Ah, 00h, 81h) |
+| `p_nsid_02` | A bad NSID aborts 02h | Clean ops 37, 38 |
+| `p_lsi_02` | A nonzero LSI aborts 02h | Clean op 40 |
+| `p_lpo_02` | A misaligned LPO or an LPO past the end of the page aborts 02h | Clean ops 41, 42, 43 |
+| `p_bad_host_02` | A host outside 1..3 aborts 02h, before any field check | Clean ops 45, 46 |
+| `p_csi_ignored` | CSI has no effect on this page — an otherwise legal `GET_LOG` succeeds whatever CSI carries | Clean op 44 |
+| `p_lsp_ignored` | LSP has no effect on this page — an otherwise legal `GET_LOG` succeeds whatever LSP carries | Clean op 33 (LSP 0x7F) |
+| `p_numpastend_success` | A NUMD that runs past the end of the page succeeds (the tail streams as zero) | Clean op 27 (NUMD 16 at LPO 0, unit 68 bytes) and clean op 29 (NUMDU 1, unit 262148 bytes) |
+| `p_pop_oldest` | A successful `GET_LOG` pops the oldest unread entry | Clean op 9 (LPC 1 first) and clean op 76 (LPC 2 first after overflow) |
+| `p_empty_read_zero` | An empty read returns an all-zero 64-byte page | Clean op 13 (checksum 0) |
+| `p_nalp_after_pop` | NALP is the remaining depth after the pop | Clean op 9 (NALP 3) and clean op 12 (NALP 0) |
+| `p_overflow_drops_oldest` | Overflow drops the oldest entry and counts it lost; depth stays 8 | Clean op 76 (LPC 2 first, lost 1) |
+| `p_mask_suppresses` | A masked notification queues nothing and does not increment LPC | Clean op 15 (C LPC stays 4, suppressed 1) |
+| `p_rae_pops` | RAE=1 still pops the oldest entry (T-RAE) | Clean op 31 (RAE=1, LPC 3 popped) |
+| `p_mask_bits_02` | Illegal mask bits (including bit 0) abort 02h | Clean ops 47, 48, 49 |
+| `p_fid_02` | A non-82h FID aborts 02h | Clean ops 50, 51 |
+| `p_mask_survives_reset` | Masks survive RESET | Clean op 62 (mask 8 reads back after reset) |
+| `p_reset_clears` | RESET clears queues and LPC counters | Clean op 61 (B reads empty after reset) |
+| `p_counters_persist` | Op counters persist across RESET | Fault `fault-reset-clears-lpc` (LPC restarts at 1; counters keep counting) |
+| `p_status_word` | The status word is SCT bits 11:9, SC bits 8:1, P bit 0 | Clean op 34 (status 0x0212) |
+| `p_dw3` | CQE DW3 follows the #453 E16 formula | Clean op 2 (DW3 0x00010002) |
+| `p_bad_opcode_01` | BAD_OPCODE aborts 01h Invalid Opcode | Clean op 56 |
+| `p_unknown_opcode_01` | Unknown opcodes 6..62 abort 01h | Clean op 57 (opcode 14) |
+| `p_done_exact` | `done_o` pulses exactly at `op_start` + span | Clean op 0 (span 2, DONE 2) |
+| `p_span_bound` | Every span is 2 to 8 (flat spans; RESET is longest) | Faults op `fault-lpo` RESET (span 8) |
+| `p_reset_state` | Reset restores the worked state: empty queues, LPC 0, masks 0, lost 0, selected host 1 | Fault `fault-reset-clears-lpc` |
+| `p_outputs_match` | Every DUT output matches the mirror at `done_o` | Clean op 2 (page, DW3, DW0, DW1, checksums) |
+| `p_nop_unchanged` | A `NOP` changes no state | Fault `fault-nop-unchanged` |
+| `p_getlog_no_lpc_change` | A `GET_LOG` changes no LPC counter or mask | Clean op 9 (LPC C stays 4) |
+
+What formal does **not** prove: no SBY verdict exists yet (the engines are not installed — see section 6), so the universal claims above are proved by the Python twin, the independent checker, and the wrapper-drive simulation, and the SBY proof is still to be run. The twin models the NVMe 2.0 baseline: RAE is accepted and IGNORED — a read always pops the oldest entry (T-RAE); the alternative reading ("RAE=1 retains the head entry") is an OPEN QUESTION (Q-RAE), flagged in the pitfalls, never asserted as spec fact; LSP is ignored (T-LSP, following #478); a NUMD that runs past the end succeeds with zeros in the tail (T-NUMD); the DUT exposes the returned page whole as `page_o`, and for a non-`GET_LOG` op it shows the selected host's head-entry page with NALP = depth - 1, or all zero when that host's queue is empty (T-PAGE); LPO is a 64-bit field (T-LPO64); RESET clears queues, LPC counters and lost counts, masks survive, op counters persist (T-RESET); the legality checks run host → LID → NSID → LSI → LPO, feature checks host → FID → value, notify checks host → type → nsid (T-ORDER); the per-host FIFO holds at most 8 entries (twin-assigned, same convention as #453 E11), overflow drops the oldest and tracks `lost_count`; NALP is min(remaining depth after pop, 255) — the 255 cap is spec text, unreachable with an 8-deep queue, said so, and its cover `c_nalp_cap` is documented unreachable; LPC is 64-bit and wraps mod 2^64 — unreachable in programs, said so. The twin models only the 80h page: any other LID returns 09h Invalid Log Page. The twin does not model the reservation commands themselves (Register / Acquire / Release / Report belong to #453) — `NOTIFY` is a test-mode injection of the notification a reservation command would have produced — and it does not model Feature 81h or 83h. The `assume` is `a_stable_inputs`: the driver holds the setup stable from `op_start` until `done_o`, drives `op_start` only in IDLE or DONE, and presents no other legality — formal may drive any op, legal or not; the DUT must answer `done_o` with the verdict the rules demand, including 09h for a wrong LID, 02h for a bad field, 01h for a bad opcode, and it must never answer 09h for a legal read, because the page is supported whenever the host is valid.
+
+The discrepancy findings this topic surfaces, with their proofs: first, the queue title and the state file's `next` field said this topic is "LID 0Ah" — that is WRONG. 0Ah is Predictable Latency Per NVM Set, not this page; the Reservation Notification log page is Log Identifier 80h (libnvme `NVME_LOG_LID_RESERVATION = 0x80`, SPDK `SPDK_NVME_LOG_RESERVATION_NOTIFICATION = 0x80`, NVMe Base Specification 1.2 section 5.10.1.6.1). The twin proves it with the LID-0Ah read: clean op 36 issues a Get Log Page with LID 0Ah and gets 09h Invalid Log Page (SCT 1), and fault `fault-wrong-lid` repeats it with LID 00h, 81h and 7Fh. Second, #453's twin decision E11 returned LPC = cumulative count and NSID 1 on an empty read — that is WRONG under the spec text (NVMe 1.2 section 5.10.1.6.1: "All the fields of an empty log page shall have a value of zero"). The twin implements the spec-text rule and proves it with the corrected empty read: clean op 14 reads host C after draining its four entries and gets 64 zero bytes (page checksum 0), and fault `fault-empty-read-zero` repeats it on all three hosts and after a fill-then-drain. The background NVMe Reservations topic is not asserted wrong about any other claim — only its mask-bit numbering (bits 0/1/2, corrected by #453 C3 to 1/2/3) and #453's E11 empty-read rule, which this topic corrects. The formal reservations topic (#453) already implemented the FIFO queue discipline as correction C4; this topic grounds the log page itself in the spec text and proves it cycle by cycle.
+
+### 3. The DUT: an NVMe reservation-notification checker on one abstract clock
+
+| Register group | Bits | What it holds |
+| --- | --- | --- |
+| Host state | 3043 | `lpc_q`, the per-host FIFO queues `q_lpc_q`, `q_rnlpt_q`, `q_nsid_q`, the head pointers `q_head_q`, the depths `q_depth_q`, the masks `mask_q`, the lost counts `lost_q`, the selection `sel_host_q`, and the op counters `notifies_q`, `getlogs_q`, `features_q`, `resets_q`, `errors_q`, `pops_q`, `suppressed_q` |
+| Latched page | 512 | `page_q`, the returned page latched at the execute edge (the popped entry, or the selected host's head-entry page) |
+| Latched setup | 268 | `op_q`, `cid_q`, `host_q`, `rnlpt_q`, `notif_nsid_q`, `cdw10_q`, `cdw11_q`, `cdw12_q`, `cdw13_q`, `fid_q`, `feat_value_q`, `nsid_q`, `csi_q` |
+| Phase | 66 | `state_q`, `cnt_q`, `span_q` |
+| Verdict | 225 | `err_q`, `err_code_q`, `err_sct_q`, `status_q`, `dw3_q`, `dw0_q`, `dw1_q`, `unit_len_q`, `unit_inpage_len_q`, `unit_checksum_q` |
+| DUT total | 4114 | Counted first-hand from the sequential assignments |
+| Wrapper mirror | 3043 | An independent copy of the host state (`m_lpc`, `m_q_lpc`, `m_q_rnlpt`, `m_q_nsid`, `m_head`, `m_depth`, `m_mask`, `m_lost`, `m_sel_host`, the seven `m_*` counters) |
+| Wrapper snapshot | 3343 | The `s_*` latched op (`s_op`, `s_cid`, `s_host`, the `NOTIFY` fields, the CDWs, the feature fields, `s_span`) and the `s_pre_*` pre-op state |
+| Wrapper check-copies | 3343 | The `c_*` copies of the done-edge snapshot, kept because the done-time asserts fire one cycle after the done edge, when the `s_*` snapshot is already the next op's, plus `c_pre_*` |
+| Wrapper phase | 67 | `state_w`, `cnt_w`, `span_w`, `exp_done_q` |
+| Wrapper verdict | 736 | `w_err_code_q`, `w_err_sct_q`, `w_status_q`, `w_dw3_q`, `w_dw0_q`, `w_dw1_q`, `w_unit_len_q`, `w_unit_inpage_len_q`, `w_unit_checksum_q`, `w_page_q` |
+| Wrapper total | 10532 | Counted first-hand from the sequential assignments |
+| SV total | 14646 | DUT 4114 plus wrapper 10532 |
+
+The DUT is a two-phase machine (`IDLE`, `RUN`) on one abstract clock. `IDLE` latches the op; `RUN` applies the state update and latches the verdict at the execute edge (`cnt == 1`) and pulses `done_o` at `cnt == span - 1`. Zero-gap back-to-back ops share the done edge: the DUT accepts `op_start` at the done edge via a `latch_setup` task, and the testbench presents the next op at the negedge before the done edge. The 64-byte page is exposed whole as `page_o` (the returned page for a `GET_LOG`, else the selected host's head-entry page), and the unit checksum is computed from that page slice — there is no dword stream in this twin: the flat 4-cycle `GET_LOG` span cannot stream a 16-dword page one dword per cycle, so the page itself is the data delivery and `unit_checksum_o` is the DUT's own slice checksum, checked against the twin and against the testbench's independent slice sum. The page bytes are built ALGORITHMICALLY from the fields — the DUT never stores 64 bytes except the latched returned page: LPC is emitted little-endian from the 64-bit counter, RNLPT and NALP are single bytes, NSID little-endian, and the reserved bytes read zero. The selection moves at the execute edge (`cnt == 1`), not at `op_start`: the display page during an op's done cycle is still the completing op's page, not the next op's, and a `GET_LOG` that aborts still latches the selection (twin display convention — a failed read still shows the selected host's head-entry page). The wrapper is a second, independent implementation of the same rules (a mirror, not a copy of the DUT's code): it re-derives the expected verdict, page, counters and queue state from the latched op and the pre-op mirror state, and the asserts compare the DUT against it at `done_o`.
+
+The 64-byte page layout, from libnvme master `src/nvme/types.h` (`struct nvme_resv_notification_log`), is the one fact this whole topic turns on:
+
+| Bytes | Field | Worked value (B after step 9) |
+| --- | --- | --- |
+| 0-7 | `log_page_count` (LPC, 64-bit LE) | `1` |
+| 8 | `rnlpt` (Reservation Notification Log Page Type) | `1` (Registration Preempted) |
+| 9 | `nalp` (Number of Additional Log Pages) | `0` |
+| 10-11 | Reserved | `00h` |
+| 12-15 | `nsid` (Namespace Identifier, 32-bit LE) | `1` |
+| 16-63 | Reserved | all zero |
+
+The worked hosts are A (kl 1), B (kl 2) and C (kl 3). The worked notification history replays #453's 13-step history as `NOTIFY` injections: B holds one entry (LPC 1, RNLPT 1, NSID 1) after the step-9 preempt; C holds four entries (LPC 1 RNLPT 2 NSID 1, LPC 2 RNLPT 2 NSID 1, LPC 3 RNLPT 2 NSID 1, LPC 4 RNLPT 3 NSID 1); A holds two entries (LPC 1 RNLPT 2 NSID 1, LPC 2 RNLPT 1 NSID 1). C drains oldest-first: LPC 1 RNLPT 2 NALP 3, LPC 2 RNLPT 2 NALP 2, LPC 3 RNLPT 2 NALP 1, LPC 4 RNLPT 3 NALP 0 — then the corrected empty read (64 zero bytes, page checksum 0). The page checksums are B step-9 page 3 (LPC 1 + RNLPT 1 + NSID 1), C drain-1 page 7 (1 + 2 + 3 + 1), C drain-4 page 8 (4 + 3 + 1), C LPC-5 page 8 (5 + 2 + 1), and the empty page 0. The Get Log Page encodings are the NVMe 2.0 layout: a full-page read, NUMD 16 dwords (NUMDL 15), LSP 0, RAE 0, LID 80h → CDW10 `0x000F0080`, 983168; RAE 1 → CDW10 `0x000F8080`, 1015936; LSP 0x7F, RAE 1, NUMDL 15 → CDW10 `0x000FFF80`, 1048448; NUMDU 1, LSI 0 → CDW11 `0x00000001`, 1; LSI 1 → CDW11 `0x00010000`, 65536. The completion status words are: success `0x0000`; Invalid Field in Command `0x0004` (`SC 02h`, `SCT 0h`); Invalid Log Page `0x0212` (`SC 09h`, `SCT 1h`); Invalid Opcode `0x0002` (`SC 01h`, `SCT 0h`). The CQE DW3 values are: success `0x00010042`, Invalid Field `0x00050042`, Invalid Log Page `0x02130042`, Invalid Opcode `0x00030042` (phase 1, CID 0x42).
+
+### 4. Properties and SVA: the asserts, the one assume, and what each catches
+
+The one assume is `a_stable_inputs`: the driver holds the setup stable from `op_start` until `done_o`, drives `op_start` only in IDLE or DONE, and presents no other legality — formal may drive any op, legal or not; the DUT must answer `done_o` with the verdict the reference computes. The wrapper uses immediate assertions in `always` blocks, not concurrent `assert property`: iverilog 12 does not elaborate concurrent `assert property` (verified first-hand with test files — it errors), so the asserts are immediate and the covers are `ifdef FORMAL`-guarded (Yosys defines `FORMAL` with `-formal`). The wrapper has 47 `assert (` statements, of which 33 are the named properties the `.sby` file proves (machine 6, page 4, gate 8, queue 6, feature 3, reset 2, completion 2, illegal-op 2). The covers are `c_notify_rnlpt1`, `c_notify_rnlpt2`, `c_notify_rnlpt3`, `c_pop_rnlpt1`, `c_pop_rnlpt2`, `c_pop_rnlpt3`, `c_mask_suppress`, `c_queue_overflow`, `c_empty_read`, `c_partial_lpo8`, `c_partial_lpo12`, `c_numd_tail`, `c_rae1_pop`, `c_wrong_lid_0a`, `c_wrong_lid_other`, `c_bad_lsi`, `c_bad_nsid`, `c_bad_lpo_mis`, `c_bad_lpo_end`, `c_numd_past_end`, `c_numdu_huge`, `c_bad_host`, `c_bad_mask_bit0`, `c_mask_all_bits`, `c_reset`, `c_bad_opcode`, `c_unknown_opcode` and `c_nalp_cap`: one per notification type, one per pop type, one per mask/overflow/empty/partial/RAE/wrong-LID/gate outcome, one per reset/opcode outcome, and the NALP-255-cap cover that is documented unreachable with an 8-deep queue, so a cover report that misses one names the unexercised path exactly. Every reachable cover is exercised by the three programs, checked first-hand by `cover-check-nvme-resv-notif.py` over the model JSON: the type-1 notify by clean op 1, the type-2 notify by clean op 3, the type-3 notify by clean op 6, the type-1 pop by clean op 2, the type-2 pop by clean op 9, the type-3 pop by clean op 12, the mask suppression by clean op 15, the queue overflow by clean op 75, the empty read by clean op 13, the LPO-8 partial read by clean op 20, the LPO-12 partial read by clean op 21, the NUMD tail by clean op 25, the RAE=1 pop by clean op 31, the wrong LID 0Ah by clean op 34, the other wrong LID by clean op 35, the bad LSI by clean op 40, the bad NSID by clean op 37, the misaligned LPO by clean op 41, the past-end LPO by clean op 42, the NUMD-past-end read by clean op 25, the NUMDU-huge read by clean op 29, the bad host by clean op 45, the bad mask bit 0 by clean op 47, the all-bits mask by faults op `mask-0e-ok`, the RESET by clean op 60, the bad opcode by clean op 56, and the unknown opcode by clean op 57 (opcode 14); `c_nalp_cap` has no witness op, by design — NALP caps at 255 by spec text, but the 8-deep queue can never produce NALP 255.
+
+### 5. The .sby file
+
+```systemverilog
+<!-- NVME-RESV-NOTIF-VERBATIM:tb_formal_nvme_resv_notif.sv -->
+```
+
+```systemverilog
+<!-- NVME-RESV-NOTIF-VERBATIM:tb_nvme_resv_notif.sby -->
+```
+
+```sh
+<!-- NVME-RESV-NOTIF-VERBATIM:run_sby_nvme_resv_notif.sh -->
+```
+
+```python
+<!-- NVME-RESV-NOTIF-VERBATIM:nvme_resv_notif_model.py -->
+```
+
+```python
+<!-- NVME-RESV-NOTIF-VERBATIM:formal_nvme_resv_notif_verification_model.py -->
+```
+
+```python
+<!-- NVME-RESV-NOTIF-VERBATIM:nvme_resv_notif_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-RESV-NOTIF-VERBATIM:tb_dut_nvme_resv_notif.sv -->
+```
+
+```systemverilog
+<!-- NVME-RESV-NOTIF-VERBATIM:tb_sim_nvme_resv_notif.sv -->
+```
+
+### 6. Engines, depth, and the honesty note
+
+The `.sby` file runs mode `prove` at depth 24 — three times the 8-cycle longest span, the same 3x rule #478 uses (its depth 196617 is 3x its 65539-cycle longest span), #477 uses (its depth 196617 is 3x its 65539-cycle longest span), #476 uses (its depth 777 is 3x its 259-cycle longest span), #475 uses (its depth 3081 is 3x its 1027-cycle longest span), the firmware-slot topic #468 uses (depth 393, 3x its 131-cycle longest span), the SMART topic #465 uses (depth 390, 3x its 130-cycle longest span) and the error-log topic #466 uses (depth 54, 3x its 18-cycle longest span) — with the default engines. The depth is the bound, not the proof: an op needs 8 cycles to complete, so a proof at depth 24 covers an op plus the two ops around it, and the `p_done_exact` property pins the completion cycle exactly. Yosys and SBY are NOT installed in this environment (`command -v sby yosys` returns nothing), so **no SBY verdict is claimed anywhere in this topic** — the `.sby` file and the run script are staged, the run script fails honestly with exit 1 and "SBY NOT INSTALLED: no proof run, no verdict claimed", and the properties are verified instead by the Python twin (the independent checker re-derives all 337 ops: 16262 assert executions, 0 violations), the iverilog replay (clean, stress and faults, 0 mismatches each) and the Verilator simulation replay with `--assert` (clean, stress and faults, 0 mismatches, zero assertion failures). Do not claim an SBY verdict unless you run it yourself. The wrapper-drive simulation is the closest available stand-in: it drives the formal wrapper with the same op programs and checks the DUT outputs against the model at every `done_o`, with the wrapper's own SVA live — a corrupted DUT must trip an assertion, and the negative control proves it does (see below).
+
+No DUT bug was found by the sims — the DUT, the Python model, the independent checker, iverilog and Verilator agree on all 337 ops. No model bug, no wrapper bug and no checker bug was found in this run: the model, the checker and both sim replays agreed on the first full pass. Two environment facts were checked first-hand in this run: `command -v iverilog verilator node` all resolve (the Dec 7 `/usr/bin` installs survived this VM replacement), and `command -v sby yosys` returns nothing. One design decision is recorded, not hidden: there is no dword stream in this twin — the flat 4-cycle `GET_LOG` span cannot stream a 16-dword page one dword per cycle, so the page is delivered whole via `page_o` and the unit is verified through the page checksum plus the DUT's own `unit_checksum_o` slice checksum (see section 3). The model JSON carries the full 64-byte page hex after every op (128 hex characters per record) plus the per-host state. The negative control proves the assertions are live: a deliberately corrupted wrapper copy (in `/tmp`, the mask-suppression condition flipped from `m_mask[...]` to `!m_mask[...]`) fails the CLEAN iverilog sim at once, with `p_outputs_match` page, host-state and counter mismatches, `p_page_decode` mismatches and a `p_getlog_no_lpc_change` failure. The real wrapper is untouched. Unlike #478, the iverilog FAULTS replay completes in this environment (211 ops, 0 mismatches, 1,086 cycles) and IS claimed here; the Verilator sim replay also completes all three programs. One environment limitation was hit and worked around honestly: `/tmp` is a 512 MB tmpfs, and three concurrent Verilator builds would fill it, so the stress and faults Verilator builds were run one at a time with the object directory removed between runs — all three then passed.
+
+Lint: Verilator default lint is clean on the DUT alone and on the wrapper plus DUT (exit 0). Verilator `-Wall` on the DUT alone reports 4 warnings (1 `DECLFILENAME` — the file name does not match the module name, the wiki's `tb_` prefix convention; 3 `UNUSEDSIGNAL` — `csi_q`, because CSI is ignored on this page, and `lsp_c` and `rae_c`, because LSP and RAE are decoded and then ignored on this page — all latched or decoded for the snapshot and never read). Verilator `-Wall` on the wrapper plus DUT reports 17 warnings (the same 1 `DECLFILENAME` and 3 `UNUSEDSIGNAL` from the DUT, plus 5 `BLKSEQ` — blocking assignments to the done-time temporaries `hidx32_c`, `hbase32_c`, `hqbase32_c`, `hlost32_c` and `hhead32_c` inside the done-time assert block, which are computed and read in the same block and are not state — plus 1 `SYNCASYNCNET` — `rst_n` used both as the DUT's asynchronous reset and synchronously in the wrapper's assert blocks — and 6 more `UNUSEDSIGNAL`: `page_nsid_o` which the wrapper decodes but never needs, the check-copies `c_notif_nsid` and `c_span` and the decoded bits `c_cdw10[14:8]` kept for debugging, `m_lsp_c` and `m_rae_c` which the mirror decodes and ignores, and the high bits `hlost32_c[31:7]` which never carry a value). All are waived explicitly; none is a real error.
+
+### 7. Worked example: a clean run, the expected DONE cycles, and the model
+
+The worked controller is the reservation-notification test controller, defined by this topic's clean program: NVMe 2.0, three hosts A/B/C (kl 1/2/3), the notification history in section 3. The masks are 0 for all hosts at reset (carried per host), the LPC counters are 0 for all hosts at reset, and the queues are empty at reset. The page checksums are B step-9 page 3, C drain-1 page 7, C drain-4 page 8, C LPC-5 page 8, and the empty page 0 (byte-sums mod 2^32 over the 64-byte page). The clean program reproduces this controller from reset, one op at a time, and the model JSON records the full 64-byte page hex after every op, so any replay can diff the page byte for byte and the unit checksum dword for dword. The expected DONE cycles are:
+
+| Op | Name | Span | DONE cycle | Code | Status | Unit bytes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | step1-discovery | 2 | 2 | 00 | 0000 | 0 |
+| 1 | step2-notify-b-type1 | 4 | 6 | 00 | 0000 | 0 |
+| 2 | step3-read-b-after-step9 | 4 | 10 | 00 | 0000 | 64 |
+| 3 | step4-notify-c-type2a | 4 | 14 | 00 | 0000 | 0 |
+| 4 | step4-notify-c-type2b | 4 | 18 | 00 | 0000 | 0 |
+| 5 | step4-notify-c-type2c | 4 | 22 | 00 | 0000 | 0 |
+| 6 | step4-notify-c-type3 | 4 | 26 | 00 | 0000 | 0 |
+| 7 | step5-notify-a-type2 | 4 | 30 | 00 | 0000 | 0 |
+| 8 | step5-notify-a-type1 | 4 | 34 | 00 | 0000 | 0 |
+| 9 | step6-drain-c-1 | 4 | 38 | 00 | 0000 | 64 |
+| 10 | step6-drain-c-2 | 4 | 42 | 00 | 0000 | 64 |
+| 11 | step6-drain-c-3 | 4 | 46 | 00 | 0000 | 64 |
+| 12 | step6-drain-c-4 | 4 | 50 | 00 | 0000 | 64 |
+| 13 | step7-empty-read-c | 4 | 54 | 00 | 0000 | 64 |
+| 14 | step8-mask-c-bit2 | 6 | 60 | 00 | 0000 | 0 |
+| 15 | step8-notify-c-masked | 4 | 64 | 00 | 0000 | 0 |
+| 16 | step8-read-c-still-empty | 4 | 68 | 00 | 0000 | 64 |
+| 17 | step8-clear-mask-c | 6 | 74 | 00 | 0000 | 0 |
+| 18 | step8-notify-c-delivers | 4 | 78 | 00 | 0000 | 0 |
+| 19 | step8-read-c-lpc5 | 4 | 82 | 00 | 0000 | 64 |
+| 20 | step9-partial-lpo8 | 4 | 86 | 00 | 0000 | 4 |
+| 21 | step9-partial-lpo12 | 4 | 90 | 00 | 0000 | 4 |
+| 22 | step9-notify-b-type3 | 4 | 94 | 00 | 0000 | 0 |
+| 23 | step9-partial-lpo0-numd1 | 4 | 98 | 00 | 0000 | 8 |
+| 24 | step9-notify-b-type1 | 4 | 102 | 00 | 0000 | 0 |
+| 25 | step9-numd-tail | 4 | 106 | 00 | 0000 | 16 |
+| 26 | step9-notify-b-type2a | 4 | 110 | 00 | 0000 | 0 |
+| 27 | step9-numd-past-end | 4 | 114 | 00 | 0000 | 68 |
+| 28 | step9-notify-b-type2b | 4 | 118 | 00 | 0000 | 0 |
+| 29 | step9-numd-huge | 4 | 122 | 00 | 0000 | 262148 |
+| 30 | step10-notify-a-type3 | 4 | 126 | 00 | 0000 | 0 |
+| 31 | step10-cdw-rae1-pops | 4 | 130 | 00 | 0000 | 64 |
+| 32 | step10-notify-a-type1 | 4 | 134 | 00 | 0000 | 0 |
+| 33 | step10-cdw-lsp7f | 4 | 138 | 00 | 0000 | 64 |
+| 34 | step11-lid-0a | 4 | 142 | 09 | 0212 | 0 |
+| 35 | step11-lid-00 | 4 | 146 | 09 | 0212 | 0 |
+| 36 | step11-lid-81 | 4 | 150 | 09 | 0212 | 0 |
+| 37 | step11-nsid-1 | 4 | 154 | 02 | 0004 | 0 |
+| 38 | step11-nsid-2 | 4 | 158 | 02 | 0004 | 0 |
+| 39 | step11-nsid-global-ok | 4 | 162 | 00 | 0000 | 64 |
+| 40 | step11-lsi-1 | 4 | 166 | 02 | 0004 | 0 |
+| 41 | step11-lpo-2 | 4 | 170 | 02 | 0004 | 0 |
+| 42 | step11-lpo-64 | 4 | 174 | 02 | 0004 | 0 |
+| 43 | step11-lpo-68 | 4 | 178 | 02 | 0004 | 0 |
+| 44 | step11-csi-ignored | 4 | 182 | 00 | 0000 | 64 |
+| 45 | step11-bad-host-0 | 4 | 186 | 02 | 0004 | 0 |
+| 46 | step11-bad-host-4 | 4 | 190 | 02 | 0004 | 0 |
+| 47 | step11-mask-bit0 | 6 | 196 | 02 | 0004 | 0 |
+| 48 | step11-mask-bit4 | 6 | 202 | 02 | 0004 | 0 |
+| 49 | step11-mask-ff | 6 | 208 | 02 | 0004 | 0 |
+| 50 | step11-fid-81 | 6 | 214 | 02 | 0004 | 0 |
+| 51 | step11-getfid-81 | 4 | 218 | 02 | 0004 | 0 |
+| 52 | step11-notify-type0 | 4 | 222 | 02 | 0004 | 0 |
+| 53 | step11-notify-type4 | 4 | 226 | 02 | 0004 | 0 |
+| 54 | step11-notify-nsid0 | 4 | 230 | 02 | 0004 | 0 |
+| 55 | step11-notify-nsid3 | 4 | 234 | 02 | 0004 | 0 |
+| 56 | step11-bad-opcode | 2 | 236 | 01 | 0002 | 0 |
+| 57 | step11-unknown-op-14 | 2 | 238 | 01 | 0002 | 0 |
+| 58 | step12-set-mask-b | 6 | 244 | 00 | 0000 | 0 |
+| 59 | step12-notify-b-preempt | 4 | 248 | 00 | 0000 | 0 |
+| 60 | step12-reset | 8 | 256 | 00 | 0000 | 0 |
+| 61 | step12-read-b-empty-after-reset | 4 | 260 | 00 | 0000 | 64 |
+| 62 | step12-get-feature-b | 4 | 264 | 00 | 0000 | 0 |
+| 63 | step12-notify-b-masked-still | 4 | 268 | 00 | 0000 | 0 |
+| 64 | step12-clear-mask-b | 6 | 274 | 00 | 0000 | 0 |
+| 65 | step12-notify-b-delivers | 4 | 278 | 00 | 0000 | 0 |
+| 66 | step12-read-b-lpc1 | 4 | 282 | 00 | 0000 | 64 |
+| 67 | step13-overflow-c-1 | 4 | 286 | 00 | 0000 | 0 |
+| 68 | step13-overflow-c-2 | 4 | 290 | 00 | 0000 | 0 |
+| 69 | step13-overflow-c-3 | 4 | 294 | 00 | 0000 | 0 |
+| 70 | step13-overflow-c-4 | 4 | 298 | 00 | 0000 | 0 |
+| 71 | step13-overflow-c-5 | 4 | 302 | 00 | 0000 | 0 |
+| 72 | step13-overflow-c-6 | 4 | 306 | 00 | 0000 | 0 |
+| 73 | step13-overflow-c-7 | 4 | 310 | 00 | 0000 | 0 |
+| 74 | step13-overflow-c-8 | 4 | 314 | 00 | 0000 | 0 |
+| 75 | step13-overflow-c-9 | 4 | 318 | 00 | 0000 | 0 |
+| 76 | step13-drain-c-1 | 4 | 322 | 00 | 0000 | 64 |
+| 77 | step13-drain-c-2 | 4 | 326 | 00 | 0000 | 64 |
+| 78 | step13-drain-c-3 | 4 | 330 | 00 | 0000 | 64 |
+| 79 | step13-drain-c-4 | 4 | 334 | 00 | 0000 | 64 |
+| 80 | step13-drain-c-5 | 4 | 338 | 00 | 0000 | 64 |
+| 81 | step13-drain-c-6 | 4 | 342 | 00 | 0000 | 64 |
+| 82 | step13-drain-c-7 | 4 | 346 | 00 | 0000 | 64 |
+| 83 | step13-drain-c-8 | 4 | 350 | 00 | 0000 | 64 |
+| 84 | step13-empty-c | 4 | 354 | 00 | 0000 | 64 |
+| 85 | step14-final-summary | 2 | 356 | 00 | 0000 | 0 |
+
+The model is `nvme_resv_notif_model.py` (1207 lines): the decode rules (`status_word`, `cqe_dw3`, `getlog_cdw10`, `getlog_cdw11`, `numd_total`, `pack_notif_page`, `page_checksum`, `unit_checksum`, the reset state, the worked controller), the worked scenario as the clean program, the 40-op stress program (seed 479), and the 22 fault sequences. It emits `formal-nvme-reservation-notification-log-verification-model.json` (443879 bytes: 337 op records with the full 64-byte page hex after every op, plus the goldens and the totals) and the three op text files the sim testbench reads (`nvme_resv_notif_ops_clean.txt`, `nvme_resv_notif_ops_stress.txt`, `nvme_resv_notif_ops_faults.txt`). The harness `formal_nvme_resv_notif_verification_model.py` runs the model and the checker and writes `formal-nvme-reservation-notification-log-verification-trace.json` (288148 bytes, 337 records). The checksums in the op files are byte-sums mod 2^32, not SHA-256, so the SystemVerilog testbench can reproduce them exactly from the DUT outputs; the unit checksum covers the in-page prefix only, and the wrapper's SVA does the full page comparison at every `done_o`.
+
+### 8. Fault injection: the twenty-two fault sequences and what catches them
+
+| Sequence | Ops | What it proves |
+| --- | --- | --- |
+| `fault-wrong-lid` | 8 | `GET_LOG` with a wrong LID (0Ah, 00h, 81h, 7Fh) fails 09h and returns no unit — the 0Ah case is the F-lid correction |
+| `fault-nsid` | 8 | `GET_LOG` with NSID 1, 2 or FFFFFFFEh fails 02h; NSID 0xFFFFFFFF (global) succeeds |
+| `fault-lsi` | 7 | `GET_LOG` with LSI 1 or FFFFh fails 02h; LSI 0 succeeds |
+| `fault-lpo` | 10 | `GET_LOG` with LPO 2, 6, 64, 68 or 2^32 fails 02h; LPO 0 succeeds |
+| `fault-numd-past-end` | 12 | `GET_LOG` with NUMD past the end (tail at LPO 60, NUMD 16 at LPO 0, NUMDU 1, straddle at LPO 56) succeeds — reading past the end is not an abort |
+| `fault-cdw20-packing` | 8 | The 2.0 CDW packing: LSP 0x7F with RAE=1 packs CDW10 0x000FFF80; NUMDU 1 packs CDW11 0x00000001 |
+| `fault-mask-bits` | 10 | `SET_FEATURE` with mask bit 0, bit 4, 0xFF or 0x20 fails 02h; value 0x0E succeeds and reads back |
+| `fault-mask-suppress` | 14 | Each mask bit suppresses only its own type (bit 1 type 1, bit 2 type 2, bit 3 type 3); clearing the mask delivers again |
+| `fault-empty-read-zero` | 10 | Empty reads on all three hosts return all-zero pages; a fill-then-drain returns to all zero (F-empty) |
+| `fault-queue-order` | 16 | Notifications drain oldest-first per host, independently per host (C 1,2,3,4 then A 1,2) |
+| `fault-queue-overflow` | 14 | Nine NOTIFYs to a host drop the oldest (LPC 1), lost_count 1, depth stays 8 |
+| `fault-rae-pops` | 9 | RAE=1 still pops the oldest entry (T-RAE); RAE=0 pops the next; the empty read returns zeros |
+| `fault-reset-masks-survive` | 10 | RESET clears the queue but the mask survives: a masked type is still suppressed after reset |
+| `fault-reset-clears-lpc` | 8 | RESET clears the LPC counter: the next NOTIFY after reset is LPC 1 again |
+| `fault-bad-opcode` | 8 | BAD_OPCODE (63) and unknown opcodes 14, 62, 6 fail 01h Invalid Opcode |
+| `fault-notify-bad-host` | 7 | `NOTIFY` with host 0, 4 or 7 fails 02h |
+| `fault-notify-bad-type` | 7 | `NOTIFY` with type 0, 4 or 7 fails 02h |
+| `fault-notify-bad-nsid` | 7 | `NOTIFY` with nsid 0, 3 or FFFFFFFFh fails 02h |
+| `fault-feature-fid` | 9 | `SET_FEATURE` / `GET_FEATURE` with FID 81h, 83h or 00h fail 02h; FID 82h succeeds |
+| `fault-csi-ignored` | 7 | `GET_LOG` with CSI 1, 2 or FFh succeeds — CSI is ignored on this page |
+| `fault-nop-unchanged` | 8 | A `NOP` changes no state — the page checksum and a slice read are identical before and after |
+| `fault-lpc-monotonic` | 14 | Ten NOTIFYs to one host produce LPC 1..10 in order (the last two overflow the 8-deep queue) |
+
+Every sequence starts with a `RESET` op plus a mask clear on all three hosts, so each proves its rule from a known state (masks survive RESET, so without the clears a mask set by an earlier sequence would leak into this one and suppress its `NOTIFY`s).
+
+### 9. Reading an SBY verdict
+
+Run `./run_sby_nvme_resv_notif.sh` from `hidden_files`. It checks that `sby` is installed and exits 1 with "SBY NOT INSTALLED: no proof run, no verdict claimed" if it is not (the state of this run). With SBY installed it runs mode `prove` at depth 24 with the default engines and expects PASS: all forty-seven asserts hold and twenty-seven of twenty-eight covers are hit (`c_nalp_cap` is unreachable with an 8-deep queue — NALP caps at 255 by spec text, but the depth never exceeds 8, so that cover is documented as unreachable, not a failure). If SBY reports FAIL, the failing property name and the counterexample trace name the violated rule — re-run the Python twin on the same op to see whether the model or the DUT disagrees, and check the trace against the background topic's rule before touching the property. If SBY reports UNKNOWN (timeout at depth 24), raise the depth in the `.sby` file — the 3x rule is a starting bound, not a ceiling — and re-run; do not lower the depth to make the run finish. If SBY reports a cover as unreachable, check the witness list in section 4 first: a cover the programs exercise is reachable, so an unreachable report points at a property or mirror bug, not at the cover — except `c_nalp_cap`, which is unreachable by design.
+
+### 10. Pitfalls
+
+- The Reservation Notification log page is Log Identifier 80h, not 0Ah — 0Ah is Predictable Latency Per NVM Set; a Get Log Page with LID 0Ah aborts 09h Invalid Log Page, and the queue title that said 0Ah is wrong (F-lid).
+- An empty read returns an all-zero 64-byte page — LPC 0, RNLPT 0, NALP 0, NSID 0; a host that reads the last LPC out of an empty page is inventing a notification, and #453's E11 (cumulative LPC, NSID 1) is wrong under the spec text (F-empty).
+- The mask bits are 1/2/3 (bit 0 reserved) — a host that masks with bit 0 suppresses nothing, and a mask write with any other bit set aborts 02h; the background topic's bits 0/1/2 are wrong (F-mask).
+- Get Log Page uses the NVMe 2.0 CDW packing — RAE at CDW10 bit 15, LSP bits 14:8, NUMDU in CDW11 bits 15:0; a host that packs RAE at CDW11 bit 0 (the 1.2 layout #478 used) reads the wrong page (F-cdw).
+- No asynchronous event is associated with reservation notifications — the host learns only by polling 80h; a driver that waits for an AER will wait forever (F-noaer).
+- Delivery is a per-controller FIFO queue, not one most-recent record — a `GET_LOG` pops the oldest unread entry; a host that reads once and expects the next notification to overwrite the same record will miss queued notifications (F-queue, proved by #453 C4).
+- RAE is accepted and IGNORED — a read always pops the oldest entry (T-RAE); a host that sets RAE=1 expecting the head entry to be retained may lose the notification it wanted to keep, and the alternative reading is an OPEN QUESTION (Q-RAE), never asserted as spec fact.
+- NALP is the remaining depth after the pop — a host that reads NALP as the total queue depth will be off by one; the 255 cap is spec text, unreachable with an 8-deep queue.
+- LPC starts at 1 for the first notification and increments per delivered notification — LPC 0 means the page is empty; a masked notification does not increment LPC.
+- Overflow drops the oldest entry and counts it lost — a host that assumes the queue holds every notification will miss the dropped one; `lost_count` is the only trace of it.
+- Masks survive reset — a host that assumes RESET clears the mask will be surprised when its notifications stay suppressed; queues, LPC counters and lost counts do clear.
+- A wrong LID aborts 09h Invalid Log Page (SCT 1), not 02h — 02h is Invalid Field, and the two are not interchangeable on this page.
+- The legality order is host, then LID, then NSID, then LSI, then LPO — a bad host beats a wrong LID, and a wrong LID beats a bad NSID; a testbench that checks the fields in another order will blame the wrong rule.
+- LPO must be dword-aligned and inside the page — a misaligned LPO or an LPO past the end aborts 02h, while a NUMD that runs past the end succeeds (the tail streams as zero).
+- NSID must be 0 or 0xFFFFFFFF (global) — any other NSID aborts 02h, because the page is controller-scoped, not namespace-scoped.
+- CSI is ignored on this page — a `GET_LOG` with CSI != 00h succeeds, because the page defines no CSI-dependent content; a testbench that rejects a nonzero CSI is thinking of another page.
+- LSP is ignored on this page — the EGID rides nowhere here; a host that packs a group identifier into LSP will read the same page (T-LSP, following #478).
+- Notifications are per host — a notification for host B is invisible to host A and host C reads; a host that polls another host's queue will see nothing.
+- `GET_FEATURE` returns the mask in dw0 — a host that reads the mask from dw1 will see zero and conclude nothing is masked.
+- The CQE DW3 formula is (phase << 16) | (sc << 17) | (sct << 25) | cid — a host that decodes DW3 with the SC field at the wrong shift will misread every completion.
+- CSE is bits 18:16, not bits 6:5 — the #472 correction stands, and this topic never reintroduces "bits 6:5".
+- Namespace Attachment is opcode 15h, not 11h — 11h is Firmware Image Download; the #472 correction stands.
+- The FID numbering of #473's run brief was wrong — NVMe 2.0d Figure 317 is authoritative: Software Progress Marker is 80h, Host Identifier 81h, Reservation Notification Mask 82h, Reservation Persistence 83h, Namespace Write Protection Config 84h, Enhanced Controller Metadata 7Dh, Controller Metadata 7Eh, Namespace Metadata 7Fh.
+- The background topic #57's generic status table is off by one from 0x17 onward and its command-specific range is off by one from 0x22 onward — it lists 0x22 Prohibited by Lockdown and omits 0x28 entirely; this topic's table is verified first-hand from libnvme master `src/nvme/types.h`.
+
+### Summary
+
+Topic #479 proves the NVMe Reservation Notification log page (LID 80h) as a cycle-level checker: the 64-byte page with the libnvme field layout, the per-host FIFO notification queues with oldest-first pops, the mask feature (82h, bits 1/2/3) and its suppression rule, the NVMe 2.0 Get Log Page CDW packing, the Get Log Page legality rules in their check order, and the corrected empty-read rule. The Python twin runs 337 ops in 1608 cycles with 0 violations across 16262 checker assert executions; iverilog and Verilator replay all three programs with 0 mismatches and 0 SVA failures; the negative control proves the mask-suppression assertion is live; and the LID-0Ah read plus the corrected empty read disprove the queue title's LID and #453's E11 empty-read rule. The SBY proof is staged at depth 24 and still to be run.
+
+### Sources
+
+- NVMe Base Specification 1.2, §5.10.1.6.1 (Reservation Notification log page) — the 64-byte page, the LPC/RNLPT/NALP/NSID field layout, "A Reservation Notification log page is created whenever an unmasked reservation notification occurs", "This log page is global to the controller", "Get Log Page returns a single notification", and "All the fields of an empty log page shall have a value of zero"; Figure 85 — the Get Log Page command-specific status 09h Invalid Log Page.
+- NVMe Base Specification 2.0e (2024-07-29), §5.2.13 — the Get Log Page legality rules and the NVMe 2.0 CDW10/CDW11 packing (RAE bit 15, LSP bits 14:8, NUMDL bits 31:16, NUMDU bits 15:0, LSI bits 31:16).
+- libnvme master, `src/nvme/types.h` — `NVME_LOG_LID_RESERVATION` 0x80, `NVME_LOG_LID_PL_PER_NVM_SET` 0x0a, struct `nvme_resv_notification_log` (the 64-byte layout with exact byte offsets), `NVME_FEAT_RM_REGPRE_SHIFT` 1, `NVME_FEAT_RM_RESREL_SHIFT` 2, `NVME_FEAT_RM_RESPRE_SHIFT` 3, `enum nvme_ae_info_notice` (no reservation entry), and the status-code table.
+- SPDK, `include/spdk/nvme_spec.h` — `SPDK_NVME_LOG_RESERVATION_NOTIFICATION` 0x80, struct `spdk_nvme_feat_reservation_notification_mask`, and struct `spdk_nvme_cmd_cdw10` / `cdw11` bitfields (the 2.0 packing).
+- nvme-cli man pages — `nvme get-log` listing the Reservation Notification log under identifier 0x80.
+- The background NVMe Reservations topic in this wiki's corpus — the Register/Acquire/Preempt/Release/Report commands, the notification types, and the mask-bit numbering this topic corrects (bits 0/1/2, wrong; 1/2/3, right).
+- Topic #453 (Formal NVMe Reservations verification) — the reservation commands, the notification-queue discipline (correction C4: per-controller FIFO, not one most-recent record), the mask feature (correction C3: bits 1/2/3), the CQE DW3 formula (E16), the per-host FIFO max 8 (E11), the masks-survive-reset rule (E12), and the `p_get_log_bad_lsi` rule this topic follows; its E11 empty-read rule (cumulative LPC, NSID 1) is corrected here.
+- Topic #478 (Formal NVMe Endurance Group Information verification) — the twin-checker pattern, the op-program structure and the SBY depth rule this topic carries; its 1.2 CDW layout (LSP bits 15:8, RAE at CDW11 bit 0) is corrected here to the 2.0 layout.
+- Topic #475 (Formal NVMe Supported Log Pages verification) — the Get Log Page legality rules and the twin-checker pattern.
+- Topic #472 (Formal NVMe Command Effects Log verification) — the CSE bits 18:16 and Namespace Attachment 15h corrections.
+- Topic #451 (Formal NVMe Endurance Groups and NVM Sets verification) — the formal sibling that first implemented the aggregate not-clearing rule as twin decision E7 and the current libnvme log layout (counters +16 bytes from the NVMe 1.4 layout).
+## Formal NVMe Predictable Latency Per NVM Set Log verification — proving the Predictable Latency Per NVM Set log page (Log Identifier 0Ah), the DTWIN/NDWIN window state machine, the event-type decode, and the testbench for proving per-set predictable-latency reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Predictable Latency Per NVM Set Log verification · Date: 2026-12-09*
+
+### What it is / when you reach for it
+
+Formal NVMe Predictable Latency Per NVM Set Log verification (topic #480) is the seventeenth topic of the formal NVMe log-page family after #464 (Firmware Update Download/Commit), #465 (SMART / Health Information), #466 (Error Information Log), #467 (Persistent Event Log), #468 (Firmware Slot Information Log), #469 (Changed Namespace List Log 04h), #470 (Changed Allocated Namespace List Log 1Ch), #471 (Device Self-test Log 06h), #472 (Command Effects Log 05h), #473 (FID Supported and Effects Log 12h), #474 (MI Commands Supported and Effects Log 13h), #475 (Supported Log Pages Log 00h), #476 (Command and Feature Lockdown Log 14h), #477 (Boot Partition Log 15h), #478 (Endurance Group Information Log 09h) and #479 (Reservation Notification Log 80h); it proves the rules of the Predictable Latency Per NVM Set log page (Log Identifier 0Ah) — the 512-byte page that reports one NVM Set's predictable-latency state: byte 0 Status (bits 2:0: 000b Not used / PLM not enabled, 001b DTWIN, 010b NDWIN, 011b–111b reserved), byte 1 reserved, bytes 2–3 Event Type (bit 00 DTWIN Reads Warning, 01 DTWIN Writes Warning, 02 DTWIN Time Warning, 14 autonomous DTWIN-to-NDWIN due to typical/maximum exceeded, 15 autonomous DTWIN-to-NDWIN due to Deterministic Excursion; bits 3–13 undefined, never set), bytes 4–31 reserved, bytes 32–39 DTWIN Reads Typical (count of 4 KiB random reads), bytes 40–47 DTWIN Writes Typical (in Optimal Write Size units), bytes 48–55 DTWIN Time Maximum (milliseconds), bytes 56–63 NDWIN Time Minimum High (ms), bytes 64–71 NDWIN Time Minimum Low (ms), bytes 72–127 reserved, bytes 128–135 DTWIN Reads Estimate, bytes 136–143 DTWIN Writes Estimate, bytes 144–151 DTWIN Time Estimate (ms), bytes 152–511 reserved — the DTWIN/NDWIN window state machine (a set transitions autonomously to NDWIN when, since DTWIN entry, reads exceed DTWIN Reads Typical, writes exceed DTWIN Writes Typical, time exceeds DTWIN Time Maximum, or a Deterministic Excursion occurs; the return to DTWIN is silent once the NDWIN minimum time has been spent), the Predictable Latency Event Aggregate log page (LID 0Bh: an 8-byte entry count followed by the NVM Set Identifiers with latched events, in ascending order), the two PLM features (13h PLM Config: PLME enable plus the 512-byte Deterministic Threshold Configuration data structure; 14h PLM Window: Window Select, DTWIN or NDWIN), the RAE clear rule (a successful 0Ah read with RAE=0 clears that set's latched events and its field in the aggregate; reading the 0Bh aggregate itself never clears entries), the AER Notice 04h (Predictable Latency Event Aggregate Log Change, cleared by reading the 0Bh aggregate with RAE=0), and the Get Log Page legality rules — for a predictable-latency checker. The DUT is `nvme_predictable_latency`, an original predictable-latency checker written for the wiki — no copied IP — that holds three NVM Sets (NSETIDMAX 3, from the #451 worked configuration: 2 Endurance Groups, 3 sets, 4 namespaces), each with its PLME flag, DTWIN/NDWIN durations, DTWIN Reads/Writes/Time Typical values, Enable Event mask, window state, latched Event Type, reads/writes used, DTWIN/NDWIN elapsed counters and AER pending flag, plus the selected set, the latched page and the snapshot page, and answers seven op kinds: `GET_LOG` (Get Log Page, one dword per cycle streamed from the pre-op snapshot page starting at LPO, zero past the end of the page; span 3 + (NUMD + 1)), `IO` (a read or write against a namespace, mapped NS1→set 1, NS2→set 2, NS3→set 3, NS4→set 1; a namespace outside 1..4 aborts 0Bh Invalid Namespace), `SET_FEATURE` (Features 13h and 14h), `GET_FEATURE` (Features 13h and 14h read-back), `CONFIG` (a test-mode op: reset to the worked state, set a set's PLM configuration, or plant an event value directly), `TICK` (advance the abstract clock up to 255 ticks per op, splitting at every window boundary; span 3 + capped tick count) and `SUMMARY` (discovery dump, no state change). The clean program runs 70 ops (2,995 cycles: the discovery dump, full-page reads of all three sets, the partial reads, the reads-600/writes-300 budget walk, the reads-400 exceed into NDWIN with the RAE=1 retain / RAE=0 clear pair, the tick-40 silent return, the writes-500 exceed, the tick-200 split that returns set 1 twice and re-exceeds it mid-tick, the Feature 13h/14h enable of the disabled set 2, the aggregate growing to [1, 2, 3], the twelve illegal cases, the Get Feature goldens, the PLME=0 disable of set 1, and the final summary); the stress program runs 40 deterministic ops (612 cycles, seed 479) with 31 successes, 1 raise of 09h, and 8 raises of 02h; the fault program runs 122 ops in 22 sequences (69,590 cycles), of which 97 complete with code 00h, 5 raise 09h, 18 raise 02h and 2 raise 0Bh — and the code-00h faults are the ones that prove the state rules (the window transitions, the silent return, the RAE clear, the aggregate order, the disabled-set zeros, the event-bit bounds) rather than merely failing loudly. You reach for it when a driver that reads the 0Ah page once and treats the estimates as static device data is not enough: the estimates decrement from Typical to 0 and are monotonically decreasing in DTWIN, while Typical/Maximum/Minimum are static worst-case values over the subsystem lifetime, distinct from the host-configured warning thresholds; a host that enables PLM and expects the set to start in DTWIN will find it in NDWIN (the spec puts the controller in the NonDeterministic Window on a successful enable); a host that sets RAE=1 expecting the events to be retained will keep them, but a host that sets RAE=0 expecting retention will lose the events it wanted to keep; a host that reads the 0Bh aggregate expecting the entries to clear will find them still there; a host that packs PLME into CDW11 bit 16 (as this topic's twin first did) will enable nothing, because PLME is CDW12 bit 0 and CDW11 bits 15:0 carry the NVM Set Identifier; a host that programs DTWIN/NDWIN durations through Feature 14h will find there are no host-set durations — Feature 14h carries only the Window Select; and a host that addresses the page as LID 80h will get 09h Invalid Log Page, because 80h is the Reservation Notification log, not this page. The proof is written, model-checked, and waiting on its SBY run (see the honesty note in section 6). This topic carries the family corrections it inherits and does not reintroduce: CSE is bits 18:16 (the #472 correction — "bits 6:5" never appears in this topic), Namespace Attachment is opcode 15h, not 11h, and the FID numbering is per NVMe 2.0d Figure 317. It adds the LID 0Ah corrections verified first-hand this run: the time fields are in milliseconds (NVMe 2.0e §5.16.1.11), the AER Notice is 04h (Figure 152), the event field sits at bytes 2–3 with byte 1 reserved, Typical/Maximum/Minimum are static device values distinct from the host warning thresholds, PLME is CDW12 bit 0, Feature 14h carries only Window Select, and a successful PLM enable lands the set in NDWIN, not DTWIN. This topic builds on the background NVMe Endurance Groups and NVM Sets topic in this wiki's corpus, which established the Endurance Group / NVM Set hierarchy this topic's page reports per set, on #451 (Formal NVMe Endurance Groups and NVM Sets verification), which established the worked configuration (NSETIDMAX 3, ENDGIDMAX 2, 2 groups, 3 sets, 4 namespaces) and the aggregate not-clearing rule this topic reuses, and on #479 (Formal NVMe Reservation Notification Log verification), which established the twin-checker pattern, the op-program structure, the SBY depth rule and the 2.0 CDW packing this topic carries; this topic proves the same class of rules as a cycle-level checker, plus the 512-byte log-page decode, the DTWIN/NDWIN window machine with split ticks, the event-type decode, the aggregate page, and the two PLM features no earlier formal topic proves.
+
+### 1. Versions pinned: SBY 0.71 / Yosys 0.71
+
+| Tool | Version | Where it is pinned |
+| --- | --- | --- |
+| SBY | 0.71 | Family-staged version; the `.sby` file pins mode, depth and engines, not a version string (see below) |
+| Yosys | 0.71 | Family-staged version; same `.sby` file (the `read_verilog -sv` and `prep` steps) |
+| Python | 3.12.3 | Verified first-hand this run (`python3 --version`) |
+| iverilog | 12.0 | Verified first-hand this run; compiles the DUT, wrapper and sim TB with `-DPROG=CLEAN` (exit 0); the replay is impractical at ~0.27 s/cycle in this environment (see section 6) |
+| Verilator | 5.020 | Verified first-hand this run; default lint counts and the simulation replay with `--assert` are in section 6 |
+| Node | v24.22.1 | Verified first-hand this run (`node --version`) |
+
+The `.sby` file pins mode `prove`, depth 196617 and engines `smtbmc`; it carries no SBY/Yosys version string, and neither does #479's — the 0.71 figure is the version the family stages against, stated here as the family convention, not as a string the file pins. iverilog 12.0 and Verilator 5.020 were verified first-hand this run with `command -v` (both resolve; the Dec 7 `/usr/bin` installs survived this VM replacement), and `command -v sby yosys` returns nothing. Do not trust a worker claim that the tools are installed — check with `command -v` first-hand.
+
+### 2. What formal proves about an NVMe predictable-latency checker — and what it does not
+
+| Property | What it proves | Witness |
+| --- | --- | --- |
+| `p_geometry` | A successful `GET_LOG` returns exactly (`numd` + 1) times 4 bytes; a full-page read NUMD 127 returns exactly 512 | Clean op 1 (512 bytes) and clean op 52 (516 bytes, NUMD 128) |
+| `p_page_layout` | Byte 1 and bytes 4–31, 72–127, 152–511 always read zero; NDWIN Time Minimum High (bytes 56–63) reads zero | Clean op 1 (set 1 page, checksum 0x42a) |
+| `p_page_decode` | The displayed page decodes from the DUT state outputs field by field | Clean op 1 (status 1, event 0, dtwin_rt 1000, dtwin_wt 500, dtwin_tmax 100, ndwin_tmin_lo 40) |
+| `p_disabled_zero_estimates` | A disabled set reports status 0 with zero estimates (F5) | Clean op 30 (read set 2 while DISABLED) and clean op 66 (read set 1 after PLME=0) |
+| `p_ndwin_tmin_decode` | NDWIN Time Minimum High reads zero and Low reads the set's NDWIN value | Clean op 7 (set 3 page, ndwin_tmin_lo 200) |
+| `p_wrong_lid_09` | A `GET_LOG` with the wrong LID aborts 09h Invalid Log Page (SCT 1) | Clean ops 38, 39, 40 (LID 09h, 80h, 00h) |
+| `p_nsid_02` | A bad NSID aborts 02h | Clean ops 47, 48 |
+| `p_lsi_02` | A wrong LSI (0, 4, FFFFh) aborts 02h | Clean ops 43, 44, 45 |
+| `p_lpo_02` | A misaligned LPO or an LPO past the end of the page aborts 02h | Clean ops 41, 42 |
+| `p_lsp_02` | A nonzero LSP aborts 02h | Clean op 50 |
+| `p_csi_ignored` | CSI has no effect on this page — an otherwise legal `GET_LOG` succeeds whatever CSI carries | Clean op 51 |
+| `p_numpastend_success` | A NUMD that runs past the end of the page succeeds (the tail streams as zero) | Clean op 52 (NUMD 128 at LPO 0, unit 516 bytes) and faults op 17 (NUMD 65535, unit 262144 bytes, span 65539) |
+| `p_io_invalid_ns` | An IO namespace outside 1..4 aborts 0Bh Invalid Namespace | Clean ops 58, 59 (NSID 0, 5) |
+| `p_read_exceed` | Reads reaching DTWIN Reads Typical latch READ_WARN + EXCEEDED and move the set to NDWIN | Clean op 12 (reads 400, event 0x4001) |
+| `p_write_exceed` | Writes reaching DTWIN Writes Typical latch WRITE_WARN + EXCEEDED and move the set to NDWIN | Clean op 24 (writes 500, event 0x4002) |
+| `p_time_exceed` | A TICK reaching DTWIN Time Maximum latches TIME_WARN + EXCEEDED and moves the set to NDWIN | Clean op 26 (set 3, event 0x4004) |
+| `p_ndwin_return_silent` | A TICK that returns a set from NDWIN to DTWIN zeroes the budget counters (reads/writes/ndwin_elapsed) and adds no event bit BY THE RETURN | Clean op 20 (tick-40 returns set 1) and clean op 26 (tick-200 returns set 1 twice) |
+| `p_disabled_no_budget` | IO against a DISABLED set consumes no budget and sets no warning | Fault `fault-disabled-zero-estimates` |
+| `p_rae_clears` | A successful 0Ah read with RAE=0 clears that set's latched events and its pending AER; RAE=1 retains both | Clean ops 16–19 (RAE=1 retains, RAE=0 clears) |
+| `p_agg_read_no_remove` | A 0Bh aggregate read never removes entries | Clean ops 14, 15, 17, 19 |
+| `p_event_adds_aggregate` | The aggregate lists exactly the sets with latched events | Clean op 14 (aggregate [1]) and clean op 35 (aggregate [1, 2, 3]) |
+| `p_aer_follows_ee` | When a latched event bit's EE bit is set, the AER pends (preset-planted events excluded — see section 6) | Clean op 12 (AER raised with event 0x4001) |
+| `p_agg_page_decode` | The aggregate page lists the entries in ascending NVM Set Identifier order | Clean op 35 (aggregate [1, 2, 3]) |
+| `p_feat_goldens` | Get Feature 13h/14h returns the twin-assigned DW0/DW1 packing | Clean ops 61–64 |
+| `p_feat_bad_fid` | Any other FID aborts 02h | Clean ops 56, 57 |
+| `p_findings_match` | The five findings match the mirror | Fault `fault-event-bits-undefined` and fault `fault-exceeded-alone` |
+| `p_done_exact` | `done_o` pulses exactly at `op_start` + span | Clean op 0 (span 3, DONE 3) and clean op 26 (span 203, DONE 1687) |
+| `p_span_bound` | Every span is 3 to 65539 | Clean op 26 (span 203) and faults op 17 (span 65539) |
+| `p_reset_state` | Reset restores the worked state: set 1 PLME=1 DTWIN, set 2 DISABLED, set 3 PLME=1 NDWIN | Fault `fault-reset-state` |
+| `p_outputs_match` | Every DUT output matches the mirror at `done_o` | Clean op 1 (page, DW0/DW1, checksums) |
+| `p_summary_unchanged` | A `SUMMARY` changes no state | Clean op 69 and fault `fault-summary-unchanged` |
+| `p_reads_no_side_effect` | A `GET_LOG` changes no set state except the RAE=0 event clear | Clean op 11 (read after reads-600/writes-300 changes only the estimates) |
+| `p_stream_dword` | Each streamed dword matches the pre-op snapshot page at its byte offset | Clean op 1 (128 dwords) |
+| `p_stream_last` | `data_last` is exactly on the last dword | Clean op 1 and clean op 52 |
+| `p_stream_valid` | `data_valid` is exactly in STREAM | Clean op 1 |
+| `p_stream_count` | Exactly (`numd` + 1) dwords are streamed | Clean op 1 (128) and faults op 17 (65536) |
+
+What formal does **not** prove: no SBY verdict exists yet (the engines are not installed — see section 6), so the universal claims above are proved by the Python twin, the independent checker, and the wrapper-drive simulation, and the SBY proof is still to be run. The twin models the NVMe 2.0e baseline with seven labelled deviations from the spec, each carried as a correction the article states rather than a silent assumption. **C1:** the twin puts PLME in CDW11 bit 16; the spec (§5.27.1.16, Figures 351–352) puts the NVM Set Identifier in CDW11 bits 15:0 and PLME in CDW12 bit 0 — the article states the spec layout, the twin's encoding is its own. **C2:** the twin's Feature 14h carries DTWIN in CDW12 and NDWIN in CDW13 as host-set durations; the spec (§5.27.1.17, Figures 354–355) carries only Window Select in CDW12 bits 2:0 — there are no host-set DTWIN/NDWIN durations. **C3:** the twin moves DISABLED → DTWIN on PLME set; the spec says the controller shall be in NDWIN on a successful enable. **C4 (verified first-hand this run, correcting the research note):** the time fields are in milliseconds (§5.16.1.11) — the research note's "unit NOT verified" is superseded; the twin's abstract tick stands in for 1 ms. **C5 (verified first-hand this run, correcting the research note):** the AER Notice is 04h (Figure 152), not twin-assigned. **C6:** the twin drives the page's Typical/Maximum fields (dtwin_rt/wt/tmax, ndwin_tmin) from the host-configured thresholds; the spec says Typical/Maximum/Minimum are static worst-case device values, distinct from the host warning thresholds. **C7:** the twin's Get Features returns DW0=ee, DW1=dtwinrt[31:0] (13h) and DW0=DTWIN, DW1=NDWIN (14h); the spec says Get Features 13h returns Figure 352 attributes (PLME bit) in CQE DW0 plus the Deterministic Threshold Configuration data structure, and 14h returns Figure 355 (Window Select) in DW0. Beyond C1–C7, the twin-assigned items are: IO targets a set via namespace (NS1→set 1, NS2→set 2, NS3→set 3, NS4→set 1; NSID outside 1..4 aborts 0Bh); LSP unused (nonzero → 02h); NUMD past end succeeds with a zero tail; DTWIN_EXCURSION (bit 15) is never latched by the twin; estimates are zero when DISABLED except dtwin_rt/wt/tmax, which still report the configured thresholds; TICK splits at window boundaries (up to 255 ticks per op); AER is tracked only as a pending flag. The twin's findings to prove are **F1** event bits 3–13 never set; **F2** a 0Ah read with the wrong LSI (0 or > NSETIDMAX) aborts 02h; **F3** budget exhaustion sets EXCEEDED plus the specific warning; **F4** the 0Bh aggregate never clears on read; **F5** a disabled set reports status 0 with zero estimates. The `assume` is `a_stable_inputs`: the driver holds the setup stable from `op_start` until `done_o`, drives `op_start` only in IDLE or DONE, and presents no other legality — formal may drive any op, legal or not; the DUT must answer `done_o` with the verdict the rules demand, including 09h for a wrong LID, 02h for a bad field, 0Bh for a bad namespace, and it must never answer 09h for a legal read, because the page is supported whenever the host is valid.
+
+The verification findings this topic surfaces, with their proofs: first, the sim replay caught a real DUT bug — the DUT's `set_page_f` (and the wrapper's identical copy) placed the Event Type at bits [23:8] (bytes 1–2) instead of bits [31:16] (bytes 2–3). The Python model puts the event at bytes 2–3 (clean op 12's page hex is `02 00 01 40 …`, event 0x4001 at bytes 2–3, matching NVMe 2.0e §5.16.1.11), and the wrapper's own `p_page_layout` assert requires byte 1 to be zero, so the first Verilator CLEAN replay failed at op 12 with `p_page_layout: reserved page bytes nonzero`. Both copies were fixed with a one-line change (`p[23:8]` → `p[31:16]`), the lint warning count stayed at 7, and all three replays then passed with 0 mismatches — the replay earned its keep. Second, the same replay round showed two wrapper asserts were over-stated against the model: `p_ndwin_return_silent` demanded the event bits unchanged and `dtwin_elapsed` zero for a returning set, but a long tick can return a set and re-exceed it within one op (clean op 26, tick-200: set 1 returns at tick 40, re-exceeds at tick 140, returns again at tick 180, and ends DTWIN with `dtwin_elapsed` 20 and event 0x4006 against pre-op 0x4002) — the assert now checks only the counters the return zeroes and the tick never regrows (reads/writes/ndwin_elapsed). `p_aer_follows_ee` demanded AER for every newly latched event bit with EE set, but a preset-planted event overwrites the event register directly and does not raise AER (stress op 0 plants 0xdcfb on set 3 with EE 0xc007, `aer_pending` stays clear) — the assert now excludes `OP_CONFIG` ops. Both corrections are model-justified, not waivers: the DUT was right and the asserts were wrong in both cases. Third, the wrapper's header comment says "thirty-five asserts" — counted first-hand, there are 36 named properties (62 immediate `assert (` statements) and 38 covers; the header's count word is stale by one.
+
+### 3. The DUT: an NVMe predictable-latency checker on one abstract clock
+
+| Register group | Bits | What it holds |
+| --- | --- | --- |
+| Per-set state | 1710 | `plme_q` (3), `dtwin_q` (96), `ndwin_q` (96), `dtwinrt_q` / `dtwinwt_q` / `dtwintt_q` (192 each), `ee_q` (48), `win_q` (6), `event_q` (48), `reads_used_q` / `writes_used_q` (192 each), `dtwin_elapsed_q` / `ndwin_elapsed_q` (192 each), `aer_pending_q` (3), `sel_set_q` (2), `feat_dw0_q` / `feat_dw1_q` (32 each) |
+| Page / snapshot | 4099 | `page_agg_q` (1), `page_set_q` (2), `snap_page_q` (4096) |
+| Latched setup | 629 | `op_q`, `cid_q`, `csi_q`, `nsid_q`, `lid_q`, `lpo_q`, `numd_q`, `rae_q`, `lsp_q`, `fid_q`, `cdw11_q`, `cdw12_q`, `cdw13_q`, `buf_ee_q`, `buf_rt_q`, `buf_wt_q`, `buf_tt_q`, `io_kind_q`, `io_count_q`, `tick_n_q`, `preset_kind_q`, `preset_scope_q`, `preset_value_q`, `preset_byte_q`, `ev_data_q`, `ev_media_q`, `ev_hostw_q` |
+| Phase | 66 | `state_q` (2), `cnt_q` (32), `span_q` (32) |
+| Verdict | 65 | `err_q` (1), `err_code_q` (8), `err_sct_q` (8), `status_q` (16), `unit_len_q` (32) |
+| DUT total | 6569 | Counted first-hand from the sequential assignments (54 `_q` registers) |
+| Wrapper mirror | 7540 | An independent copy of the per-set state (`m_plme`, `m_dtwin`, `m_ndwin`, `m_dtwinrt`, `m_dtwinwt`, `m_dtwintt`, `m_ee`, `m_win`, `m_event`, `m_reads_used`, `m_writes_used`, `m_dtwin_elapsed`, `m_ndwin_elapsed`, `m_aer_pending`, `m_sel_set`) plus the mirror's `m_nxt_*` next-state values |
+| Wrapper snapshot | 6406 | The `s_*` latched op and the `s_pre_*` pre-op state |
+| Wrapper check-copies | 2345 | The `c_*` copies of the done-edge snapshot, kept because the done-time asserts fire one cycle after the done edge, when the `s_*` snapshot is already the next op's, plus `c_pre_*` |
+| Wrapper verdict | 128 | `w_err_code_q`, `w_err_sct_q`, `w_status_q`, `w_unit_len_q`, `w_feat_dw0_q`, `w_feat_dw1_q` |
+| Wrapper other | 14373 | Mostly combinational (the mirror page builders, the stream expected-dword logic, the done-time temporaries) — not state |
+| Wrapper total | 30793 | Counted first-hand from the sequential assignments |
+| SV total | 37362 | DUT 6569 plus wrapper 30793 |
+
+The DUT is a two-phase machine (`IDLE`, `RUN`) on one abstract clock. `IDLE` latches the op; `RUN` applies the state update and latches the verdict at the execute edge (`cnt == 1`) and pulses `done_o` at `cnt == span - 1`. Zero-gap back-to-back ops share the done edge: the DUT accepts `op_start` at the done edge via a `latch_setup` task, and the testbench presents the next op at the negedge before the done edge. A `GET_LOG` streams one dword per cycle from the snapshot page latched at `op_start` (the pre-op page — a 0Ah read with RAE=0 clears the event bits at the execute edge, but the host receives the pre-clear page), starting at LPO, zero past the end of the page; the stream starts at `cnt == 2`, one cycle after the execute edge. The 512-byte page is built ALGORITHMICALLY from the fields — the DUT never stores 512 bytes except the latched snapshot page: status from the window, Event Type from the latched events, Typical/Maximum from the configured values, estimates as Typical minus used (clamped at zero when DISABLED), and the reserved bytes read zero. The selection moves at the execute edge (`cnt == 1`), not at `op_start`: the display page during an op's done cycle is still the completing op's page, not the next op's, and a `GET_LOG` that aborts still latches the selection (twin display convention — a failed read still shows the selected set's page). The wrapper is a second, independent implementation of the same rules (a mirror, not a copy of the DUT's code): it re-derives the expected verdict, page, counters and window state from the latched op and the pre-op mirror state, and the asserts compare the DUT against it at `done_o`.
+
+The 512-byte page layout, from NVMe Base Specification 2.0e §5.16.1.11 and libnvme master `src/nvme/types.h` (`struct nvme_nvmset_predictable_lat_log`), is the one fact this whole topic turns on:
+
+| Bytes | Field | Worked value (set 1, clean op 1) |
+| --- | --- | --- |
+| 0 | Status (bits 2:0: 0 Not used, 1 DTWIN, 2 NDWIN) | `01h` (DTWIN) |
+| 1 | Reserved | `00h` |
+| 2–3 | Event Type (le16) | `0000h` |
+| 4–31 | Reserved | all zero |
+| 32–39 | DTWIN Reads Typical (le64, 4 KiB random reads) | `1000` |
+| 40–47 | DTWIN Writes Typical (le64, Optimal Write Size units) | `500` |
+| 48–55 | DTWIN Time Maximum (le64, milliseconds) | `100` |
+| 56–63 | NDWIN Time Minimum High (le64, ms) | `0` |
+| 64–71 | NDWIN Time Minimum Low (le64, ms) | `40` |
+| 72–127 | Reserved | all zero |
+| 128–135 | DTWIN Reads Estimate (le64) | `1000` |
+| 136–143 | DTWIN Writes Estimate (le64) | `500` |
+| 144–151 | DTWIN Time Estimate (le64, ms) | `100` |
+| 152–511 | Reserved | all zero |
+
+The worked configuration is the #451 configuration: NSETIDMAX 3, ENDGIDMAX 2, 2 groups, 3 sets, 4 namespaces. Reset states: set 1 PLME=1, dtwin 100, ndwin 40, dtwinrt 1000, dtwinwt 500, dtwintt 100, ee 0xC007, status DTWIN; set 2 PLME=0, all 0, DISABLED; set 3 PLME=1, dtwin 50, ndwin 200, dtwinrt 200, dtwinwt 100, dtwintt 50, ee 0xC007, status NDWIN. The page checksums are set 1 full page 0x42a (1066), the post-exceed set 1 page 0x3db (987), and the empty aggregate page 0x08 (the 8-byte count) — byte-sums mod 2^32 over the 512-byte page. The Get Log Page encodings are the NVMe 2.0 layout: a full-page read, NUMD 127 dwords (NUMDL 127), LSP 0, RAE 0, LID 0Ah → CDW10 `0x007F000A`, 8323082; the aggregate read, NUMD 3, LID 0Bh → CDW10 `0x0003000B`, 196619; LSI 1, RAE 1 → CDW11 `0x00010001`, 65537; LSI 2, RAE 0 → CDW11 `0x00020000`, 131072. The completion status words are: success `0x0000`; Invalid Field in Command `0x0004` (`SC 02h`, `SCT 0h`); Invalid Log Page `0x0212` (`SC 09h`, `SCT 1h`); Invalid Namespace `0x0016` (`SC 0Bh`, `SCT 0h`). The CQE DW3 values are: Invalid Field `0x00051234`, Invalid Log Page `0x02131234` (phase 1, CID 0x1234, DW3 = (phase << 16) | (sc << 17) | (sct << 25) | cid). The Get Feature goldens are: 13h set 1 DW0 `0xC007` DW1 `1000`; 14h set 1 DW0 `100` DW1 `40`; 13h set 2 DW0 `0xC007` DW1 `100`; 14h set 3 DW0 `50` DW1 `200`.
+
+### 4. Properties and SVA: the asserts, the one assume, and what each catches
+
+The one assume is `a_stable_inputs`, implemented as two `assume (` statements in one `always` block: the driver holds the setup stable from `op_start` until `done_o`, drives `op_start` only in IDLE or DONE, and presents no other legality — formal may drive any op, legal or not; the DUT must answer `done_o` with the verdict the reference computes. The wrapper uses immediate assertions in `always` blocks, not concurrent `assert property`: iverilog 12 does not elaborate concurrent `assert property` (verified first-hand with test files — it errors), so the asserts are immediate and the covers are `ifdef FORMAL`-guarded (Yosys defines `FORMAL` with `-formal`). The wrapper has 62 `assert (` statements implementing the 36 named properties the `.sby` file proves (machine 6, page 4, gate 8, window 5, aggregate 5, feature 2, findings 1, geometry 1, stream 4). The covers are `c_get_log_full`, `c_get_log_big`, `c_get_log_tail`, `c_get_log_thresholds`, `c_get_log_estimates`, `c_get_log_ndwin_min`, `c_get_log_agg`, `c_get_log_agg_partial`, `c_get_log_abort_lid`, `c_get_log_abort_nsid`, `c_get_log_abort_lsi`, `c_get_log_abort_lpo_mis`, `c_get_log_abort_lpo_end`, `c_get_log_past_end`, `c_get_log_csi_ignored`, `c_get_log_lsp`, `c_get_log_rae1`, `c_get_log_rae0_clear`, `c_io_read`, `c_io_write`, `c_io_exceed`, `c_io_invalid_ns`, `c_tick_time_exceed`, `c_tick_ndwin_return`, `c_tick_split`, `c_setfeat13`, `c_setfeat14`, `c_getfeat13`, `c_getfeat14`, `c_config_reset`, `c_config_setplm`, `c_config_plant`, `c_summary`, `c_finding_undefined_bits`, `c_finding_exceeded_alone`, `c_agg_all_three`, `c_aer_pending` and `c_window_disabled`: one per read shape, one per abort outcome, one per IO/tick/feature/config outcome, one per finding and aggregate/AER/window outcome. Thirty-seven of the thirty-eight covers are exercised by the three programs: the full read by clean op 1, the big read by faults op 17 (NUMD 65535), the NUMD tail by clean op 8, the thresholds read by clean op 5, the estimates read by clean op 6, the NDWIN-minimum read by clean op 7, the aggregate read by clean op 14, the wrong-LID abort by clean op 38, the bad-NSID abort by clean op 47, the bad-LSI abort by clean op 43, the misaligned-LPO abort by clean op 42, the past-end-LPO abort by clean op 41, the NUMD-past-end read by clean op 52, the CSI-ignored read by clean op 51, the nonzero-LSP abort by clean op 50, the RAE=1 read by clean op 16, the RAE=0 clear by clean op 18, the IO read by clean op 9, the IO write by clean op 10, the IO exceed by clean op 12, the invalid-NS IO by clean op 58, the tick time-exceed by clean op 26, the NDWIN return by clean op 20, the split tick by clean op 26, Feature 13h by clean op 29, Feature 14h by clean op 31, Get Feature 13h by clean op 61, Get Feature 14h by clean op 62, the CONFIG reset by fault `fault-reset-state`, the CONFIG set-PLM by stress op 25, the CONFIG plant by stress op 0, the SUMMARY by clean op 69, the undefined-bits finding by fault `fault-event-bits-undefined`, the exceeded-alone finding by fault `fault-exceeded-alone`, the all-three aggregate by clean op 35, the AER pending by clean op 12, and the disabled window by clean op 30. One cover has no witness op in the three programs: `c_get_log_agg_partial` (an aggregate read at LPO 8, NUMD 1) — no program issues that read, so the cover is documented as unwitnessed by program, not a failure; the aggregate read itself is covered by clean op 14 and the partial-read shapes by clean ops 5–8.
+
+### 5. The .sby file
+
+```systemverilog
+<!-- NVME-PREDICTABLE-LATENCY-VERBATIM:tb_formal_nvme_predictable_latency.sv -->
+```
+
+```systemverilog
+<!-- NVME-PREDICTABLE-LATENCY-VERBATIM:tb_nvme_predictable_latency.sby -->
+```
+
+```sh
+<!-- NVME-PREDICTABLE-LATENCY-VERBATIM:run_sby_nvme_predictable_latency.sh -->
+```
+
+```python
+<!-- NVME-PREDICTABLE-LATENCY-VERBATIM:nvme_predictable_latency_model.py -->
+```
+
+```python
+<!-- NVME-PREDICTABLE-LATENCY-VERBATIM:formal_nvme_predictable_latency_verification_model.py -->
+```
+
+```python
+<!-- NVME-PREDICTABLE-LATENCY-VERBATIM:nvme_predictable_latency_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-PREDICTABLE-LATENCY-VERBATIM:tb_dut_nvme_predictable_latency.sv -->
+```
+
+```systemverilog
+<!-- NVME-PREDICTABLE-LATENCY-VERBATIM:tb_sim_nvme_predictable_latency.sv -->
+```
+
+### 6. Engines, depth, and the honesty note
+
+The `.sby` file runs mode `prove` at depth 196617 — three times the 65539-cycle longest span, the same 3x rule #479 uses (its depth 24 is 3x its 8-cycle longest span), #478 uses (its depth 196617 is 3x its 65539-cycle longest span), #477 uses (its depth 196617 is 3x its 65539-cycle longest span), #476 uses (its depth 777 is 3x its 259-cycle longest span), #475 uses (its depth 3081 is 3x its 1027-cycle longest span), the firmware-slot topic #468 uses (depth 393, 3x its 131-cycle longest span), the SMART topic #465 uses (depth 390, 3x its 130-cycle longest span) and the error-log topic #466 uses (depth 54, 3x its 18-cycle longest span) — with the default engines. The depth is the bound, not the proof: an op needs at most 65539 cycles to complete (the NUMD-65535 past-end read), so a proof at depth 196617 covers an op plus the two ops around it, and the `p_done_exact` property pins the completion cycle exactly. Yosys and SBY are NOT installed in this environment (`command -v sby yosys` returns nothing), so **no SBY verdict is claimed anywhere in this topic** — the `.sby` file and the run script are staged, the run script fails honestly with exit 1 and "SBY NOT INSTALLED: no proof run, no verdict claimed", and the properties are verified instead by the Python twin (the independent checker re-derives all 232 ops: 11556 assert executions, 0 violations), the Verilator simulation replay with `--assert` (clean, stress and faults, 0 mismatches, zero assertion failures) and the iverilog compile (see below). Do not claim an SBY verdict unless you run it yourself. The wrapper-drive simulation is the closest available stand-in: it drives the formal wrapper with the same op programs and checks the DUT outputs against the model at every `done_o`, with the wrapper's own SVA live — a corrupted DUT must trip an assertion, and the negative control proves it does (see below).
+
+One DUT bug was found by the sims and fixed (see section 2): the Event Type field sat at bytes 1–2 instead of bytes 2–3 in both `set_page_f` copies. No model bug, no checker bug and no further DUT bug was found after that fix: the model, the checker and the Verilator replay agree on all 232 ops. Two wrapper asserts were corrected against the model (also section 2) — the DUT was right and the asserts were over-stated in both cases. Two environment facts were checked first-hand in this run: `command -v iverilog verilator node` all resolve (the Dec 7 `/usr/bin` installs survived this VM replacement), and `command -v sby yosys` returns nothing. Two environment limitations were hit and worked around honestly. First, iverilog 12.0 compiles the DUT, wrapper and sim TB cleanly (exit 0) but replays this design at ~0.27 s per cycle in this environment — measured first-hand: a monitored CLEAN replay advanced 100 cycles in 25 s of wall time — so the 2995-cycle CLEAN replay alone would take ~13 minutes and the 69590-cycle FAULTS replay ~5 hours; the iverilog replay is therefore NOT claimed here, and the replays claimed are the Verilator ones. The DUT's own `agg_page_f` comment already records the underlying cause ("iverilog 12 hangs when a function with a loop over a variable part-select is called from two always_comb blocks"), and `set_page_f` is called from exactly two `always_comb` blocks (the DUT's page builder and the wrapper's page-decode assert). Second, `/tmp` is a 512 MB tmpfs, and a Verilator build directory is ~138 MB, so the three Verilator builds were run one at a time with the object directory removed between runs — all three then passed. The negative control proves the assertions are live: a deliberately corrupted wrapper copy (in `/tmp`, the `p_rae_clears` RAE=0 expectation flipped from `event == 0` to `event != 0`) fails the CLEAN Verilator sim at once, at cycle ~138 with `p_rae_clears: entry/AER kept`. The real wrapper is untouched. Unlike #479, the iverilog FAULTS replay does NOT complete in this environment and is NOT claimed here; the Verilator sim replay completes all three programs and IS claimed here.
+
+Lint: Verilator default lint is NOT clean on this design. On the DUT alone it reports 3 warnings (exit 1): `WIDTHEXPAND` at line 283 (`p[575:512] = ndwin_v[sid*32 +: 32]` — 32 bits into a 64-bit slice; the high bits stay 0, which matches the twin's NDWIN Time Minimum High = 0) and `WIDTHTRUNC` at lines 337/340 (`lsi_idx_f` / `fid_idx_f`: a 16-bit subtraction assigned to 2 bits; safe for set IDs 1..3, which yield 0..2). On the wrapper plus DUT it reports 7 warnings (the 3 DUT warnings plus 4 wrapper warnings of the same two kinds: `WIDTHEXPAND` at lines 218 and 1326, `WIDTHTRUNC` at lines 277 and 280). Verilator `-Wall` on the DUT alone reports 12 warnings (1 `DECLFILENAME` — the file name does not match the module name, the wiki's `tb_` prefix convention; 1 `UNUSEDPARAM` — `NSETIDMAX`; 5 `UNUSEDSIGNAL` — including `csi_q`, because CSI is ignored on this page, `rae_q` and `preset_byte_q[7:1]`, which are latched for the snapshot and never read; 2 `VARHIDDEN` — `cdw11` shadowing in the page functions; 1 `WIDTHEXPAND`; 2 `WIDTHTRUNC`). Verilator `-Wall` on the wrapper plus DUT reports 40 warnings (1 `DECLFILENAME`, 1 `SYNCASYNCNET`, 1 `UNUSEDPARAM`, 24 `UNUSEDSIGNAL` — mostly the wrapper's `c_*` check-copies kept for debugging — 6 `VARHIDDEN`, 3 `WIDTHEXPAND`, 4 `WIDTHTRUNC`). The width warnings are benign with bounded inputs and are recorded here as a follow-up, not fixed in this run: fixing them would force a full re-run of the slow sims. All other warnings are waived explicitly; none is a real error.
+
+### 7. Worked example: a clean run, the expected DONE cycles, and the model
+
+The worked controller is the predictable-latency test controller, defined by this topic's clean program: NVMe 2.0e, NSETIDMAX 3, the reset states in section 3. The page checksums are set 1 full page 0x42a, the post-exceed set 1 page 0x3db, and the empty aggregate page 0x08 (byte-sums mod 2^32 over the 512-byte page). The clean program reproduces this controller from reset, one op at a time, and the model JSON records the full 512-byte page hex after every op, so any replay can diff the page byte for byte and the unit checksum dword for dword. The expected DONE cycles are:
+
+| Op | Name | Span | DONE cycle | Code | Status | Unit bytes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | step1-discovery | 3 | 3 | 00 | 0000 | 0 |
+| 1 | step2-full-s1 | 131 | 134 | 00 | 0000 | 512 |
+| 2 | step2-full-s2 | 131 | 265 | 00 | 0000 | 512 |
+| 3 | step2-full-s3 | 131 | 396 | 00 | 0000 | 512 |
+| 4 | step2-agg-empty | 7 | 403 | 00 | 0000 | 16 |
+| 5 | step3-thresholds-s1 | 19 | 422 | 00 | 0000 | 64 |
+| 6 | step3-estimates-s1 | 19 | 441 | 00 | 0000 | 64 |
+| 7 | step3-ndwin-min-s3 | 19 | 460 | 00 | 0000 | 64 |
+| 8 | step3-numd-tail-s1 | 11 | 471 | 00 | 0000 | 32 |
+| 9 | step4-reads-600 | 3 | 474 | 00 | 0000 | 0 |
+| 10 | step4-writes-300 | 3 | 477 | 00 | 0000 | 0 |
+| 11 | step4-read-s1 | 131 | 608 | 00 | 0000 | 512 |
+| 12 | step5-reads-400-exceed | 3 | 611 | 00 | 0000 | 0 |
+| 13 | step5-read-s1-ndwin | 131 | 742 | 00 | 0000 | 512 |
+| 14 | step5-agg-read-1 | 7 | 749 | 00 | 0000 | 16 |
+| 15 | step5-agg-read-2 | 7 | 756 | 00 | 0000 | 16 |
+| 16 | step5-s1-rae1-retains | 131 | 887 | 00 | 0000 | 512 |
+| 17 | step5-agg-after-rae1 | 7 | 894 | 00 | 0000 | 16 |
+| 18 | step5-s1-rae0-clears | 131 | 1025 | 00 | 0000 | 512 |
+| 19 | step5-agg-after-rae0 | 7 | 1032 | 00 | 0000 | 16 |
+| 20 | step6-tick-40 | 43 | 1075 | 00 | 0000 | 0 |
+| 21 | step6-read-s1-dtwin | 131 | 1206 | 00 | 0000 | 512 |
+| 22 | step6-read-s3-ndwin | 131 | 1337 | 00 | 0000 | 512 |
+| 23 | step7-tick-10 | 13 | 1350 | 00 | 0000 | 0 |
+| 24 | step7-writes-500-exceed | 3 | 1353 | 00 | 0000 | 0 |
+| 25 | step7-read-s1-ndwin | 131 | 1484 | 00 | 0000 | 512 |
+| 26 | step8-tick-200 | 203 | 1687 | 00 | 0000 | 0 |
+| 27 | step8-read-s1 | 131 | 1818 | 00 | 0000 | 512 |
+| 28 | step8-read-s3 | 131 | 1949 | 00 | 0000 | 512 |
+| 29 | step9-feat13-s2 | 3 | 1952 | 00 | 0000 | 0 |
+| 30 | step9-read-s2-disabled | 131 | 2083 | 00 | 0000 | 512 |
+| 31 | step9-feat14-s2 | 3 | 2086 | 00 | 0000 | 0 |
+| 32 | step9-read-s2-dtwin | 131 | 2217 | 00 | 0000 | 512 |
+| 33 | step10-reads-100-s2 | 3 | 2220 | 00 | 0000 | 0 |
+| 34 | step10-read-s2-ndwin | 131 | 2351 | 00 | 0000 | 512 |
+| 35 | step10-agg-123 | 7 | 2358 | 00 | 0000 | 16 |
+| 36 | step11-tick-10 | 13 | 2371 | 00 | 0000 | 0 |
+| 37 | step11-read-s2-dtwin | 131 | 2502 | 00 | 0000 | 512 |
+| 38 | step12-bad-lid-09 | 3 | 2505 | 09 | 0212 | 0 |
+| 39 | step12-bad-lid-80 | 3 | 2508 | 09 | 0212 | 0 |
+| 40 | step12-bad-lid-00 | 3 | 2511 | 09 | 0212 | 0 |
+| 41 | step12-lpo-past-end | 3 | 2514 | 02 | 0004 | 0 |
+| 42 | step12-lpo-misaligned | 3 | 2517 | 02 | 0004 | 0 |
+| 43 | step12-lsi-0 | 3 | 2520 | 02 | 0004 | 0 |
+| 44 | step12-lsi-4 | 3 | 2523 | 02 | 0004 | 0 |
+| 45 | step12-lsi-ffff | 3 | 2526 | 02 | 0004 | 0 |
+| 46 | step12-agg-lsi-1 | 3 | 2529 | 02 | 0004 | 0 |
+| 47 | step12-nsid-1 | 3 | 2532 | 02 | 0004 | 0 |
+| 48 | step12-nsid-2 | 3 | 2535 | 02 | 0004 | 0 |
+| 49 | step12-nsid-global-ok | 7 | 2542 | 00 | 0000 | 16 |
+| 50 | step12-lsp-1 | 3 | 2545 | 02 | 0004 | 0 |
+| 51 | step12-csi-ignored | 7 | 2552 | 00 | 0000 | 16 |
+| 52 | step12-numd-past-end | 132 | 2684 | 00 | 0000 | 516 |
+| 53 | step12-feat13-bad-set | 3 | 2687 | 02 | 0004 | 0 |
+| 54 | step12-feat14-zero-dtwin | 3 | 2690 | 02 | 0004 | 0 |
+| 55 | step12-feat14-zero-ndwin | 3 | 2693 | 02 | 0004 | 0 |
+| 56 | step12-feat-bad-fid | 3 | 2696 | 02 | 0004 | 0 |
+| 57 | step12-getfeat-bad-fid | 3 | 2699 | 02 | 0004 | 0 |
+| 58 | step12-io-nsid-0 | 3 | 2702 | 0B | 0016 | 0 |
+| 59 | step12-io-nsid-5 | 3 | 2705 | 0B | 0016 | 0 |
+| 60 | step12-io-ns4-set1 | 3 | 2708 | 00 | 0000 | 0 |
+| 61 | step13-getfeat13-s1 | 3 | 2711 | 00 | 0000 | 0 |
+| 62 | step13-getfeat14-s1 | 3 | 2714 | 00 | 0000 | 0 |
+| 63 | step13-getfeat13-s2 | 3 | 2717 | 00 | 0000 | 0 |
+| 64 | step13-getfeat14-s3 | 3 | 2720 | 00 | 0000 | 0 |
+| 65 | step14-plme0-s1 | 3 | 2723 | 00 | 0000 | 0 |
+| 66 | step14-read-s1-disabled | 131 | 2854 | 00 | 0000 | 512 |
+| 67 | step14-clear-s1-rae0 | 131 | 2985 | 00 | 0000 | 512 |
+| 68 | step14-agg-after-clear | 7 | 2992 | 00 | 0000 | 16 |
+| 69 | step15-final-summary | 3 | 2995 | 00 | 0000 | 0 |
+
+The model is `nvme_predictable_latency_model.py` (1518 lines): the decode rules (`status_word`, `cqe_dw3`, `getlog_cdw10`, `getlog_cdw11`, `set_page`, `aggregate_page`, `page_checksum`, `unit_checksum`, the reset state, the worked controller), the worked scenario as the clean program, the 40-op stress program (seed 479), and the 22 fault sequences. It emits `formal-nvme-predictable-latency-per-nvm-set-verification-model.json` (232 op records with the full 512-byte page hex after every op, plus the goldens and the totals) and the three op text files the sim testbench reads (`nvme_predictable_latency_ops_clean.txt`, `nvme_predictable_latency_ops_stress.txt`, `nvme_predictable_latency_ops_faults.txt`). The harness `formal_nvme_predictable_latency_verification_model.py` runs the model and the checker and writes `formal-nvme-predictable-latency-per-nvm-set-verification-trace.json` (232 records). The checksums in the op files are byte-sums mod 2^32, not SHA-256, so the SystemVerilog testbench can reproduce them exactly from the DUT outputs; the unit checksum covers the streamed dwords, and the wrapper's SVA does the full page comparison at every `done_o`.
+
+### 8. Fault injection: the twenty-two fault sequences and what catches them
+
+| Sequence | Ops | What it proves |
+| --- | --- | --- |
+| `fault-correction-lid` | 4 | The LID correction: only 0Ah and 0Bh succeed — a `GET_LOG` with LID 80h (the Reservation Notification page), 09h or 00h aborts 09h Invalid Log Page |
+| `fault-wrong-lid` | 5 | `GET_LOG` with a wrong LID fails 09h and returns no unit |
+| `fault-lpo` | 5 | `GET_LOG` with a misaligned LPO or an LPO past the end of the page fails 02h |
+| `fault-numd-past-end` | 4 | `GET_LOG` with NUMD past the end succeeds — including NUMD 65535 (unit 262144 bytes, span 65539); reading past the end is not an abort |
+| `fault-lsi` | 8 | `GET_LOG` with LSI 0, 4 or FFFFh fails 02h; LSI 1..3 succeeds |
+| `fault-nsid` | 4 | `GET_LOG` with NSID 1 or 2 fails 02h; NSID 0xFFFFFFFF (global) succeeds |
+| `fault-lsp` | 4 | `GET_LOG` with a nonzero LSP fails 02h — LSP is unused on this page |
+| `fault-csi-ignored` | 4 | `GET_LOG` with CSI 1, 2 or FFh succeeds — CSI is ignored on this page |
+| `fault-read-warn-exceeded` | 6 | Reads reaching DTWIN Reads Typical latch READ_WARN + EXCEEDED and move the set to NDWIN (F3) |
+| `fault-write-warn-exceeded` | 4 | Writes reaching DTWIN Writes Typical latch WRITE_WARN + EXCEEDED and move the set to NDWIN (F3) |
+| `fault-time-warn-exceeded` | 5 | A TICK reaching DTWIN Time Maximum latches TIME_WARN + EXCEEDED and moves the set to NDWIN (F3) |
+| `fault-ndwin-return` | 6 | A TICK that returns a set from NDWIN to DTWIN is silent and zeroes the counters (F3's return half) |
+| `fault-rae-clear` | 8 | A successful 0Ah read with RAE=0 clears the events and the AER; RAE=1 retains both; a 0Bh read never clears entries (F4) |
+| `fault-aggregate-order` | 6 | The aggregate lists exactly the sets with latched events, in ascending NVM Set Identifier order |
+| `fault-disabled-zero-estimates` | 5 | A disabled set reports status 0 with zero estimates, and IO against it consumes no budget (F5) |
+| `fault-event-bits-undefined` | 5 | Event bits 3–13 are never set (F1) |
+| `fault-exceeded-alone` | 4 | EXCEEDED never latches without its specific warning |
+| `fault-feature13-14` | 10 | Feature 13h/14h goldens and bad FIDs/values abort 02h (C1, C2, C7) |
+| `fault-io-invalid-ns` | 6 | IO with NSID outside 1..4 aborts 0Bh Invalid Namespace |
+| `fault-reset-state` | 7 | CONFIG reset restores the worked state (set 1 DTWIN, set 2 DISABLED, set 3 NDWIN) |
+| `fault-set-plm-transitions` | 7 | PLME set/clear transitions, including the twin's DISABLED → DTWIN move (C3) |
+| `fault-summary-unchanged` | 5 | A SUMMARY changes no state, and a `GET_LOG` changes no set state except the RAE=0 event clear |
+
+Every sequence starts from a known state (the CONFIG reset plus the worked PLM configuration), so each proves its rule without leaking state from an earlier sequence.
+
+### 9. Reading an SBY verdict
+
+Run `./run_sby_nvme_predictable_latency.sh` from `hidden_files`. It checks that `sby` is installed and exits 1 with "SBY NOT INSTALLED: no proof run, no verdict claimed" if it is not (the state of this run). With SBY installed it runs mode `prove` at depth 196617 with the default engines and expects PASS: all sixty-two asserts hold and thirty-seven of thirty-eight covers are hit (`c_get_log_agg_partial` is unwitnessed by the three programs — an aggregate read at LPO 8, NUMD 1 — documented in section 4, not a failure). If SBY reports FAIL, the failing property name and the counterexample trace name the violated rule — re-run the Python twin on the same op to see whether the model or the DUT disagrees, and check the trace against the spec section cited in section 2 before touching the property. If SBY reports UNKNOWN (timeout at depth 196617), raise the depth in the `.sby` file — the 3x rule is a starting bound, not a ceiling — and re-run; do not lower the depth to make the run finish. If SBY reports a cover as unreachable, check the witness list in section 4 first: a cover the programs exercise is reachable, so an unreachable report points at a property or mirror bug, not at the cover. Note the scale: the 196617 depth is 3x the 65539-cycle NUMD-65535 read, so an SBY run at this depth is a large unrolling — expect it to be slow, and do not mistake a slow run for a failed one.
+
+### 10. Pitfalls
+
+- The Predictable Latency Per NVM Set log page is Log Identifier 0Ah, not 80h — 80h is the Reservation Notification log; a Get Log Page with LID 80h aborts 09h Invalid Log Page.
+- PLME is CDW12 bit 0, and CDW11 bits 15:0 carry the NVM Set Identifier — a host that packs PLME into CDW11 bit 16 enables nothing (C1).
+- Feature 14h carries only Window Select in CDW12 bits 2:0 — there are no host-set DTWIN/NDWIN durations to program (C2).
+- A successful PLM enable lands the set in NDWIN, not DTWIN — a host that enables PLM and expects deterministic latency immediately will be disappointed (C3).
+- The time fields are in milliseconds — DTWIN Time Maximum, NDWIN Time Minimum High/Low and DTWIN Time Estimate are ms, not ticks or microseconds (C4).
+- The AER Notice is 04h — a host that waits for a different notice number will miss the aggregate change (C5).
+- Typical/Maximum/Minimum are static worst-case device values — they do not move when the host changes the warning thresholds; the estimates are what decrement (C6).
+- Get Features 13h returns the Figure 352 attributes in CQE DW0 plus the Deterministic Threshold Configuration data structure — a host that reads DTWIN Reads Typical from DW1 is reading the twin's packing, not the spec's (C7).
+- The estimates decrement from Typical to 0 and are monotonically decreasing in DTWIN — a host that reads the estimates as static device data will misjudge the remaining budget; when DISABLED the estimates read zero.
+- A 0Ah read with RAE=0 clears that set's latched events and its field in the aggregate — a host that sets RAE=0 expecting retention will lose the events it wanted to keep; RAE=1 retains them.
+- Reading the 0Bh aggregate never clears entries — a host that reads the aggregate expecting the entries to clear will find them still there (F4).
+- The aggregate lists the sets with latched events in ascending NVM Set Identifier order, with no 0h entry — a host that reads the entries as unordered will misattribute events.
+- A long TICK can return a set and re-exceed it within one op — a testbench that asserts the event bits are unchanged across a returning tick is over-stating the rule; clean op 26 returns set 1 twice and latches TIME_WARN + EXCEEDED mid-tick.
+- A preset-planted event does not raise AER — a testbench that asserts AER follows every newly latched event bit must exclude the test-mode plant; stress op 0 plants 0xdcfb with EE 0xc007 and no AER.
+- Event bits 3–13 are undefined and never set — a host that decodes them as warnings is inventing events (F1).
+- EXCEEDED never latches alone — it always arrives with its specific warning (READ_WARN, WRITE_WARN or TIME_WARN); a host that sees EXCEEDED without a warning is looking at a broken controller.
+- The DTWIN_EXCURSION bit (15) is never latched by this twin — a host that waits for it will wait forever; the twin models the typical/maximum exceed path only.
+- IO targets a set via namespace (NS1→set 1, NS2→set 2, NS3→set 3, NS4→set 1) — a host that assumes NSID 4 is its own set will charge set 1's budget; NSID outside 1..4 aborts 0Bh Invalid Namespace.
+- LSP is unused on this page — a nonzero LSP aborts 02h; a host that packs a group identifier into LSP will fail the read.
+- CSI is ignored on this page — a `GET_LOG` with CSI != 00h succeeds, because the page defines no CSI-dependent content; a testbench that rejects a nonzero CSI is thinking of another page.
+- A NUMD that runs past the end of the page succeeds — the tail streams as zero; a host that treats a past-end NUMD as an abort will fail a legal read (clean op 52, faults op 17).
+- The stream delivers the PRE-op snapshot page — a 0Ah read with RAE=0 clears the events at the execute edge, but the host receives the pre-clear page; a testbench that expects the cleared page in the stream is off by one op.
+- PLM requires Read Recovery Levels (levels 4 default, 15 Fast Fail mandatory) — a host that enables PLM without them is outside the spec's preconditions (§8.16).
+- Predictable Latency Mode and NVM Sets are planned for obsolescence in the August 2027 NVMe release (NVMe 2.4 notice, July 31, 2026; objections due before May 1, 2027) — a new design should not build on them.
+- CSE is bits 18:16, not bits 6:5 — the #472 correction stands, and this topic never reintroduces "bits 6:5".
+- Namespace Attachment is opcode 15h, not 11h — 11h is Firmware Image Download; the #472 correction stands.
+- The FID numbering of #473's run brief was wrong — NVMe 2.0d Figure 317 is authoritative: Software Progress Marker is 80h, Host Identifier 81h, Reservation Notification Mask 82h, Reservation Persistence 83h, Namespace Write Protection Config 84h, Enhanced Controller Metadata 7Dh, Controller Metadata 7Eh, Namespace Metadata 7Fh.
+- The background topic #57's generic status table is off by one from 0x17 onward and its command-specific range is off by one from 0x22 onward — it lists 0x22 Prohibited by Lockdown and omits 0x28 entirely; this topic's table is verified first-hand from libnvme master `src/nvme/types.h`.
+
+### Summary
+
+Topic #480 proves the NVMe Predictable Latency Per NVM Set log page (LID 0Ah) as a cycle-level checker: the 512-byte page with the §5.16.1.11 field layout, the DTWIN/NDWIN window machine with split ticks, the event-type decode, the aggregate page (LID 0Bh) with its RAE clear rule, the two PLM features (13h/14h), the AER Notice 04h, the NVMe 2.0 Get Log Page CDW packing, and the Get Log Page legality rules in their check order. The Python twin runs 232 ops in 73197 cycles with 0 violations across 11556 checker assert executions; the Verilator replay passes all three programs with 0 mismatches and 0 SVA failures; the negative control proves the RAE-clear assertion is live; and the sim replay caught and fixed a real DUT bug (the Event Type field at bytes 1–2 instead of 2–3) plus two over-stated wrapper asserts. The SBY proof is staged at depth 196617 and still to be run.
+
+### Sources
+
+- NVMe Base Specification 2.0e (2024-07-29), §5.16.1.11 — the Predictable Latency Per NVM Set log page (512 bytes, one per NVM Set; CDW11 specifies the NVM Set; Status bits 2:0; Event Type bits; Typical/Maximum/Minimum in milliseconds; estimates decrement from Typical to 0); §5.16.1.12 — the Predictable Latency Event Aggregate log page (entry count plus NVM Set Identifiers in ascending order); §5.27.1.16 — Feature 13h PLM Config (CDW11 bits 15:0 NVM Set Identifier, CDW12 bit 0 PLME, the 512-byte Deterministic Threshold Configuration data structure); §5.27.1.17 — Feature 14h PLM Window (CDW11 bits 15:0 NVM Set Identifier, CDW12 bits 2:0 Window Select); §8.16 — the window rules (autonomous DTWIN→NDWIN on reads/writes/time exceeded or Deterministic Excursion; NDWIN Time Minimum Low/High; PLM requires Read Recovery Levels; PLM disabled by default; on successful enable "the controller shall be in the NonDeterministic Window"); §5.2.1, Figure 152 — AER Notice 04h Predictable Latency Event Aggregate Log Change; §5.2.13 — the Get Log Page legality rules and the NVMe 2.0 CDW10/CDW11 packing (RAE bit 15, LSP bits 14:8, NUMDL bits 31:16, NUMDU bits 15:0, LSI bits 31:16).
+- NVMe Base Specification 2.4 (July 31, 2026) notice — Predictable Latency Mode (§8.1.21) and NVM Sets (§3.2.2) are planned for obsolescence in the August 2027 release; objections due before May 1, 2027.
+- libnvme master, `src/nvme/types.h` — `struct nvme_nvmset_predictable_lat_log` (the 512-byte layout with exact byte offsets), `struct nvme_aggregate_predictable_lat_event` (entry count plus `__le16 entries[]`), `enum nvme_nvmeset_pl_status` (DISABLED 0, DTWIN 1, NDWIN 2), `enum nvme_nvmset_pl_events` (1<<0, 1<<1, 1<<2, 1<<14, 1<<15), and the status-code table.
+- The background NVMe Endurance Groups and NVM Sets topic in this wiki's corpus — the Endurance Group / NVM Set hierarchy, NSETIDMAX 3, ENDGIDMAX 2, 2 groups, 3 sets, 4 namespaces.
+- Topic #451 (Formal NVMe Endurance Groups and NVM Sets verification) — the worked configuration this topic reuses, and the aggregate not-clearing rule (twin decision E7).
+- Topic #479 (Formal NVMe Reservation Notification Log verification) — the twin-checker pattern, the op-program structure, the SBY depth rule and the 2.0 CDW packing this topic carries; its LID 80h page is the one this topic's fault-correction-lid sequence distinguishes from 0Ah.
+- Topic #478 (Formal NVMe Endurance Group Information verification) — the twin-checker pattern and the SBY depth rule; its 1.2 CDW layout (LSP bits 15:8, RAE at CDW11 bit 0) is corrected here to the 2.0 layout.
+- Topic #475 (Formal NVMe Supported Log Pages verification) — the Get Log Page legality rules and the twin-checker pattern.
+- Topic #472 (Formal NVMe Command Effects Log verification) — the CSE bits 18:16 and Namespace Attachment 15h corrections.
+
+## Formal NVMe Asymmetric Namespace Access Log verification — proving the Asymmetric Namespace Access log page (Log Identifier 0Ch), the ANA group states, and the testbench for proving multipath failover reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Asymmetric Namespace Access Log verification · Date: 2026-12-09*
+
+### What it is / when you reach for it
+
+Formal NVMe Asymmetric Namespace Access Log verification (topic #481) is the eighteenth topic of the formal NVMe log-page family after #464 (Firmware Update Download/Commit), #465 (SMART / Health Information), #466 (Error Information Log), #467 (Persistent Event Log), #468 (Firmware Slot Information Log), #469 (Changed Namespace List Log 04h), #470 (Changed Allocated Namespace List Log 1Ch), #471 (Device Self-test Log 06h), #472 (Command Effects Log 05h), #473 (FID Supported and Effects Log 12h), #474 (MI Commands Supported and Effects Log 13h), #475 (Supported Log Pages Log 00h), #476 (Command and Feature Lockdown Log 14h), #477 (Boot Partition Log 15h), #478 (Endurance Group Information Log 09h), #479 (Reservation Notification Log 80h) and #480 (Predictable Latency Per NVM Set Log 0Ah); it proves the rules of the Asymmetric Namespace Access (ANA) log page (Log Identifier 0Ch) — the page that reports, per ANA group, which controller paths are live for which namespaces: a 16-byte header (CHGCNT bytes 7:0, NGRPS bytes 9:8, bytes 10-15 reserved) plus one 32-byte ANA Group Descriptor per group (grpid bytes 3:0, nnsids bytes 7:4, per-group chgcnt bytes 15:8, state byte 16, bytes 17-31 reserved, the NSID list from byte 32) — the ANA group states (Optimized 01h, Non-Optimized 02h, Inaccessible 03h, Persistent Loss 04h, Change 0Fh), the ANACAP bit map (bit 0 Optimized, bit 1 Non-Optimized, bit 2 Inaccessible, bit 3 Persistent Loss, bit 4 Change), the per-group and header change counts (+1 exactly per group state change), the Change-bounded-by-ANATT rule, the Persistent Loss terminal rule, the RGO groups-only read (16 + 32 x NGRPS bytes, no NSID lists), the Path status codes (SCT 3h: Change 03h, Inaccessible 02h, Persistent Loss 01h, Controller Pathing Error 60h, Host Pathing Error 70h), the AEN / RAE handshake (Notice type 2h, info 03h; RAE 0 acknowledges, RAE 1 leaves pending), and the read-only cross-check (a Get Log Page never changes any ANA state, chgcnt or AEN flag except the RAE 0 acknowledgement) — for an ANA-log checker. The DUT is `nvme_ana`, an original ANA-log checker written for the wiki — no copied IP — that holds the ANA state of both controllers of the worked subsystem ANA-2 (controller A: ANACAP 1Fh, ANATT 5 s; controller B: ANACAP 0Fh, ANATT 10 s; ANAGRPMAX 128, NANAGRPID 2; group 1 holds NSID 1, group 2 holds NSID 2), the per-group state and per-group change count, the header change count, the AEN-pending flag, the consumed CHGCNT, the change timestamps, the latched LSP/RGO selection, and the planted-finding state, and answers four op kinds: `GET_LOG` (Get Log Page, opcode 02h, LID 0Ch, full or RGO, one read per op — the 16-byte header, one descriptor, or the whole page per op), `IO_STATUS` (an I/O down a named controller/group path, returning the Path status word for that group's state), `CONFIG` (test-only presets: reset, set a group's state, set ANACAP/ANATT, set per-group chgcnt, plant a descriptor-state / descriptor-chgcnt / header-chgcnt / reserved-bytes / descriptor-grpid / NGRPS / NSID / path-error finding, power cycle, clear plants) and `SUMMARY` (the discovery dump: Identify fields, header CHGCNT, per-group states and chgcnts, AEN pending — no state change). Every op costs 3 cycles except a successful `GET_LOG`, which costs 3 plus the dword count (a NUMD 65535 read streams 65536 dwords, so span 65539; the longest span is 65539 cycles, proved at SBY depth 196617). The clean program runs 58 ops (65992 cycles: the discovery dump, the full and RGO page reads from both controllers, the I/O path table, the A/G1 failover walk (Optimized -> Change -> Inaccessible -> Change -> Optimized, header CHGCNT 7 -> 8 -> 9 -> 10 -> 11, group 1 chgcnt 3 -> 4 -> 5 -> 6 -> 7), the B/G2 permanent loss (Optimized -> Persistent Loss, header CHGCNT 7 -> 8, group 2 chgcnt 5 -> 6, no Change step), the final reads and summary, the legality cases (wrong LID, LSP, LPO, NSID, CSI, RAE, NUMD past end, NUMD 65535), the rejected state sets (illegal states 0/5/0xE, Change on B, Optimized after Persistent Loss), the ANACAP 00h gate, and the per-group-chgcnt preset round trip); the stress program runs 40 deterministic ops (308 cycles, seed 478) with 31 successes and 9 raises of 02h; the fault program runs 142 ops in 24 sequences (132309 cycles), of which 117 complete with code 00h, 3 raise 09h, 16 raise 02h, 1 raises 01h SCT 3, 1 raises 60h SCT 3, 1 raises 70h SCT 3, 1 raises 00h SCT 3 (the planted 00h path error) and 2 raise 02h SCT 3 — and the code-00h faults are the ones that prove the state rules (the findings, the chgcnt rules, the ANATT bound, the RAE misuse, the stale-CHGCNT replay and the reads-never-change rule) rather than merely failing loudly. You reach for it when a driver that reads the ANA page as a 16-byte descriptor is not enough: a host that reads the state at byte 4 of a 16-byte head will read the nnsids field, not the state, and will route I/O down a dead path; a host that treats Change as 5 will never see a transition, because Change is 0Fh and 5 is reserved; a host that reads ANACAP 07h as "all but Change" will believe Persistent Loss is unreported, while a controller reporting 0Fh does report it; a host that maps Controller Pathing Error to 04h will never match the 60h the controller actually returns; a host that reads only the first 56 bytes of the page will never see group 2's NSID at byte 84; and a host that polls the header CHGCNT but ignores the per-group chgcnt will miss a change that moved exactly one group. The proof is written, model-checked, and waiting on its SBY run (see the honesty note in section 6). This topic CORRECTS the background ANA topic's decode on five points, verified first-hand this run from libnvme master `src/nvme/types.h` and the Linux kernel master `include/linux/nvme.h` (explicit enum and struct values): the descriptor is 32 bytes (grpid 3:0, nnsids 7:4, per-group chgcnt 15:8, state byte 16, reserved 31:17, NSIDs from byte 32) — NOT a 16-byte head with state at byte 4 and NSIDs at byte 16; Change state is 0xF, not 5 — states 5-0xE are reserved/invalid and state 0 is invalid; the ANACAP bit map is bit 0 Optimized, bit 1 Non-Optimized, bit 2 Inaccessible, bit 3 Persistent Loss, bit 4 Change — NOT bit 0 Non-Optimized, bit 1 Inaccessible, bit 2 Persistent Loss, bit 3 Change, so controller A (all five states) is 1Fh and controller B (all but Change) is 0Fh; the path codes are Controller Pathing Error 60h and Host Pathing Error 70h — NOT 04h/05h (the 00h/01h/02h/03h ANA codes in the background topic were correct and are confirmed); and the page lengths are full initial page 88 bytes (NUMDL 21, NUMDU 0) and groups-only (RGO) 80 bytes (NUMDL 19) — NOT 56/48, with the state byte offsets in the initial page at 32 (group 1) and 68 (group 2) — NOT 20/40. It adds the per-group CHGCNT, a property the background topic never had: each descriptor carries its own change count (bytes 15:8), which increments by exactly 1 when THAT group's state changes, while the header CHGCNT increments by exactly 1 on EVERY group state change. This topic carries the family corrections it inherits and does not reintroduce: CSE is bits 18:16 (the #472 correction — "bits 6:5" never appears in this topic), Namespace Attachment is opcode 15h, not 11h, and the FID numbering is per NVMe 2.0d Figure 317. This topic builds on the background NVMe ANA topic in this wiki's corpus, which established the worked subsystem ANA-2, the dual-controller failover walk, the path table and the ANATT timing this topic reuses with corrected numbers, on #477 (Formal NVMe Boot Partition verification), which established the twin-checker pattern, the op-program structure and the SBY depth rule this topic carries, and on #480 (Formal NVMe Predictable Latency Per NVM Set Log verification), whose twin-checker pattern and 2.0 CDW packing this topic carries; this topic proves the same class of rules as a cycle-level checker, plus the 32-byte descriptor decode, the per-group change count, the 0Fh Change state, the ANACAP bit map and the RGO groups-only read no earlier formal topic proves.
+
+### 1. Versions pinned: SBY 0.71 / Yosys 0.71
+
+| Tool | Version | Where it is pinned |
+| --- | --- | --- |
+| SBY | 0.71 | Family-staged version; the `.sby` file pins mode, depth and engines, not a version string (see below) |
+| Yosys | 0.71 | Family-staged version; same `.sby` file (the `read_verilog -sv` and `prep` steps) |
+| Python | 3.12.3 | Verified first-hand this run (`python3 --version`) |
+| iverilog | 12.0 | Verified first-hand this run (`command -v iverilog` resolves; compiles the DUT, wrapper and sim TB with 68 `sorry` constant-select notes per build); replays clean and stress but stalls before finishing — see section 6 |
+| Verilator | 5.020 | Verified first-hand this run (`command -v verilator` resolves); default lint clean on the DUT and on the wrapper plus DUT; `-Wall` counts in section 6; `--assert` replays all three programs with 0 mismatches |
+| Node | v24.22.1 | Verified first-hand this run (`node --version`) |
+
+The `.sby` file pins mode `prove`, depth 196617 and engines `smtbmc`; it carries no SBY/Yosys version string, and neither does #477's — the 0.71 figure is the version the family stages against, stated here as the family convention, not as a string the file pins. iverilog 12.0 and Verilator 5.020 were verified present first-hand on the #477 run (the Dec 7 `/usr/bin` installs) and did NOT survive the VM replacement that followed: at this run's start `command -v verilator iverilog` returned nothing, the cached `.deb` files were gone, and a background `apt-get update` + install was still running — the install completed during this run, and the replays in section 6 were run against the fresh install. `command -v sby yosys` returns nothing. Do not trust a worker claim that the tools are installed — check with `command -v` first-hand.
+
+### 2. What formal proves about an NVMe ANA-log checker — and what it does not
+
+| Property | What it proves | Witness |
+| --- | --- | --- |
+| `p_geometry` | A successful `GET_LOG` returns exactly (`numd` + 1) times 4 bytes; a header read NUMD 3 returns exactly 16, a full read NUMD 21 returns exactly 88, an RGO read NUMD 19 returns exactly 80, a NUMD 65535 read returns exactly 262144 | Clean op 1 (full read, 88), clean op 38 (header read, 16), clean op 41 (262144 bytes) |
+| `p_header_layout` | The header is CHGCNT bytes 7:0, NGRPS bytes 9:8, bytes 10-15 always read zero | Clean op 1 (CHGCNT 7, NGRPS 2, reserved zero) |
+| `p_desc_layout` | Each descriptor is grpid bytes 3:0, nnsids bytes 7:4, per-group chgcnt bytes 15:8, state byte 16, bytes 17-31 reserved, NSIDs from byte 32 | Clean op 1 (full page read) |
+| `p_state_offsets` | The state byte of each descriptor sits at offset 32 (group 1) and 68 full / 64 RGO (group 2) | Clean op 1 (full) and clean op 3 (RGO) |
+| `p_rgo_layout` | An RGO read returns 16 + 32 x NGRPS bytes with no NSID lists; the dword at offset 48 is the group 2 grpid in an RGO read and the group 1 NSID in a full read | Clean op 3 (RGO, 80 bytes) |
+| `p_wrong_lid_09` | A `GET_LOG` with the wrong LID aborts 09h Invalid Log Page (SCT 1) | Clean ops 29, 30 |
+| `p_anacap_gate_09` | With ANACAP 00h, `GET_LOG` aborts 09h (ANA is not reported at all) | Clean op 51 |
+| `p_lsp_02` | LSP bits other than bit 0 (RGO) set abort 02h Invalid Field | Clean ops 31, 32 |
+| `p_lpo_02` | A misaligned LPO or an LPO past the end of the page aborts 02h | Clean ops 33, 34, 35 |
+| `p_nsid_02` | A bad NSID aborts 02h (the page takes NSID 0 or 0xFFFFFFFF) | Clean op 37 |
+| `p_numpastend_success` | A NUMD that runs past the end of the page succeeds (the tail streams as zero) | Clean op 40 |
+| `p_csi_ignored` | CSI has no effect on this page — an otherwise legal `GET_LOG` succeeds whatever CSI carries | Clean op 39 |
+| `p_rae_ack` | A successful RAE 0 read acknowledges and clears the ANA change event; RAE 1 leaves it pending | Clean op 10 (RAE 0 clears) and clean op 18 (RAE 1 leaves pending) |
+| `p_state_legal` | Every live state is 1, 2, 3, 4 or 0xF | Clean ops 0 to 57 |
+| `p_anacap_permission` | A state set only succeeds when its ANACAP bit is set; Optimized is always permitted (bit 0 is OPT, so ANACAP 00h means no ANA at all) | Clean op 9 (Change on A succeeds) and clean op 47 (Change on B rejected) |
+| `p_group_ids_legal` | The live grpids are 1 and 2 (non-zero, at most ANAGRPMAX 128); NGRPS is at most NANAGRPID 2 | Clean op 1 |
+| `p_transition_rules` | Persistent Loss is terminal and Change never settles in Change; a successful set lands exactly the requested state | Clean op 48 (Optimized after Persistent Loss rejected) and fault `fault-ploss-terminal` |
+| `p_aen_pending` | A successful state change sets the AEN-pending flag; a power cycle clears it | Clean op 9 (sets pending) and clean op 10 (RAE 0 clears); the power-cycle branch is exercised by stress ops `stress-power-12` and `stress-power-21` |
+| `p_header_chgcnt_plus1` | A state change increments the header CHGCNT by exactly 1; anything else leaves it | Clean ops 9 and 10 (CHGCNT 7 -> 8) |
+| `p_group_chgcnt_plus1` | A state change increments that group's CHGCNT by exactly 1 and leaves the other group's CHGCNT alone | Clean ops 9 and 10 (group 1 chgcnt 3 -> 4, group 2 stays 5) |
+| `p_stale_replay_ignored` | The consumed CHGCNT only advances, never decreases — a stale planted CHGCNT does not move it backwards | Fault `fault-stale-chgcnt` |
+| `p_io_status_word` | An I/O returns the Path status word of its group's live state exactly — Optimized/Non-Optimized success, Change 03h, Inaccessible 02h, Persistent Loss 01h, all SCT 3 | Clean ops 5 to 8 (success), 11 (03h), 15 (02h), 24 (01h) |
+| `p_path_err_plant` | A planted path error overrides the state-implied code with 00h/60h/70h (status 0x0600/0x06C0/0x06E0) | Fault `fault-io-wrong-code` (`io-path-60`, `io-path-70`, `io-path-00`) |
+| `p_outputs_match` | Every DUT output matches the done-time snapshot, including the header, the ANACAP/ANATT, the states, the chgcnts, the AEN flags, the consumed CHGCNT, the selection and the findings | Clean ops 0 to 57 |
+| `p_findings_match` | The ten finding flags match the mirror state exactly | Fault `fault-illegal-state` and the other finding sequences |
+| `p_done_exact` | `done_o` pulses exactly at `op_start` + span | Clean op 41 (span 65539, DONE 65918) |
+| `p_reset_state` | Reset restores the worked state: ANACAP 1Fh/0Fh, ANATT 5/10, states Optimized/Non-Optimized and Non-Optimized/Optimized, header CHGCNT 7, group chgcnts 3/5 | Fault `fault-reset-state` (`header-after-reset-a`, `header-after-reset-b`) |
+| `p_span_bound` | Every span is 3 to 65539 (NUMD 65535 is the longest) | Clean op 41 (span 65539) |
+| `p_summary_unchanged` | A `SUMMARY` changes no state | Clean op 0 and fault `fault-summary-unchanged` |
+| `p_reads_no_side_effect` | A `GET_LOG` changes no ANA state, chgcnt or AEN flag except the RAE 0 acknowledgement | Fault `fault-reads-no-side-effect` |
+| `p_stream_dword` | Each streamed dword equals the page dword at that index; a word past the end streams as zero | Clean op 41 (65536 dwords) and clean op 40 (past-end words) |
+| `p_stream_last` | `data_last` asserts on the last dword and no other | Clean op 41 |
+| `p_stream_valid` | `data_valid` is high only during a `GET_LOG` stream | Clean op 41 |
+| `p_stream_count` | The stream delivers exactly the requested dword count | Clean op 41 |
+
+What formal does **not** prove: no SBY verdict exists yet (the engines are not installed — see section 6), so the universal claims above are proved by the Python twin, the independent checker, and the wrapper's mirror, and the SBY proof is still to be run. The twin models the NVMe 2.0 baseline: the ANAGRPID field lives in the CSI-independent Identify Namespace data structure (bytes 7:4, 32 bits) and is stated as an encoding, not modelled as writable state; the AEN is modelled as a per-controller pending flag with the RAE 0 acknowledgement rule, and the AER itself (the asynchronous event delivery to the host) is out of twin scope, labelled; the twin models only the ANA half of multipath (the group states and the path status words), not the host's path-selection policy beyond the worked per-namespace live-path rule — the host always prefers Optimized, takes Non-Optimized as standby, and takes no new I/O to Inaccessible/Persistent Loss/Change. The twin returns zeros for the undefined tail of a NUMD-past-end read (TWIN choice, labelled — the spec leaves the tail undefined); the checker and the sim TB verify only the in-page prefix byte for byte. The model JSON does **not** record the full 88-byte page per op — this is the deviation from #475/#476, recorded here and in section 6: each record carries the 16 header bytes, the per-group states and chgcnts, the unit checksum (byte-sum mod 2^32 over the in-page prefix only), the unit length, the status, the span and the DONE cycle, never the full page. The checker re-derives every op from its own state; the sim testbench compares unit checksums from the streamed dwords, while the wrapper's SVA checks every streamed dword against the algorithmic page function. The ten findings are proved as findings, not page-wide asserts: `f_desc_state_wrong`, `f_desc_chgcnt_wrong`, `f_header_chgcnt_wrong`, `f_reserved_nonzero`, `f_page_without_ana`, `f_desc_grpid_wrong`, `f_ngrps_wrong`, `f_nsid_partition_wrong`, `f_change_past_anatt` and `f_io_path_code_wrong` are intentionally not asserts, because `CONFIG` can plant a violation of each (a wrong descriptor state, a wrong descriptor chgcnt, a wrong header chgcnt, a nonzero reserved byte, a page held while ANACAP is 00h, a wrong descriptor grpid, a wrong NGRPS, a broken NSID partition, a Change held past ANATT, a wrong I/O path code) and a page-wide assert would fail on the planted violation — each rule is proved instead by `p_findings_match` plus its named fault sequence, which plants the violation and checks the flag. The `assume` is `a_stable_inputs`: the driver holds the setup stable from `op_start` until `done_o`, drives `data_valid` high for exactly the unit's dword count on a `GET_LOG` success with `data_last` on the last word and no data phase at all for any other op, and presents `op_start` only in IDLE or DONE. No legality is assumed except the op shape itself — formal may drive any op, legal or not; the DUT must answer `done_o` with the verdict the rules demand, including 09h for a wrong LID or no ANACAP, 02h for a bad field, and the Path status word for an I/O down a dead path — and it must never answer 09h for a legal read, because the page is supported whenever ANACAP is nonzero.
+
+### 3. The DUT: an NVMe ANA-log checker on one abstract clock
+
+| Register group | Bits | What it holds |
+| --- | --- | --- |
+| ANA state | 706 | `anacap_a_q`/`anacap_b_q`, `anatt_a_q`/`anatt_b_q`, `hdr_chg_a_q`/`hdr_chg_b_q`, `state_a0_q`/`state_a1_q`/`state_b0_q`/`state_b1_q`, `grp_chg_a0_q`/`grp_chg_a1_q`/`grp_chg_b0_q`/`grp_chg_b1_q`, `chg_since_a0_q`/`chg_since_a1_q`/`chg_since_b0_q`/`chg_since_b1_q`, `aen_a_q`/`aen_b_q`, `consumed_a_q`/`consumed_b_q` |
+| Plants | 604 | The planted-finding state, per controller per group (`plant_desc_state_*_act_q`/`plant_desc_state_*_q`, `plant_desc_chg_*_act_q`/`plant_desc_chg_*_q`, `plant_hdr_chg_*_act_q`/`plant_hdr_chg_*_q`, `plant_res_*_act_q`/`plant_res_*_q`, `plant_grpid_*_act_q`/`plant_grpid_*_q`, `plant_ngrps_*_act_q`/`plant_ngrps_*_q`, `plant_nsid_*_act_q`/`plant_nsid_*_q`, `plant_path_err_*_act_q`/`plant_path_err_*_q`) |
+| Latched setup | 158 | `op_q`, `csi_q`, `nsid_q`, `lid_q`, `lpo_q`, `numd_q`, `rae_q`, `lsp_q`, `ctrl_q`, `grp_q`, `preset_kind_q`, `preset_scope_q`, `preset_value_q`, `preset_byte_q` |
+| Phase | 99 | `state_q`, `cnt_q`, `span_q`, `sel_ctrl_q`, `time_q` |
+| Verdict | 65 | `err_q`, `err_code_q`, `err_sct_q`, `status_q`, `unit_len_q` |
+| Done | 1 | `done_o` |
+| DUT total | 1633 | Counted first-hand from the sequential assignments |
+| Wrapper mirror | 1343 | An independent copy of the ANA state and the plants (`m_anacap_a`/`m_anacap_b`, `m_anatt_a`/`m_anatt_b`, `m_hdr_chg_a`/`m_hdr_chg_b`, `m_state_a0`/`m_state_a1`/`m_state_b0`/`m_state_b1`, `m_grp_chg_*`, `m_chg_since_*`, `m_aen_a`/`m_aen_b`, `m_consumed_a`/`m_consumed_b`, `m_pds_*`, `m_pdc_*`, `m_phc_*`, `m_pres_*`, `m_pgid_*`, `m_png_*`, `m_pns_*`, `m_ppe_*`), plus `m_sel_ctrl` and `m_time_w` |
+| Wrapper snapshot | 769 | The `s_*` latched op (`s_op`, `s_csi`, `s_nsid`, the `GET_LOG` fields, the preset fields, `s_span`, and the `s_pre_*` pre-op state) |
+| Wrapper check-copies | 801 | The `c_*` copies of the done-edge snapshot, kept because the done-time asserts fire one cycle after the done edge, when the `s_*` snapshot is already the next op's, plus `c_stream_cnt` |
+| Wrapper captured page | 704 | `cap_page_q`, the first 22 dwords of the stream (offsets 0..84), for the done-time geometry asserts |
+| Wrapper phase | 67 | `state_w`, `cnt_w`, `span_w`, `exp_done_q` |
+| Wrapper verdict | 64 | `w_err_code_q`, `w_err_sct_q`, `w_status_q`, `w_unit_len_q` |
+| Wrapper stream | 32 | `stream_cnt_w` |
+| Wrapper prev | 1 | `reset_checked_w` |
+| Wrapper total | 3781 | Counted first-hand from the sequential assignments |
+| SV total | 5414 | DUT 1633 plus wrapper 3781 |
+
+The DUT is a two-phase machine (`IDLE`, `RUN`) on one abstract clock. `IDLE` latches the op; `RUN` applies the state update and latches the verdict at the execute edge (`cnt == 1`) and pulses `done_o` at `cnt == span - 1`. Zero-gap back-to-back ops share the done edge: the DUT accepts `op_start` at the done edge via a `latch_setup` task, and the testbench presents the next op at the negedge before the done edge. A successful `GET_LOG` streams the page one dword per cycle after the execute edge — the span counts the setup plus the stream, so a NUMD 65535 read is 3 + 65536 = 65539 cycles. `header_o` is combinational (`build_header(sel_ctrl_q)`), and `data_valid_o`, `data_last_o` and `entry_dword_o` are combinational assigns from the phase counters — the verdict registers hold only the unit length, not a second copy of the page. The page bytes are generated ALGORITHMICALLY from (controller, group, state, chgcnt, plants) — the DUT never stores the 88-byte page: the header is CHGCNT + NGRPS + reserved, each descriptor is grpid + nnsids + per-group chgcnt + state byte 16 + reserved, and the NSID lists follow the descriptors (omitted when RGO). The abstract clock is 1 cycle = 1/10 second (TWIN choice), so ANATT is 50 cycles on A and 100 on B. The selection moves at the execute edge (`cnt == 1`), not at `op_start`: the display header during an op's done cycle is still the completing op's header, not the next op's, and a `GET_LOG` that aborts still latches the selection (twin display convention). The wrapper is a second, independent implementation of the same rules (a mirror, not a copy of the DUT's code): it re-derives the expected verdict, header, findings and stream from the latched op and the pre-op mirror state, and the asserts compare the DUT against it at `done_o`.
+
+### 4. Properties and SVA: the asserts, the one assume, and what each catches
+
+The one assume is `a_stable_inputs`: the driver holds the setup stable from `op_start` until `done_o`, drives `data_valid` high for exactly the unit's dword count on a `GET_LOG` success with `data_last` on the last word and no data phase at all for any other op, and presents `op_start` only in IDLE or DONE. The wrapper uses immediate assertions in `always` blocks, not concurrent `assert property`: iverilog 12 does not elaborate concurrent `assert property` (verified first-hand with test files — it errors), so the asserts are immediate and the covers are `ifdef FORMAL`-guarded (Yosys defines `FORMAL` with `-formal`). The wrapper has 68 `assert (` statements, of which 34 are the named properties the `.sby` file proves (geometry 5, gate 8, state 5, change-count 3, I/O 2, machine 7, stream 4). The covers are `c_get_log_header`, `c_get_log_big`, `c_get_log_rgo`, `c_get_log_rgo_full`, `c_get_log_full`, `c_get_log_tail`, `c_get_log_abort_lid`, `c_get_log_abort_anacap`, `c_get_log_abort_lsp`, `c_get_log_abort_lpo`, `c_get_log_abort_nsid`, `c_get_log_past_end`, `c_get_log_csi_ignored`, `c_get_log_rae0`, `c_get_log_rae1`, `c_io_opt`, `c_io_nonopt`, `c_io_change`, `c_io_inaccessible`, `c_io_ploss`, `c_io_path_err`, `c_io_abort_nsid`, `c_config`, `c_config_set_state`, `c_config_set_anacap`, `c_config_set_anatt`, `c_config_set_grp_chg`, `c_config_plant`, `c_config_advance_time`, `c_config_power_cycle`, `c_summary`, `c_finding_desc_state`, `c_finding_desc_chgcnt`, `c_finding_header_chgcnt`, `c_finding_reserved`, `c_finding_page_without_ana`, `c_finding_desc_grpid`, `c_finding_ngrps`, `c_finding_nsid_partition`, `c_finding_change_past_anatt`, `c_finding_io_path_code`, `c_state_change` and `c_state_persistent_loss`: one per `GET_LOG` outcome, one per I/O status word, one per `CONFIG` preset kind, one per finding, a state change, a Persistent Loss live state, a `CONFIG` op and a `SUMMARY` op, so a cover report that misses one names the unexercised path exactly. Forty-two of the forty-three covers are exercised by the three programs, checked first-hand by `cover-check-nvme-ana.py` over the model JSON: the header read by clean op 38, the big read by clean op 41, the RGO read by clean op 3, the RGO full read by clean op 3, the full read by clean op 1, the LID abort by clean op 29, the ANACAP abort by clean op 51, the LSP abort by clean op 31, the LPO abort by clean op 33, the NSID abort by clean op 37, the past-end read by clean op 40, the CSI-ignored read by clean op 39, the RAE 0 read by clean op 1, the RAE 1 read by clean op 18, the Optimized I/O by clean op 5, the Non-Optimized I/O by clean op 7, the Change I/O by clean op 11, the Inaccessible I/O by clean op 15, the Persistent Loss I/O by clean op 24, the path-error I/O by fault op `io-path-60`, the I/O NSID abort by clean op 42, the `CONFIG` by clean op 9, the set-state `CONFIG` by clean op 9, the set-ANACAP `CONFIG` by clean op 50, the set-ANATT `CONFIG` by fault op `set-anatt-20`, the set-group-chgcnt `CONFIG` by clean op 54, the plant `CONFIG` by stress op `stress-plant-hdr-chgcnt-1`, the advance-time `CONFIG` by stress op `stress-advance-time-34`, the power-cycle `CONFIG` by stress op `stress-power-12`, the `SUMMARY` by clean op 0, the descriptor-state finding by fault op `plant-state-0`, the descriptor-chgcnt finding by fault op `plant-grp-chgcnt-stale`, the header-chgcnt finding by fault op `plant-hdr-chgcnt-7`, the reserved finding by fault op `plant-reserved-hdr`, the page-without-ANA finding by clean op 50, the descriptor-grpid finding by fault op `plant-grpid-0`, the NGRPS finding by fault op `plant-ngrps-3`, the NSID-partition finding by fault op `plant-nsid-dup`, the Change-past-ANATT finding by fault op `rae-0-read-2`, the I/O-path-code finding by fault op `plant-path-60`, the state change by clean op 9, and the Persistent Loss live state by clean op 22. One cover has NO witness op in the three programs and is stated as such, not hidden (see section 6): `c_get_log_tail` needs a `GET_LOG` at LPO 84 with NUMD 3 and success, but the only two LPO-84 reads in the programs (`lpo-84-ok`, `full-lpo-84-ok`) use NUMD 0 — a one-dword read of the last dword — so the cover is reachable in formal (any LPO-84 NUMD-3 read would hit it) but unexercised by the programs.
+
+### 5. The .sby file
+
+```systemverilog
+<!-- NVME-ANA-VERBATIM:tb_formal_nvme_ana.sv -->
+```
+
+```systemverilog
+<!-- NVME-ANA-VERBATIM:tb_nvme_ana.sby -->
+```
+
+```sh
+<!-- NVME-ANA-VERBATIM:run_sby_nvme_ana.sh -->
+```
+
+```python
+<!-- NVME-ANA-VERBATIM:nvme_ana_model.py -->
+```
+
+```python
+<!-- NVME-ANA-VERBATIM:formal_nvme_ana_verification_model.py -->
+```
+
+```python
+<!-- NVME-ANA-VERBATIM:nvme_ana_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-ANA-VERBATIM:tb_dut_nvme_ana.sv -->
+```
+
+```systemverilog
+<!-- NVME-ANA-VERBATIM:tb_sim_nvme_ana.sv -->
+```
+
+### 6. Engines, depth, and the honesty note
+
+The `.sby` file runs mode `prove` at depth 196617 — three times the 65539-cycle longest span, the same 3x rule #477 uses (its depth 196617 is 3x its 65539-cycle longest span), #476 uses (its depth 777 is 3x its 259-cycle longest span), #475 uses (its depth 3081 is 3x its 1027-cycle longest span), the firmware-slot topic #468 uses (depth 393, 3x its 131-cycle longest span), the SMART topic #465 uses (depth 390, 3x its 130-cycle longest span) and the error-log topic #466 uses (depth 54, 3x its 18-cycle longest span) — with the default engines. The depth is the bound, not the proof: an op needs 65539 cycles to complete, so a proof at depth 196617 covers an op plus the two ops around it, and the `p_done_exact` property pins the completion cycle exactly. Yosys and SBY are NOT installed in this environment (`command -v sby yosys` returns nothing), so **no SBY verdict is claimed anywhere in this topic** — the `.sby` file and the run script are staged, the run script fails honestly with exit 1 and "SBY NOT INSTALLED: no proof run, no verdict claimed", and the properties are verified instead by the Python twin (the independent checker re-derives all 240 ops: 13818 assert executions, 0 violations) and the Verilator simulation (clean, stress and faults, 0 mismatches, zero assertion failures, run with `--assert`). Do not claim an SBY verdict unless you run it yourself. The wrapper-drive simulation is the closest available stand-in: it drives the formal wrapper with the same op programs and checks the DUT outputs against the model at every `done_o`, with the wrapper's own SVA live — a corrupted DUT must trip an assertion, and the negative control proves it does (see below).
+
+Verilator 5.020 replays all three programs with `--assert`, first-hand this run: clean 58 ops, 0 mismatches, 65992 cycles; stress 40 ops, 0 mismatches, 182 span-cycles; faults 142 ops, 0 mismatches, 132209 span-cycles — zero SVA failures in all three runs. The span-cycle counts are the sums of the op spans the testbench counts; the twin's cycle totals (clean 65992, stress 308, faults 132309, total 198609) add the `ADVANCE_TIME` abstract-clock advances on top of the spans (126 in stress, 100 in faults, 0 in clean), so the two counts agree once the advances are accounted for. iverilog 12.0 does NOT complete a replay in this environment, and it is not claimed here: iverilog compiles the DUT, wrapper and sim TB (68 `sorry` constant-select notes per build, the same class #477 notes) but the simulation stalls at about one cycle per second at 100% CPU — clean reached only ~143 cycles in 120 s and stress only ~7 cycles in 180 s, both killed by timeout — and its immediate-assert evaluation of the DUT's assign-driven path/findings outputs is wrong from the first done edge (`p_outputs_match: paths 0/0 != 1/2`, `p_findings_match: findings xxxxxxxxxx`, `p_reset_state` failing while the reset state itself reads back correct). The same functions return the correct values when called from an `always_comb` block, verified first-hand with a minimal repro (a `select_path`/`findings_vec` pair called from an `assign` returns 0/`00X` while the identical call from `always_comb` returns 1/`001`), so this is an iverilog-12.0 tool limitation, not a design defect: the design has no combinational loop (every `always_comb` block reads only flops, primary inputs, or other combinational outputs in a DAG — verified by inspection — and Verilator builds it with no `UNOPTFLAT` warning), and Verilator replays all three programs with `--assert` in under 0.2 s each with 0 mismatches and zero assertion failures. The iverilog faults replay was not attempted: at the observed crawl rate it would take on the order of a day, and it would fail the same spurious asserts from the first op. Do not claim an iverilog replay unless you run it yourself and it finishes.
+
+No DUT bug remains after the fixes below — the DUT, the Python model, the independent checker and Verilator agree on all 240 ops. Three wrapper/DUT bugs were found and fixed first-hand in this run, and they are recorded honestly. First, the wrapper's captured-page index wrapped at 64 bytes: `cap_page_q[stream_byte_off_c[5:2]*32 +: 32]` is a 4-bit dword index, so the streamed dwords at offsets 64..84 overwrote the header dwords at offsets 0..20 — the first Verilator clean build failed `p_desc_layout` with `G1 nnsids=00000002` (the group 2 NSID dword landing on the group 1 nnsids field). The fix widens the slice to `[6:2]` (22 dwords, offsets 0..84); the `-Wall` `cap_page_q` unused-bits note is the same region read from the other side (the geometry asserts never read bytes 0-15, 24-31, 60-63 or 84-87). Second, the ANACAP-bit function wrapped for Persistent Loss: `{1'b0, state[1:0]} - 3'd1` gives 7, not 3, for state 4 (its low two bits are 00), so `anacap_bit(4)` read ANACAP bit 7 — clear on both controllers — and setting Persistent Loss was always rejected with 02h; the clean build then failed with 16 mismatches starting at clean op 22 (the B/G2 Persistent Loss step). The fix adds the explicit `ST_PERSISTENT_LOSS -> 3'd3` branch, in the DUT and in the wrapper mirror alike — both carried the same function, which is why no SVA fired: mirror and DUT agreed, and only the Python twin (via the sim testbench) caught it. Third, `p_rgo_layout` compared the dword at offset 48 against the constants 1 (full read) and 2 (RGO read) instead of the effective values, so the faults build failed at `finding-nsid-missing` (`full offset 48=00000003` — the planted group 1 NSID); the fix compares against `m_eff_nsid(c_ctrl, 1'b0)` for a full read and `m_eff_grpid(c_ctrl, 1'b1)` for an RGO read, matching the `p_group_ids_legal` pattern next to it. The negative control proves the assertions are live: a deliberately corrupted DUT copy (workspace scratch, removed after the run; the real DUT is untouched) that maps Change to ANACAP bit 0 instead of bit 4 lets the Change-on-B set succeed, and the clean Verilator run fails it with a SIM FAIL (MISMATCH op 47: err_code 00 != 02, status, header checksum) and a `$error` firing (`p_outputs_match: err_code 00 != 02`). The restore was verified by rebuilding all three programs from the final files (clean 58/0/65992, stress 40/0/182, faults 142/0/132209, zero SVA failures).
+
+Three program-coverage gaps are recorded, not hidden. One cover has no witness op: `c_get_log_tail` (see section 4) — the only two LPO-84 reads use NUMD 0, never NUMD 3. Two asserted rules are modelled and asserted but never exercised by the programs: no op attempts a Change-to-Change set, so the `p_transition_rules` Change→Change rejection branch never fires (the rule is in the model, the DUT and the mirror, and the SBY proof, when run, covers it); and neither stress power-cycle op (`stress-power-12`, `stress-power-21`) had a pending AEN event beforehand, so the `p_aen_pending` power-cycle-clears branch is asserted with a clear flag already clear rather than demonstrated clearing a pending one. No model bug was found in this run: the model, the checker and the Verilator replays agreed on the first full pass after the three wrapper/DUT fixes. Four environment facts were checked first-hand in this run: `python3 --version` is 3.12.3 and `node --version` is v24.22.1; `command -v verilator iverilog` resolves (installed during this run by an `apt-get update` + install that completed after a slow update; one noble-updates index fetch failed but the packages installed); and `command -v sby yosys` returns nothing. Ten decode rules are intentionally not page-wide asserts and are recorded, not hidden: the ten findings are findings, not asserts (see section 2). The model JSON deviation from #475/#476 is recorded, not hidden: the model JSON carries per-op header bytes, per-group states/chgcnts and a unit checksum only, never the full 88-byte page (see section 2) — the 88-byte page is never stored anywhere in this topic; the DUT, the wrapper, the checker and the testbench all generate its bytes algorithmically from (controller, group, state, chgcnt, plants). The twin returns zeros for the undefined tail of a NUMD-past-end read (TWIN choice, labelled — the spec leaves the tail undefined); the checker and the sim TB verify only the in-page prefix byte for byte.
+
+Lint: Verilator default lint is clean on the DUT alone and on the wrapper plus DUT (exit 0). Verilator `-Wall` on the DUT alone reports 6 warnings (1 `DECLFILENAME` — the file name does not match the module name, the wiki's `tb_` prefix convention; 3 `UNUSEDPARAM` — `SC_INTERNAL_PATH_ERROR`, `SC_CTRL_PATH_ERROR`, `SC_HOST_PATH_ERROR`, named path-code constants the DUT states for readability while the planted path error arrives as a byte; 2 `UNUSEDSIGNAL` — `csi_q`, because CSI is ignored on this page, and `off[63:32]` in `page_dword`, because the page is under 4 GiB). Verilator `-Wall` on the wrapper plus DUT reports 14 warnings (the same 1 `DECLFILENAME`, 3 `UNUSEDPARAM` and 2 `UNUSEDSIGNAL` from the DUT, plus 1 more `UNUSEDSIGNAL` — the wrapper's own `off[63:32]` in `m_page_dword` — and 7 more `UNUSEDSIGNAL`: `err_o` which the wrapper does not need, the check-copies `c_preset_scope`, `c_preset_value` and `c_span` kept for debugging, `m_v_span` which the wrapper tracks via `span_w`, and `cap_page_q` bits `[703:672,511:480,255:192,127:0]` which the geometry asserts never read; plus 1 `SYNCASYNCNET` — `rst_n` is used asynchronously in the DUT/wrapper flops and synchronously in the assert blocks). All are waived explicitly; none is a real error.
+
+### 7. Worked example: a clean run, the expected DONE cycles, and the model
+
+The worked subsystem is ANA-2, defined by this topic's clean program: two controllers, two namespaces, two ANA groups. Controller A (CNTLID 1): ANACAP 1Fh (all five states), ANATT 5 s, ANAGRPMAX 128, NANAGRPID 2, CMIC bit 3 set. Controller B (CNTLID 2): ANACAP 0Fh (all but Change), ANATT 10 s, ANAGRPMAX 128, NANAGRPID 2, CMIC bit 3 set. N1 (NSID 1) is in group 1; N2 (NSID 2) is in group 2; the ANAGRPID lives in the CSI-independent Identify Namespace data structure, bytes 7:4, 32 bits. Initial header CHGCNT is 7 on both controllers; initial per-group chgcnt is group 1 = 3, group 2 = 5, on both controllers (fixed by the model; arbitrary starting values, stated here). The initial full page (88 bytes) on controller A is `07000000000000000200000000000000010000000100000003000000000000000100000000000000000000000000000001000000020000000100000005000000000000000200000000000000000000000000000002000000` — bytes 0-7 CHGCNT 7, bytes 8-9 NGRPS 2, bytes 10-15 reserved zero; group 1 descriptor at 16 (grpid 1, nnsids 1, group chgcnt 3, state byte 32 = 01 Optimized, reserved zero, NSID list at 48 = [1]); group 2 descriptor at 52 (grpid 2, nnsids 1, group chgcnt 5, state byte 68 = 02 Non-Optimized, reserved zero, NSID list at 84 = [2]). Controller B's initial page is byte-identical except offset 32 = 02 (Non-Optimized) and offset 68 = 01 (Optimized): `07000000000000000200000000000000010000000100000003000000000000000200000000000000000000000000000001000000020000000100000005000000000000000100000000000000000000000000000002000000`. The groups-only (RGO) initial page (80 bytes) is `0700000000000000020000000000000001000000010000000300000000000000010000000000000000000000000000000200000001000000050000000000000002000000000000000000000000000000` — the 16-byte header plus two 32-byte descriptors, no NSID lists; group 1 state still at byte 32, group 2 descriptor at 48, its state at byte 64. The Get Log Page CDW10/CDW11 goldens are full read CDW10 0x00000C00 (LSP 0, LID 0Ch, RAE 0), CDW11 21 (NUMDL 21, NUMDU 0); RGO read CDW10 0x00000C01 (LSP 1), CDW11 19 (NUMDL 19); RAE 1 read CDW10 0x00010C00. The I/O status words are success 0x0000, Change 0x0606 (SCT 3 SC 03h), Inaccessible 0x0604 (SCT 3 SC 02h), Persistent Loss 0x0602 (SCT 3 SC 01h), Controller Pathing Error 0x06C0 (SCT 3 SC 60h), Host Pathing Error 0x06E0 (SCT 3 SC 70h), Internal Path Error 0x0600 (SCT 3 SC 00h), Invalid Field 0x0004, Invalid Log Page 0x0212 (SCT 1 SC 09h). The CHGCNT walk on A is 7 -> 8 (group 1 Optimized -> Change, group 1 chgcnt 3 -> 4) -> 9 (Change -> Inaccessible, chgcnt 4 -> 5) -> 10 (Inaccessible -> Change, chgcnt 5 -> 6) -> 11 (Change -> Optimized, chgcnt 6 -> 7); on B it is 7 -> 8 (group 2 Optimized -> Persistent Loss, group 2 chgcnt 5 -> 6, no Change step — B does not report Change). The AEN rule is Notice type 2h, info 03h on every state change; RAE 0 acknowledges and clears the event, RAE 1 leaves it pending; one RAE 0 read per event. Path selection is per namespace over the live paths only (Optimized/Non-Optimized); prefer Optimized, Non-Optimized is standby, Inaccessible/Persistent Loss/Change take no new I/O: initially N1 via A (Optimized) and via B (Non-Optimized), N2 via B (Optimized) and via A (Non-Optimized); after the walk N1 is via A and N2 is via A as its only live path. The clean program reproduces this subsystem from reset, one op at a time, and the model JSON records the 16 header bytes after every op, so any replay can diff the header byte for byte and the unit checksum dword for dword. The expected DONE cycles are:
+
+| Op | Name | Span | DONE cycle | Code | Status | Unit bytes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | step1-discovery | 3 | 3 | 00 | 0000 | 0 |
+| 1 | step2-header-a-full | 25 | 28 | 00 | 0000 | 88 |
+| 2 | step3-header-b-full | 25 | 53 | 00 | 0000 | 88 |
+| 3 | step4-groups-only-a | 23 | 76 | 00 | 0000 | 80 |
+| 4 | step5-groups-only-b | 23 | 99 | 00 | 0000 | 80 |
+| 5 | step6-io-n1-via-a | 3 | 102 | 00 | 0000 | 0 |
+| 6 | step7-io-n2-via-b | 3 | 105 | 00 | 0000 | 0 |
+| 7 | step8-io-n1-via-b | 3 | 108 | 00 | 0000 | 0 |
+| 8 | step9-io-n2-via-a | 3 | 111 | 00 | 0000 | 0 |
+| 9 | step10-fault-a-g1-change | 3 | 114 | 00 | 0000 | 0 |
+| 10 | step11-read-a-change | 25 | 139 | 00 | 0000 | 88 |
+| 11 | step12-io-n1-via-a-change | 3 | 142 | 03 | 0606 | 0 |
+| 12 | step13-io-n1-via-b-ok | 3 | 145 | 00 | 0000 | 0 |
+| 13 | step14-a-g1-inaccessible | 3 | 148 | 00 | 0000 | 0 |
+| 14 | step15-read-a-inaccessible | 25 | 173 | 00 | 0000 | 88 |
+| 15 | step16-io-n1-via-a-inacc | 3 | 176 | 02 | 0604 | 0 |
+| 16 | step17-io-n1-via-b-failover | 3 | 179 | 00 | 0000 | 0 |
+| 17 | step18-a-g1-change-again | 3 | 182 | 00 | 0000 | 0 |
+| 18 | step19-read-a-change2-rae1 | 25 | 207 | 00 | 0000 | 88 |
+| 19 | step20-a-g1-optimized | 3 | 210 | 00 | 0000 | 0 |
+| 20 | step21-read-a-recovered | 25 | 235 | 00 | 0000 | 88 |
+| 21 | step22-io-n1-via-a-ok | 3 | 238 | 00 | 0000 | 0 |
+| 22 | step23-b-g2-ploss | 3 | 241 | 00 | 0000 | 0 |
+| 23 | step24-read-b-ploss | 25 | 266 | 00 | 0000 | 88 |
+| 24 | step25-io-n2-via-b-ploss | 3 | 269 | 01 | 0602 | 0 |
+| 25 | step26-io-n2-via-a-standby | 3 | 272 | 00 | 0000 | 0 |
+| 26 | step27-final-read-a | 25 | 297 | 00 | 0000 | 88 |
+| 27 | step28-final-read-b | 25 | 322 | 00 | 0000 | 88 |
+| 28 | step29-final-summary | 3 | 325 | 00 | 0000 | 0 |
+| 29 | step30-bad-lid-00 | 3 | 328 | 09 | 0212 | 0 |
+| 30 | step31-bad-lid-14 | 3 | 331 | 09 | 0212 | 0 |
+| 31 | step32-lsp-02 | 3 | 334 | 02 | 0004 | 0 |
+| 32 | step33-lsp-ff | 3 | 337 | 02 | 0004 | 0 |
+| 33 | step34-lpo-misaligned | 3 | 340 | 02 | 0004 | 0 |
+| 34 | step35-lpo-past-end-full | 3 | 343 | 02 | 0004 | 0 |
+| 35 | step36-lpo-past-end-rgo | 3 | 346 | 02 | 0004 | 0 |
+| 36 | step37-lpo-80-full-ok | 5 | 351 | 00 | 0000 | 8 |
+| 37 | step38-bad-nsid-3 | 3 | 354 | 02 | 0004 | 0 |
+| 38 | step39-nsid-global-ok | 7 | 361 | 00 | 0000 | 16 |
+| 39 | step40-csi-ignored | 7 | 368 | 00 | 0000 | 16 |
+| 40 | step41-numd-past-end | 11 | 379 | 00 | 0000 | 32 |
+| 41 | step42-numd-65535 | 65539 | 65918 | 00 | 0000 | 262144 |
+| 42 | step43-io-bad-nsid-0 | 3 | 65921 | 02 | 0004 | 0 |
+| 43 | step44-io-bad-nsid-3 | 3 | 65924 | 02 | 0004 | 0 |
+| 44 | step45-set-illegal-state-0 | 3 | 65927 | 02 | 0004 | 0 |
+| 45 | step46-set-illegal-state-5 | 3 | 65930 | 02 | 0004 | 0 |
+| 46 | step47-set-illegal-state-e | 3 | 65933 | 02 | 0004 | 0 |
+| 47 | step48-set-change-on-b | 3 | 65936 | 02 | 0004 | 0 |
+| 48 | step49-set-ploss-then-optimized | 3 | 65939 | 02 | 0004 | 0 |
+| 49 | step50-set-same-state | 3 | 65942 | 00 | 0000 | 0 |
+| 50 | step51-set-anacap-0 | 3 | 65945 | 00 | 0000 | 0 |
+| 51 | step52-getlog-anacap-0 | 3 | 65948 | 09 | 0212 | 0 |
+| 52 | step53-set-anacap-1f | 3 | 65951 | 00 | 0000 | 0 |
+| 53 | step54-getlog-anacap-restored | 7 | 65958 | 00 | 0000 | 16 |
+| 54 | step55-set-group-chgcnt-42 | 3 | 65961 | 00 | 0000 | 0 |
+| 55 | step56-read-group-chgcnt-42 | 25 | 65986 | 00 | 0000 | 88 |
+| 56 | step57-set-group-chgcnt-7 | 3 | 65989 | 00 | 0000 | 0 |
+| 57 | step58-final-summary-2 | 3 | 65992 | 00 | 0000 | 0 |
+
+The model is `nvme_ana_model.py` (1480 lines): the decode rules (`anacap_bit`, `io_status`, `status_word`, the reset state, the worked subsystem ANA-2), the worked scenario as the clean program, the 40-op stress program (seed 478), and the 24 fault sequences. It emits `formal-nvme-ana-log-verification-model.json` (476146 bytes: 240 op records with the 16 header bytes after every op, plus the goldens and the totals — never the full 88-byte page) and the three op text files the sim testbench reads (`nvme_ana_ops_clean.txt`, `nvme_ana_ops_stress.txt`, `nvme_ana_ops_faults.txt`). The harness `formal_nvme_ana_verification_model.py` (87 lines) runs the model and the checker and writes `formal-nvme-ana-log-verification-trace.json` (364189 bytes, 240 records). The checksums in the op files are byte-sums mod 2^32, not SHA-256, so the SystemVerilog testbench can reproduce them exactly from the DUT outputs; the unit checksum covers the in-page prefix only, and the wrapper's SVA does the full dword comparison of the stream.
+
+### 8. Fault injection: the twenty-four fault sequences and what catches them
+
+| Sequence | Ops | What it proves |
+| --- | --- | --- |
+| `fault-wrong-lid` | 3 | `GET_LOG` with a wrong LID (00h, 14h) fails 09h and returns no unit |
+| `fault-anacap-00` | 5 | With ANACAP cleared, `GET_LOG` fails 09h; restoring ANACAP restores the page |
+| `fault-lsp` | 5 | `GET_LOG` with LSP 02h, 80h or FFh fails 02h; LSP 01h (RGO) succeeds |
+| `fault-lpo` | 6 | `GET_LOG` with LPO 2, 6, 88 (exactly the page end) or 80 under RGO fails 02h; LPO 84 with NUMD 0 succeeds (the last dword) |
+| `fault-nsid` | 6 | `GET_LOG` with NSID 1 or 2 fails 02h; NSID 0xFFFFFFFF (global) succeeds; I/O with NSID 0 or 3 fails 02h |
+| `fault-numd-past-end` | 4 | `GET_LOG` with NUMD 7 at the tail, and NUMD 65535 at LPO 0 and at the tail, succeeds — reading past the end is not an abort |
+| `fault-csi-ignored` | 4 | `GET_LOG` with CSI 1, 2 or FFh succeeds — CSI is ignored on this page |
+| `fault-rae-misuse` | 8 | Two RAE 0 reads for one event: the first acknowledges, the second is a plain read; an RAE 1 read leaves the event pending and a later RAE 0 read clears it |
+| `fault-illegal-state` | 8 | Planting an illegal descriptor state (0, 5, 0xE) raises `f_desc_state_wrong` on the read |
+| `fault-change-on-b` | 5 | Planting Change on B (ANACAP 0Fh) raises `f_desc_state_wrong`; setting Change on B is rejected 02h |
+| `fault-grpid` | 6 | Planting a descriptor grpid of 0 or 129 (> ANAGRPMAX 128) raises `f_desc_grpid_wrong` |
+| `fault-ngrps` | 6 | Planting NGRPS 3 (> NANAGRPID 2) or 0 raises `f_ngrps_wrong` |
+| `fault-nsid-partition` | 6 | Planting a duplicated NSID (group 2 = 1) or a missing NSID (group 1 = 3) raises `f_nsid_partition_wrong` |
+| `fault-chgcnt-plants` | 6 | Planting a stale per-group chgcnt raises `f_desc_chgcnt_wrong`; clearing the plant restores the clean read |
+| `fault-reserved` | 8 | Planting a nonzero reserved byte in the header, in group 1's descriptor or in group 2's descriptor raises `f_reserved_nonzero` |
+| `fault-change-past-anatt` | 5 | Holding a group in Change for 2x ANATT (100 cycles on A) raises `f_change_past_anatt`; settling to Optimized clears it |
+| `fault-ploss-terminal` | 5 | Persistent Loss never leaves: setting Optimized or Change on a Persistent Loss group is rejected 02h; I/O to it returns 01h SCT 3 |
+| `fault-io-wrong-code` | 9 | A planted path error overrides the state-implied code with 60h, 70h or 00h (status 0x06C0/0x06E0/0x0600) and raises `f_io_path_code_wrong`; clearing the plant restores the state-implied code |
+| `fault-stale-chgcnt` | 7 | Planting a stale header CHGCNT (7, behind the consumed 8) raises `f_header_chgcnt_wrong` and does not move the consumed CHGCNT backwards |
+| `fault-both-paths-dead` | 8 | With both paths to N1 Inaccessible, I/O down either returns 02h SCT 3; restoring Optimized/Non-Optimized restores I/O |
+| `fault-reads-no-side-effect` | 3 | Two identical full reads return identical unit checksums — reading never changes state |
+| `fault-summary-unchanged` | 5 | A `SUMMARY` changes no state — the header and a full read are identical before and after |
+| `fault-rgo-boundary` | 5 | RGO LPO 76 succeeds (the last RGO dword), RGO LPO 80 fails 02h (the RGO page end); full LPO 84 succeeds, full LPO 88 fails 02h |
+| `fault-reset-state` | 9 | `CONFIG` reset restores the worked state (ANACAP 1Fh/0Fh, ANATT 5/10, states, header CHGCNT 7, group chgcnts 3/5); a full read of each controller after it matches the initial page |
+
+Every sequence starts with a `CONFIG` reset op, so each proves its rule from a known state. The ten finding sequences are the ones that prove the decode rules as findings: each plants a violation the page-wide assert would have to fail on, and checks the flag instead.
+
+### 9. Reading an SBY verdict
+
+Run `./run_sby_nvme_ana.sh` from `hidden_files`. It checks that `sby` is installed and exits 1 with "SBY NOT INSTALLED: no proof run, no verdict claimed" if it is not (the state of this run). With SBY installed it runs mode `prove` at depth 196617 with the default engines and expects PASS: all thirty-four asserts hold and all forty-three covers are hit. If SBY reports FAIL, the failing property name and the counterexample trace name the violated rule — re-run the Python twin on the same op to see whether the model or the DUT disagrees, and check the trace against the background topic's rule before touching the property. If SBY reports UNKNOWN (timeout at depth 196617), raise the depth in the `.sby` file — the 3x rule is a starting bound, not a ceiling — and re-run; do not lower the depth to make the run finish. If SBY reports a cover as unreachable, check the witness list in section 4 first: a cover the programs exercise is reachable, so an unreachable report points at a property or mirror bug, not at the cover — except `c_get_log_tail`, which has no witness op in the programs (see section 4) and is reachable only by driving an LPO-84 NUMD-3 read.
+
+### 10. Pitfalls
+
+- The descriptor is 32 bytes, not 16 — grpid bytes 3:0, nnsids bytes 7:4, per-group chgcnt bytes 15:8, state byte 16, reserved bytes 17-31, NSIDs from byte 32; a decoder that reads the state at byte 4 reads the nnsids field, and a decoder that reads NSIDs at byte 16 reads the state byte plus reserved bytes.
+- Change is 0xF, not 5 — states 5-0xE are reserved/invalid and state 0 is invalid; a host that treats Change as 5 will never see a transition, and a host that accepts state 5 will route I/O by a reserved value.
+- The ANACAP bit map is bit 0 Optimized, bit 1 Non-Optimized, bit 2 Inaccessible, bit 3 Persistent Loss, bit 4 Change — NOT bit 0 Non-Optimized, bit 1 Inaccessible, bit 2 Persistent Loss, bit 3 Change; controller A (all five states) is 1Fh and controller B (all but Change) is 0Fh, and ANACAP 00h means no ANA at all.
+- The path codes are Controller Pathing Error 60h and Host Pathing Error 70h — NOT 04h/05h; a host that checks for 04h/05h will never match the 60h/70h the controller returns (the 00h/01h/02h/03h ANA codes are unchanged).
+- The page lengths are full 88 bytes (NUMDL 21) and RGO 80 bytes (NUMDL 19) — NOT 56/48; a host that reads only 56 bytes never sees group 2's NSID at byte 84.
+- The state byte offsets in the initial full page are 32 (group 1) and 68 (group 2) — NOT 20/40; under RGO they are 32 and 64.
+- The per-group CHGCNT is a property the background topic never had — each descriptor carries its own change count (bytes 15:8), +1 exactly when THAT group's state changes, while the header CHGCNT is +1 on EVERY group state change; a host that polls only the header CHGCNT cannot tell which group moved.
+- A wrong LID aborts 09h Invalid Log Page (SCT 1), not 02h — 02h is Invalid Field, and the two are not interchangeable on this page.
+- Without ANACAP (ANACAP 00h), the page is unsupported — `GET_LOG` aborts 09h, while the Identify fields still read; a host that assumes the page exists on every controller will fail on one without ANA.
+- LSP bit 0 (RGO) is the only LSP bit on this page; every other LSP bit set aborts 02h — a host that packs a flag into the upper LSP bits will fail every read.
+- LPO must be dword-aligned and inside the page — a misaligned LPO or an LPO past the end aborts 02h, while a NUMD that runs past the end succeeds (the tail streams as zero).
+- NSID must be 0 or 0xFFFFFFFF (global) for `GET_LOG` — any other NSID aborts 02h, because the page is controller-scoped, not namespace-scoped; an I/O takes NSID 1 or 2 only.
+- Change is bounded by ANATT — a group in Change settles within ANATT (5 s on A, 10 s on B); a host that waits longer than 2x ANATT for a settle is waiting on a controller that has already violated the bound, and the finding, not the state, says so.
+- Persistent Loss is terminal — a group in Persistent Loss never leaves it; a host that retries the same path hoping for recovery will wait forever, and must fail over permanently.
+- Change never settles in Change — a group leaving Change lands in Optimized, Non-Optimized, Inaccessible or Persistent Loss; a host that sees Change twice in a row without an intervening settle is looking at a controller bug, not a slow transition.
+- An I/O down a dead path returns the Path status word, not a retryable generic error — Change 03h, Inaccessible 02h, Persistent Loss 01h, all SCT 3; a host that treats 01h/02h/03h as generic failures will retry I/O the controller has already refused.
+- A successful RAE 0 read acknowledges and clears the ANA change event — RAE 1 leaves it pending, and one RAE 0 read clears exactly one event; a host that reads with RAE 1 forever will keep seeing the same event, and a host that reads twice with RAE 0 for one event will find the second read clears nothing.
+- The consumed CHGCNT only advances — a stale planted CHGCNT does not move it backwards; a host that replays an old CHGCNT expecting the controller to rewind will find the event already consumed.
+- Reading the log page never changes any ANA state, chgcnt or AEN flag except the RAE 0 acknowledgement — a host that re-reads the page to check for side effects will find everything unchanged, by design.
+- NUMD past the end succeeds — the controller returns the page with zeros for the past-end tail (TWIN choice, labelled); a driver that treats the tail as an error will refuse a read the spec says succeeds, and the twin returns zeros there.
+- CSI is ignored on this page — a `GET_LOG` with CSI != 00h succeeds, because the page defines no CSI-dependent content; a testbench that rejects a nonzero CSI is thinking of another page.
+- The ANACAP bit for Persistent Loss is bit 3, and the `anacap_bit` function must map state 4 to bit 3 explicitly — the low-two-bits arithmetic `{state[1:0]} - 1` wraps to 7 for state 4 (see section 6); a checker that reuses that arithmetic will reject every Persistent Loss set.
+- The captured-page index must cover 22 dwords — a 4-bit dword index wraps at offset 64 and overwrites the header (see section 6); a wrapper that captures with `[5:2]` will fail its own geometry asserts on any full read.
+- CSE is bits 18:16, not bits 6:5 — the #472 correction stands, and this topic never reintroduces "bits 6:5".
+- Namespace Attachment is opcode 15h, not 11h — 11h is Firmware Image Download; the #472 correction stands.
+- The FID numbering of #473's run brief was wrong — NVMe 2.0d Figure 317 is authoritative: Software Progress Marker is 80h, Host Identifier 81h, Reservation Notification Mask 82h, Reservation Persistence 83h, Namespace Write Protection Config 84h, Enhanced Controller Metadata 7Dh, Controller Metadata 7Eh, Namespace Metadata 7Fh.
+
+### Summary
+
+Topic #481 proves the NVMe ANA log page (LID 0Ch) as a cycle-level checker: the 32-byte descriptor decode, the per-group change count, the 0Fh Change state, the ANACAP bit map, the RGO groups-only read, the Path status codes, the AEN / RAE handshake and the read-only cross-check, and the ten decode findings. The Python twin runs 240 ops in 198609 cycles with 0 violations across 13818 checker assert executions; Verilator replays all three programs with `--assert` with 0 mismatches and 0 SVA failures, and iverilog does not complete a replay in this environment (see section 6 — it is not claimed); the negative control proves the ANACAP-Change assertion is live. The SBY proof is staged at depth 196617 and still to be run.
+
+### Sources
+
+- libnvme master, `src/nvme/types.h` — the ANA decode verified first-hand this run (`NVME_LOG_LID_ANA` 0x0c, `struct nvme_ana_log` (chgcnt, ngrps, 16-byte header), `struct nvme_ana_group_desc` (grpid, nnsids, per-group chgcnt, state byte 16, reserved 31:17, NSIDs from byte 32), `enum nvme_ana_state` (Optimized 0x1, Non-Optimized 0x2, Inaccessible 0x3, Persistent Loss 0x4, Change 0xF), `enum nvme_id_ctrl_anacap` (bit 0 OPT, bit 1 NON_OPT, bit 2 INACCESSIBLE, bit 3 PERSISTENT_LOSS, bit 4 CHANGE, bit 6 GRPID_NO_CHG, bit 7 GRPID_MGMT), the Path status codes (SCT 3h: 0x00/0x01/0x02/0x03, 0x60, 0x70, 0x71), the Identify Controller fields (anatt, anacap, anagrpmax, nanagrpid), and `NVME_ANA_LOG_RGO` (1 << 0)).
+- Linux kernel master, `include/linux/nvme.h` — independent confirmation of every ANA value above (`enum nvme_ana_state` with CHANGE 0x0f, `struct nvme_ana_group_desc`, `struct nvme_ana_rsp_hdr`, `NVME_ANA_LOG_RGO`), the AEN values (`NVME_AER_NOTICE_ANA` 0x03, Notice type 2, AEN bit 11, Feature 0Bh), `NVME_CTRL_CMIC_ANA` (CMIC bit 3), and the 2018 commit 8b92d0e3 ("nvme.h: fixup ANA group descriptor format") recording the TP 4004 move of the first NSID from byte 24 to byte 32.
+- NVMe Base Specification 2.0e (2024-07-29), §5.2.13 — the Get Log Page legality rules (unsupported LID 09h, reading past the end, LPO past the end 02h, CSI ignored).
+- NVMe Base Specification 2.0, §5.16.1.8 and §8.9 — the ANA log page, the ANA group states and the ANACAP/ANATT/ANAGRPMAX/NANAGRPID Identify fields.
+- The background NVMe ANA topic in this wiki's corpus — the worked subsystem ANA-2, the dual-controller failover walk, the path table and the ANATT timing this topic reuses with corrected numbers (its 16-byte descriptor, Change 5, ANACAP 0Fh/07h, path codes 04h/05h, 56/48-byte pages and state offsets 20/40 are WRONG — all corrected here).
+- Topic #477 (Formal NVMe Boot Partition verification) — the twin-checker pattern, the op-program structure and the SBY depth rule this topic carries.
+- Topic #480 (Formal NVMe Predictable Latency Per NVM Set Log verification) — the twin-checker pattern and the 2.0 CDW packing this topic carries.
+- Topic #472 (Formal NVMe Command Effects Log verification) — the CSE bits 18:16 and Namespace Attachment 15h corrections.
+
+## Formal NVMe Predictable Latency Event Aggregate Log verification — proving the Predictable Latency Event Aggregate log page (Log Identifier 0Bh), the entry count, the ascending NVM Set Identifier order, the per-set event bitmaps, the RAE clear rule, and the testbench for proving per-set predictable-latency event reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Predictable Latency Event Aggregate Log verification · Date: 2026-12-09*
+
+### What it is / when you reach for it
+
+Formal NVMe Predictable Latency Event Aggregate Log verification (topic #482) is the nineteenth topic of the formal NVMe log-page family after #464 (Firmware Update Download/Commit), #465 (SMART / Health Information), #466 (Error Information Log), #467 (Persistent Event Log), #468 (Firmware Slot Information Log), #469 (Changed Namespace List Log 04h), #470 (Changed Allocated Namespace List Log 1Ch), #471 (Device Self-test Log 06h), #472 (Command Effects Log 05h), #473 (FID Supported and Effects Log 12h), #474 (MI Commands Supported and Effects Log 13h), #475 (Supported Log Pages Log 00h), #476 (Command and Feature Lockdown Log 14h), #477 (Boot Partition Log 15h), #478 (Endurance Group Information Log 09h), #479 (Reservation Notification Log 80h), #480 (Predictable Latency Per NVM Set Log 0Ah) and #481 (Asymmetric Namespace Access Log 0Ch); it proves the rules of the Predictable Latency Event Aggregate log page (Log Identifier 0Bh) — the page that lists the NVM Sets with a pending predictable-latency event: an 8-byte entry count followed by one 2-byte NVM Set Identifier per entry, in ascending order, the page byte size 8 plus 2 times the count, zero-padded to 512 bytes in this twin — the EE-gated membership rule (a set is listed if and only if it has an enabled pending event, `(event_type & ee) != 0`; a latched-but-disabled event does not list the set), the count rule (the count field equals the number of entries), the ascending-order rule (entries strictly ascending by NVM Set Identifier, with the 13/17/27 example from the spec), the no-zero-entry rule (no entry is ever 0h), the AER rule (Notice 04h is raised exactly when a set newly joins the aggregate — never for a second event on a set already listed, never for a latched-but-disabled event), the AER clear rule (Notice 04h is cleared only by a successful 0Bh read with RAE=0 — a 0Ah read with RAE=0 clears the set's events and its aggregate entry but leaves the AER pending, and a 0Bh read with RAE=1 retains it), the read-never-removes rule (a 0Bh read never removes entries, whatever RAE carries), the 2044 maximum entries (the aggregate page is at most 4 KiB, a spec fact stated here, not proved by the 3-set twin), and the Get Log Page legality rules for a page whose size varies with the count (LPO 8 is past the end of an empty aggregate, LPO 14 is past the end of a 3-entry aggregate) — for a predictable-latency-event-aggregate checker. The DUT is `nvme_pl_event_aggregate`, an original predictable-latency-event-aggregate checker written for the wiki — no copied IP — that holds three NVM Sets (NSETIDMAX 3, from the #451 worked configuration: 2 Endurance Groups, 3 sets, 4 namespaces), each with its PLME flag, DTWIN/NDWIN durations, DTWIN Reads/Writes/Time Typical values, Enable Event mask, window state, latched Event Type, reads/writes used, DTWIN/NDWIN elapsed counters and AER pending flag, plus the selected set, the latched page and the snapshot page, and answers seven op kinds: `GET_LOG` (Get Log Page, one dword per cycle streamed from the pre-op snapshot page starting at LPO, zero past the end of the page; span 3 + (NUMD + 1)), `IO` (a read or write against a namespace, mapped NS1→set 1, NS2→set 2, NS3→set 3, NS4→set 1; a namespace outside 1..4 aborts 0Bh Invalid Namespace), `SET_FEATURE` (Features 13h and 14h), `GET_FEATURE` (Features 13h and 14h read-back), `CONFIG` (a test-mode op: reset to the worked state, set a set's PLM configuration, or plant an event value directly), `TICK` (advance the abstract clock up to 255 ticks per op, splitting at every window boundary; span 3 + capped tick count) and `SUMMARY` (discovery dump, no state change). The clean program runs 83 ops (3,187 cycles: the discovery dump, the empty aggregate and its count-only read, the LPO-8 past-end abort on the empty aggregate, full-page reads of all three sets, the partial reads, the reads-600/writes-300 budget walk, the reads-400 exceed into NDWIN with the aggregate growing to [1] and the AER raised, the 0Bh RAE=0 AER clear, the RAE=1 retain / RAE=0 clear pair, the tick-40 silent return, the writes-500 exceed with the C3 pair (a 0Ah RAE=0 read clears the events but the AER stays pending, a 0Bh RAE=1 read retains it, a 0Bh RAE=0 read clears it), the tick-200 split that returns set 1 twice and re-exceeds it mid-tick, the Feature 13h/14h enable of the disabled set 2, the reads-100 set 2 into NDWIN, the aggregate growing to [1, 2, 3] with the count-only, entries and last-entry slices, the EE-drop / EE-restore pair that takes set 1 out of the aggregate and puts it back, the illegal cases, the Get Feature goldens, the PLME=0 disable of set 1, and the final summary); the stress program runs 40 deterministic ops (66,052 cycles, seed 481) with 26 successes, 1 raise of 09h, and 13 raises of 02h; the fault program runs 175 ops in 28 sequences (70,146 cycles), of which 146 complete with code 00h, 5 raise 09h, 22 raise 02h and 2 raise 0Bh — and the code-00h faults are the ones that prove the state rules (the EE gating, the count and order, the newly-added AER, the 0Bh-only AER clear, the read-never-removes rule, the window transitions, the silent return, the RAE clear, the disabled-set zeros, the event-bit bounds) rather than merely failing loudly. You reach for it when a driver that reads the 0Ah page per set is not enough: the 0Ah page tells you what happened to one set, but only the 0Bh aggregate tells you which sets need attention at all — a host that polls every set's 0Ah page instead of reading the aggregate wastes a read per set per poll; a host that treats the aggregate as "sets with any latched event" will chase sets whose events are disabled and will never fire; a host that expects an AER for every newly latched event will get a second notice for a set it already knows about and will re-read the 0Ah page for nothing; a host that reads the 0Ah page with RAE=0 expecting the AER to clear will find the notice still pending and will poll forever; a host that reads the aggregate with RAE=0 expecting the entries to clear will find them still there; a host that reads the count field as a byte count will size its buffer at 3 bytes for 3 entries instead of 14; a host that reads LPO 8 on an empty aggregate expecting the count will get 02h Invalid Field, because the empty page is only 8 bytes long; and a host that packs PLME into CDW11 bit 16 (as this topic's twin first did) will enable nothing, because PLME is CDW12 bit 0 and CDW11 bits 15:0 carry the NVM Set Identifier. The proof is written, model-checked, and waiting on its SBY run (see the honesty note in section 6). This topic CORRECTS #480 on three points, verified first-hand this run from the NVMe 1.4 §5.14.1.11 / NVMe 2.0 §5.16.1.12 spec text quoted in the "Notes on NVMe Log Pages" page and from libnvme master `src/nvme/types.h`: **K1** — aggregate membership is EE-gated, `(event_type & ee) != 0`: #480 derived the aggregate as "sets with ANY latched event bit" and listed a set with latched-but-disabled events; in #480's own programs the distinction never showed (EE was 0xC007 wherever events latched), so no #480 golden changes, but the rule was wrong. **K2** — the AER fires only on a NEWLY ADDED entry: #480 raised the AER whenever a latched bit's EE bit was set, even when the set was already in the aggregate and merely latched a second event; the rule is a set transition from not-in-aggregate to in-aggregate. **K3** — the AER is cleared only by a 0Bh read with RAE=0: #480 also cleared a set's AER on a 0Ah RAE=0 read; a 0Ah RAE=0 read removes the set from the aggregate and clears its events but leaves the AER pending, a 0Bh read with RAE=1 retains it, and a 0Bh read never removes entries. This topic carries the family corrections it inherits and does not reintroduce: CSE is bits 18:16 (the #472 correction — "bits 6:5" never appears in this topic), Namespace Attachment is opcode 15h, not 11h, and the FID numbering is per NVMe 2.0d Figure 317. It adds the LID 0Bh corrections verified first-hand this run: the aggregate page is `struct nvme_aggregate_predictable_lat_event` (an 8-byte count plus `__le16 entries[]` in ascending order, at most 2044 entries), the ordered-list rule with the 13/17/27 example, the no-zero-entry rule, the newly-added AER rule, the 0Ah RAE=0 removal rule, and the AER Notice 04h cleared by reading the 0Bh aggregate with RAE=0 (Figure 152). This topic builds on the background NVMe Endurance Groups and NVM Sets topic in this wiki's corpus, which established the Endurance Group / NVM Set hierarchy this topic's page reports over, on #451 (Formal NVMe Endurance Groups and NVM Sets verification), which established the worked configuration (NSETIDMAX 3, ENDGIDMAX 2, 2 groups, 3 sets, 4 namespaces) and the aggregate not-clearing rule this topic reuses, on #479 (Formal NVMe Reservation Notification Log verification), which established the twin-checker pattern, the op-program structure, the SBY depth rule and the 2.0 CDW packing this topic carries, and on #480 (Formal NVMe Predictable Latency Per NVM Set Log verification), whose twin mechanism, window machine, op-program structure and 2.0 CDW packing this topic carries and whose three aggregate/AER rules this topic corrects; this topic proves the same class of rules as a cycle-level checker, plus the 0Bh aggregate page decode, the EE-gated membership, the count and ascending-order rules, the newly-added AER and the 0Bh-only AER clear no earlier formal topic proves.
+
+### 1. Versions pinned: SBY 0.71 / Yosys 0.71
+
+| Tool | Version | Where it is pinned |
+| --- | --- | --- |
+| SBY | 0.71 | Family-staged version; the `.sby` file pins mode, depth and engines, not a version string (see below) |
+| Yosys | 0.71 | Family-staged version; same `.sby` file (the `read_verilog -sv` and `prep` steps) |
+| Python | 3.12.3 | Verified first-hand this run (`python3 --version`) |
+| iverilog | 12.0 | Verified first-hand this run; compiles the DUT, wrapper and sim TB (exit 0, 87 `sorry` constant-select notes); the replay is impractical at ~0.27 s/cycle in this environment (see section 6) |
+| Verilator | 5.020 | Verified first-hand this run; default lint counts and the simulation replay with `--assert` are in section 6 |
+| Node | v24.22.1 | Verified first-hand this run (`node --version`) |
+
+The `.sby` file pins mode `prove`, depth 196617 and engines `smtbmc`; it carries no SBY/Yosys version string, and neither does #480's — the 0.71 figure is the version the family stages against, stated here as the family convention, not as a string the file pins. iverilog 12.0 and Verilator 5.020 were verified first-hand this run with `command -v` (both resolve; the Dec 7 `/usr/bin` installs survived this VM replacement), and `command -v sby yosys` returns nothing. Do not trust a worker claim that the tools are installed — check with `command -v` first-hand.
+
+### 2. What formal proves about an NVMe predictable-latency-event-aggregate checker — and what it does not
+
+| Property | What it proves | Witness |
+| --- | --- | --- |
+| `p_geometry` | A successful `GET_LOG` returns exactly (`numd` + 1) times 4 bytes; a full-page read NUMD 127 returns exactly 512 | Clean op 4 (512 bytes) and clean op 65 (516 bytes, NUMD 128) |
+| `p_page_layout` | Byte 1 and bytes 4–31, 72–127, 152–511 always read zero; NDWIN Time Minimum High (bytes 56–63) reads zero | Clean op 4 (set 1 page, checksum 0x4b1) |
+| `p_page_decode` | The displayed page decodes from the DUT state outputs field by field | Clean op 4 (status 1, event 0, dtwin_rt 1000, dtwin_wt 500, dtwin_tmax 100, ndwin_tmin_lo 40) |
+| `p_disabled_zero_estimates` | A disabled set reports status 0 with zero estimates (F5) | Clean op 5 (read set 2 while DISABLED) and clean op 79 (read set 1 after PLME=0) |
+| `p_ndwin_tmin_decode` | NDWIN Time Minimum High reads zero and Low reads the set's NDWIN value | Clean op 6 (set 3 page, ndwin_tmin_lo 200) |
+| `p_wrong_lid_09` | A `GET_LOG` with the wrong LID aborts 09h Invalid Log Page (SCT 1) | Clean ops 51, 52, 53 (LID 09h, 80h, 00h) |
+| `p_nsid_02` | A bad NSID aborts 02h | Clean ops 60, 61 |
+| `p_lsi_02` | A wrong LSI (0, 4, FFFFh on a 0Ah read; nonzero on a 0Bh read) aborts 02h | Clean ops 56, 57, 58, 59 |
+| `p_lpo_02` | A misaligned LPO or an LPO past the end of the page aborts 02h | Clean ops 54, 55 (and clean ops 3 and 44 on the aggregate) |
+| `p_lsp_02` | A nonzero LSP aborts 02h | Clean op 63 |
+| `p_csi_ignored` | CSI has no effect on this page — an otherwise legal `GET_LOG` succeeds whatever CSI carries | Clean op 64 |
+| `p_numpastend_success` | A NUMD that runs past the end of the page succeeds (the tail streams as zero) | Clean op 65 (NUMD 128 at LPO 0, unit 516 bytes) and faults op 17 (NUMD 65535, unit 262144 bytes, span 65539) |
+| `p_io_invalid_ns` | An IO namespace outside 1..4 aborts 0Bh Invalid Namespace | Clean ops 71, 72 (NSID 0, 5) |
+| `p_read_exceed` | Reads reaching DTWIN Reads Typical latch READ_WARN + EXCEEDED and move the set to NDWIN | Clean op 14 (reads 400, event 0x4001) |
+| `p_write_exceed` | Writes reaching DTWIN Writes Typical latch WRITE_WARN + EXCEEDED and move the set to NDWIN | Clean op 27 (writes 500, event 0x4002) |
+| `p_time_exceed` | A TICK reaching DTWIN Time Maximum latches TIME_WARN + EXCEEDED and moves the set to NDWIN | Clean op 32 (tick-200, sets 1 and 3, event 0x4004) |
+| `p_ndwin_return_silent` | A TICK that returns a set from NDWIN to DTWIN zeroes the budget counters (reads/writes/ndwin_elapsed) and adds no event bit BY THE RETURN | Clean op 23 (tick-40 returns set 1) and clean op 32 (tick-200 returns set 1 twice) |
+| `p_disabled_no_budget` | IO against a DISABLED set consumes no budget and sets no warning | Fault `fault-disabled-zero-estimates` |
+| `p_rae_clears_events` | A successful 0Ah read with RAE=0 clears that set's latched events and removes it from the aggregate; RAE=1 retains both | Clean ops 19–22 (RAE=1 retains, RAE=0 clears) |
+| `p_rae0_keeps_aer` | A successful 0Ah read with RAE=0 leaves the set's pending AER pending (K3) | Clean ops 29–30 (0Ah RAE=0 clears the events, the AER stays pending through the aggregate read) |
+| `p_agg_read_no_remove` | A 0Bh aggregate read never removes entries, whatever RAE carries (F4) | Clean ops 16, 17, 20, 22 and fault `fault-agg-read-no-remove` |
+| `p_agg_ee_gated` | A set is in the aggregate if and only if it has an enabled pending event — `(event_type & ee) != 0` (F6, K1) | Clean ops 47–50 (EE drop takes set 1 out, EE restore puts it back) and fault `fault-agg-ee-gating` |
+| `p_aer_new_entry_only` | The AER is raised exactly when a set newly joins the aggregate — never for a second event on a set already listed, never for a latched-but-disabled event (F8, K2) | Fault `fault-aer-new-entry-only` (second event on listed set 1 raises nothing; set 3 joining raises it) |
+| `p_aer_clear_only_agg_rae0` | The AER is cleared only by a successful 0Bh read with RAE=0 — a 0Ah RAE=0 read leaves it pending, a 0Bh RAE=1 read leaves it pending (F9, K3) | Clean ops 29–31 and fault `fault-aer-clear-only-agg-rae0` |
+| `p_agg_page_decode` | The aggregate page lists the entries in ascending NVM Set Identifier order with its count field equal to the number of entries and no entry zero (F7) | Clean op 41 (aggregate [1, 2, 3], count 3) |
+| `p_agg_count` | The aggregate page's count field equals the number of entries | Clean op 41 (count 3) and clean op 42 (count-only read, unit 8 bytes) |
+| `p_agg_ascending` | The aggregate entries are strictly ascending NVM Set Identifiers | Fault `fault-aggregate-order` (plants sets 3, 1, 2 in that order; reads [1, 2, 3]) |
+| `p_agg_no_zero` | No aggregate entry is ever 0h | Fault `fault-agg-no-zero` (a planted zero event leaves the aggregate empty) |
+| `p_agg_page_size` | The aggregate page byte size is 8 plus 2 times the entry count | Clean op 1 (empty aggregate, 8 bytes) and clean op 41 (3 entries, 14 bytes) |
+| `p_feat_goldens` | Get Feature 13h/14h returns the twin-assigned DW0/DW1 packing | Clean ops 74–77 |
+| `p_feat_bad_fid` | Any other FID aborts 02h | Clean ops 66–70 |
+| `p_findings_match` | The five DUT finding outputs match the mirror | Fault `fault-event-bits-undefined` and fault `fault-exceeded-alone` |
+| `p_done_exact` | `done_o` pulses exactly at `op_start` + span | Clean op 0 (span 3, DONE 3) and clean op 32 (span 203, DONE 1847) |
+| `p_span_bound` | Every span is 3 to 65539 | Clean op 32 (span 203) and faults op 17 (span 65539) |
+| `p_reset_state` | Reset restores the worked state: set 1 PLME=1 DTWIN, set 2 DISABLED, set 3 PLME=1 NDWIN | Fault `fault-reset-state` |
+| `p_outputs_match` | Every DUT output matches the mirror at `done_o` | Clean op 4 (page, DW0/DW1, checksums) |
+| `p_summary_unchanged` | A `SUMMARY` changes no state | Clean op 82 and fault `fault-summary-unchanged` |
+| `p_reads_no_side_effect` | A `GET_LOG` changes no set state except the RAE=0 event clear | Clean op 13 (read after reads-600/writes-300 changes only the estimates) |
+| `p_stream_dword` | Each streamed dword matches the pre-op snapshot page at its byte offset | Clean op 4 (128 dwords) |
+| `p_stream_last` | `data_last` is exactly on the last dword | Clean op 4 and clean op 65 |
+| `p_stream_valid` | `data_valid` is exactly in STREAM | Clean op 4 |
+| `p_stream_count` | Exactly (`numd` + 1) dwords are streamed | Clean op 4 (128) and faults op 17 (65536) |
+
+What formal does **not** prove: no SBY verdict exists yet (the engines are not installed — see section 6), so the universal claims above are proved by the Python twin, the independent checker, and the wrapper-drive simulation, and the SBY proof is still to be run. The twin models the NVMe 2.0e baseline with the seven labelled deviations carried from #480, each stated as a correction the article states rather than a silent assumption. **C1:** the twin puts PLME in CDW11 bit 16; the spec (§5.27.1.16, Figures 351–352) puts the NVM Set Identifier in CDW11 bits 15:0 and PLME in CDW12 bit 0 — the article states the spec layout, the twin's encoding is its own. **C2:** the twin's Feature 14h carries DTWIN in CDW12 and NDWIN in CDW13 as host-set durations; the spec (§5.27.1.17, Figures 354–355) carries only Window Select in CDW12 bits 2:0 — there are no host-set DTWIN/NDWIN durations. **C3:** the twin moves DISABLED → DTWIN on PLME set; the spec says the controller shall be in NDWIN on a successful enable. **C4:** the time fields are in milliseconds (§5.16.1.11); the twin's abstract tick stands in for 1 ms. **C5:** the AER Notice is 04h (Figure 152), not twin-assigned. **C6:** the twin drives the page's Typical/Maximum fields (dtwin_rt/wt/tmax, ndwin_tmin) from the host-configured thresholds; the spec says Typical/Maximum/Minimum are static worst-case device values, distinct from the host warning thresholds. **C7:** the twin's Get Features returns DW0=ee, DW1=dtwinrt[31:0] (13h) and DW0=DTWIN, DW1=NDWIN (14h); the spec says Get Features 13h returns Figure 352 attributes (PLME bit) in CQE DW0 plus the Deterministic Threshold Configuration data structure, and 14h returns Figure 355 (Window Select) in DW0. Beyond C1–C7, the twin-assigned items are: IO targets a set via namespace (NS1→set 1, NS2→set 2, NS3→set 3, NS4→set 1; NSID outside 1..4 aborts 0Bh); LSP unused (nonzero → 02h); NUMD past end succeeds with a zero tail; DTWIN_EXCURSION (bit 15) is never latched by the twin; estimates are zero when DISABLED except dtwin_rt/wt/tmax, which still report the configured thresholds; TICK splits at window boundaries (up to 255 ticks per op); AER is tracked only as a pending flag (one per set in the twin, mirroring #480's record format — the real notice is a single controller-level Notice 04h); the aggregate page is zero-padded to 512 bytes so its checksum is comparable with a 512-byte page checksum (the padding contributes nothing to a byte sum); the DUT streams the page from the pre-op snapshot (a 0Ah RAE=0 read clears the events at the execute edge, but the host receives the pre-clear page); the EE mask can change under a set that already has latched events (Set Feature 13h) and the aggregate follows the derived rule immediately — a set whose enabled events drop to zero leaves the aggregate with no AER raised (removal is not a newly added entry). The twin's findings to prove are **F1** event bits 3–13 never set; **F2** a 0Ah read with the wrong LSI (0 or > NSETIDMAX) aborts 02h, and a 0Bh read with a nonzero LSI aborts 02h; **F3** budget exhaustion sets EXCEEDED plus the specific warning; **F4** the 0Bh aggregate never clears on read; **F5** a disabled set reports status 0 with zero estimates; **F6** a set is in the aggregate if and only if it has an enabled pending event — `(event_type & ee) != 0`; **F7** the aggregate page's count field equals the number of entries, the entries are strictly ascending NVM Set Identifiers, and no entry is 0; **F8** the AER is raised exactly when a set newly joins the aggregate — never for a second event on a set already listed, never for a latched-but-disabled event; **F9** the AER is cleared only by a successful 0Bh read with RAE=0 — a 0Ah RAE=0 read leaves it pending, a 0Bh RAE=1 read leaves it pending. The findings are seven in the Python model, but the DUT exposes only five finding outputs (`f_event_bits_undefined`, `f_exceeded_without_warning`, `f_disabled_nonzero_estimates`, `f_estimate_over_threshold`, `f_counter_past_threshold_in_dtwin`); the two aggregate findings (`f_agg_member_no_enabled_event`, `f_agg_page_decode`) are model/checker-level invariants, proved by the aggregate asserts (`p_agg_ee_gated`, `p_agg_page_decode`, `p_agg_count`, `p_agg_ascending`, `p_agg_no_zero`) plus the checker, not by DUT outputs — the wrapper header's "five findings" is the DUT-output count, not the model count, and the article states both. The `assume` is `a_stable_inputs`, implemented as two `assume (` statements in one `always` block: the driver holds the setup stable from `op_start` until `done_o`, drives `op_start` only in IDLE or DONE, and presents no other legality — formal may drive any op, legal or not; the DUT must answer `done_o` with the verdict the rules demand, including 09h for a wrong LID, 02h for a bad field, 0Bh for a bad namespace, and it must never answer 09h for a legal read, because the page is supported whenever the host is valid.
+
+The verification findings this topic surfaces, with their proofs: first, the three #480 corrections (K1–K3 above) are the headline findings — the #480 twin's aggregate was "sets with ANY latched event", its AER fired on every newly latched EE-enabled bit, and its 0Ah RAE=0 read cleared the AER; all three are wrong against the spec text quoted in the Sources, and the #482 twin derives the aggregate and the AER from membership transitions instead. The negative control proves the EE gate is load-bearing (see section 6): a DUT with the gate removed trips `p_agg_ee_gated` at the first EE-drop op. Second, the planted-event AER rule fell out of the same derivation: a `CONFIG`-planted event that newly adds a set to the aggregate DOES raise the AER (fault `fault-agg-count` op 135, planted set 1 joins with the AER raised), because the AER rule keys on the membership transition, not on the latch path — unlike #480, where a preset-planted event did not raise the AER. Third, the wrapper's header count words check out first-hand here, unlike #480's stale "thirty-five asserts": counted from the file, there are 42 named properties (one `$error` string each), 74 immediate `assert (` statements in code with comments stripped, 2 `assume (` statements, and 38 covers — exactly what the header says. Fourth, the model's stress docstring is stale by one run: it says "seed 479" but the code default and the call use seed 481 — the article states 481, the seed that produced the stress program. No DUT bug, no model bug and no checker bug was found in this run: the model, the checker and the Verilator replays agreed on the first full pass on all 298 ops.
+
+### 3. The DUT: an NVMe predictable-latency-event-aggregate checker on one abstract clock
+
+| Register group | Bits | What it holds |
+| --- | --- | --- |
+| Per-set state | 1710 | `plme_q` (3), `dtwin_q` (96), `ndwin_q` (96), `dtwinrt_q` / `dtwinwt_q` / `dtwintt_q` (192 each), `ee_q` (48), `win_q` (6), `event_q` (48), `reads_used_q` / `writes_used_q` (192 each), `dtwin_elapsed_q` / `ndwin_elapsed_q` (192 each), `aer_pending_q` (3), `sel_set_q` (2), `feat_dw0_q` / `feat_dw1_q` (32 each) |
+| Page / snapshot | 4099 | `page_agg_q` (1), `page_set_q` (2), `snap_page_q` (4096) |
+| Latched setup | 629 | `op_q`, `cid_q`, `csi_q`, `nsid_q`, `lid_q`, `lpo_q`, `numd_q`, `rae_q`, `lsp_q`, `fid_q`, `cdw11_q`, `cdw12_q`, `cdw13_q`, `buf_ee_q`, `buf_rt_q`, `buf_wt_q`, `buf_tt_q`, `io_kind_q`, `io_count_q`, `tick_n_q`, `preset_kind_q`, `preset_scope_q`, `preset_value_q`, `preset_byte_q`, `ev_data_q`, `ev_media_q`, `ev_hostw_q` |
+| Phase | 66 | `state_q` (2), `cnt_q` (32), `span_q` (32) |
+| Verdict | 65 | `err_q` (1), `err_code_q` (8), `err_sct_q` (8), `status_q` (16), `unit_len_q` (32) |
+| DUT total | 6569 | Counted first-hand from the declarations (54 `_q` registers, all assigned in the single `always_ff`, directly or through the `latch_setup` task) |
+| Wrapper mirror | 7540 | An independent copy of the per-set state (`m_plme`, `m_dtwin`, `m_ndwin`, `m_dtwinrt`, `m_dtwinwt`, `m_dtwintt`, `m_ee`, `m_win`, `m_event`, `m_reads_used`, `m_writes_used`, `m_dtwin_elapsed`, `m_ndwin_elapsed`, `m_aer_pending`, `m_sel_set`) plus the mirror's `m_nxt_*` next-state values, the `m_v_*` verdict, the aggregate `m_agg_c`, the page size `m_page_size_c`, the mirror page `m_page_c` and the `m_f_*_c` finding bits |
+| Wrapper snapshot | 6406 | The `s_*` latched op and the `s_pre_*` pre-op state, plus `s_span`, `s_page_agg`, `s_page_set` and the `s_snap_page` pre-op snapshot page |
+| Wrapper check-copies | 2345 | The `c_*` copies of the done-edge snapshot, kept because the done-time asserts fire one cycle after the done edge, when the `s_*` snapshot is already the next op's, plus `c_pre_*` and `c_pre_agg` |
+| Wrapper verdict | 128 | `w_err_code_q`, `w_err_sct_q`, `w_status_q`, `w_unit_len_q`, `w_feat_dw0_q`, `w_feat_dw1_q` |
+| Wrapper phase | 67 | `state_w` (2), `cnt_w` (32), `span_w` (32), `exp_done_q` (1) |
+| Wrapper stream | 32 | `stream_cnt_w` |
+| Wrapper prev | 1 | `reset_checked_w` |
+| Wrapper other | 14274 | Mostly combinational (the DUT-output mirrors `p` / `page_o` / `latch_snap_w` at 4096 bits each, the per-field outputs, the stream expected-dword logic, the done-time temporaries) — not state |
+| Wrapper total | 30793 | Counted first-hand from the declarations |
+| SV total | 37362 | DUT 6569 plus wrapper 30793 |
+
+The DUT is a two-phase machine (`IDLE`, `RUN`) on one abstract clock. `IDLE` latches the op; `RUN` applies the state update and latches the verdict at the execute edge (`cnt == 1`) and pulses `done_o` at `cnt == span - 1`. Zero-gap back-to-back ops share the done edge: the DUT accepts `op_start` at the done edge via a `latch_setup` task, and the testbench presents the next op at the negedge before the done edge. A `GET_LOG` streams one dword per cycle from the snapshot page latched at `op_start` (the pre-op page — a 0Ah read with RAE=0 clears the event bits at the execute edge, but the host receives the pre-clear page), starting at LPO, zero past the end of the page; the stream starts at `cnt == 2`, one cycle after the execute edge. The 512-byte 0Ah page is built ALGORITHMICALLY from the fields — the DUT never stores 512 bytes except the latched snapshot page: status from the window, Event Type from the latched events, Typical/Maximum from the configured values, estimates as Typical minus used (clamped at zero when DISABLED), and the reserved bytes read zero. The aggregate page is built the same way by `agg_page_f`, written unrolled with no loop and no function-local integers: the entry for set N sits one slot higher for each lower set with an enabled event, because iverilog 12 hangs when a function with a loop over a variable part-select is called from two `always_comb` blocks (the DUT's own comment records this). The aggregate membership itself is combinational — `agg_c` is `(event & ee) != 0` per set, re-derived every cycle — so an EE change under latched events moves the set in or out of the aggregate immediately, with no AER raised on a removal. The AER is raised at the execute edge exactly when a set's membership bit transitions from 0 to 1. The selection moves at the execute edge (`cnt == 1`), not at `op_start`: the display page during an op's done cycle is still the completing op's page, not the next op's, and a `GET_LOG` that aborts still latches the selection (twin display convention — a failed read still shows the selected set's page). The wrapper is a second, independent implementation of the same rules (a mirror, not a copy of the DUT's code): it re-derives the expected verdict, page, counters and window state from the latched op and the pre-op mirror state, and the asserts compare the DUT against it at `done_o`; `p_agg_ee_gated` is the one continuous assert, re-checking the aggregate against `(event & ee)` every cycle rather than only at `done_o`.
+
+The 0Bh aggregate page layout, from NVMe Base Specification 2.0e §5.16.1.12 and libnvme master `src/nvme/types.h` (`struct nvme_aggregate_predictable_lat_event`), is the one fact this whole topic turns on:
+
+| Bytes | Field | Worked value (aggregate [1, 2, 3], clean op 41) |
+| --- | --- | --- |
+| 0–7 | Entry count (le64) | `3` |
+| 8–9 | Entry 1: NVM Set Identifier (le16) | `1` |
+| 10–11 | Entry 2: NVM Set Identifier (le16) | `2` |
+| 12–13 | Entry 3: NVM Set Identifier (le16) | `3` |
+| 14–511 | Zero padding (twin) | all zero |
+
+The worked configuration is the #451 configuration: NSETIDMAX 3, ENDGIDMAX 2, 2 groups, 3 sets, 4 namespaces. Reset states: set 1 PLME=1, dtwin 100, ndwin 40, dtwinrt 1000, dtwinwt 500, dtwintt 100, ee 0xC007, status DTWIN; set 2 PLME=0, all 0, DISABLED; set 3 PLME=1, dtwin 50, ndwin 200, dtwinrt 200, dtwinwt 100, dtwintt 50, ee 0xC007, status NDWIN. The page checksums are set 1 full page 0x4b1 (1201), the post-exceed set 1 page 0x3db (987), the disabled set 2 page 0x0, the empty aggregate page 0x0, the aggregate [1] page 0x2, the aggregate [1, 2, 3] page 0x9, and the aggregate [2, 3] page 0x7 — byte-sums mod 2^32 over the 512-byte page. The Get Log Page encodings are the NVMe 2.0 layout: a full-page read, NUMD 127 dwords (NUMDL 127), LSP 0, RAE 0, LID 0Ah → CDW10 `0x007F000A`, 8323082; the aggregate read, NUMD 3, LID 0Bh → CDW10 `0x0003000B`, 196619; LSI 1, RAE 1 → CDW11 `0x00010001`, 65537; LSI 2, RAE 0 → CDW11 `0x00020000`, 131072. The completion status words are: success `0x0000`; Invalid Field in Command `0x0004` (`SC 02h`, `SCT 0h`); Invalid Log Page `0x0212` (`SC 09h`, `SCT 1h`); Invalid Namespace `0x0016` (`SC 0Bh`, `SCT 0h`). The CQE DW3 values are: Invalid Field `0x00051234`, Invalid Log Page `0x02130000` (phase 1, CID 0x1234, DW3 = (phase << 16) | (sc << 17) | (sct << 25) | cid) — note the twin's two abort goldens use different CIDs (0x1234 for Invalid Field, 0x0000 for Invalid Log Page), a twin choice, not a spec rule; #480's Invalid Log Page golden was 0x02131234 with CID 0x1234. The Get Feature goldens are: 13h set 1 DW0 `0xC007` DW1 `1000`; 14h set 1 DW0 `100` DW1 `40`; 13h set 2 DW0 `0xC007` DW1 `100`; 14h set 3 DW0 `50` DW1 `200`.
+
+### 4. Properties and SVA: the asserts, the one assume, and what each catches
+
+The one assume is `a_stable_inputs`, implemented as two `assume (` statements in one `always` block: the driver holds the setup stable from `op_start` until `done_o`, drives `op_start` only in IDLE or DONE, and presents no other legality — formal may drive any op, legal or not; the DUT must answer `done_o` with the verdict the reference computes. The wrapper uses immediate assertions in `always` blocks, not concurrent `assert property`: iverilog 12 does not elaborate concurrent `assert property` (verified first-hand with test files — it errors), so the asserts are immediate and the covers are `ifdef FORMAL`-guarded (Yosys defines `FORMAL` with `-formal`). The wrapper has 74 `assert (` statements implementing the 42 named properties the `.sby` file proves (machine 6, page 4, gate 8, window 5, aggregate 11, feature 2, findings 1, geometry 1, stream 4). The covers are `c_get_log_full`, `c_get_log_big`, `c_get_log_tail`, `c_get_log_thresholds`, `c_get_log_estimates`, `c_get_log_ndwin_min`, `c_get_log_agg`, `c_get_log_agg_partial`, `c_get_log_abort_lid`, `c_get_log_abort_nsid`, `c_get_log_abort_lsi`, `c_get_log_abort_lpo_mis`, `c_get_log_abort_lpo_end`, `c_get_log_past_end`, `c_get_log_csi_ignored`, `c_get_log_lsp`, `c_get_log_rae1`, `c_get_log_rae0_clear`, `c_io_read`, `c_io_write`, `c_io_exceed`, `c_io_invalid_ns`, `c_tick_time_exceed`, `c_tick_ndwin_return`, `c_tick_split`, `c_setfeat13`, `c_setfeat14`, `c_getfeat13`, `c_getfeat14`, `c_config_reset`, `c_config_setplm`, `c_config_plant`, `c_summary`, `c_finding_undefined_bits`, `c_finding_exceeded_alone`, `c_agg_all_three`, `c_aer_pending` and `c_window_disabled`: one per read shape, one per abort outcome, one per IO/tick/feature/config outcome, one per finding and aggregate/AER/window outcome. All thirty-eight covers are exercised by the three programs, checked first-hand by `cover-check-nvme-pl-event-aggregate.py` over the model JSON: the full read by clean op 4, the big read by stress op 21 (NUMD 65535), the NUMD tail by clean op 10, the thresholds read by clean op 7, the estimates read by clean op 8, the NDWIN-minimum read by clean op 9, the aggregate read by clean op 1, the aggregate partial read by clean op 42 (LPO 8, NUMD 1 — the cover #480 left unwitnessed, exercised here), the wrong-LID abort by clean op 51, the bad-NSID abort by clean op 60, the bad-LSI abort by clean op 56, the misaligned-LPO abort by clean op 44, the past-end-LPO abort by clean op 54, the NUMD-past-end read by clean op 10, the CSI-ignored read by clean op 64, the nonzero-LSP abort by clean op 63, the RAE=1 read by clean op 15, the RAE=0 clear by clean op 21, the IO read by clean op 11, the IO write by clean op 12, the IO exceed by clean op 14, the invalid-NS IO by clean op 71, the tick time-exceed by clean op 32, the NDWIN return by clean op 23, the split tick by clean op 32, Feature 13h by clean op 35, Feature 14h by clean op 37, Get Feature 13h by clean op 74, Get Feature 14h by clean op 75, the CONFIG reset by stress op 3, the CONFIG set-PLM by stress op 6, the CONFIG plant by stress op 2, the SUMMARY by clean op 0, the undefined-bits finding by stress op 2, the exceeded-alone finding by faults op 85, the all-three aggregate by clean op 39, the AER pending by clean op 14, and the disabled window by clean op 0. No cover is unwitnessed by the three programs — the first topic in the family with no coverage gap to record.
+
+### 5. The .sby file
+
+```systemverilog
+<!-- NVME-PL-EVENT-AGGREGATE-VERBATIM:tb_formal_nvme_pl_event_aggregate.sv -->
+```
+
+```systemverilog
+<!-- NVME-PL-EVENT-AGGREGATE-VERBATIM:tb_nvme_pl_event_aggregate.sby -->
+```
+
+```sh
+<!-- NVME-PL-EVENT-AGGREGATE-VERBATIM:run_sby_nvme_pl_event_aggregate.sh -->
+```
+
+```python
+<!-- NVME-PL-EVENT-AGGREGATE-VERBATIM:nvme_pl_event_aggregate_model.py -->
+```
+
+```python
+<!-- NVME-PL-EVENT-AGGREGATE-VERBATIM:formal_nvme_pl_event_aggregate_verification_model.py -->
+```
+
+```python
+<!-- NVME-PL-EVENT-AGGREGATE-VERBATIM:nvme_pl_event_aggregate_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-PL-EVENT-AGGREGATE-VERBATIM:tb_dut_nvme_pl_event_aggregate.sv -->
+```
+
+```systemverilog
+<!-- NVME-PL-EVENT-AGGREGATE-VERBATIM:tb_sim_nvme_pl_event_aggregate.sv -->
+```
+
+### 6. Engines, depth, and the honesty note
+
+The `.sby` file runs mode `prove` at depth 196617 — three times the 65539-cycle longest span, the same 3x rule #480 uses (its depth 196617 is 3x its 65539-cycle longest span), #479 uses (its depth 24 is 3x its 8-cycle longest span), #478 uses (its depth 196617 is 3x its 65539-cycle longest span), #477 uses (its depth 196617 is 3x its 65539-cycle longest span), #476 uses (its depth 777 is 3x its 259-cycle longest span), #475 uses (its depth 3081 is 3x its 1027-cycle longest span), the firmware-slot topic #468 uses (depth 393, 3x its 131-cycle longest span), the SMART topic #465 uses (depth 390, 3x its 130-cycle longest span) and the error-log topic #466 uses (depth 54, 3x its 18-cycle longest span) — with the default engines. The depth is the bound, not the proof: an op needs at most 65539 cycles to complete (the NUMD-65535 past-end read), so a proof at depth 196617 covers an op plus the two ops around it, and the `p_done_exact` property pins the completion cycle exactly. Yosys and SBY are NOT installed in this environment (`command -v sby yosys` returns nothing), so **no SBY verdict is claimed anywhere in this topic** — the `.sby` file and the run script are staged, the run script fails honestly with exit 1 and "SBY NOT INSTALLED: no proof run, no verdict claimed", and the properties are verified instead by the Python twin (the independent checker re-derives all 298 ops: 15591 assert executions, 0 violations), the Verilator simulation replay with `--assert` (clean, stress and faults, 0 mismatches, zero assertion failures) and the iverilog compile (see below). Do not claim an SBY verdict unless you run it yourself. The wrapper-drive simulation is the closest available stand-in: it drives the formal wrapper with the same op programs and checks the DUT outputs against the model at every `done_o`, with the wrapper's own SVA live — a corrupted DUT must trip an assertion, and the negative control proves it does (see below).
+
+Verilator 5.020 replays all three programs with `--assert`, first-hand this run: clean 83 ops, 0 mismatches, 3187 cycles; stress 40 ops, 0 mismatches, 66052 cycles; faults 175 ops, 0 mismatches, 70146 cycles — zero SVA failures in all three runs. The cycle counts are the sums of the op spans the testbench counts, and they agree exactly with the twin's per-program cycle totals (clean ends cycle 3187, stress ends cycle 66052, faults ends cycle 70146, total 139385). The builds use `-Wno-fatal` because the default lint warnings are fatal to a `--binary` build (see below); the replays themselves run in under 0.1 s each. iverilog 12.0 compiles the DUT, wrapper and sim TB cleanly (exit 0, 87 `sorry` constant-select notes: 44 in the DUT, 43 in the wrapper) but the replay is NOT claimed here: #480 measured iverilog replaying this design at ~0.27 s per cycle in this environment, so the 3187-cycle CLEAN replay alone would take ~13 minutes and the 70146-cycle FAULTS replay ~5 hours, and the DUT's own `agg_page_f` comment records the underlying cause (iverilog 12 hangs when a function with a loop over a variable part-select is called from two `always_comb` blocks). The replays claimed are the Verilator ones. The negative control proves the assertions are live: a deliberately corrupted DUT copy (in `/tmp`, removed after the run; the real DUT is untouched) with the EE gate removed from `agg_c` — the aggregate becomes "sets with ANY latched event", the #480 rule — fails the CLEAN Verilator run at once, tripping `p_agg_ee_gated: aggregate mismatch` at cycle 2680, during clean op 48 (the aggregate read immediately after the EE-drop step 47, which drops set 1's EE from 0xC007 to 0x0001 while its events stay latched). The restore was verified by rebuilding all three programs from the final files (clean 83/0/3187, stress 40/0/66052, faults 175/0/70146, zero SVA failures).
+
+No DUT bug was found in this run: the DUT, the Python model, the independent checker and Verilator agree on all 298 ops, on the first full pass, with no fixes needed. Two environment facts were checked first-hand in this run: `python3 --version` is 3.12.3 and `node --version` is v24.22.1; `command -v verilator iverilog` resolves (the Dec 7 `/usr/bin` installs survived this VM replacement), and `command -v sby yosys` returns nothing. One environment limitation was hit and worked around honestly: `/tmp` is a 512 MB tmpfs, and a Verilator build directory is ~138 MB, so the three Verilator builds were run one at a time with the object directory removed between runs — all three then passed. Two twin quirks are recorded, not hidden. First, the two CQE DW3 abort goldens use different CIDs (0x1234 for Invalid Field, 0x0000 for Invalid Log Page) — the formula is the same, the CID is the test's choice; #480's Invalid Log Page golden was 0x02131234 with CID 0x1234. Second, the model's stress docstring says "seed 479" but the code default and the call use seed 481 — the article states 481. The model JSON deviation from #475/#476 does not apply here: the model JSON records the full 512-byte page hex after every op (934340 bytes, 298 records), and the trace JSON carries the per-op records minus the op inputs and the page hex (453340 bytes, 298 records). The twin returns zeros for the undefined tail of a NUMD-past-end read (TWIN choice, labelled — the spec leaves the tail undefined); the checker and the sim TB verify only the in-page prefix byte for byte. The seven findings are findings, not asserts, in the DUT's case for the two aggregate ones (see section 2): the five DUT finding outputs are proved by `p_findings_match` plus their named fault sequences, and the two aggregate findings are proved by the aggregate asserts plus the checker.
+
+Lint: Verilator default lint is NOT clean on this design. On the DUT alone it reports 3 warnings (exit 1): `WIDTHEXPAND` at line 285 (`p[575:512] = ndwin_v[sid*32 +: 32]` — 32 bits into a 64-bit slice; the high bits stay 0, which matches the twin's NDWIN Time Minimum High = 0) and `WIDTHTRUNC` at lines 339/340 (`lsi_idx_f` / `fid_idx_f`: a 16-bit subtraction assigned to 2 bits; safe for set IDs 1..3, which yield 0..2). On the wrapper plus DUT it reports 7 warnings (the 3 DUT warnings plus 4 wrapper warnings of the same two kinds: `WIDTHEXPAND` at lines 226 and 1347, `WIDTHTRUNC` at lines 285 and 288). Verilator `-Wall` on the DUT alone reports 12 warnings (1 `DECLFILENAME` — the file name does not match the module name, the wiki's `tb_` prefix convention; 1 `UNUSEDPARAM` — `NSETIDMAX`; 5 `UNUSEDSIGNAL` — including `csi_q`, because CSI is ignored on this page, `rae_q` and `preset_byte_q[7:1]`, which are latched for the snapshot and never read; 2 `VARHIDDEN` — `cdw11` shadowing in the page functions; 1 `WIDTHEXPAND`; 2 `WIDTHTRUNC`). Verilator `-Wall` on the wrapper plus DUT reports 39 warnings (1 `DECLFILENAME`, 1 `SYNCASYNCNET`, 1 `UNUSEDPARAM`, 23 `UNUSEDSIGNAL` — mostly the wrapper's `c_*` check-copies kept for debugging — 6 `VARHIDDEN`, 3 `WIDTHEXPAND`, 4 `WIDTHTRUNC`). The width warnings are benign with bounded inputs and are recorded here as a follow-up, not fixed in this run: fixing them would force a full re-run of the sims. All other warnings are waived explicitly; none is a real error.
+
+### 7. Worked example: a clean run, the expected DONE cycles, and the model
+
+The worked controller is the predictable-latency test controller, defined by this topic's clean program: NVMe 2.0e, NSETIDMAX 3, the reset states in section 3. The page checksums are set 1 full page 0x4b1 (1201), the post-exceed set 1 page 0x3db (987), the disabled set 2 page 0x0, the empty aggregate page 0x0, the aggregate [1] page 0x2, the aggregate [1, 2, 3] page 0x9, and the aggregate [2, 3] page 0x7 (byte-sums mod 2^32 over the 512-byte page). The clean program reproduces this controller from reset, one op at a time, and the model JSON records the full 512-byte page hex after every op, so any replay can diff the page byte for byte and the unit checksum dword for dword. The expected DONE cycles are:
+
+| Op | Name | Span | DONE cycle | Code | Status | Unit bytes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | step1-discovery | 3 | 3 | 00 | 0000 | 0 |
+| 1 | step2-agg-empty | 7 | 10 | 00 | 0000 | 16 |
+| 2 | step2-agg-count-only | 5 | 15 | 00 | 0000 | 8 |
+| 3 | step2-agg-lpo8-past-end | 3 | 18 | 02 | 0004 | 0 |
+| 4 | step2-full-s1 | 131 | 149 | 00 | 0000 | 512 |
+| 5 | step2-full-s2 | 131 | 280 | 00 | 0000 | 512 |
+| 6 | step2-full-s3 | 131 | 411 | 00 | 0000 | 512 |
+| 7 | step3-thresholds-s1 | 19 | 430 | 00 | 0000 | 64 |
+| 8 | step3-estimates-s1 | 19 | 449 | 00 | 0000 | 64 |
+| 9 | step3-ndwin-min-s3 | 19 | 468 | 00 | 0000 | 64 |
+| 10 | step3-numd-tail-s1 | 11 | 479 | 00 | 0000 | 32 |
+| 11 | step4-reads-600 | 3 | 482 | 00 | 0000 | 0 |
+| 12 | step4-writes-300 | 3 | 485 | 00 | 0000 | 0 |
+| 13 | step4-read-s1 | 131 | 616 | 00 | 0000 | 512 |
+| 14 | step5-reads-400-exceed | 3 | 619 | 00 | 0000 | 0 |
+| 15 | step5-read-s1-ndwin | 131 | 750 | 00 | 0000 | 512 |
+| 16 | step5-agg-read-1 | 7 | 757 | 00 | 0000 | 16 |
+| 17 | step5-agg-read-2 | 7 | 764 | 00 | 0000 | 16 |
+| 18 | step5-agg-rae0-clears-aer | 7 | 771 | 00 | 0000 | 16 |
+| 19 | step5-s1-rae1-retains | 131 | 902 | 00 | 0000 | 512 |
+| 20 | step5-agg-after-rae1 | 7 | 909 | 00 | 0000 | 16 |
+| 21 | step5-s1-rae0-clears | 131 | 1040 | 00 | 0000 | 512 |
+| 22 | step5-agg-after-rae0 | 7 | 1047 | 00 | 0000 | 16 |
+| 23 | step6-tick-40 | 43 | 1090 | 00 | 0000 | 0 |
+| 24 | step6-read-s1-dtwin | 131 | 1221 | 00 | 0000 | 512 |
+| 25 | step6-read-s3-ndwin | 131 | 1352 | 00 | 0000 | 512 |
+| 26 | step7-tick-10 | 13 | 1365 | 00 | 0000 | 0 |
+| 27 | step7-writes-500-exceed | 3 | 1368 | 00 | 0000 | 0 |
+| 28 | step7-read-s1-ndwin | 131 | 1499 | 00 | 0000 | 512 |
+| 29 | step7-s1-rae0-clears | 131 | 1630 | 00 | 0000 | 512 |
+| 30 | step7-agg-empty-aer-pending | 7 | 1637 | 00 | 0000 | 16 |
+| 31 | step7-agg-rae0-clears-aer | 7 | 1644 | 00 | 0000 | 16 |
+| 32 | step8-tick-200 | 203 | 1847 | 00 | 0000 | 0 |
+| 33 | step8-read-s1 | 131 | 1978 | 00 | 0000 | 512 |
+| 34 | step8-read-s3 | 131 | 2109 | 00 | 0000 | 512 |
+| 35 | step9-feat13-s2 | 3 | 2112 | 00 | 0000 | 0 |
+| 36 | step9-read-s2-disabled | 131 | 2243 | 00 | 0000 | 512 |
+| 37 | step9-feat14-s2 | 3 | 2246 | 00 | 0000 | 0 |
+| 38 | step9-read-s2-dtwin | 131 | 2377 | 00 | 0000 | 512 |
+| 39 | step10-reads-100-s2 | 3 | 2380 | 00 | 0000 | 0 |
+| 40 | step10-read-s2-ndwin | 131 | 2511 | 00 | 0000 | 512 |
+| 41 | step10-agg-123 | 7 | 2518 | 00 | 0000 | 16 |
+| 42 | step10-agg-entries | 5 | 2523 | 00 | 0000 | 8 |
+| 43 | step10-agg-last-entry | 4 | 2527 | 00 | 0000 | 4 |
+| 44 | step10-agg-lpo14-past-end | 3 | 2530 | 02 | 0004 | 0 |
+| 45 | step11-tick-10 | 13 | 2543 | 00 | 0000 | 0 |
+| 46 | step11-read-s2-dtwin | 131 | 2674 | 00 | 0000 | 512 |
+| 47 | step12-feat13-s1-ee-drop | 3 | 2677 | 00 | 0000 | 0 |
+| 48 | step12-agg-after-ee-drop | 7 | 2684 | 00 | 0000 | 16 |
+| 49 | step12-feat13-s1-ee-restore | 3 | 2687 | 00 | 0000 | 0 |
+| 50 | step12-agg-after-ee-restore | 7 | 2694 | 00 | 0000 | 16 |
+| 51 | step13-bad-lid-09 | 3 | 2697 | 09 | 0212 | 0 |
+| 52 | step13-bad-lid-80 | 3 | 2700 | 09 | 0212 | 0 |
+| 53 | step13-bad-lid-00 | 3 | 2703 | 09 | 0212 | 0 |
+| 54 | step13-lpo-past-end | 3 | 2706 | 02 | 0004 | 0 |
+| 55 | step13-lpo-misaligned | 3 | 2709 | 02 | 0004 | 0 |
+| 56 | step13-lsi-0 | 3 | 2712 | 02 | 0004 | 0 |
+| 57 | step13-lsi-4 | 3 | 2715 | 02 | 0004 | 0 |
+| 58 | step13-lsi-ffff | 3 | 2718 | 02 | 0004 | 0 |
+| 59 | step13-agg-lsi-1 | 3 | 2721 | 02 | 0004 | 0 |
+| 60 | step13-nsid-1 | 3 | 2724 | 02 | 0004 | 0 |
+| 61 | step13-nsid-2 | 3 | 2727 | 02 | 0004 | 0 |
+| 62 | step13-nsid-global-ok | 7 | 2734 | 00 | 0000 | 16 |
+| 63 | step13-lsp-1 | 3 | 2737 | 02 | 0004 | 0 |
+| 64 | step13-csi-ignored | 7 | 2744 | 00 | 0000 | 16 |
+| 65 | step13-numd-past-end | 132 | 2876 | 00 | 0000 | 516 |
+| 66 | step13-feat13-bad-set | 3 | 2879 | 02 | 0004 | 0 |
+| 67 | step13-feat14-zero-dtwin | 3 | 2882 | 02 | 0004 | 0 |
+| 68 | step13-feat14-zero-ndwin | 3 | 2885 | 02 | 0004 | 0 |
+| 69 | step13-feat-bad-fid | 3 | 2888 | 02 | 0004 | 0 |
+| 70 | step13-getfeat-bad-fid | 3 | 2891 | 02 | 0004 | 0 |
+| 71 | step13-io-nsid-0 | 3 | 2894 | 0b | 0016 | 0 |
+| 72 | step13-io-nsid-5 | 3 | 2897 | 0b | 0016 | 0 |
+| 73 | step13-io-ns4-set1 | 3 | 2900 | 00 | 0000 | 0 |
+| 74 | step14-getfeat13-s1 | 3 | 2903 | 00 | 0000 | 0 |
+| 75 | step14-getfeat14-s1 | 3 | 2906 | 00 | 0000 | 0 |
+| 76 | step14-getfeat13-s2 | 3 | 2909 | 00 | 0000 | 0 |
+| 77 | step14-getfeat14-s3 | 3 | 2912 | 00 | 0000 | 0 |
+| 78 | step15-plme0-s1 | 3 | 2915 | 00 | 0000 | 0 |
+| 79 | step15-read-s1-disabled | 131 | 3046 | 00 | 0000 | 512 |
+| 80 | step15-clear-s1-rae0 | 131 | 3177 | 00 | 0000 | 512 |
+| 81 | step15-agg-after-clear | 7 | 3184 | 00 | 0000 | 16 |
+| 82 | step16-final-summary | 3 | 3187 | 00 | 0000 | 0 |
+
+The model is `nvme_pl_event_aggregate_model.py` (1874 lines): the decode rules (`status_word`, `cqe_dw3`, `getlog_cdw10`, `getlog_cdw11`, `set_page`, `aggregate_page`, `page_checksum`, `unit_checksum`, the reset state, the worked controller), the worked scenario as the clean program, the 40-op stress program (seed 481), and the 28 fault sequences. It emits `formal-nvme-pl-event-aggregate-verification-model.json` (934340 bytes: 298 op records with the full 512-byte page hex after every op, plus the goldens and the totals) and the three op text files the sim testbench reads (`nvme_pl_event_aggregate_ops_clean.txt`, `nvme_pl_event_aggregate_ops_stress.txt`, `nvme_pl_event_aggregate_ops_faults.txt`). The harness `formal_nvme_pl_event_aggregate_verification_model.py` (91 lines) runs the model and the checker and writes `formal-nvme-pl-event-aggregate-verification-trace.json` (453340 bytes, 298 records, the per-op records minus the op inputs and the page hex). The checksums in the op files are byte-sums mod 2^32, not SHA-256, so the SystemVerilog testbench can reproduce them exactly from the DUT outputs; the unit checksum covers the streamed dwords, and the wrapper's SVA does the full page comparison at every `done_o`.
+
+### 8. Fault injection: the twenty-eight fault sequences and what catches them
+
+| Sequence | Ops | What it proves |
+| --- | --- | --- |
+| `fault-correction-lid` | 4 | The LID correction: only 0Ah and 0Bh succeed — a `GET_LOG` with LID 80h (the Reservation Notification page) aborts 09h Invalid Log Page |
+| `fault-wrong-lid` | 5 | `GET_LOG` with a wrong LID (00h, 09h, 10h, FFh) fails 09h and returns no unit |
+| `fault-lpo` | 5 | `GET_LOG` with a misaligned LPO (2, 6) or an LPO past the end of the page (512, 2048) fails 02h |
+| `fault-numd-past-end` | 4 | `GET_LOG` with NUMD past the end succeeds — including NUMD 65535 (unit 262144 bytes, span 65539); reading past the end is not an abort |
+| `fault-lsi` | 8 | `GET_LOG` with LSI 0, 4 or FFFFh fails 02h; LSI 1 and 3 succeed; an aggregate read with LSI 1 fails 02h and with LSI 0 succeeds |
+| `fault-nsid` | 4 | `GET_LOG` with NSID 1 or 2 fails 02h; NSID 0xFFFFFFFF (global) succeeds |
+| `fault-lsp` | 4 | `GET_LOG` with a nonzero LSP (1, FFh) fails 02h — LSP is unused on this page; LSP 0 succeeds |
+| `fault-csi-ignored` | 4 | `GET_LOG` with CSI 1, 2 or FFh succeeds — CSI is ignored on this page |
+| `fault-read-warn-exceeded` | 6 | Reads reaching DTWIN Reads Typical (999 then 1 more) latch READ_WARN + EXCEEDED and move the set to NDWIN (F3) |
+| `fault-write-warn-exceeded` | 4 | Writes reaching DTWIN Writes Typical (499 then 1 more) latch WRITE_WARN + EXCEEDED and move the set to NDWIN (F3) |
+| `fault-time-warn-exceeded` | 5 | A TICK reaching DTWIN Time Maximum (99 then 1 more) latches TIME_WARN + EXCEEDED and moves the set to NDWIN (F3) |
+| `fault-ndwin-return` | 6 | A TICK that returns a set from NDWIN to DTWIN is silent and zeroes the counters (F3's return half) |
+| `fault-rae-clear` | 8 | A successful 0Ah read with RAE=1 retains the events and the AER; RAE=0 clears the events and the aggregate entry but leaves the AER pending (F9, K3) |
+| `fault-aggregate-order` | 7 | The aggregate lists exactly the sets with enabled pending events, in ascending NVM Set Identifier order, even when the events are planted in reverse order (F6, F7) |
+| `fault-disabled-zero-estimates` | 5 | A disabled set reports status 0 with zero estimates, and IO and TICK against it consume no budget (F5) |
+| `fault-event-bits-undefined` | 5 | Event bits 3–13 are never set (F1) — planting them raises `f_event_bits_undefined` and a 0Ah RAE=0 read clears the plant |
+| `fault-exceeded-alone` | 4 | EXCEEDED never latches without its specific warning — planting it alone raises `f_exceeded_without_warning` |
+| `fault-feature13-14` | 10 | Feature 13h/14h goldens and bad FIDs/values abort 02h (C1, C2, C7) |
+| `fault-io-invalid-ns` | 6 | IO with NSID outside 1..4 aborts 0Bh Invalid Namespace; NS4 targets set 1 and NS3 targets set 3 |
+| `fault-reset-state` | 7 | CONFIG reset restores the worked state (set 1 DTWIN, set 2 DISABLED, set 3 NDWIN) |
+| `fault-set-plm-transitions` | 7 | PLME set/clear transitions, including the twin's DISABLED → DTWIN move (C3) and the zero-windows rejection |
+| `fault-summary-unchanged` | 5 | A SUMMARY changes no state, and a `GET_LOG` changes no set state except the RAE=0 event clear |
+| `fault-agg-ee-gating` | 9 | The EE gate (F6, K1): a planted event with EE 0 leaves the aggregate empty; EE write-only leaves it empty; EE read joins the set with the AER raised; EE back to 0 removes the set with no AER raised |
+| `fault-agg-count` | 17 | The count and slice rules (F7): the count field equals the entries at 0, 1, 2 and 3 entries; LPO 8 on an empty aggregate aborts, LPO 8 and 12 read entries 2 and 3, LPO 10/12/16 past the end abort; NUMD 7 past the end succeeds |
+| `fault-agg-no-zero` | 5 | No zero entry (F7): a planted zero event leaves the aggregate empty; a planted set 3 event lists only set 3 |
+| `fault-aer-new-entry-only` | 8 | The newly-added AER (F8, K2): a second event on the already-listed set 1 raises no new AER; set 3 joining later raises it |
+| `fault-aer-clear-only-agg-rae0` | 7 | The 0Bh-only AER clear (F9, K3): a 0Ah RAE=0 read clears the entry but the AER stays pending through an empty aggregate read; a 0Bh RAE=1 read retains it; a 0Bh RAE=0 read clears it |
+| `fault-agg-read-no-remove` | 6 | Three aggregate reads leave set 1 listed (F4) — the second read is a 0Bh RAE=0 read that clears the AER while the entry stays |
+
+Every sequence starts with a `CONFIG` reset op, so each proves its rule from a known state. The six aggregate/AER sequences are the ones that prove the new rules: each targets one of F6–F9/K1–K3 directly.
+
+### 9. Reading an SBY verdict
+
+Run `./run_sby_nvme_pl_event_aggregate.sh` from `hidden_files`. It checks that `sby` is installed and exits 1 with "SBY NOT INSTALLED: no proof run, no verdict claimed" if it is not (the state of this run). With SBY installed it runs mode `prove` at depth 196617 with the default engines and expects PASS: all seventy-four asserts hold and all thirty-eight covers are hit (every cover has a witness op in the three programs — see section 4; there is no unwitnessed cover in this topic, unlike #480's `c_get_log_agg_partial`). If SBY reports FAIL, the failing property name and the counterexample trace name the violated rule — re-run the Python twin on the same op to see whether the model or the DUT disagrees, and check the trace against the spec section cited in section 2 before touching the property. If SBY reports UNKNOWN (timeout at depth 196617), raise the depth in the `.sby` file — the 3x rule is a starting bound, not a ceiling — and re-run; do not lower the depth to make the run finish. If SBY reports a cover as unreachable, check the witness list in section 4 first: every cover the programs exercise is reachable, so an unreachable report points at a property or mirror bug, not at the cover. Note the scale: the 196617 depth is 3x the 65539-cycle NUMD-65535 read, so an SBY run at this depth is a large unrolling — expect it to be slow, and do not mistake a slow run for a failed one.
+
+### 10. Pitfalls
+
+- The Predictable Latency Event Aggregate log page is Log Identifier 0Bh, not 80h — 80h is the Reservation Notification log; a Get Log Page with LID 80h aborts 09h Invalid Log Page.
+- The aggregate lists only sets with an ENABLED pending event — `(event_type & ee) != 0`. A latched-but-disabled event does not list the set (K1, F6); a host that reads the aggregate as "sets with any latched event" will chase sets that will never fire.
+- The AER fires only when a set NEWLY joins the aggregate — a second event on an already-listed set raises nothing (K2, F8); a host that expects a notice per event will re-read the 0Ah page for nothing.
+- The AER is cleared ONLY by a successful 0Bh read with RAE=0 — a 0Ah RAE=0 read clears the set's events and its aggregate entry but leaves the AER pending (K3, F9); a host that reads the 0Ah page with RAE=0 expecting the notice to clear will poll forever.
+- Reading the 0Bh aggregate never removes entries — a host that reads the aggregate expecting the entries to clear will find them still there (F4); only a 0Ah RAE=0 read removes a set, by clearing its events.
+- The count field is a count, not a byte size — 3 entries means 14 bytes (8 + 2 x 3), not 3 bytes; a host that sizes its buffer from the count will under-read.
+- The aggregate page size varies with the count — LPO 8 is past the end of an empty aggregate (8 bytes) and LPO 14 is past the end of a 3-entry aggregate (14 bytes); a host that assumes a fixed 512-byte page will get 02h Invalid Field on those reads.
+- No aggregate entry is ever 0h — a host that decodes a 0 entry as "set 0" is reading a broken controller (F7).
+- The maximum is 2044 entries (the page is at most 4 KiB) — a host that assumes more will overrun its buffer; the 3-set twin proves the count rule for 0..3, not the cap.
+- PLME is CDW12 bit 0, and CDW11 bits 15:0 carry the NVM Set Identifier — a host that packs PLME into CDW11 bit 16 enables nothing (C1).
+- Feature 14h carries only Window Select in CDW12 bits 2:0 — there are no host-set DTWIN/NDWIN durations to program (C2).
+- A successful PLM enable lands the set in NDWIN, not DTWIN — a host that enables PLM and expects deterministic latency immediately will be disappointed (C3).
+- The time fields are in milliseconds — DTWIN Time Maximum, NDWIN Time Minimum High/Low and DTWIN Time Estimate are ms, not ticks or microseconds (C4).
+- The AER Notice is 04h — a host that waits for a different notice number will miss the aggregate change (C5).
+- Typical/Maximum/Minimum are static worst-case device values — they do not move when the host changes the warning thresholds; the estimates are what decrement (C6).
+- Get Features 13h returns the Figure 352 attributes in CQE DW0 plus the Deterministic Threshold Configuration data structure — a host that reads DTWIN Reads Typical from DW1 is reading the twin's packing, not the spec's (C7).
+- The estimates decrement from Typical to 0 and are monotonically decreasing in DTWIN — a host that reads the estimates as static device data will misjudge the remaining budget; when DISABLED the estimates read zero.
+- A 0Ah read with RAE=0 clears that set's latched events and its field in the aggregate — a host that sets RAE=0 expecting retention will lose the events it wanted to keep; RAE=1 retains them.
+- A long TICK can return a set and re-exceed it within one op — a testbench that asserts the event bits are unchanged across a returning tick is over-stating the rule; clean op 32 returns set 1 twice and latches TIME_WARN + EXCEEDED mid-tick.
+- A preset-planted event that newly adds a set to the aggregate DOES raise the AER — the AER rule keys on the membership transition, not on the latch path; a testbench that asserts planted events never raise the AER is thinking of #480.
+- An EE change under latched events moves the set immediately — a set whose enabled events drop to zero leaves the aggregate with no AER raised; removal is not a newly added entry, so no notice fires.
+- Event bits 3–13 are undefined and never set — a host that decodes them as warnings is inventing events (F1).
+- EXCEEDED never latches alone — it always arrives with its specific warning (READ_WARN, WRITE_WARN or TIME_WARN); a host that sees EXCEEDED without a warning is looking at a broken controller.
+- The DTWIN_EXCURSION bit (15) is never latched by this twin — a host that waits for it will wait forever; the twin models the typical/maximum exceed path only.
+- IO targets a set via namespace (NS1→set 1, NS2→set 2, NS3→set 3, NS4→set 1) — a host that assumes NSID 4 is its own set will charge set 1's budget; NSID outside 1..4 aborts 0Bh Invalid Namespace.
+- LSP is unused on this page — a nonzero LSP aborts 02h; a host that packs a group identifier into LSP will fail the read.
+- CSI is ignored on this page — a `GET_LOG` with CSI != 00h succeeds, because the page defines no CSI-dependent content; a testbench that rejects a nonzero CSI is thinking of another page.
+- A NUMD that runs past the end of the page succeeds — the tail streams as zero; a host that treats a past-end NUMD as an abort will fail a legal read (clean op 65, faults op 17).
+- The stream delivers the PRE-op snapshot page — a 0Ah read with RAE=0 clears the events at the execute edge, but the host receives the pre-clear page; a testbench that expects the cleared page in the stream is off by one op.
+- PLM requires Read Recovery Levels (levels 4 default, 15 Fast Fail mandatory) — a host that enables PLM without them is outside the spec's preconditions (§8.16).
+- Predictable Latency Mode and NVM Sets are planned for obsolescence in the August 2027 NVMe release (NVMe 2.4 notice, July 31, 2026; objections due before May 1, 2027) — a new design should not build on them.
+- CSE is bits 18:16, not bits 6:5 — the #472 correction stands, and this topic never reintroduces "bits 6:5".
+- Namespace Attachment is opcode 15h, not 11h — 11h is Firmware Image Download; the #472 correction stands.
+- The FID numbering of #473's run brief was wrong — NVMe 2.0d Figure 317 is authoritative: Software Progress Marker is 80h, Host Identifier 81h, Reservation Notification Mask 82h, Reservation Persistence 83h, Namespace Write Protection Config 84h, Enhanced Controller Metadata 7Dh, Controller Metadata 7Eh, Namespace Metadata 7Fh.
+- The background topic #57's generic status table is off by one from 0x17 onward and its command-specific range is off by one from 0x22 onward — it lists 0x22 Prohibited by Lockdown and omits 0x28 entirely; this topic's table is verified first-hand from libnvme master `src/nvme/types.h`.
+
+### Summary
+
+Topic #482 proves the NVMe Predictable Latency Event Aggregate log page (LID 0Bh) as a cycle-level checker: the 8-byte count plus 2-byte entries in ascending order, the EE-gated membership, the count and no-zero rules, the newly-added AER, the 0Bh-only AER clear, the read-never-removes rule, the DTWIN/NDWIN window machine with split ticks, the event-type decode, the two PLM features (13h/14h), the AER Notice 04h, the NVMe 2.0 Get Log Page CDW packing, and the Get Log Page legality rules in their check order, including the varying page size. The Python twin runs 298 ops in 139385 cycles with 0 violations across 15591 checker assert executions; the Verilator replay passes all three programs with 0 mismatches and 0 SVA failures; all 38 covers are exercised by the three programs; the negative control proves the EE-gate assertion is live; and the topic corrects three of #480's aggregate/AER rules (K1–K3) against the spec text. The SBY proof is staged at depth 196617 and still to be run.
+
+### Sources
+
+- NVMe Base Specification 2.0e (2024-07-29), §5.16.1.12 — the Predictable Latency Event Aggregate log page (entry count plus NVM Set Identifiers in ascending order; the ordered-list rule with the 13/17/27 example; the no-zero-entry rule; the newly-added AER rule; the 0Ah RAE=0 removal rule); §5.16.1.11 — the Predictable Latency Per NVM Set log page (512 bytes, one per NVM Set; CDW11 specifies the NVM Set; Status bits 2:0; Event Type bits; Typical/Maximum/Minimum in milliseconds; estimates decrement from Typical to 0); §5.27.1.16 — Feature 13h PLM Config (CDW11 bits 15:0 NVM Set Identifier, CDW12 bit 0 PLME, the 512-byte Deterministic Threshold Configuration data structure); §5.27.1.17 — Feature 14h PLM Window (CDW11 bits 15:0 NVM Set Identifier, CDW12 bits 2:0 Window Select); §8.16 — the window rules (autonomous DTWIN→NDWIN on reads/writes/time exceeded or Deterministic Excursion; NDWIN Time Minimum Low/High; PLM requires Read Recovery Levels; PLM disabled by default; on successful enable "the controller shall be in the NonDeterministic Window"); §5.2.1, Figure 152 — AER Notice 04h Predictable Latency Event Aggregate Log Change, cleared by reading the 0Bh aggregate with RAE=0; §5.2.13 — the Get Log Page legality rules and the NVMe 2.0 CDW10/CDW11 packing (RAE bit 15, LSP bits 14:8, NUMDL bits 31:16, NUMDU bits 15:0, LSI bits 31:16).
+- NVMe Base Specification 1.4, §5.14.1.11 — the Predictable Latency Event Aggregate log page (same rules as 2.0 §5.16.1.12, quoted in the "Notes on NVMe Log Pages" page); §5.14.1.10 — the Predictable Latency Per NVM Set log page and its RAE=0 clear rule.
+- NVMe Base Specification 2.4 (July 31, 2026) notice — Predictable Latency Mode (§8.1.21) and NVM Sets (§3.2.2) are planned for obsolescence in the August 2027 release; objections due before May 1, 2027.
+- libnvme master, `src/nvme/types.h` — `struct nvme_aggregate_predictable_lat_event` (the 8-byte count plus `__le16 entries[]`), `struct nvme_nvmset_predictable_lat_log` (the 512-byte layout with exact byte offsets), `enum nvme_nvmeset_pl_status` (DISABLED 0, DTWIN 1, NDWIN 2), `enum nvme_nvmset_pl_events` (1<<0, 1<<1, 1<<2, 1<<14, 1<<15), and the status-code table.
+- "Notes on NVMe Log Pages" (grantcurell.com) — the NVMe 1.4 §5.14.1.10 / §5.14.1.11 spec text for the 0Ah and 0Bh log pages, quoted verbatim: the ordered-list rule with the 13/17/27 example, the no-zero-entry rule, the newly-added AER rule, and the 0Ah RAE=0 removal rule.
+- nvme-cli man page `nvme-pred-lat-event-agg-log` — the 2044 maximum entries, citing NVMe 1.4 §5.14.1.11.
+- The background NVMe Endurance Groups and NVM Sets topic in this wiki's corpus — the Endurance Group / NVM Set hierarchy, NSETIDMAX 3, ENDGIDMAX 2, 2 groups, 3 sets, 4 namespaces.
+- Topic #451 (Formal NVMe Endurance Groups and NVM Sets verification) — the worked configuration this topic reuses, and the aggregate not-clearing rule (twin decision E7).
+- Topic #480 (Formal NVMe Predictable Latency Per NVM Set Log verification) — the twin mechanism, the window machine, the op-program structure, the SBY depth rule and the 2.0 CDW packing this topic carries; and the three aggregate/AER rules this topic corrects (K1–K3 above).
+- Topic #479 (Formal NVMe Reservation Notification Log verification) — the twin-checker pattern, the op-program structure, the SBY depth rule and the 2.0 CDW packing this topic carries; its LID 80h page is the one this topic's fault-correction-lid sequence distinguishes from 0Ah/0Bh.
+- Topic #481 (Formal NVMe Asymmetric Namespace Access Log verification) — the twin-checker pattern and the SBY depth rule; its 32-byte descriptor decode is the one this topic's page layout is contrasted with in section 3.
+- Topic #478 (Formal NVMe Endurance Group Information verification) — the twin-checker pattern and the SBY depth rule; its 1.2 CDW layout (LSP bits 15:8, RAE at CDW11 bit 0) is corrected here to the 2.0 layout.
+- Topic #475 (Formal NVMe Supported Log Pages verification) — the Get Log Page legality rules and the twin-checker pattern.
+- Topic #472 (Formal NVMe Command Effects Log verification) — the CSE bits 18:16 and Namespace Attachment 15h corrections.
+
+## Formal NVMe Sanitize Status Log verification — proving the Sanitize Status log page (Log Identifier 81h), the SPROG progress numerator over 65,536, the SSTAT status values, the SCDW10 echo, the sanitize time estimates, and the testbench for proving sanitize status reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Sanitize Status Log verification · Date: 2026-12-09*
+
+### What it is / when you reach for it
+
+Formal NVMe Sanitize Status Log verification (topic #483) is the twentieth topic of the formal NVMe log-page family after #464 (Firmware Update Download/Commit), #465 (SMART / Health Information), #466 (Error Information Log), #467 (Persistent Event Log), #468 (Firmware Slot Information Log), #469 (Changed Namespace List Log 04h), #470 (Changed Allocated Namespace List Log 1Ch), #471 (Device Self-test Log 06h), #472 (Command Effects Log 05h), #473 (FID Supported and Effects Log 12h), #474 (MI Commands Supported and Effects Log 13h), #475 (Supported Log Pages Log 00h), #476 (Command and Feature Lockdown Log 14h), #477 (Boot Partition Log 15h), #478 (Endurance Group Information Log 09h), #479 (Reservation Notification Log 80h), #480 (Predictable Latency Per NVM Set Log 0Ah), #481 (Asymmetric Namespace Access Log 0Ch) and #482 (Predictable Latency Event Aggregate Log 0Bh); it proves the rules of the Sanitize Status log page (Log Identifier 81h) — the page that reports a sanitize operation, not the operation itself: the 512-byte layout (SPROG bytes 1:0, SSTAT bytes 3:2, SCDW10 bytes 7:4, ETo bytes 11:8, ETBE bytes 15:12, ETCE bytes 19:16, EToND bytes 23:20, ETBEND bytes 27:24, ETCEND bytes 31:28, ETPVDS bytes 35:32, SSI byte 36, bytes 37–511 reserved zero), the SPROG rule (the fraction-complete numerator over denominator 65,536, FFFFh whenever SSTAT status is not IN_PROGRESS, monotonic non-decreasing while in progress, clamped to at most FFFEh), the SSTAT rule (status bits 2:0 — 0 Never Sanitized, 1 Complete Success, 2 In Progress, 3 Completed Failed, 4 ND Complete Success; Completed Passes bits 7:3, Overwrite only, cleared to 0 otherwise; Global Data Erased bit 8; Media Verification Canceled bit 9; Media Verification Failed bit 10, always 0 in this twin; Purged bit 11), the SCDW10 echo rule (the page carries the CDW10 of the Sanitize command that started the most recent operation, verbatim), the estimate rules (ETo/ETBE/ETCE for the three operations without the No-Deallocate media modification, EToND/ETBEND/ETCEND with it, ETPVDS for post-verification deallocation; 0h means the operation is expected to complete in the background by the time the Sanitize command completes, FFFFFFFFh means no time is reported), the SSI rule (Sanitize State bits 3:0 — IDLE 0, RESTRICT_PROCESSING 1, RESTRICT_FAILURE 2, UNRESTRICT_PROCESSING 3, UNRESTRICT_FAILURE 4, MEDIA_VERIFICATION 5, POST_VERIF_DEALLOC 6; the Failure State bits 7:4 are 0 in this twin — the FAILS numeric values were not verified first-hand, see section 6), the restricted-mode I/O gate (I/O while a sanitize operation is in progress or failed completes 1Dh Sanitize In Progress), the second-sanitize rejection (a new sanitize while not idle completes 1Dh), the Exit Failure Mode rule (SANACT 1 exits a failure only with AUSE=1, otherwise 1Ch Sanitize Failed), the resume-after-power-loss rule (a controller reset while an operation is in progress resumes it — the state is unchanged), the media-verification flow (ENTER_MV after a successful sanitize, SANACT 5 into Post-Verification Deallocation for exactly 2 TICK ops, CANCEL_MV setting MVCNCLD), and the Get Log Page legality rules for this page (wrong LID 09h SCT 1, bad NSID 02h, nonzero LSP 02h, misaligned or past-end LPO 02h, NUMD past the end succeeds with a zero tail) — for a sanitize-status-log checker. The DUT is `nvme_sanitize_status_log`, an original sanitize-status-log checker written for the wiki — no copied IP — that holds one sanitize operation state machine (SSI state, steps done/total, requested passes, the latched starting command, the SSTAT record, SCDW10, the seven estimates, the post-verification counter and the previous SPROG), and answers six op kinds: `SANITIZE` (start Block Erase / Overwrite / Crypto Erase, exit a failure, exit Media Verification, with the CDW10 layout the command topic verified: SANACT bits 2:0, AUSE bit 3, OWPass bits 7:4 with 0 meaning 16 passes, OIPBP bit 8, NDAS bit 9, EMVS bit 10, PREQ bit 11 twin-assigned, reserved bits 31:12 must be 0), `GET_LOG` (Get Log Page LID 81h, one dword per cycle streamed from the pre-op snapshot page starting at LPO, zero past the end of the page; span 3 + (NUMD + 1)), `TICK` (advance the abstract sanitize progress by tick_n steps, at most 64 per op; span 3 + steps advanced), `IO` (a read or write against namespace 1; any other NSID aborts 0Bh Invalid Namespace), `CONFIG` (a test-mode op: reset, set one estimate or all estimates to "not reported", inject a failure, enter or cancel Media Verification, or plant one of the three worked snapshots directly) and `SUMMARY` (discovery dump, no state change). The clean program runs 106 ops (71,587 cycles: the discovery dump, the never-sanitized page with all estimates FFFFFFFFh, the Block Erase single step, the 4-pass Overwrite walk with the 1Dh I/O gate and the second-sanitize rejection, the NDAS 1-pass Overwrite, the unrestricted failure and exit, the restricted failure with the 1Ch refusal and the reset escape, the resume-after-reset amber loop, the 16-pass Overwrite walk from SPROG 1000h to F000h, the Crypto Erase and the media-verification flow with the 2-TICK post-verification deallocation and the MVCNCLD cancellation, the Block Erase with PREQ, the estimate checks, the Get Log Page legality cases, the NUMD-65535 maximum read, and the planted worked snapshots); the stress program runs 63 deterministic ops (765 cycles, seed 483) with 46 successes, 8 raises of 02h, 3 raises of 09h, 4 raises of 0Bh and 2 completions of 1Dh; the fault program runs 49 ops in 16 sequences (66,547 cycles), of which 21 complete with code 00h, 2 raise 01h, 17 raise 02h, 3 raise 09h, 2 raise 0Bh, 2 complete 1Ch and 2 complete 1Dh — and the code-00h faults are the ones that prove the state rules (the resume rule, the 2-TICK deallocation, the TICK cap, the NUMD past-end zero tail) rather than merely failing loudly. You reach for it when a driver that reads the 81h page once is not enough: the command topic proves the sanitize action, but only this topic proves the reporting page — a host that reads SPROG FFFFh as 100% will report a never-sanitized drive as done; a host that reads SSTAT 0012h as "2 passes done, status 2" without checking that passes are 0 for a Block Erase will misreport progress; a host that expects SCDW10 to be the last command's CDW10 rather than the starting command's will misattribute the operation; a host that reads the estimates as milliseconds will wait 57,600 ms for an Overwrite instead of 57,600 seconds; a host that treats EToND as the Overwrite estimate will size its timeout wrong whenever NDAS is set; a host that reads SSI 03h as "restricted" will block I/O it should allow (03h is unrestricted processing, 01h is restricted); a host that issues I/O during a sanitize expecting success will get 1Dh and must retry; a host that resets the controller mid-sanitize expecting the operation to abort will find it resumed; and a host that reads the page with NUMD past the end expecting an abort will instead get zeros. The proof is written, model-checked, and waiting on its SBY run (see the honesty note in section 6). This topic is the companion to the Formal NVMe Sanitize verification topic, which owns the action semantics — the SANACT values, the CDW10 layout, SANICAP 0x27, the restricted-mode I/O gate, the resume rule and the worked snapshots are all reused from it, and nothing the command topic already proved is re-derived; it is also the companion to the background "NVMe Sanitize Verification" topic, which covers the sanitize command lifecycle in prose. It carries the family corrections it inherits and does not reintroduce: the SSTAT bit positions (MVCNCLD bit 9, MVFAIL bit 10, PRGD bit 11 — the draft's "MVCNCLD at bit 10" is wrong), the SSI SANS values 0–6 (an AUSE=1 operation in progress is SSI 03h, not 01h), and the 2.0 CDW packing from #482.
+
+### 1. Versions pinned: SBY 0.71 / Yosys 0.71
+
+| Tool | Version | Where it is pinned |
+| --- | --- | --- |
+| SBY | 0.71 | Family-staged version; the `.sby` file pins mode, depth and engines, not a version string (see below) |
+| Yosys | 0.71 | Family-staged version; same `.sby` file (the `read_verilog -sv` and `prep` steps) |
+| Python | 3.12.3 | Verified first-hand this run (`python3 --version`) |
+| iverilog | 12.0 | Verified first-hand this run; compiles the DUT, wrapper and sim TB (exit 0, 37 `sorry` constant-select notes); the replay did not finish in 300 s in this environment (see section 6) |
+| Verilator | 5.020 | Verified first-hand this run; default lint counts and the simulation replay with `--assert` are in section 6 |
+| Node | v24.22.1 | Verified first-hand this run (`node --version`) |
+
+The `.sby` file pins mode `prove`, depth 196617 and engines `smtbmc`; it carries no SBY/Yosys version string, and neither does #482's — the 0.71 figure is the version the family stages against, stated here as the family convention, not as a string the file pins. iverilog 12.0 and Verilator 5.020 were verified first-hand this run with `command -v` (both resolve; the Dec 7 `/usr/bin` installs survived this VM replacement), and `command -v sby yosys` returns nothing. Do not trust a worker claim that the tools are installed — check with `command -v` first-hand.
+
+### 2. What formal proves about an NVMe sanitize-status-log checker — and what it does not
+
+| Property | What it proves | Witness |
+| --- | --- | --- |
+| `sprog-ffff` | SPROG is FFFFh whenever SSTAT status is not IN_PROGRESS | Clean ops 1, 3, 7, 16, 24 (never, completed, failed) |
+| `sprog-mono` | An in-progress SPROG never regresses against the previous in-progress SPROG | Clean ops 10–15 (4000h, 8000h, C000h) and 39–70 (1000h–F000h) |
+| `sprog-clamp` | An in-progress SPROG never exceeds FFFEh (the largest in-progress value in this twin is F000h at 15/16; the clamp is defensive) | Clean op 69 (SPROG F000h, 15/16) |
+| `sprog-arith` | SPROG is exactly (steps_done × 65536) // steps_total while in progress, with full 16-bit values | Clean op 54 (8000h at 8/16) and the Python twin's exact /65536 arithmetic |
+| `sstat-status` | SSTAT status is 0–4 and tracks the operation exactly (0 never, 1 success, 2 in progress, 3 failed, 4 decoded but unreachable — see below) | Clean ops 1 (0000h), 7 (0101h), 11 (000Ah), 22 (0003h) |
+| `sstat-passes` | Completed Passes tracks steps_done mid-operation for Overwrite and is 0 for Block/Crypto Erase | Clean op 11 (000Ah, 1 pass) and clean op 7 (0101h, 0 passes) |
+| `sstat-gde-prgd` | GDE is 1 after a successful sanitize, PRGD is 1 iff PREQ was set in the starting command | Clean op 16 (0921h: GDE + PRGD) and clean op 87 (0901h: Block Erase + PREQ) |
+| `sstat-mvcncld` | CANCEL_MV from Media Verification sets MVCNCLD (bit 9, not bit 10) | Clean op 84 (0301h) |
+| `scdw10-echo` | SCDW10 is the starting command's CDW10, verbatim, until the next operation starts | Clean op 16 (SCDW10 0x94B) and clean op 87 (SCDW10 0x802) |
+| `estimates` | The seven estimates are the worked configuration, settable per-field, and all FFFFFFFFh means "not reported" | Clean ops 1 (57600/900/5/57660/960/65/120), 89 (all FFFFFFFFh), 91 (ETO 12345) |
+| `estimates-zero` | An estimate of 0h means the operation is expected to complete in the background by the time the Sanitize command completes (the twin never plants 0h; the rule is stated, not exercised) | Stated in section 3, not exercised by any program |
+| `ssi-sans` | SSI names the sanitize state: IDLE 0, RESTRICT_PROCESSING 1, RESTRICT_FAILURE 2, UNRESTRICT_PROCESSING 3, UNRESTRICT_FAILURE 4, MEDIA_VERIFICATION 5, POST_VERIF_DEALLOC 6 | Clean ops 5 (01h), 9 (03h), 22 (04h), 27 (02h), 79 (05h), 81 (06h) |
+| `ssi-sstat` | SSTAT status is IN_PROGRESS exactly when SSI is a processing state (1 or 3) | Every clean op (the mirror checks it at every done) |
+| `ssi-fails-zero` | The SSI FAILS sub-field (bits 7:4) is 0 in this twin — a twin simplification, not a spec claim (see section 6) | Clean op 22 (SSI 04h, FAILS 0) |
+| `page-layout` | The page fields sit at the verified offsets (SPROG 0–1, SSTAT 2–3, SCDW10 4–7, ETo 8–11, ETBE 12–15, ETCE 16–19, EToND 20–23, ETBEND 24–27, ETCEND 28–31, ETPVDS 32–35, SSI 36) and bytes 37–511 are zero | Clean op 4 (page checksum, never-sanitized) |
+| `io-gate-1d` | I/O while SSI is a processing or failure state completes 1Dh and ticks the background operation one step | Clean ops 12 (read, 1Dh, 1/4 → 2/4) and 29 (write while failed, 1Dh) |
+| `second-sanitize-1d` | A new sanitize while not idle completes 1Dh and ticks the background operation one step | Clean op 13 (sanitize, 1Dh, 2/4 → 3/4) |
+| `exit-failure` | SANACT 1 while FAILED with AUSE=1 exits the failure (SSI idle, SSTAT stays 0003h); with AUSE=0 it completes 1Ch and stays failed | Clean ops 23 (exit, SSI 00h) and 27 (1Ch, SSI 02h) |
+| `reset-resumes` | A controller reset while in progress resumes the operation (state unchanged) | Clean ops 33–35 (reset at 1/4, still 1/4 after) |
+| `reset-restores` | A controller reset while not in progress restores the never-sanitized state and keeps the estimates | Clean ops 30 (reset escape) and 92 (reset keeps ETO 12345) |
+| `mv-flow` | ENTER_MV needs a completed sanitize, SANACT 5 enters Post-Verification Deallocation for exactly 2 TICK ops, CANCEL_MV abandons verification and sets MVCNCLD | Clean ops 78–85 (MV → PVD → idle, then MV → cancel) |
+| `get-log-legality` | Wrong LID aborts 09h SCT 1; bad NSID, nonzero LSP, misaligned or past-end LPO abort 02h; RAE is ignored on this page | Clean ops 95–99 and fault `fault_lid_09` |
+| `numd-past-end` | A NUMD that runs past the end of the page succeeds, streaming zeros for the past-end tail | Clean op 100 (NUMD 200, unit 804 bytes) and clean op 101 (NUMD 65535, unit 262144 bytes, span 65539) |
+| `worked-snapshots` | The three worked snapshots read exactly: never-sanitized FFFFh/0000h with all estimates FFFFFFFFh, in-progress 8000h/0012h, completed FFFFh/0921h | Clean ops 3, 103, 105 |
+| `status-codes` | Six produced codes: 00h Success, 01h Invalid Opcode, 02h Invalid Field, 09h Invalid Log Page (SCT 1 — the only SCT-1 code), 0Bh Invalid Namespace, 1Ch Sanitize Failed, 1Dh Sanitize In Progress | Clean ops 12 (1Dh), 27 (1Ch), 95 (09h), 96 (02h); fault `fault_opcode_6` (01h) |
+| `done-bound` | Every op completes on its expected DONE cycle inside its bound; the longest span is 65539 cycles (NUMD 65535), proved at SBY depth 196617 | Clean op 101 (span 65539, DONE 71316) |
+
+What it does not prove: there is no data plane beyond the log page itself, so payload bytes are proved by the Python twin only — the DUT moves no host data, and the progress steps are twin time (one step per overwrite pass, one step per accepted 1Dh completion, explicit TICK steps — twin decision), not a spec timing model. There is no PCIe/NVMe transport, no queue pair and no interrupt: commands arrive as decoded op inputs (the abstraction the NVMe-oF sibling uses). The twin models one namespace and one subsystem sanitize, not an arbitrary subsystem, and the completion spans are abstract cycles (every op 3, GET_LOG success 3 + dwords, TICK 3 + steps advanced), not a spec timing model. INJECT_FAILURE, ENTER_MV and CANCEL_MV are controller test-mode ops, not host commands. The PREQ bit position and the Feature 17h CDW11 layout are twin-assigned from the command topic and not re-derived here. SSTAT status 4 (ND complete success) is decoded and asserted but unreachable in this twin — the worked SANICAP 0x27 has NDI clear, following the command topic, which completes an NDAS Overwrite at status 1 (0109h) with the last-pass pattern readable; this topic's log-page twin has no media model, so it cannot distinguish the NDAS-deallocated case that status 4 names. MVFAIL (SSTAT bit 10) is always 0 in this twin — no stimulus in any source read sets it. The SSI FAILS sub-field is always 0 in this twin — its numeric values were not verified first-hand (see section 6). The SPROG FFFEh clamp never fires in this twin (the largest in-progress value is F000h at 15/16). The estimate-0h rule is stated, not exercised: no program plants a 0h estimate. The AER / async-event behavior for sanitize completion is a host-visible rule the checker proves only as far as the page itself reports — the page carries no AER state, and this topic does not model the AER. The advertised-action check is implemented but unreachable with SANICAP 0x27, which advertises all three actions — a controller that withholds an action needs a different SANICAP to test the 02h refusal.
+
+### 3. The DUT: a sanitize-status-log checker on one abstract clock
+
+The DUT is `nvme_sanitize_status_log`, an original sanitize-status-log checker written for the wiki. One op is accepted per clock when `op_start` is high; `done_o` pulses for one cycle when the op completes; `err_o` pulses with `done_o` when the op raises — Invalid Opcode 01h, Invalid Field 02h, Invalid Log Page 09h (SCT 1), Invalid Namespace 0Bh — with no placement state change, exactly the Python model's Violation contract — while an error-status completion (1Ch Sanitize Failed on a restricted exit, 1Dh Sanitize In Progress on an I/O, a read, a write or a new sanitize while busy) executes, does not assert `err_o`, DOES move placement state (the background operation ticks one step), and is a completed command with a status code, not a rejected op; `err_o` therefore means "this accept raised", not "status is non-zero". `done_o` pulses at `op_start` + span, where span is 3 for every op except a successful GET_LOG (3 + NUMD + 1 dwords) and a TICK (3 + steps advanced, at most 67). The wrapper is `tb_formal_nvme_sanitize_status_log`: it latches the op and args at accept, snapshots the before-state, recomputes legality and the expected-after state independently of the DUT, and compares at `done_o`. The DUT keeps the operation registers (SSI state, steps done/total, requested passes, post-verification counter, previous SPROG), the latched command (SANACT, AUSE, NDAS, PREQ, EMVS, SCDW10), the SSTAT record (status, completed passes, GDE, MVCNCLD, PRGD), the seven estimate registers, the latched op setup, the phase/span/verdict registers, and the 512-byte pre-op snapshot page for the GET_LOG stream. The state machine implements the tick order validate → phase effect → tick: the tick is computed first from the current state, and the `always_ff` applies the computed next state on every accept — on a raise the computed next state equals the current state, so the same application is exact. The GET_LOG stream reads the snapshot page, not the post-op page: the page cannot change under a GET_LOG (reads have no side effect on this page), but the snapshot is still what the host receives, and the stream starts at LPO, one dword per cycle from cnt == 2, with data_last on the last dword and zeros past the end of the page.
+
+| Register group | Bits | Notes |
+| --- | --- | --- |
+| Operation (ssi 3, steps_done 7, steps_total 7, req_passes 5, post_ctr 2) | 24 | sanitize state, progress, requested passes, post-verification counter |
+| Latched command (cur_sanact 3, cur_ause/ndas/preq/emvs 4, scdw10 32) | 39 | the starting command's fields, so the formal reference can see them |
+| SSTAT record (st_status 3, st_passes 5, st_gde/mvcncld/prgd 3) | 11 | most-recent-operation record (MVFAIL is a constant 0, not a register) |
+| Estimates (eto/etbe/etce/etond/etbend/etcend/etpvds, 7 × 32) | 224 | the seven sanitize time estimates in seconds |
+| Previous SPROG (prev_sprog 16) | 16 | the last post-op SPROG, for the monotonicity finding |
+| Latched op setup (op 3, cdw10 32, nsid 32, lid 8, lpo 32, numd 16, rae 1, lsp 8, io_kind 1, tick_n 32, preset_kind 4, preset_scope 4, preset_value 32, preset_byte 8) | 213 | one op's inputs, latched at op_start |
+| Phase / span / verdict (state 2, cnt 32, span 32, err 1, err_code 8, err_sct 8, status 16, unit_len 32) | 131 | the two-phase machine and the latched verdict |
+| Snapshot page (snap_page 4096) | 4096 | the pre-op 512-byte page the GET_LOG stream reads from |
+
+The DUT state is 314 bits (24 + 39 + 11 + 224 + 16); with the latched setup, the phase/verdict registers and the snapshot page the DUT totals 4754 bits. The wrapper mirror duplicates the 314-bit operation state and adds its own latched op, pre-op snapshot, check-copy, phase and stream registers for 5774 bits. The SV total is 10528 bits against the model's 314, a deviation of +10214, with every deviation named here: +4096 DUT (the snapshot page, which the model builds as a byte array, not as state bits) + 213 DUT (the latched op setup, which the model holds as the op dict) + 131 DUT (the phase/span/verdict registers, which the model holds as the cycle counter and the record) + 5774 wrapper (314 mirror state + 4636 latched op and pre-op snapshot + 564 check-copy + 164 phase and expected-verdict + 96 stream offset/expected-dword). The golden pack signals are combinational (`always_comb`), not registers, so they add no state bits. The SANICAP value is a localparam in the DUT, not a register. Do not "correct" the article's total to 314 at landing time.
+
+The twin decisions, documented in `nvme_sanitize_status_log_model.py` and carried from the command topic, are: T1 progress model (twin time): one step per overwrite pass; one step per accepted 1Dh completion; explicit TICK steps (at most 64 per op); total steps = effective passes (OWPass 0 → 16; Block/Crypto Erase = 1); SPROG = steps_done × 65536 // total_steps while in progress, FFFFh when not in progress, clamped to FFFEh; GET_LOG polls do not advance progress; T2 a sanitize completes with SSTAT status 1 always — status 4 (ND Complete Success) is decoded but unreachable in this twin (NDI clear in SANICAP 0x27, following the command topic); T3 RAE is ignored on LID 81h (no source read states that it clears anything on this page); T4 a NUMD that runs past the end of the page streams zeros for the past-end tail; T5 Post-Verification Deallocation lasts exactly 2 TICK ops; T6 CONFIG RESET while in progress resumes the operation (no state change — the resume-after-power-loss rule); otherwise it restores the never-sanitized state and keeps the estimates; T7 the SSI FAILS sub-field is 0 in every SSI byte (the FAILS numeric values were not verified first-hand); T8 the SPROG FFFEh clamp is defensive (the largest in-progress value in this twin is F000h at 15/16); T9 the estimate values (57600/900/5/57660/960/65/120) are background-topic configuration, taken as given; T10 MVFAIL (SSTAT bit 10) is always 0 — no stimulus in any source read sets it; T11 the advertised-action check is implemented (SANACT 2 needs SANICAP bit 1, SANACT 3 needs bit 2, SANACT 4 needs bit 0) but is unreachable with SANICAP 0x27, which advertises all three — the article states this coverage gap honestly and no fault program tests it; T12 the CDW10 layout is the command topic's verified layout (SANACT bits 2:0, AUSE bit 3, OWPass bits 7:4, OIPBP bit 8, NDAS bit 9, EMVS bit 10, PREQ bit 11 twin-assigned, reserved bits 31:12 must be 0); T13 INJECT_FAILURE, ENTER_MV and CANCEL_MV are controller test-mode ops, not host commands (they exist because the worked drive has VERS=0, so EMVS is ignored and MV is otherwise unreachable); T14 a single namespace (NSID 1 only — the worked drive is single-namespace); T15 Get Log Page supports LID 81h only; any other LID → 09h Invalid Log Page, SCT 1; T16 LSP is unused on this page (nonzero → 02h, twin decision).
+
+### 4. Properties and SVA: the forty-five asserts, the one assume, and what each catches
+
+| Property | Kind | What it catches |
+| --- | --- | --- |
+| `p_reset` | assert | A reset state that is not the never-sanitized state with the worked estimates |
+| `p_completion` | assert | Done not pulsing exactly when the wrapper expects it |
+| `p_bound` | assert | An op span outside [3, 65539] |
+| `p_span_match` | assert | The mirror's verdict span differing from the latched span |
+| `p_stream` | assert | A streamed dword differing from the snapshot page at its byte offset, or data_last on the wrong dword |
+| `p_outputs_match` | assert | Any DUT output differing from the mirror at done (verdict, unit length, page, SPROG/SSTAT/SSI/SCDW10, estimates, operation state) |
+| `p_findings_match` | assert | Any of the eight DUT finding outputs differing from the mirror |
+| `p_page_decode` | assert | A page field not at its verified offset, or a reserved byte nonzero |
+| `p_sprog_ffff` | assert | SPROG not FFFFh while SSTAT status is not IN_PROGRESS |
+| `p_sprog_clamp` | assert | An in-progress SPROG above FFFEh |
+| `p_sprog_mono` | assert | An in-progress SPROG below the previous in-progress SPROG |
+| `p_sstat_legal` | assert | An SSTAT status above 4, or a reserved SSTAT bit set |
+| `p_scdw10_echo` | assert | SCDW10 not the starting command's CDW10 after a sanitize start |
+| `p_ssi_sstat_consistency` | assert | SSTAT status IN_PROGRESS without an SSI processing state, or vice versa |
+| `p_summary_unchanged` | assert | A SUMMARY that moves any state |
+| `p_read_no_side_effect` | assert | A GET_LOG that moves any state |
+| `p_rae_no_effect` | assert | RAE moving state on a GET_LOG |
+| `p_wrong_lid_09` | assert | A GET_LOG with the wrong LID not refused with 09h SCT 1 |
+| `p_nsid_02` | assert | A GET_LOG with a bad NSID not refused with 02h |
+| `p_lsp_02` | assert | A GET_LOG with a nonzero LSP not refused with 02h |
+| `p_lpo_02` | assert | A GET_LOG with a misaligned or past-end LPO not refused with 02h |
+| `p_numd_past_end_zero` | assert | A successful GET_LOG that does not stream exactly NUMD + 1 dwords |
+| `p_io_gate_1d` | assert | An I/O while SSI is a processing or failure state not completing 1Dh |
+| `p_io_nsid_0b` | assert | An I/O against a namespace other than 1 not refused with 0Bh |
+| `p_second_sanitize_1d` | assert | A new sanitize while not idle not completing 1Dh |
+| `p_exit_failure_restricted` | assert | A SANACT 1 while FAILED with AUSE=0 not completing 1Ch and staying failed |
+| `p_sanitize_bad_sanact` | assert | A Sanitize with SANACT 0, 6 or 7 accepted |
+| `p_sanitize_reserved_bits` | assert | A Sanitize with a reserved CDW10 bit (31:12) set accepted |
+| `p_reset_resumes` | assert | A CONFIG RESET while in progress moving the operation |
+| `p_mv_rules` | assert | ENTER_MV accepted without a completed sanitize, CANCEL_MV outside MV or without setting MVCNCLD, SANACT 5 outside MV entering PVD |
+| `p_inject_requires_progress` | assert | INJECT_FAILURE accepted without an in-progress operation, or failing without SSTAT 3 and SPROG FFFFh |
+| `p_config_golden` | assert | The worked estimates not the reset values on a SUMMARY right after reset |
+| `c_status_1dh` | cover | The 1Dh completion is hit |
+| `c_status_1ch` | cover | The 1Ch completion is hit |
+| `c_status_09h` | cover | The 09h SCT-1 raise is hit |
+| `c_sprog_half` | cover | SPROG 8000h (50%) is hit |
+| `c_mv_entered` | cover | Media Verification is entered |
+| `c_post_verif` | cover | Post-Verification Deallocation is hit |
+| `c_mvcncld` | cover | MVCNCLD is hit |
+| `c_reset_resume` | cover | A CONFIG RESET while in progress is hit |
+| `c_numd_past_end` | cover | A GET_LOG streaming past 128 dwords is hit |
+| `c_estimate_not_reported` | cover | All estimates FFFFFFFFh is hit |
+| `a_stable_inputs` | assume | The driver holds the op setup stable across the accept edge, and op_start only in IDLE or on the shared done edge |
+
+The wrapper has 45 `assert (` statements across the 32 named properties above, 10 covers and 1 assume (two `assume (` statements), counted first-hand from `tb_formal_nvme_sanitize_status_log.sv` this run. The DUT exposes eight finding outputs (`f_sprog_not_ffff`, `f_sprog_regression`, `f_sprog_over_fffe`, `f_sstat_illegal`, `f_sstat_passes_nonoverwrite`, `f_ssi_sstat_inconsistency`, `f_ssi_illegal`, `f_reserved_nonzero`), all combinational from the current state, and the mirror recomputes all eight — `p_findings_match` compares them at every done.
+
+### 5. The .sby file
+
+The `.sby` file proves the wrapper at depth 196617 (3 × 65539, the longest op span — a GET_LOG with NUMD 65535 streams 65536 dwords: span 3 + 65536). The depth rule is the family rule from #482: three times the longest op span, so the proof covers an op starting at any point in the bound plus its full execution. The engines are `smtbmc`; the script reads the wrapper and the DUT with `read_verilog -sv -formal` and preps the wrapper as top.
+
+```systemverilog
+<!-- NVME-SANITIZE-STATUS-LOG-VERBATIM:tb_nvme_sanitize_status_log.sby -->
+```
+
+```sh
+<!-- NVME-SANITIZE-STATUS-LOG-VERBATIM:run_sby_nvme_sanitize_status_log.sh -->
+```
+
+The formal wrapper, the Python twin, the harness, the checker, the DUT and the simulation testbench follow, each byte-identical to its staged source file:
+
+```systemverilog
+<!-- NVME-SANITIZE-STATUS-LOG-VERBATIM:tb_formal_nvme_sanitize_status_log.sv -->
+```
+
+```python
+<!-- NVME-SANITIZE-STATUS-LOG-VERBATIM:nvme_sanitize_status_log_model.py -->
+```
+
+```python
+<!-- NVME-SANITIZE-STATUS-LOG-VERBATIM:formal_nvme_sanitize_status_log_verification_model.py -->
+```
+
+```python
+<!-- NVME-SANITIZE-STATUS-LOG-VERBATIM:nvme_sanitize_status_log_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-SANITIZE-STATUS-LOG-VERBATIM:tb_dut_nvme_sanitize_status_log.sv -->
+```
+
+```systemverilog
+<!-- NVME-SANITIZE-STATUS-LOG-VERBATIM:tb_sim_nvme_sanitize_status_log.sv -->
+```
+
+### 6. Engines, depth, and the honesty note
+
+The `.sby` file pins mode `prove`, depth 196617, engines `smtbmc`. Depth 196617 = 3 × 65539, where 65539 is the longest op span in the op programs (a GET_LOG with NUMD 65535 streams 65536 dwords: span 3 + 65536). The run script `run_sby_nvme_sanitize_status_log.sh` exits 1 with "SBY NOT INSTALLED: no proof run, no verdict claimed" when `sby` is not installed, and never claims an SBY PASS without a run.
+
+Honesty note: the SBY proof was NOT run here — yosys and sby are not installed in this environment (verified with `command -v` on 2026-12-09). What WAS run here: the Python model and checker replays (clean 1419 checks / 0 violations, stress 828 checks / 0 violations, faults 642 checks / 0 violations; the independent checker ran 5805 checks / 0 violations over the same 218 ops), the first-hand state-bits census (DUT 4754, wrapper 5774, SV total 10528, model 314, deviation +10214 with every bit named), Verilator 5.020 lint (clean under default flags on the DUT and on the DUT + wrapper; 4 benign `-Wall` notes on the DUT alone — 1 DECLFILENAME and 3 unused latched inputs `rae_q` / `io_kind_q` / `preset_byte_q` — and 16 benign `-Wall` notes when linting both files together, 15 UNUSEDSIGNAL plus the same DECLFILENAME; the simulation testbench is clean under Verilator with `--timing`), the Verilator `--assert` simulation replays (clean 106 ops / 0 mismatches / 71587 cycles, stress 63 ops / 0 mismatches / 765 cycles, faults 49 ops / 0 mismatches / 66547 cycles, zero assertion failures, with the assertion checking proven live by a negative control), and the iverilog 12.0 compile (exit 0, 37 `sorry` constant-select notes). What was NOT run to completion: the iverilog replay — it compiled and started (the clean program prints "SIM: 106 ops, program 0") but did not reach "SIM PASS" within 300 s in this environment, and a 1500 s background replay was still running when this topic was staged; no iverilog replay verdict is claimed. The replay found no DUT bug: the DUT, the wrapper and the Python twin agreed on the first run. The issues found and fixed during staging were in the staging itself — the completion status for NDAS (the DUT was first written to complete an NDAS operation at status 4 while the mirror completed it at status 1; the mismatch was caught while reconciling the two against the command topic, which completes an NDAS Overwrite at status 1 with the last-pass pattern readable, and the DUT was corrected to status 1), the fault-target annotations (four sequences annotated their setup/close ops as if they raised the target code; the checker caught 8 target mismatches and the annotations were narrowed to the raising ops only), the unit-checksum rule for failed GET_LOGs (the model first computed a checksum for a read that never streams; fixed before the first replay — the sim TB compares the streamed sum, which is 0 for a failed read), and the `m_ssi` function/variable name collision in the wrapper (Verilator refused to elaborate it; the function is now `m_ssi_f`). Do not claim an SBY verdict at landing time unless you run it yourself.
+
+### 7. Worked example: a clean run, the expected DONE cycles, and the model
+
+The clean program is 106 ops. Phase 0 is discovery: a SUMMARY, a never-sanitized Get Log 81h (SPROG FFFFh, SSTAT 0000h, dw0 0xFFFF0000), a PLANT_NEVER, and a second never-sanitized read with all estimates FFFFFFFFh. Phase 1 is the single-step Block Erase: start with CDW10 0x2 (SSI 1, AUSE=0, restricted), a poll at SPROG 0000h / SSTAT 0002h, one TICK, and completion at SSTAT 0101h. Phase 2 is the 4-pass Overwrite: start with CDW10 0x94B (SANACT 3, AUSE 1, OWPass 4, OIPBP 1, PREQ 1), a poll at 0/4, a TICK to 1/4 (SPROG 4000h, SSTAT 000Ah), a poll, an I/O while in progress completing 1Dh and ticking to 2/4 (SPROG 8000h, SSTAT 0012h), a second sanitize while in progress completing 1Dh and ticking to 3/4 (SPROG C000h, SSTAT 001Ah), a poll, a TICK, and completion at SSTAT 0921h with SPROG FFFFh. Phase 3 is the NDAS 1-pass Overwrite: start with CDW10 0x31B, one TICK, and completion at SSTAT 0109h (status 1, not 4 — see T2). Phase 4 is failure and unrestricted recovery: an Overwrite with AUSE=1 (CDW10 0x4B), INJECT_FAILURE (FAILED, SSI 4, SSTAT 0003h), a Get Log reading the failed record, SANACT 1 exiting the failure (IDLE, SSTAT stays 0003h as the most-recent-operation record), and a Get Log still reading 0003h. Phase 5 is the restricted failure: an Overwrite with AUSE=0 (CDW10 0x43), INJECT_FAILURE (FAILED, SSI 2), SANACT 1 completing 1Ch Sanitize Failed and staying FAILED, a Get Log reading 0003h, an I/O while failed completing 1Dh, and a RESET escaping to the never-sanitized state. Phase 6 is the resume-after-reset amber loop: an Overwrite with CDW10 0x94B, a TICK to 1/4, a CONFIG RESET that leaves the operation exactly at 1/4 (SPROG 4000h, SSTAT 000Ah), a poll confirming it is still in progress, and a TICK of 3 completing it at SSTAT 0921h. Phase 7 is the 16-pass Overwrite: start with CDW10 0x80B (OWPass 0, meaning 16 passes), sixteen TICK/poll pairs with SPROG 1000h → F000h and SSTAT passes 1 → 15, and completion at SSTAT 0981h. Phase 8 is media verification: a Crypto Erase with CDW10 0x4 completing at SSTAT 0101h, ENTER_MV entering Media Verification (SSI 5), a Get Log reading SSI 5, SANACT 5 (CDW10 0x5) exiting into Post-Verification Deallocation (SSI 6), a Get Log reading SSI 6, two TICKs running the 2-op deallocation to idle, a Get Log reading SSI 0, ENTER_MV again, and CANCEL_MV abandoning it (IDLE, MVCNCLD set, SSTAT 0301h). Phase 9 is the Block Erase with PREQ (CDW10 0x802, completion at SSTAT 0901h) and the estimate checks: SET_ESTIMATE scope 7 sets all estimates to FFFFFFFFh, a Get Log reads them, SET_ESTIMATE scope 0 sets ETo to 12345, a Get Log reads ETo 12345, a RESET restores the never-sanitized state while keeping ETo 12345, and a Get Log confirms it. Phase 10 is the Get Log Page legality cases (wrong LID 09h → 09h SCT 1, bad NSID → 02h, nonzero LSP → 02h, misaligned LPO → 02h, LPO past the end → 02h), the NUMD-past-end read (NUMD 200, unit 804 bytes, span 204), the RAE=1 read (same page, no state change), and the NUMD-65535 maximum read (unit 262144 bytes, span 65539). Phase 11 is the worked planted snapshots: PLANT_IN_PROGRESS (SPROG 8000h, SSTAT 0012h, SSI 03h, SCDW10 0x94B), a Get Log reading it, PLANT_COMPLETED (SPROG FFFFh, SSTAT 0921h), a Get Log reading it, and a closing SUMMARY. It replays against a fresh model with zero violations. DONE = accept + span, where accept is the cycle before the op and span is the op's abstract-cycle span.
+
+| Program | Ops | Checks | Violations | Cycles |
+| --- | --- | --- | --- | --- |
+| clean | 106 | 1419 | 0 | 71587 |
+| stress | 63 | 828 | 0 | 765 |
+| faults | 49 | 642 | 0 | 66547 |
+| checker (all three) | 218 | 5805 | 0 | 138899 |
+
+| Op | Accept | Span | DONE | After the op |
+| --- | --- | --- | --- | --- |
+| summary | 0 | 3 | 3 | SPROG FFFFh, SSTAT 0000h, SSI 00h, code 00h |
+| get_log_never | 3 | 131 | 134 | SPROG FFFFh, SSTAT 0000h, SSI 00h, code 00h |
+| plant_never | 134 | 3 | 137 | SPROG FFFFh, SSTAT 0000h, SSI 00h, code 00h |
+| get_log_never_ff | 137 | 131 | 268 | SPROG FFFFh, SSTAT 0000h, SSI 00h, code 00h |
+| start_block_erase | 268 | 3 | 271 | SPROG 0000h, SSTAT 0002h, SSI 01h, code 00h |
+| get_log_be_in_progress | 271 | 131 | 402 | SPROG 0000h, SSTAT 0002h, SSI 01h, code 00h |
+| tick_be_complete | 402 | 4 | 406 | SPROG FFFFh, SSTAT 0101h, SSI 00h, code 00h |
+| get_log_be_completed | 406 | 131 | 537 | SPROG FFFFh, SSTAT 0101h, SSI 00h, code 00h |
+| start_overwrite_4p | 537 | 3 | 540 | SPROG 0000h, SSTAT 0002h, SSI 03h, code 00h |
+| get_log_ow_0_of_4 | 540 | 131 | 671 | SPROG 0000h, SSTAT 0002h, SSI 03h, code 00h |
+| tick_ow_1_of_4 | 671 | 4 | 675 | SPROG 4000h, SSTAT 000Ah, SSI 03h, code 00h |
+| get_log_ow_1_of_4 | 675 | 131 | 806 | SPROG 4000h, SSTAT 000Ah, SSI 03h, code 00h |
+| io_while_in_progress | 806 | 3 | 809 | SPROG 8000h, SSTAT 0012h, SSI 03h, code 1Dh |
+| sanitize_while_in_progress | 809 | 3 | 812 | SPROG C000h, SSTAT 001Ah, SSI 03h, code 1Dh |
+| get_log_ow_3_of_4 | 812 | 131 | 943 | SPROG C000h, SSTAT 001Ah, SSI 03h, code 00h |
+| tick_ow_complete | 943 | 4 | 947 | SPROG FFFFh, SSTAT 0921h, SSI 00h, code 00h |
+| get_log_ow_completed | 947 | 131 | 1078 | SPROG FFFFh, SSTAT 0921h, SSI 00h, code 00h |
+| start_overwrite_ndas_1p | 1078 | 3 | 1081 | SPROG 0000h, SSTAT 0002h, SSI 03h, code 00h |
+| tick_ndas_complete | 1081 | 4 | 1085 | SPROG FFFFh, SSTAT 0109h, SSI 00h, code 00h |
+| get_log_ndas_completed | 1085 | 131 | 1216 | SPROG FFFFh, SSTAT 0109h, SSI 00h, code 00h |
+| start_overwrite_ause1 | 1216 | 3 | 1219 | SPROG 0000h, SSTAT 0002h, SSI 03h, code 00h |
+| inject_failure | 1219 | 3 | 1222 | SPROG FFFFh, SSTAT 0003h, SSI 04h, code 00h |
+| get_log_failed_unrestricted | 1222 | 131 | 1353 | SPROG FFFFh, SSTAT 0003h, SSI 04h, code 00h |
+| exit_failure_ause1 | 1353 | 3 | 1356 | SPROG FFFFh, SSTAT 0003h, SSI 00h, code 00h |
+| get_log_after_exit_failure | 1356 | 131 | 1487 | SPROG FFFFh, SSTAT 0003h, SSI 00h, code 00h |
+| start_overwrite_ause0 | 1487 | 3 | 1490 | SPROG 0000h, SSTAT 0002h, SSI 01h, code 00h |
+| inject_failure_restricted | 1490 | 3 | 1493 | SPROG FFFFh, SSTAT 0003h, SSI 02h, code 00h |
+| exit_failure_restricted | 1493 | 3 | 1496 | SPROG FFFFh, SSTAT 0003h, SSI 02h, code 1Ch |
+| get_log_failed_restricted | 1496 | 131 | 1627 | SPROG FFFFh, SSTAT 0003h, SSI 02h, code 00h |
+| io_while_failed | 1627 | 3 | 1630 | SPROG FFFFh, SSTAT 0003h, SSI 02h, code 1Dh |
+| reset_escape | 1630 | 3 | 1633 | SPROG FFFFh, SSTAT 0000h, SSI 00h, code 00h |
+| get_log_after_reset | 1633 | 131 | 1764 | SPROG FFFFh, SSTAT 0000h, SSI 00h, code 00h |
+| start_overwrite_amber | 1764 | 3 | 1767 | SPROG 0000h, SSTAT 0002h, SSI 03h, code 00h |
+| tick_amber_1_of_4 | 1767 | 4 | 1771 | SPROG 4000h, SSTAT 000Ah, SSI 03h, code 00h |
+| reset_while_in_progress | 1771 | 3 | 1774 | SPROG 4000h, SSTAT 000Ah, SSI 03h, code 00h |
+| get_log_still_in_progress | 1774 | 131 | 1905 | SPROG 4000h, SSTAT 000Ah, SSI 03h, code 00h |
+| tick_amber_complete | 1905 | 6 | 1911 | SPROG FFFFh, SSTAT 0921h, SSI 00h, code 00h |
+| get_log_amber_completed | 1911 | 131 | 2042 | SPROG FFFFh, SSTAT 0921h, SSI 00h, code 00h |
+| start_overwrite_16p | 2042 | 3 | 2045 | SPROG 0000h, SSTAT 0002h, SSI 03h, code 00h |
+| tick_16p_1_of_16 | 2045 | 4 | 2049 | SPROG 1000h, SSTAT 000Ah, SSI 03h, code 00h |
+| get_log_16p_1_of_16 | 2049 | 131 | 2180 | SPROG 1000h, SSTAT 000Ah, SSI 03h, code 00h |
+| tick_16p_2_of_16 | 2180 | 4 | 2184 | SPROG 2000h, SSTAT 0012h, SSI 03h, code 00h |
+| get_log_16p_2_of_16 | 2184 | 131 | 2315 | SPROG 2000h, SSTAT 0012h, SSI 03h, code 00h |
+| tick_16p_3_of_16 | 2315 | 4 | 2319 | SPROG 3000h, SSTAT 001Ah, SSI 03h, code 00h |
+| get_log_16p_3_of_16 | 2319 | 131 | 2450 | SPROG 3000h, SSTAT 001Ah, SSI 03h, code 00h |
+| tick_16p_4_of_16 | 2450 | 4 | 2454 | SPROG 4000h, SSTAT 0022h, SSI 03h, code 00h |
+| get_log_16p_4_of_16 | 2454 | 131 | 2585 | SPROG 4000h, SSTAT 0022h, SSI 03h, code 00h |
+| tick_16p_5_of_16 | 2585 | 4 | 2589 | SPROG 5000h, SSTAT 002Ah, SSI 03h, code 00h |
+| get_log_16p_5_of_16 | 2589 | 131 | 2720 | SPROG 5000h, SSTAT 002Ah, SSI 03h, code 00h |
+| tick_16p_6_of_16 | 2720 | 4 | 2724 | SPROG 6000h, SSTAT 0032h, SSI 03h, code 00h |
+| get_log_16p_6_of_16 | 2724 | 131 | 2855 | SPROG 6000h, SSTAT 0032h, SSI 03h, code 00h |
+| tick_16p_7_of_16 | 2855 | 4 | 2859 | SPROG 7000h, SSTAT 003Ah, SSI 03h, code 00h |
+| get_log_16p_7_of_16 | 2859 | 131 | 2990 | SPROG 7000h, SSTAT 003Ah, SSI 03h, code 00h |
+| tick_16p_8_of_16 | 2990 | 4 | 2994 | SPROG 8000h, SSTAT 0042h, SSI 03h, code 00h |
+| get_log_16p_8_of_16 | 2994 | 131 | 3125 | SPROG 8000h, SSTAT 0042h, SSI 03h, code 00h |
+| tick_16p_9_of_16 | 3125 | 4 | 3129 | SPROG 9000h, SSTAT 004Ah, SSI 03h, code 00h |
+| get_log_16p_9_of_16 | 3129 | 131 | 3260 | SPROG 9000h, SSTAT 004Ah, SSI 03h, code 00h |
+| tick_16p_10_of_16 | 3260 | 4 | 3264 | SPROG A000h, SSTAT 0052h, SSI 03h, code 00h |
+| get_log_16p_10_of_16 | 3264 | 131 | 3395 | SPROG A000h, SSTAT 0052h, SSI 03h, code 00h |
+| tick_16p_11_of_16 | 3395 | 4 | 3399 | SPROG B000h, SSTAT 005Ah, SSI 03h, code 00h |
+| get_log_16p_11_of_16 | 3399 | 131 | 3530 | SPROG B000h, SSTAT 005Ah, SSI 03h, code 00h |
+| tick_16p_12_of_16 | 3530 | 4 | 3534 | SPROG C000h, SSTAT 0062h, SSI 03h, code 00h |
+| get_log_16p_12_of_16 | 3534 | 131 | 3665 | SPROG C000h, SSTAT 0062h, SSI 03h, code 00h |
+| tick_16p_13_of_16 | 3665 | 4 | 3669 | SPROG D000h, SSTAT 006Ah, SSI 03h, code 00h |
+| get_log_16p_13_of_16 | 3669 | 131 | 3800 | SPROG D000h, SSTAT 006Ah, SSI 03h, code 00h |
+| tick_16p_14_of_16 | 3800 | 4 | 3804 | SPROG E000h, SSTAT 0072h, SSI 03h, code 00h |
+| get_log_16p_14_of_16 | 3804 | 131 | 3935 | SPROG E000h, SSTAT 0072h, SSI 03h, code 00h |
+| tick_16p_15_of_16 | 3935 | 4 | 3939 | SPROG F000h, SSTAT 007Ah, SSI 03h, code 00h |
+| get_log_16p_15_of_16 | 3939 | 131 | 4070 | SPROG F000h, SSTAT 007Ah, SSI 03h, code 00h |
+| tick_16p_16_of_16 | 4070 | 4 | 4074 | SPROG FFFFh, SSTAT 0981h, SSI 00h, code 00h |
+| get_log_16p_16_of_16 | 4074 | 131 | 4205 | SPROG FFFFh, SSTAT 0981h, SSI 00h, code 00h |
+| start_crypto_erase | 4205 | 3 | 4208 | SPROG 0000h, SSTAT 0002h, SSI 01h, code 00h |
+| tick_crypto_complete | 4208 | 4 | 4212 | SPROG FFFFh, SSTAT 0101h, SSI 00h, code 00h |
+| get_log_crypto_completed | 4212 | 131 | 4343 | SPROG FFFFh, SSTAT 0101h, SSI 00h, code 00h |
+| enter_mv | 4343 | 3 | 4346 | SPROG FFFFh, SSTAT 0101h, SSI 05h, code 00h |
+| get_log_in_mv | 4346 | 131 | 4477 | SPROG FFFFh, SSTAT 0101h, SSI 05h, code 00h |
+| exit_mv | 4477 | 3 | 4480 | SPROG FFFFh, SSTAT 0101h, SSI 06h, code 00h |
+| get_log_in_pvd | 4480 | 131 | 4611 | SPROG FFFFh, SSTAT 0101h, SSI 06h, code 00h |
+| tick_pvd_1_of_2 | 4611 | 4 | 4615 | SPROG FFFFh, SSTAT 0101h, SSI 06h, code 00h |
+| tick_pvd_2_of_2 | 4615 | 4 | 4619 | SPROG FFFFh, SSTAT 0101h, SSI 00h, code 00h |
+| get_log_after_pvd | 4619 | 131 | 4750 | SPROG FFFFh, SSTAT 0101h, SSI 00h, code 00h |
+| enter_mv_again | 4750 | 3 | 4753 | SPROG FFFFh, SSTAT 0101h, SSI 05h, code 00h |
+| cancel_mv | 4753 | 3 | 4756 | SPROG FFFFh, SSTAT 0301h, SSI 00h, code 00h |
+| get_log_mv_cancelled | 4756 | 131 | 4887 | SPROG FFFFh, SSTAT 0301h, SSI 00h, code 00h |
+| start_block_preq | 4887 | 3 | 4890 | SPROG 0000h, SSTAT 0002h, SSI 01h, code 00h |
+| tick_block_preq_complete | 4890 | 4 | 4894 | SPROG FFFFh, SSTAT 0901h, SSI 00h, code 00h |
+| get_log_block_preq_completed | 4894 | 131 | 5025 | SPROG FFFFh, SSTAT 0901h, SSI 00h, code 00h |
+| set_estimates_not_reported | 5025 | 3 | 5028 | SPROG FFFFh, SSTAT 0901h, SSI 00h, code 00h |
+| get_log_estimates_not_reported | 5028 | 131 | 5159 | SPROG FFFFh, SSTAT 0901h, SSI 00h, code 00h |
+| set_eto_12345 | 5159 | 3 | 5162 | SPROG FFFFh, SSTAT 0901h, SSI 00h, code 00h |
+| get_log_eto_12345 | 5162 | 131 | 5293 | SPROG FFFFh, SSTAT 0901h, SSI 00h, code 00h |
+| reset_keeps_estimates | 5293 | 3 | 5296 | SPROG FFFFh, SSTAT 0000h, SSI 00h, code 00h |
+| get_log_reset_keeps_eto | 5296 | 131 | 5427 | SPROG FFFFh, SSTAT 0000h, SSI 00h, code 00h |
+| get_log_wrong_lid_09 | 5427 | 3 | 5430 | SPROG FFFFh, SSTAT 0000h, SSI 00h, code 09h |
+| get_log_bad_nsid | 5430 | 3 | 5433 | SPROG FFFFh, SSTAT 0000h, SSI 00h, code 02h |
+| get_log_nonzero_lsp | 5433 | 3 | 5436 | SPROG FFFFh, SSTAT 0000h, SSI 00h, code 02h |
+| get_log_misaligned_lpo | 5436 | 3 | 5439 | SPROG FFFFh, SSTAT 0000h, SSI 00h, code 02h |
+| get_log_lpo_past_end | 5439 | 3 | 5442 | SPROG FFFFh, SSTAT 0000h, SSI 00h, code 02h |
+| get_log_numd_past_end | 5442 | 204 | 5646 | SPROG FFFFh, SSTAT 0000h, SSI 00h, code 00h |
+| get_log_rae_1 | 5646 | 131 | 5777 | SPROG FFFFh, SSTAT 0000h, SSI 00h, code 00h |
+| get_log_numd_max | 5777 | 65539 | 71316 | SPROG FFFFh, SSTAT 0000h, SSI 00h, code 00h |
+| plant_in_progress | 71316 | 3 | 71319 | SPROG 8000h, SSTAT 0012h, SSI 03h, code 00h |
+| get_log_planted_in_progress | 71319 | 131 | 71450 | SPROG 8000h, SSTAT 0012h, SSI 03h, code 00h |
+| plant_completed | 71450 | 3 | 71453 | SPROG FFFFh, SSTAT 0921h, SSI 00h, code 00h |
+| get_log_planted_completed | 71453 | 131 | 71584 | SPROG FFFFh, SSTAT 0921h, SSI 00h, code 00h |
+| summary_close | 71584 | 3 | 71587 | SPROG FFFFh, SSTAT 0921h, SSI 00h, code 00h |
+
+### 8. Fault injection: the sixteen fault sequences and what catches them
+
+| Sequence | Ops | What it proves |
+| --- | --- | --- |
+| `p_sanitize_bad_sanact` | 3 | SANACT 0, 6, 7 are refused with 02h |
+| `p_sanitize_reserved_bits` | 2 | A reserved CDW10 bit (31:12) set is refused with 02h |
+| `p_wrong_lid_09` | 3 | LID 09h, 00h, 82h are refused with 09h SCT 1 |
+| `p_nsid_02` | 2 | NSID 2 and NSID 1 on a Get Log Page are refused with 02h |
+| `p_lsp_02` | 1 | A nonzero LSP is refused with 02h |
+| `p_lpo_02` | 3 | Misaligned LPO 2 and past-end LPO 512, 516 are refused with 02h |
+| `p_io_nsid_0b` | 2 | I/O against NSID 0 and NSID 2 is refused with 0Bh |
+| `p_inject_requires_progress` | 1 | INJECT_FAILURE with no operation in progress is refused with 02h |
+| `p_mv_rules` | 3 | ENTER_MV and CANCEL_MV with no completed sanitize / no MV are refused with 02h; SANACT 5 outside MV is a success no-op |
+| `p_config_scope` | 3 | An estimate scope above 7 and preset kinds 8 and 15 are refused with 02h |
+| `p_bad_opcode` | 2 | Op codes 6 and 7 are refused with 01h Invalid Opcode |
+| `p_second_sanitize_1d` | 5 | A second sanitize and an I/O while busy complete 1Dh and tick the background operation; a TICK then completes it |
+| `p_exit_failure_restricted` | 6 | A restricted exit completes 1Ch twice and stays failed; a RESET escapes to never-sanitized |
+| `p_reset_resumes` | 5 | A reset while in progress resumes the operation at the same step; a TICK then completes it |
+| `p_numd_past_end_zero` | 3 | NUMD 200 and NUMD 65535 stream zeros past the end; a NUMD-0 read at LPO 508 returns the last dword |
+| `p_tick_cap` | 5 | A TICK of 100 advances only 64 steps; a TICK of 0 advances none |
+
+The fault program is 49 ops in 16 sequences. The checker verifies that every fault sequence raises (or completes with) the code its target property names; the four sequences whose target applies only to some ops (`p_mv_rules`, `p_second_sanitize_1d`, `p_exit_failure_restricted`, and the setup ops of the others) annotate only the raising ops.
+
+### 9. Reading an SBY verdict
+
+Run `sh run_sby_nvme_sanitize_status_log.sh` from `~/workspace/goals/systemverilog-wiki/hidden_files/`. A PASS means the wrapper's 45 asserts hold for every op sequence the solver can drive up to depth 196617 — every legal and illegal op, in any order, from any reachable state. A FAIL names the property and gives a counterexample trace: read the trace's op sequence, replay it through the Python twin (`nvme_sanitize_status_log_model.py` prints the per-op record), and find where the DUT, the mirror and the twin disagree. The most likely FAILs, if any, are in the completion boundary (a TICK that lands exactly on steps_total), the 1Dh tick (a second sanitize or I/O that lands exactly on completion), the PVD countdown (the second TICK that must return to idle), or the reset-resume rule (a CONFIG RESET at exactly the completion boundary). The covers are the reachability witnesses: if `c_sprog_half` is uncovered, no driven sequence reached 50%; if `c_post_verif` is uncovered, no driven sequence completed the MV → PVD → idle path. Depth 196617 is 3 × the longest op span; a single op starting at any cycle in the bound needs at most one span plus the accept and done edges, and the factor of 3 covers the accept edge, the execute edge and the stream tail.
+
+### 10. Pitfalls
+
+- **SPROG FFFFh is not 100%.** FFFFh means "not in progress" — a never-sanitized drive, a completed drive and a failed drive all read FFFFh. The largest in-progress value is FFFEh; in this twin the largest reached is F000h at 15/16. A host that maps FFFFh to 100% reports a never-sanitized drive as done.
+- **Completed Passes is 0 for Block and Crypto Erase.** Passes are meaningful only for Overwrite. A host that reads SSTAT 0101h as "1 pass done" misreads the status field (01h) as a pass count.
+- **Status 4 is not "NDAS requested".** Status 4 means NDAS was requested AND all user data was deallocated anyway. An NDAS Overwrite that leaves the last-pass pattern readable completes at status 1 (0109h). Do not branch on NDAS to predict the status.
+- **SCDW10 is the starting command, not the last command.** A Get Log Page, a TICK and an I/O do not change SCDW10. Only a new Sanitize start (or a reset, or a plant) changes it.
+- **SSI 03h is unrestricted, 01h is restricted.** The AUSE bit decides the processing state, not the SANACT. A host that gates I/O on "SSI != 0" is right; a host that gates on "SSI == 01h" lets unrestricted operations through the gate backwards.
+- **A reset does not abort a sanitize.** A controller reset while an operation is in progress resumes it. The only escape from a restricted failure is a power cycle that the controller treats as a reset to never-sanitized — which this twin does not model — or a new operation after the failure is exited. Do not reset to cancel.
+- **The estimates are seconds, and FFFFFFFFh means "not reported".** ETo 57600 is 16 hours, not 57.6 seconds. A host that treats FFFFFFFFh as a timeout will wait 136 years.
+- **EToND is not ETo.** The ND estimates (EToND/ETBEND/ETCEND) apply when the No-Deallocate media modification is in effect; the plain estimates apply when it is not set to 10b. Reading the wrong set mis-sizes the timeout whenever NDAS is set.
+- **RAE does nothing on this page.** A Get Log Page with RAE=0 does not clear anything on LID 81h — the page is a status report, not an event log. A host that reads with RAE=0 expecting the status to clear will poll forever.
+- **NUMD past the end is not an error.** A NUMD that runs past byte 512 succeeds and streams zeros. A host that sizes its buffer from NUMD without clamping to the page will read zeros and must not treat them as page data.
+- **The FAILS sub-field is not modelled.** This twin reports FAILS = 0 always. A real controller may report a nonzero failure state in SSI bits 7:4; do not assert FAILS == 0 against hardware.
+
+### Summary
+
+The Sanitize Status log page (LID 81h) is the reporting half of sanitize: the command topic proves the action, this topic proves the page. SPROG is the fraction-complete numerator over 65,536, FFFFh when not in progress, monotonic and clamped to FFFEh; SSTAT packs the status, the completed passes, GDE, MVCNCLD, MVFAIL and PRGD; SCDW10 echoes the starting command; the seven estimates report the sanitize times in seconds with 0h and FFFFFFFFh carrying their special meanings; SSI names the sanitize state. The twin proves all of it with 218 ops, 0 violations, and a formal wrapper waiting on its SBY run.
+
+### Sources
+
+- libnvme3 manpages (Debian experimental, November 2026 revision; Arch copies agree): `nvme_sanitize_log_page` (struct layout, SPROG FFFFh rule, estimate semantics), `nvme_sanitize_sstat` (status values, Completed Passes, GDE, MVCNCLD, PRGD), `nvme_sanitize_ssi` (SANS/FAILS sub-fields and the seven state names).
+- The corpus topics "Formal NVMe Sanitize verification" and "NVMe Sanitize Verification" (SANACT values, CDW10 layout, SANICAP 0x27, the restricted-mode I/O gate, the resume-after-power-loss rule, the worked snapshots and the estimate values).
+- The rksharma.dev sanitize deep-dive (https://www.rksharma.dev/blogs/nvme-sanitize-deep-dive.html) as a secondary source.
+- NVMe Base Specification 2.0/2.0e §5.14.1.23 (Sanitize Status log page) as the primary source; the spec text itself was not re-read this run and no other spec section number is cited.
+- Topic #482 (Formal NVMe Predictable Latency Event Aggregate Log verification) for the twin-checker pattern, the SBY depth rule (3 × longest span) and the 2.0 CDW packing.
+
+## Formal NVMe Endurance Group Event Aggregate Log verification — proving the Endurance Group Event Aggregate log page (Log Identifier 0Fh), the entry count, the ascending Endurance Group Identifier order, the EGCW-gated membership, the RAE clear rule, and the testbench for proving per-group endurance event reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Endurance Group Event Aggregate Log verification · Date: 2026-12-09*
+
+### What it is / when you reach for it
+
+Formal NVMe Endurance Group Event Aggregate Log verification (topic #484) is the twenty-first topic of the formal NVMe log-page family after #464 (Firmware Update Download/Commit), #465 (SMART / Health Information), #466 (Error Information Log), #467 (Persistent Event Log), #468 (Firmware Slot Information Log), #469 (Changed Namespace List Log 04h), #470 (Changed Allocated Namespace List Log 1Ch), #471 (Device Self-test Log 06h), #472 (Command Effects Log 05h), #473 (FID Supported and Effects Log 12h), #474 (MI Commands Supported and Effects Log 13h), #475 (Supported Log Pages Log 00h), #476 (Command and Feature Lockdown Log 14h), #477 (Boot Partition Log 15h), #478 (Endurance Group Information Log 09h), #479 (Reservation Notification Log 80h), #480 (Predictable Latency Per NVM Set Log 0Ah), #481 (Asymmetric Namespace Access Log 0Ch), #482 (Predictable Latency Event Aggregate Log 0Bh) and #483 (Sanitize Status Log 81h); it proves the rules of the Endurance Group Event Aggregate log page (Log Identifier 0Fh) — the page that lists the endurance groups with a pending endurance-group event: an 8-byte entry count followed by one 2-byte Endurance Group Identifier per entry, in ascending order, the page byte size 8 plus 2 times the count, zero-padded to 512 bytes in this twin — the EGCW-gated membership rule (a group is listed if and only if it has a pending event AND an enabled warning, `(warn_byte & egcw) != 0`; a pending warning whose EGCW bit is clear does not list the group), the count rule (the count field equals the number of entries), the ascending-order rule (entries strictly ascending by Endurance Group Identifier), the EGID-0-is-valid rule (EGID 0 is a valid group — the 0Bh no-zero-entry rule does not carry over), the AER rule (Notice 06h is raised exactly when a group newly joins the aggregate — never for a second warning on a group already listed, never for a latched-but-masked warning), the AER clear rule (Notice 06h is cleared only by a successful 0Fh read with RAE=0 — a 09h read with RAE=0 clears the group's pending event and its aggregate entry but leaves the AER pending, and a 0Fh read with RAE=1 retains it), the read-never-removes rule (a 0Fh read never removes entries, whatever RAE carries), the 2044 maximum entries (the aggregate page is at most 4 KiB, a spec fact stated here, not proved by the 3-group twin), and the Get Log Page legality rules for a page whose size varies with the count (LPO 8 is past the end of an empty aggregate, LPO 14 is past the end of a 3-entry aggregate) — for an endurance-group-event-aggregate checker. The DUT is `nvme_eg_event_aggregate`, an original endurance-group-event-aggregate checker written for the wiki — no copied IP — that holds three endurance groups (EGID 0, 1, 2 with ENDGIDMAX 2, MEGCAP 2,000,000 data units; the total capacities sum to MEGCAP at reset) with #478's values verbatim, each with its spare, threshold, percent used, features byte, domain, endurance estimate, 128-bit counters and capacities, the per-group warning state (the SPARE bit is derived: set exactly when available spare is below the spare threshold, and tracks in both directions), the per-group EGCW byte, the aggregate list (derived, never stored), the single controller-level AER-pending flag, the selected EGID, the latched page and the verdict registers, and answers six op kinds: `GET_LOG` (Get Log Page, one dword per cycle streamed from the displayed page starting at LPO, zero past the end of the page; span 3 + (NUMD + 1)), `EVENT` (a wear or warning transition on one group: spare set, degraded set or clear, read-only set or clear, or a write burst), `SET_FEATURE` (Feature 18h Endurance Group Event Configuration, with the verified CDW11 layout: EGCW bits 23:16, ENDGID bits 15:0), `GET_FEATURE` (Feature 18h read-back), `CONFIG` (a test-mode op: reset to the worked state, set spare / threshold / percent used / features byte / total / unallocated capacity / endurance estimate, plant a warning byte, set the reserved bit 1, clear the plants, set EGCW directly) and `SUMMARY` (discovery dump, no state change). The clean program runs 97 ops (2,609 cycles: the discovery dump, the empty aggregate and its count-only read, the LPO-8 past-end abort on the empty aggregate, full-page reads of all three groups, the estimate/counter/capacity slices, the NUMD tail, the spare-drop event on group 2 with the aggregate growing to [2] and the AER raised, the two aggregate reads, the 09h RAE=1 retain / RAE=0 clear pair with the AER still pending after the clear, the 0Fh RAE=1 retain / RAE=0 clear pair, the degraded/read-only/spare events on all three groups with the aggregate growing to [0, 1, 2] and the count-only, entries and last-entry slices, the LPO-14 past-end abort on the 3-entry aggregate, the three 09h RAE=0 clears and the empty aggregate with the AER still pending, the 0Fh RAE=0 AER clear, the spare-recover/spare-drop pair on group 1 (the recovery latches a fresh event and raises the AER on the join; the drop on the already-listed group raises nothing), the EGCW-drop / EGCW-restore pair (the drop takes group 1 out of the aggregate with no AER raised; the restore puts it back and the re-entry raises the AER), the Get Feature golden, the 09h RAE=0 clear and the 0Fh RAE=0 AER clear, the write bursts on groups 1 and 2, the cleanup of all warnings and pending events, the illegal cases, the Get Feature goldens, the features-byte and reserved-bit-1 probes, the direct spare and EGCW presets with the Get Feature golden proving the direct EGCW set landed, and the final summary); the stress program runs 40 deterministic ops (65,787 cycles, seed 484) with 31 successes, 1 raise of 09h, and 8 raises of 02h; the fault program runs 206 ops in 30 sequences (69,556 cycles), of which 177 complete with code 00h, 5 raise 09h and 24 raise 02h — and the code-00h faults are the ones that prove the state rules (the EGCW gating, the count and order, the newly-added AER, the 0Fh-only AER clear, the read-never-removes rule, the spare tracking in both directions, the RAE clear, the reserved-bit-1 rule, the capacity findings) rather than merely failing loudly. You reach for it when a driver that reads the 09h page per group is not enough: the 09h page tells you what happened to one group, but only the 0Fh aggregate tells you which groups need attention at all — a host that polls every group's 09h page instead of reading the aggregate wastes a read per group per poll; a host that treats the aggregate as "groups with any latched warning" will chase groups whose warnings are masked and will never fire; a host that expects an AER for every newly latched warning will get a second notice for a group it already knows about and will re-read the 09h page for nothing; a host that reads the 09h page with RAE=0 expecting the AER to clear will find the notice still pending and will poll forever; a host that reads the aggregate with RAE=0 expecting the entries to clear will find them still there; a host that reads the count field as a byte count will size its buffer at 3 bytes for 3 entries instead of 14; a host that reads LPO 8 on an empty aggregate expecting the count will get 02h Invalid Field, because the empty page is only 8 bytes long; a host that packs the EGCW mask into CDW11 bits 15:0 (as #478's twin did) will enable nothing, because EGCW is CDW11 bits 23:16 and bits 15:0 carry the ENDGID; and a host that decodes a 0 entry as "no group" is reading the 0Bh rule, not the 0Fh one — EGID 0 is a valid group. The proof is written, model-checked, and waiting on its SBY run (see the honesty note in section 6). This topic CORRECTS #478 on five points, verified first-hand this run from the NVMe 2.4 §5.2.13.1.15 / Figure 261, Figure 155 and §5.2.30.1.17 / Figure 493 spec text quoted in the Sources: **K1** — aggregate membership is EGCW-gated, `(warn_byte & egcw) != 0`: #478 derived the aggregate as "groups with ANY latched warning" and listed a group with a latched-but-masked warning; in #478's own programs the distinction never showed (the mask was all-enabled wherever warnings latched), so no #478 golden changes, but the rule was wrong. **K2** — the AER fires only on a NEWLY ADDED entry: #478 raised the AER whenever a warning bit transitioned, even when the group was already in the aggregate and merely latched a second warning; the rule is a group transition from not-in-aggregate to in-aggregate. **K3** — the AER is cleared only by a 0Fh read with RAE=0: #478 also cleared a group's AER on a 09h RAE=0 read; a 09h RAE=0 read removes the group from the aggregate and clears its pending event but leaves the AER pending, a 0Fh read with RAE=1 retains it, and a 0Fh read never removes entries. **K4** — Feature 18h CDW11 layout is now verified (bits 23:16 EGCW, bits 15:0 ENDGID): #478 carried it as unverified, a per-group enable mask with a twin-assigned layout; the twin's mask becomes a per-group EGCW byte (default all defined bits set, 0Dh — a twin-assigned default, labelled), the literal ENDGID=0 rule is implemented (a Set Features with ENDGID 0 completes successfully and changes nothing), EGCW bits for reserved warning bits (1, 4–7) abort 02h, and ENDGID above ENDGIDMAX aborts 02h. **K5** — the 0Bh no-zero-entry rule does NOT carry over: EGID 0 is a valid group (ENDGIDMAX is the maximum valid identifier; a drive with ENDGIDMAX 0 has one group, EGID 0); the twin proves entries are valid EGIDs 0..ENDGIDMAX, strictly ascending, count == number of entries — never "no entry is 0". This topic carries the family corrections it inherits and does not reintroduce: CSE is bits 18:16 (the #472 correction — "bits 6:5" never appears in this topic), Namespace Attachment is opcode 15h, not 11h, and the FID numbering is per NVMe 2.0d Figure 317. It adds the LID 0Fh corrections verified first-hand this run: the aggregate page is `struct nvme_aggregate_endurance_group_event` (an 8-byte count plus `__le16 entries[]` in ascending order, at most 2044 entries), the EGCW-gated membership rule, the newly-added AER rule, the 09h RAE=0 removal rule, and the AER Notice 06h cleared by reading the 0Fh aggregate with RAE=0 (Figure 155). This topic builds on the background NVMe Endurance Groups and NVM Sets topic in this wiki's corpus, which established the Endurance Group / NVM Set hierarchy this topic's page reports over, on #451 (Formal NVMe Endurance Groups and NVM Sets verification), which established the worked configuration (ENDGIDMAX 2, MEGCAP 2,000,000, 2 groups, 3 sets, 4 namespaces) and the aggregate not-clearing rule this topic reuses, on #479 (Formal NVMe Reservation Notification Log verification), which established the twin-checker pattern, the op-program structure, the SBY depth rule and the 2.0 CDW packing this topic carries, on #478 (Formal NVMe Endurance Group Information verification), whose worked controller state this topic reuses verbatim and whose five aggregate/AER/Feature-18h rules this topic corrects, and on #482 (Formal NVMe Predictable Latency Event Aggregate Log verification), whose twin file set, correction pattern K1–K3 and SBY depth rule this topic adapts; this topic proves the same class of rules as a cycle-level checker, plus the 0Fh aggregate page decode, the EGCW-gated membership, the count and ascending-order rules, the EGID-0 validity, the newly-added AER and the 0Fh-only AER clear no earlier formal topic proves.
+
+### 1. Versions pinned: SBY 0.71 / Yosys 0.71
+
+| Tool | Version | Where it is pinned |
+| --- | --- | --- |
+| SBY | 0.71 | Family-staged version; the `.sby` file pins mode, depth and engines, not a version string (see below) |
+| Yosys | 0.71 | Family-staged version; same `.sby` file (the `read_verilog -sv` and `prep` steps) |
+| Python | 3.12.3 | Verified first-hand this run (`python3 --version`) |
+| iverilog | 12.0 | Verified first-hand this run; compiles the DUT, wrapper and sim TB (exit 0, 235 `sorry` constant-select notes); the replay passes all three programs (see section 6) |
+| Verilator | 5.020 | Verified first-hand this run; default lint counts and the simulation replay with `--assert` are in section 6 |
+| Node | v24.22.1 | Verified first-hand this run (`node --version`) |
+
+The `.sby` file pins mode `prove`, depth 196617 and engines `smtbmc`; it carries no SBY/Yosys version string, and neither does #482's — the 0.71 figure is the version the family stages against, stated here as the family convention, not as a string the file pins. iverilog 12.0 and Verilator 5.020 were verified first-hand this run with `command -v` (both resolve; the Dec 7 `/usr/bin` installs survived this VM replacement), and `command -v sby yosys` returns nothing. Do not trust a worker claim that the tools are installed — check with `command -v` first-hand.
+
+### 2. What formal proves about an NVMe endurance-group-event-aggregate checker — and what it does not
+
+| Property | What it proves | Witness |
+| --- | --- | --- |
+| `p_geometry` | A successful `GET_LOG` returns exactly (`numd` + 1) times 4 bytes; a full-page read NUMD 127 returns exactly 512 | Clean op 4 (512 bytes) and clean op 74 (516 bytes, NUMD 128) |
+| `p_page_layout` | Bytes 2, 8–31, 192–511 always read zero; the 128-bit counters sit at their #478 offsets | Clean op 4 (group 0 page, checksum 2117) |
+| `p_page_decode` | The displayed page decodes from the DUT state outputs field by field | Clean op 4 (spare 100, threshold 10, pct 2, estimate 10000000, DUR 50000) |
+| `p_page_checksum` | The displayed page checksum matches the mirror page checksum at `done_o` | Clean op 4 (2117), clean op 5 (1832), clean op 6 (2362) |
+| `p_spare_derived` | The SPARE bit tracks spare below threshold in both directions | Clean ops 37–38 (spare recover 5 to 50 clears it, spare drop 50 to 5 sets it) and fault `fault-spare-both-directions` |
+| `p_wrong_lid_09` | A `GET_LOG` with the wrong LID aborts 09h Invalid Log Page (SCT 1) | Clean ops 62, 63, 64 (LID 08h, 00h, 0Ah) |
+| `p_nsid_02` | A bad NSID aborts 02h | Clean ops 69, 70 |
+| `p_lsi_02` | A wrong LSI (EGID above ENDGIDMAX on a 09h read) aborts 02h | Clean ops 67, 68 |
+| `p_lpo_02` | A misaligned LPO or an LPO past the end of the page aborts 02h | Clean ops 65, 66 (and clean ops 3 and 29 on the aggregate) |
+| `p_lsp_02` | A nonzero LSP aborts 02h | Clean op 72 |
+| `p_csi_ignored` | CSI has no effect on this page — an otherwise legal `GET_LOG` succeeds whatever CSI carries | Clean op 73 |
+| `p_numpastend_success` | A NUMD that runs past the end of the page succeeds (the tail streams as zero) | Clean op 74 (NUMD 128 at LPO 0, unit 516 bytes) and faults op 14 (NUMD 65535, unit 262144 bytes, span 65539) |
+| `p_agg_egcw_gated` | A group is in the aggregate if and only if it has a pending event AND an enabled warning — `(warn_byte & egcw) != 0` (F6, K1) | Clean ops 40–41 (EGCW drop takes group 1 out) and fault `fault-agg-egcw-gating` |
+| `p_agg_count` | The aggregate page's count field equals the number of entries | Clean op 26 (count 3) and clean op 2 (count-only read, unit 8 bytes) |
+| `p_agg_ascending` | The aggregate entries are strictly ascending Endurance Group Identifiers | Clean op 26 (aggregate [0, 1, 2]) and fault `fault-aggregate-order` |
+| `p_agg_egid_valid` | Every aggregate entry is a valid EGID 0..ENDGIDMAX — EGID 0 IS valid (F7, K5) | Clean op 26 (entries 0, 1, 2) and fault `fault-agg-egid-zero-valid` |
+| `p_agg_page_size` | The aggregate page byte size is 8 plus 2 times the entry count | Clean op 1 (empty aggregate, 8 bytes) and clean op 26 (3 entries, 14 bytes) |
+| `p_agg_page_decode` | The aggregate page lists the entries in ascending EGID order with its count field equal to the number of entries (F7) | Clean op 26 (aggregate [0, 1, 2], count 3) |
+| `p_rae_clears_entry` | A successful 09h read with RAE=0 clears that group's pending event and removes it from the aggregate; RAE=1 retains both | Clean ops 17–18 (09h RAE=0 clears the entry; the aggregate read after shows []) |
+| `p_rae0_keeps_aer` | A successful 09h read with RAE=0 leaves the AER pending (K3) | Clean ops 17–20 (09h RAE=0 clears the entry, the AER stays pending through the 0Fh RAE=1 read) |
+| `p_agg_read_no_remove` | A 0Fh aggregate read never removes entries, whatever RAE carries (F4) | Clean ops 13, 14 and fault `fault-agg-read-no-remove` |
+| `p_aer_new_entry_only` | The AER is raised exactly when a group newly joins the aggregate — never for a second warning on a group already listed, never for a latched-but-masked warning (F8, K2) | Clean ops 37–38 (spare recovery joins group 1 with the AER raised; the spare drop on the already-listed group raises nothing) and fault `fault-aer-new-entry-only` |
+| `p_aer_clear_only_0fh_rae0` | The AER is cleared only by a successful 0Fh read with RAE=0 — a 09h RAE=0 read leaves it pending, a 0Fh RAE=1 read leaves it pending (F9, K3) | Clean ops 19–20 and fault `fault-aer-only-0fh-clears` |
+| `p_feat18_reserved_abort` | An EGCW bit for a reserved warning bit aborts 02h | Clean ops 77, 78 |
+| `p_feat18_endgid_abort` | An ENDGID above ENDGIDMAX aborts 02h | Clean op 76 |
+| `p_feat18_endgid0_noop` | A Set with ENDGID 0 succeeds and changes nothing (K4) | Clean op 79 and fault `fault-egcw-endgid0-noop` |
+| `p_feat_goldens` | Get Feature 18h returns the twin-assigned DW0/DW1 packing | Clean ops 82–84 and clean op 95 (DW0 0x00050001 after the direct EGCW set) |
+| `p_feat_bad_fid` | Any other FID aborts 02h | Clean ops 80, 81 |
+| `p_bit1_never_warning` | Reserved bit 1 is never a warning: the SMART byte 6 summary counts only SPARE, DEGRADED and READ_ONLY (F1) | Clean ops 88–90 (bit 1 set, SMART byte 6 stays 0) |
+| `p_findings_match` | The seven DUT finding outputs match the mirror | Fault `fault-plant-warn-byte` and fault `fault-capacity` |
+| `p_done_exact` | `done_o` pulses exactly at `op_start` + span | Clean op 0 (span 3, DONE 3) and clean op 74 (span 132, DONE 2287) |
+| `p_span_bound` | Every span is 3 to 65539 | Clean op 74 (span 132) and faults op 14 (span 65539) |
+| `p_reset_state` | Reset restores the worked state: spare 100/85/40, EGCW 0Dh, empty aggregate, AER clear, page checksums 2117/1832/2362 | Fault `fault-reset-state` |
+| `p_outputs_match` | Every DUT output matches the mirror at `done_o` | Clean op 4 (page, DW0/DW1, checksums) |
+| `p_summary_unchanged` | A `SUMMARY` changes no state | Clean op 96 and fault `fault-summary-unchanged` |
+| `p_reads_no_side_effect` | A `GET_LOG` changes no group state except the RAE=0 pending-event clear | Clean op 13 (aggregate read after the spare drop changes nothing) |
+| `p_stream_dword` | Each streamed dword matches the pre-op snapshot page at its byte offset | Clean op 4 (128 dwords) |
+| `p_stream_last` | `data_last` is exactly on the last dword | Clean op 4 and clean op 74 |
+| `p_stream_valid` | `data_valid` is exactly in STREAM | Clean op 4 |
+| `p_stream_count` | Exactly (`numd` + 1) dwords are streamed | Clean op 4 (128) and faults op 14 (65536) |
+
+What formal does **not** prove: no SBY verdict exists yet (the engines are not installed — see section 6), so the universal claims above are proved by the Python twin, the independent checker, and the wrapper-drive simulation, and the SBY proof is still to be run. The twin models the NVMe 2.4 baseline with the twin-assigned items labelled below, each stated as a decision the article states rather than a silent assumption. **C1:** the per-group EGCW default is 0Dh (all defined warning bits enabled); the spec leaves the default a controller choice. **C2:** Get Feature 18h returns DW0 = (egcw << 16) | endgid, DW1 = 0, mirroring the Set CDW11 layout; the spec does not publish this Get packing in the quoted text — it is twin-assigned, labelled. **C3:** the twin's Set Feature 18h validation order is ENDGID 0 first (success, no-op, EGCW ignored), then ENDGID above ENDGIDMAX (02h), then EGCW bits outside {0, 2, 3} (02h); the spec states the abort rules but not their order — the order is a twin decision, labelled. **C4:** the endurance estimate starts at a chosen value per group and falls by the media units written, clamped at 0 (carried from #478). **C5:** the features byte is carried opaquely, read back verbatim, never interpreted (carried from #478). **C6:** the domain identifier is 0 for all groups (single-domain subsystem, carried from #478). **C7:** the SMART byte 6 summary is carried in bit 0 (value 1 when any group shows a warning, 0 otherwise, carried from #478). Beyond C1–C7, the twin-assigned items are: EGID above ENDGIDMAX on a 09h read aborts 02h (the spec's exact status for an out-of-range LSI was not verified); LSP unused (nonzero → 02h); NUMD past end succeeds with a zero tail; the 0Fh aggregate page is zero-padded to 512 bytes so its checksum is comparable with a 512-byte page checksum (the padding contributes nothing to a byte sum); the DUT streams the page from the post-op displayed page — a 09h RAE=0 read clears the pending event at the execute edge, but the pending event is not on the page, so the streamed unit shows the same bytes as the pre-op snapshot (the wrapper still checks the stream against its pre-op snapshot); the EGCW mask can change under a group that already has a pending event (Set Feature 18h) and the aggregate follows the derived rule immediately — a group whose enabled warnings drop to zero leaves the aggregate with no AER raised (removal is not a newly added entry), and restoring the mask re-adds it, and the re-entry IS newly added, so the AER fires; a 09h RAE=0 read clears the group's pending event but NOT its warning bits — a warning that persists does not re-list the group without a new transition; the twin keeps a single controller-level AER-pending flag (Notice 06h) — #478 kept per-group flags, which the K3 correction supersedes; the 128-bit counters are kept in 64 bits in the DUT (every value the twin assigns fits — the largest is the 32-bit preset value); the EGID (LSI) is ignored on 0Fh reads, and the selection (sel_egid) is latched on a 09h GET_LOG with a valid EGID even when the read aborts, on an EVENT with a valid EGID, on a SET/GET_FEATURE with a valid ENDGID, and on a CONFIG with a valid scope (twin display convention); a CONFIG RESET restores it to EGID 0. The twin's findings to prove are **F1** reserved bit 1 is set somewhere (never a warning); **F2** a 09h read with an EGID above ENDGIDMAX aborts 02h, and a 0Fh read ignores the EGID entirely; **F3** total capacity above MEGCAP, or unallocated capacity above total capacity; **F4** a 0Fh aggregate read never removes entries, whatever RAE carries; **F5** the endurance estimate clamps at 0; **F6** a group is in the aggregate if and only if it has a pending event AND an enabled warning — `(warn_byte & egcw) != 0`; **F7** the aggregate page's count field equals the number of entries, the entries are strictly ascending EGIDs, and every entry is a valid EGID 0..ENDGIDMAX (EGID 0 is valid — K5); **F8** the AER is raised exactly when a group newly joins the aggregate — never for a second warning on a group already listed, never for a latched-but-masked warning; **F9** the AER is cleared only by a successful 0Fh read with RAE=0 — a 09h RAE=0 read leaves it pending, a 0Fh RAE=1 read leaves it pending. All seven findings are DUT outputs (`f_agg_member_no_enabled_event`, `f_agg_page_decode`, `f_bit1_set`, `f_capacity_over_megcap`, `f_estimate_clamped`, `f_spare_bit_wrong`, `f_unalloc_over_total`), proved by `p_findings_match` plus their named fault sequences — unlike #482, where two of the seven findings were model/checker-level only. The `assume` is `a_stable_inputs`, implemented as two `assume (` statements in one `always` block: the driver holds the setup stable from `op_start` until `done_o`, drives `op_start` only in IDLE or DONE, and presents no other legality — formal may drive any op, legal or not; the DUT must answer `done_o` with the verdict the rules demand, including 09h for a wrong LID, 02h for a bad field, and it must never answer 09h for a legal read, because the page is supported whenever the host is valid.
+
+The verification findings this topic surfaces, with their proofs: first, the five #478 corrections (K1–K5 above) are the headline findings — the #478 twin's aggregate was "groups with ANY latched warning", its AER fired on every newly latched warning bit, its 09h RAE=0 read cleared the AER, its Feature 18h CDW11 layout was unverified, and it carried the 0Bh no-zero-entry rule onto the 0Fh page; all five are wrong against the spec text quoted in the Sources, and the #484 twin derives the aggregate and the AER from membership transitions instead, verifies the CDW11 layout, and proves EGID 0 valid. The negative control proves the EGCW gate is load-bearing (see section 6): a DUT with the gate replaced by 8'hFF trips `p_agg_egcw_gated` at the first EGCW-drop op. Second, the AER rule keys on the membership transition, not on the latch path: a Feature 18h EGCW restore that re-adds a group raises the AER even though no EVENT op ran (clean op 42, group 1 re-enters with the AER raised; fault `fault-egcw-restore-reentry` proves the same rule from reset), because the group newly joins the aggregate. (The `CONFIG`-planted warning byte itself does not join the aggregate in this topic's programs: both plant ops leave the aggregate empty — stress op 10 and faults op 128 — so no planted-join AER is claimed here.) Third, the wrapper's header count words check out first-hand here: counted from the file, there are 40 named properties (one `$error` string each), 75 immediate `assert (` statements in code, 2 `assume (` statements, and 38 covers — exactly what the header says. Fourth, two fixes were made first-hand in this run and are recorded in section 6, not hidden: the model's `op_getlog` left the input `cdw11` field at 0 for 09h reads while `op_getagg` set it to `(egid << 16) | rae` (the checker caught it — verdicts were unaffected, but the sim testbench drives the DUT from CDW11), and the formal wrapper's `c_config_set_spare` and `c_config_set_egcw` covers had no witness op in any program (the presets exist in the twin and the DUT but no program drove them), so the clean program gained step 12 — a direct spare set, a direct EGCW set, and the Get Feature golden proving the direct set landed — and the clean program grew from 94 to 97 ops. No DUT bug, no wrapper bug and no checker bug was found in this run: the model, the checker and the replays agreed on the first full pass on all 343 ops, after the two fixes above.
+
+### 3. The DUT: an NVMe endurance-group-event-aggregate checker on one abstract clock
+
+| Register group | Bits | What it holds |
+| --- | --- | --- |
+| Per-group state | 2128 | `spare_q` (24), `threshold_q` (24), `pct_used_q` (24), `features_q` (24), `domain_q` (48), `estimate_q` (192), `dur_q` / `duw_q` / `muw_q` / `hrc_q` / `hwc_q` / `mdie_q` / `neile_q` / `total_cap_q` / `unalloc_cap_q` (192 each), `degraded_q` (3), `readonly_q` (3), `bit1_q` (3), `pending_event_q` (3), `egcw_q` (24), `plant_active_q` (3), `plant_byte_q` (24), `estimate_clamped_q` (1) |
+| AER, selection, feature DWs | 67 | `aer_pending_q` (1), `sel_egid_q` (2), `feat_dw0_q` (32), `feat_dw1_q` (32) |
+| Page | 3 | `page_agg_q` (1), `page_egid_q` (2) |
+| Latched setup | 375 | `op_q`, `csi_q`, `nsid_q`, `lid_q`, `lpo_q`, `numd_q`, `lsp_q`, `egid_q`, `fid_q`, `cdw11_q`, `cdw12_q`, `cdw13_q`, `ev_kind_q`, `ev_data_q`, `ev_media_q`, `ev_hostw_q`, `preset_kind_q`, `preset_scope_q`, `preset_value_q`, `preset_byte_q` |
+| Phase | 66 | `state_q` (2), `cnt_q` (32), `span_q` (32) |
+| Verdict | 65 | `err_q` (1), `err_code_q` (8), `err_sct_q` (8), `status_q` (16), `unit_len_q` (32) |
+| DUT total | 2704 | Counted first-hand from the declarations (57 `_q` registers, all assigned in the single `always_ff`) |
+| Wrapper mirror | 2131 | An independent copy of the per-group state (`m_spare`, `m_threshold`, `m_pct_used`, `m_features`, `m_domain`, `m_estimate`, `m_dur`, `m_duw`, `m_muw`, `m_hrc`, `m_hwc`, `m_mdie`, `m_neile`, `m_total_cap`, `m_unalloc_cap`, `m_degraded`, `m_readonly`, `m_bit1`, `m_pending_event`, `m_aer_pending`, `m_egcw`, `m_sel_egid`, `m_smart`, `m_plant_active`, `m_plant_byte`, `m_feat_dw0`, `m_feat_dw1`) |
+| Wrapper snapshot | 6637 | The `s_*` latched op and the `s_pre_*` pre-op state, plus `s_span`, `s_page_agg`, `s_page_egid` and the `s_snap_page` pre-op snapshot page |
+| Wrapper check-copies | 2576 | The `c_*` copies of the done-edge snapshot, kept because the done-time asserts fire one cycle after the done edge, when the `s_*` snapshot is already the next op's, plus `c_pre_*` and `c_pre_agg` |
+| Wrapper verdict | 128 | `w_err_code_q`, `w_err_sct_q`, `w_status_q`, `w_unit_len_q`, `w_feat_dw0_q`, `w_feat_dw1_q` |
+| Wrapper phase, stream and misc | 100 | `state_w` (2), `cnt_w` (32), `span_w` (32), `exp_done_q` (1), `stream_cnt_w` (32), `reset_checked_w` (1) |
+| Wrapper total | 11572 | Counted first-hand from the declarations (136 `_w` registers; the combinational mirrors `m_nxt_*`, `m_v_*`, `m_agg_c`, `m_page_c`, `m_f_*_c`, `p`, `page_o`, `latch_snap_w` and `apg` are not registers and are not counted) |
+| SV total | 14276 | DUT 2704 plus wrapper 11572 |
+
+The DUT is a two-phase machine (`IDLE`, `RUN`) on one abstract clock. `IDLE` latches the op; `RUN` applies the state update and latches the verdict at the execute edge (`cnt == 1`) and pulses `done_o` at `cnt == span - 1`. Zero-gap back-to-back ops share the done edge: the DUT accepts `op_start` at the done edge via a `latch_setup` task, and the testbench presents the next op at the negedge before the done edge. A `GET_LOG` streams one dword per cycle from the displayed page starting at LPO, zero past the end of the page; the stream starts at `cnt == 2`, one cycle after the execute edge. Unlike #482's DUT, which streamed from a latched 4096-bit pre-op snapshot page, this DUT stores no snapshot page at all: a `GET_LOG` never changes a page's bytes (a 09h RAE=0 read clears only the pending event, which is not on the page; a 0Fh RAE=0 read clears only the AER), so the stream reads the post-op displayed page, and the wrapper still checks every streamed dword against its own pre-op snapshot — the two agree because the page bytes never move under a read. The 512-byte 09h page is built ALGORITHMICALLY from the fields — the DUT never stores 512 bytes: the critical-warning byte from the derived SPARE bit plus the stored DEGRADED, READ_ONLY and bit-1 bits (or the planted byte), the features byte, spare, threshold, percent used, domain, the 128-bit estimate and counters (kept in 64 bits in the DUT — every value the twin assigns fits), the capacities, and the reserved bytes read zero. The aggregate page is built the same way by `agg_page_f`, written unrolled with no loop and no function-local integers. The aggregate membership itself is combinational — `agg_c` is `(warn_byte & egcw) != 0` per group, re-derived every cycle — so an EGCW change under a pending event moves the group in or out of the aggregate immediately, with no AER raised on a removal. The AER is raised at the execute edge exactly when a group's membership bit transitions from 0 to 1. The selection moves at the execute edge (`cnt == 1`), not at `op_start`: the display page during an op's done cycle is still the completing op's page, not the next op's, and a `GET_LOG` that aborts still latches the selection (twin display convention — a failed read still shows the selected group's page). The wrapper is a second, independent implementation of the same rules (a mirror, not a copy of the DUT's code): it re-derives the expected verdict, page, counters and group state from the latched op and the pre-op mirror state, and the asserts compare the DUT against it at `done_o`; `p_agg_egcw_gated` is the one continuous assert, re-checking the aggregate against `(warn_byte & egcw)` every cycle rather than only at `done_o`.
+
+The 0Fh aggregate page layout, from NVMe Base Specification 2.4 §5.2.13.1.15 / Figure 261 and libnvme master `src/nvme/types.h` (`struct nvme_aggregate_endurance_group_event`), is the one fact this whole topic turns on:
+
+| Bytes | Field | Worked value (aggregate [0, 1, 2], clean op 26) |
+| --- | --- | --- |
+| 0–7 | Number of Entries, NUMENT (le64) | `3` |
+| 8–9 | Entry 1: Endurance Group Identifier (le16) | `0` |
+| 10–11 | Entry 2: Endurance Group Identifier (le16) | `1` |
+| 12–13 | Entry 3: Endurance Group Identifier (le16) | `2` |
+| 14–511 | Zero padding (twin) | all zero |
+
+The worked configuration is #478's, verbatim: ENDGIDMAX 2, MEGCAP 2,000,000 data units. Group 0: spare 100, threshold 10, percent used 2, features 0x00, domain 0, estimate 10,000,000, DUR 50,000, DUW 100,000, MUW 110,000, HRC 10,000, HWC 8,000, MDIE 0, NEILE 0, total capacity 1,000,000, unallocated 900,000. Group 1: spare 85, threshold 10, percent used 12, estimate 8,000,000, DUR 200,000, DUW 400,000, MUW 500,000, HRC 50,000, HWC 40,000, MDIE 2, NEILE 3, total 600,000, unallocated 120,000. Group 2: spare 40, threshold 20, percent used 45, estimate 5,000,000, DUR 300,000, DUW 500,000, MUW 650,000, HRC 60,000, HWC 55,000, MDIE 5, NEILE 7, total 400,000, unallocated 50,000. The page checksums are group 0 full page 2117, group 1 full page 1832, group 2 full page 2362, the empty aggregate page 0x0, the aggregate [2] page 0x3, and the aggregate [0, 1, 2] page 0x6 — byte-sums mod 2^32 over the 512-byte page. The Get Log Page encodings are the NVMe 2.4 layout: a full-page read, NUMD 127 dwords, LSP 0, RAE 0, LID 09h → CDW10 `0x007F0009`, 8323081; the aggregate read, NUMD 3, LID 0Fh → CDW10 `0x0003000F`, 196623; EGID 2, RAE 0 → CDW11 `0x00020000`, 131072; EGID 1, RAE 1 → CDW11 `0x00010001`, 65537. The completion status words are: success `0x0000`; Invalid Field in Command `0x0004` (`SC 02h`, `SCT 0h`); Invalid Log Page `0x0212` (`SC 09h`, `SCT 1h`). The Get Feature goldens are: 18h group 0 DW0 `0x000D0000` DW1 `0`; 18h group 1 DW0 `0x000D0001` DW1 `0`; 18h group 2 DW0 `0x000D0002` DW1 `0`; 18h group 1 after the direct EGCW set DW0 `0x00050001` DW1 `0`. The Set Feature 18h golden is: EGCW 0Dh, ENDGID 1 → CDW11 `0x000D0001`, 851969.
+
+### 4. Properties and SVA: the asserts, the one assume, and what each catches
+
+The one assume is `a_stable_inputs`, implemented as two `assume (` statements in one `always` block: the driver holds the setup stable from `op_start` until `done_o`, drives `op_start` only in IDLE or DONE, and presents no other legality — formal may drive any op, legal or not; the DUT must answer `done_o` with the verdict the reference computes. The wrapper uses immediate assertions in `always` blocks, not concurrent `assert property`: iverilog 12 does not elaborate concurrent `assert property` (verified first-hand with test files — it errors), so the asserts are immediate and the covers are `ifdef FORMAL`-guarded (Yosys defines `FORMAL` with `-formal`). The wrapper has 75 `assert (` statements implementing the 40 named properties the `.sby` file proves (machine 6, page 4, gate 7, aggregate 11, feature 5, reserved-bit 1, findings 1, geometry 1, stream 4). The covers are `c_get_log_full`, `c_get_log_big`, `c_get_log_tail`, `c_get_log_estimate`, `c_get_log_counters`, `c_get_log_caps`, `c_get_log_agg`, `c_get_log_agg_partial`, `c_get_log_agg_count_only`, `c_get_log_abort_lid`, `c_get_log_abort_nsid`, `c_get_log_abort_lsi`, `c_get_log_abort_lpo_mis`, `c_get_log_abort_lpo_end`, `c_get_log_past_end`, `c_get_log_csi_ignored`, `c_get_log_lsp`, `c_get_log_rae1`, `c_get_log_rae0_clear`, `c_event_spare`, `c_event_degraded`, `c_event_readonly`, `c_event_burst`, `c_setfeat18`, `c_setfeat18_reserved_abort`, `c_setfeat18_endgid0_noop`, `c_getfeat18`, `c_feat_bad_fid`, `c_config_reset`, `c_config_set_spare`, `c_config_plant`, `c_config_set_egcw`, `c_config_clear_plants`, `c_summary`, `c_finding_bit1`, `c_finding_spare_wrong`, `c_agg_all_three` and `c_aer_pending`: one per read shape, one per abort outcome, one per event/feature/config outcome, one per finding and aggregate/AER outcome. All thirty-eight covers are exercised by the three programs, checked first-hand by `cover-check-nvme-eg-event-aggregate.py` over the model JSON: the full read by clean op 4, the big read by stress op 19 (NUMD 65535), the NUMD tail by clean op 10, the estimate read by clean op 7, the counters read by clean op 8, the caps read by clean op 9, the aggregate read by clean op 1, the aggregate partial read by clean op 27 (LPO 8, NUMD 1), the aggregate count-only read by clean op 2, the wrong-LID abort by clean op 62, the bad-NSID abort by clean op 69, the bad-LSI abort by clean op 67, the misaligned-LPO abort by clean op 29, the past-end-LPO abort by clean op 65, the NUMD-past-end read by clean op 10, the CSI-ignored read by clean op 73, the nonzero-LSP abort by clean op 72, the RAE=1 read by clean op 15, the RAE=0 clear by clean op 17, the spare event by clean op 11, the degraded event by clean op 21, the read-only event by clean op 22, the write burst by clean op 47, Feature 18h by clean op 40, the reserved-EGCW abort by clean op 77, the ENDGID-0 no-op by clean op 79, Get Feature 18h by clean op 44, the bad-FID abort by clean op 80, the CONFIG reset by faults op 0, the CONFIG spare set by clean op 93 (step 12, added in this run to witness it), the CONFIG plant by stress op 10, the CONFIG EGCW set by clean op 94 (step 12, added in this run to witness it), the CONFIG clear-plants by faults op 130, the SUMMARY by clean op 0, the bit-1 finding by clean op 88, the spare-bit finding by faults op 128, the all-three aggregate by clean op 24, and the AER pending by clean op 11. No cover is unwitnessed by the three programs — the two CONFIG covers the first pass left unwitnessed (`c_config_set_spare`, `c_config_set_egcw`) were fixed by adding step 12 to the clean program (see section 6), not by waiving them.
+
+### 5. The .sby file
+
+```systemverilog
+<!-- NVME-EG-EVENT-AGGREGATE-VERBATIM:tb_formal_nvme_eg_event_aggregate.sv -->
+```
+
+```systemverilog
+<!-- NVME-EG-EVENT-AGGREGATE-VERBATIM:tb_nvme_eg_event_aggregate.sby -->
+```
+
+```sh
+<!-- NVME-EG-EVENT-AGGREGATE-VERBATIM:run_sby_nvme_eg_event_aggregate.sh -->
+```
+
+```python
+<!-- NVME-EG-EVENT-AGGREGATE-VERBATIM:nvme_eg_event_aggregate_model.py -->
+```
+
+```python
+<!-- NVME-EG-EVENT-AGGREGATE-VERBATIM:formal_nvme_eg_event_aggregate_verification_model.py -->
+```
+
+```python
+<!-- NVME-EG-EVENT-AGGREGATE-VERBATIM:nvme_eg_event_aggregate_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-EG-EVENT-AGGREGATE-VERBATIM:tb_dut_nvme_eg_event_aggregate.sv -->
+```
+
+```systemverilog
+<!-- NVME-EG-EVENT-AGGREGATE-VERBATIM:tb_sim_nvme_eg_event_aggregate.sv -->
+```
+
+### 6. Engines, depth, and the honesty note
+
+The `.sby` file runs mode `prove` at depth 196617 — three times the 65539-cycle longest span, the same 3x rule #482 uses (its depth 196617 is 3x its 65539-cycle longest span), #478 uses (its depth 196617 is 3x its 65539-cycle longest span), #479 uses (its depth 24 is 3x its 8-cycle longest span), #477 uses (its depth 196617 is 3x its 65539-cycle longest span), #476 uses (its depth 777 is 3x its 259-cycle longest span), #475 uses (its depth 3081 is 3x its 1027-cycle longest span), the firmware-slot topic #468 uses (depth 393, 3x its 131-cycle longest span), the SMART topic #465 uses (depth 390, 3x its 130-cycle longest span) and the error-log topic #466 uses (depth 54, 3x its 18-cycle longest span) — with the default engines. The depth is the bound, not the proof: an op needs at most 65539 cycles to complete (the NUMD-65535 past-end read), so a proof at depth 196617 covers an op plus the two ops around it, and the `p_done_exact` property pins the completion cycle exactly. Yosys and SBY are NOT installed in this environment (`command -v sby yosys` returns nothing), so **no SBY verdict is claimed anywhere in this topic** — the `.sby` file and the run script are staged, the run script fails honestly with exit 1 and "SBY NOT INSTALLED: no proof run, no verdict claimed", and the properties are verified instead by the Python twin (the independent checker re-derives all 343 ops: 21945 assert executions, 0 violations), the Verilator simulation replay with `--assert` (clean, stress and faults, 0 mismatches, zero assertion failures) and the iverilog simulation replay (clean, stress and faults, 0 mismatches — see below). Do not claim an SBY verdict unless you run it yourself. The wrapper-drive simulation is the closest available stand-in: it drives the formal wrapper with the same op programs and checks the DUT outputs against the model at every `done_o`, with the wrapper's own SVA live — a corrupted DUT must trip an assertion, and the negative control proves it does (see below).
+
+Verilator 5.020 replays all three programs with `--assert`, first-hand this run: clean 97 ops, 0 mismatches, 2609 cycles; stress 40 ops, 0 mismatches, 65787 cycles; faults 206 ops, 0 mismatches, 69556 cycles — zero SVA failures in all three runs. The cycle counts are the sums of the op spans the testbench counts, and they agree exactly with the twin's per-program cycle totals (clean ends cycle 2609, stress ends cycle 65787, faults ends cycle 69556, total 137952). The replays run in under 0.1 s each. iverilog 12.0 compiles the DUT, wrapper and sim TB cleanly (exit 0, 235 `sorry` constant-select notes, all the same iverilog limitation message about constant selects in `always_*` processes, spread over 12 source lines) and — unlike #482, where the iverilog replay was not claimed — the iverilog replay PASSES all three programs first-hand this run: clean 97 ops, 0 mismatches, 2609 cycles; stress 40 ops, 0 mismatches, 65787 cycles; faults 206 ops, 0 mismatches, 69556 cycles. The negative control proves the assertions are live: a deliberately corrupted DUT copy (in `/tmp`, removed after the run; the real DUT is untouched) with the EGCW gate replaced by 8'hFF — the aggregate becomes "groups with ANY pending warning", the #478 rule — fails the CLEAN Verilator run at once, tripping `p_agg_egcw_gated: aggregate mismatch` first at sim time 12635000 (about cycle 1263), during clean op 41 (the aggregate read immediately after the EGCW-drop step 40, which drops group 1's EGCW from 0x0D to 0x00 while its READ_ONLY warning stays latched). The corrupted run was also re-run under iverilog, where it stalls deterministically instead of completing: the 300 s timeout fires, the log stops at 23 lines with the last error at sim time 12695000 (about cycle 1269, the op 41/42 boundary), and the process burns about 5 minutes of CPU time without advancing simulation time — iverilog spins without advancing time once the corrupted aggregate persists past the EGCW-drop op. That stall is an iverilog pathology on the corrupted design (the uncorrupted design completes all three programs under iverilog in seconds), not a DUT or wrapper verdict issue, and the stall mechanism itself was not identified. The restore was verified by rebuilding all three programs from the final files (clean 97/0/2609, stress 40/0/65787, faults 206/0/69556, zero SVA failures).
+
+No DUT bug was found in this run: the DUT, the Python model, the independent checker and both simulators agree on all 343 ops, on the first full pass, after the two fixes below. Two environment facts were checked first-hand in this run: `python3 --version` is 3.12.3 and `node --version` is v24.22.1; `command -v verilator iverilog` resolves (the Dec 7 `/usr/bin` installs survived this VM replacement), and `command -v sby yosys` returns nothing. One environment limitation was hit and worked around honestly: `/tmp` is a 512 MB tmpfs, and a Verilator build directory is ~138 MB, so the three Verilator builds were run one at a time with the object directory removed between runs — all three then passed; and `/tmp` was cleared by a daemon restart between turns, so the work directory and the corrupted-DUT copy had to be recreated before the replays were re-run (the replays above are the re-runs on the final files). Two fixes were made first-hand in this run and are recorded here, not hidden. First, the model bug the checker caught during development: `op_getlog` left the input `cdw11` field at 0 for 09h reads while `op_getagg` set it to `(egid << 16) | rae`. This is load-bearing because the DUT decodes EGID/RAE from CDW11 bits 31:16 and bit 0; the model was fixed to set `cdw11` in `op_getlog` like `op_getagg`, and the model, checker and harness were re-run — totals identical, checker still 0 violations. Verdicts were unaffected. Second, the coverage gap the cover check caught: the formal wrapper's `c_config_set_spare` and `c_config_set_egcw` covers had no witness op in any program, so the clean program gained step 12 (a direct spare set on group 0, a direct EGCW set on group 1, and the Get Feature golden proving the direct set landed) and the checker's hardcoded totals were updated with it — clean 94 to 97 ops, total 340 to 343 ops, total cycles 137943 to 137952, checker assert executions 21759 to 21945. The twin returns zeros for the undefined tail of a NUMD-past-end read (TWIN choice, labelled — the spec leaves the tail undefined); the checker and the sim TB verify only the in-page prefix byte for byte. The seven findings are all DUT outputs (see section 2): they are proved by `p_findings_match` plus their named fault sequences. The model JSON deviation from #475/#476 does not apply here: the model JSON records the full 512-byte page hex after every op (1123902 bytes, 343 records), and the trace JSON carries the per-op records minus the op inputs and the page hex (599089 bytes, 343 records). The twin-assigned items carried from #478 are the estimate decrement model, the features byte opaque, and the SMART byte 6 cross-check in bit 0 (see section 2).
+
+Lint: Verilator default lint is clean on this design, both on the DUT alone and on the wrapper plus DUT (exit 0, no warnings). Verilator `-Wall` on the DUT alone reports 7 warnings: 1 `DECLFILENAME` — the file name does not match the module name, the wiki's `tb_` prefix convention; 2 `UNUSEDPARAM` — `CW_DEGRADED` and `CW_READ_ONLY`, defined for the warning-bit table but never read (the gate uses `CW_DEFINED`); 4 `UNUSEDSIGNAL` — `csi_q` (CSI is ignored on this page), `cdw12_q` and `cdw13_q` (latched for the snapshot and never read), and bits [4095:112] of `agg_page_c` (the aggregate page never exceeds 14 bytes). Verilator `-Wall` on the wrapper plus DUT reports 23 warnings (1 `DECLFILENAME`, 5 `UNUSEDPARAM`, 17 `UNUSEDSIGNAL` — the 7 DUT warnings plus the wrapper's `ENDGIDMAX`, `CW_DEGRADED`, `CW_READ_ONLY` params and 13 unused wrapper signals, mostly the `c_*` check-copies kept for debugging: `c_egid`, `c_cdw12`, `c_cdw13`, `c_ev_kind`, `c_ev_data`, `c_ev_media`, `c_ev_hostw`, `c_preset_scope`, `c_preset_value`, `c_preset_byte`, `c_span`, plus `err_o` and bits [4095:112] of `apg`). All are benign with bounded inputs and are recorded here as a follow-up, not fixed in this run: fixing them would force a full re-run of the sims. All other warnings are waived explicitly; none is a real error.
+
+### 7. Worked example: a clean run, the expected DONE cycles, and the model
+
+The worked controller is the endurance-group test controller, defined by this topic's clean program: NVMe 2.4, ENDGIDMAX 2, the reset states in section 3. The page checksums are group 0 full page 2117, group 1 full page 1832, group 2 full page 2362, the empty aggregate page 0x0, the aggregate [2] page 0x3, and the aggregate [0, 1, 2] page 0x6 (byte-sums mod 2^32 over the 512-byte page). The clean program reproduces this controller from reset, one op at a time, and the model JSON records the full 512-byte page hex after every op, so any replay can diff the page byte for byte and the unit checksum dword for dword. The expected DONE cycles are:
+
+| Op | Name | Span | DONE cycle | Code | Status | Unit bytes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | step1-discovery | 3 | 3 | 00 | 0000 | 0 |
+| 1 | step2-agg-empty | 7 | 10 | 00 | 0000 | 16 |
+| 2 | step2-agg-count-only | 5 | 15 | 00 | 0000 | 8 |
+| 3 | step2-agg-lpo8-past-end | 3 | 18 | 02 | 0004 | 0 |
+| 4 | step2-full-g0 | 131 | 149 | 00 | 0000 | 512 |
+| 5 | step2-full-g1 | 131 | 280 | 00 | 0000 | 512 |
+| 6 | step2-full-g2 | 131 | 411 | 00 | 0000 | 512 |
+| 7 | step3-estimate-g1 | 19 | 430 | 00 | 0000 | 64 |
+| 8 | step3-counters-g0 | 19 | 449 | 00 | 0000 | 64 |
+| 9 | step3-caps-g2 | 19 | 468 | 00 | 0000 | 64 |
+| 10 | step3-numd-tail-g0 | 11 | 479 | 00 | 0000 | 32 |
+| 11 | step4-spare-drop-g2 | 3 | 482 | 00 | 0000 | 0 |
+| 12 | step4-summary-after-drop | 3 | 485 | 00 | 0000 | 0 |
+| 13 | step5-agg-read-1 | 7 | 492 | 00 | 0000 | 16 |
+| 14 | step5-agg-read-2 | 7 | 499 | 00 | 0000 | 16 |
+| 15 | step5-g2-rae1-retains | 131 | 630 | 00 | 0000 | 512 |
+| 16 | step5-agg-after-rae1 | 7 | 637 | 00 | 0000 | 16 |
+| 17 | step5-g2-rae0-clears | 131 | 768 | 00 | 0000 | 512 |
+| 18 | step5-agg-after-rae0 | 7 | 775 | 00 | 0000 | 16 |
+| 19 | step5-agg-rae1-retains-aer | 7 | 782 | 00 | 0000 | 16 |
+| 20 | step5-agg-rae0-clears-aer | 7 | 789 | 00 | 0000 | 16 |
+| 21 | step6-degraded-g0 | 3 | 792 | 00 | 0000 | 0 |
+| 22 | step6-readonly-g1 | 3 | 795 | 00 | 0000 | 0 |
+| 23 | step6-spare-drop-g1 | 3 | 798 | 00 | 0000 | 0 |
+| 24 | step6-degraded-g2 | 3 | 801 | 00 | 0000 | 0 |
+| 25 | step6-summary-three-warnings | 3 | 804 | 00 | 0000 | 0 |
+| 26 | step6-agg-012 | 7 | 811 | 00 | 0000 | 16 |
+| 27 | step6-agg-entries | 5 | 816 | 00 | 0000 | 8 |
+| 28 | step6-agg-last-entry | 4 | 820 | 00 | 0000 | 4 |
+| 29 | step6-agg-lpo14-past-end | 3 | 823 | 02 | 0004 | 0 |
+| 30 | step6-clear-g0-rae0 | 131 | 954 | 00 | 0000 | 512 |
+| 31 | step6-agg-after-g0-clear | 7 | 961 | 00 | 0000 | 16 |
+| 32 | step6-clear-g1-rae0 | 131 | 1092 | 00 | 0000 | 512 |
+| 33 | step6-agg-after-g1-clear | 7 | 1099 | 00 | 0000 | 16 |
+| 34 | step6-clear-g2-rae0 | 131 | 1230 | 00 | 0000 | 512 |
+| 35 | step6-agg-empty | 7 | 1237 | 00 | 0000 | 16 |
+| 36 | step6-agg-rae0-clears-aer | 7 | 1244 | 00 | 0000 | 16 |
+| 37 | step7-spare-recover-g1 | 3 | 1247 | 00 | 0000 | 0 |
+| 38 | step7-spare-drop-g1 | 3 | 1250 | 00 | 0000 | 0 |
+| 39 | step7-agg-g1 | 7 | 1257 | 00 | 0000 | 16 |
+| 40 | step7-feat18-g1-egcw-drop | 3 | 1260 | 00 | 0000 | 0 |
+| 41 | step7-agg-after-egcw-drop | 7 | 1267 | 00 | 0000 | 16 |
+| 42 | step7-feat18-g1-egcw-restore | 3 | 1270 | 00 | 0000 | 0 |
+| 43 | step7-agg-after-egcw-restore | 7 | 1277 | 00 | 0000 | 16 |
+| 44 | step7-getfeat18-g1 | 3 | 1280 | 00 | 0000 | 0 |
+| 45 | step7-clear-g1-rae0 | 131 | 1411 | 00 | 0000 | 512 |
+| 46 | step7-agg-rae0-clears-aer | 7 | 1418 | 00 | 0000 | 16 |
+| 47 | step8-burst-g1 | 3 | 1421 | 00 | 0000 | 0 |
+| 48 | step8-burst-g2 | 3 | 1424 | 00 | 0000 | 0 |
+| 49 | step8-read-g1-after-burst | 131 | 1555 | 00 | 0000 | 512 |
+| 50 | step8-read-g2-after-burst | 131 | 1686 | 00 | 0000 | 512 |
+| 51 | step8-cleanup-degraded-g0 | 3 | 1689 | 00 | 0000 | 0 |
+| 52 | step8-cleanup-readonly-g1 | 3 | 1692 | 00 | 0000 | 0 |
+| 53 | step8-cleanup-degraded-g2 | 3 | 1695 | 00 | 0000 | 0 |
+| 54 | step8-cleanup-spare-g1 | 3 | 1698 | 00 | 0000 | 0 |
+| 55 | step8-cleanup-spare-g2 | 3 | 1701 | 00 | 0000 | 0 |
+| 56 | step8-cleanup-clear-g0-rae0 | 131 | 1832 | 00 | 0000 | 512 |
+| 57 | step8-cleanup-clear-g1-rae0 | 131 | 1963 | 00 | 0000 | 512 |
+| 58 | step8-cleanup-clear-g2-rae0 | 131 | 2094 | 00 | 0000 | 512 |
+| 59 | step8-cleanup-agg-empty | 7 | 2101 | 00 | 0000 | 16 |
+| 60 | step8-cleanup-agg-rae0-clears-aer | 7 | 2108 | 00 | 0000 | 16 |
+| 61 | step8-cleanup-summary-all-clear | 3 | 2111 | 00 | 0000 | 0 |
+| 62 | step9-bad-lid-08 | 3 | 2114 | 09 | 0212 | 0 |
+| 63 | step9-bad-lid-00 | 3 | 2117 | 09 | 0212 | 0 |
+| 64 | step9-bad-lid-0a | 3 | 2120 | 09 | 0212 | 0 |
+| 65 | step9-lpo-past-end | 3 | 2123 | 02 | 0004 | 0 |
+| 66 | step9-lpo-misaligned | 3 | 2126 | 02 | 0004 | 0 |
+| 67 | step9-egid-3 | 3 | 2129 | 02 | 0004 | 0 |
+| 68 | step9-egid-ffff | 3 | 2132 | 02 | 0004 | 0 |
+| 69 | step9-nsid-1 | 3 | 2135 | 02 | 0004 | 0 |
+| 70 | step9-nsid-2 | 3 | 2138 | 02 | 0004 | 0 |
+| 71 | step9-nsid-global-ok | 7 | 2145 | 00 | 0000 | 16 |
+| 72 | step9-lsp-1 | 3 | 2148 | 02 | 0004 | 0 |
+| 73 | step9-csi-ignored | 7 | 2155 | 00 | 0000 | 16 |
+| 74 | step9-numd-past-end | 132 | 2287 | 00 | 0000 | 516 |
+| 75 | step9-event-bad-egid | 3 | 2290 | 02 | 0004 | 0 |
+| 76 | step9-feat18-bad-endgid | 3 | 2293 | 02 | 0004 | 0 |
+| 77 | step9-feat18-reserved-bit1 | 3 | 2296 | 02 | 0004 | 0 |
+| 78 | step9-feat18-reserved-bit4 | 3 | 2299 | 02 | 0004 | 0 |
+| 79 | step9-feat18-endgid0-noop | 3 | 2302 | 00 | 0000 | 0 |
+| 80 | step9-feat-bad-fid | 3 | 2305 | 02 | 0004 | 0 |
+| 81 | step9-getfeat-bad-fid | 3 | 2308 | 02 | 0004 | 0 |
+| 82 | step10-getfeat18-g0 | 3 | 2311 | 00 | 0000 | 0 |
+| 83 | step10-getfeat18-g1 | 3 | 2314 | 00 | 0000 | 0 |
+| 84 | step10-getfeat18-g2 | 3 | 2317 | 00 | 0000 | 0 |
+| 85 | step10-getfeat18-bad-egid | 3 | 2320 | 02 | 0004 | 0 |
+| 86 | step11-set-features-g0 | 3 | 2323 | 00 | 0000 | 0 |
+| 87 | step11-read-features-g0 | 131 | 2454 | 00 | 0000 | 512 |
+| 88 | step11-set-bit1-g0 | 3 | 2457 | 00 | 0000 | 0 |
+| 89 | step11-read-bit1-g0 | 131 | 2588 | 00 | 0000 | 512 |
+| 90 | step11-summary-bit1-no-warning | 3 | 2591 | 00 | 0000 | 0 |
+| 91 | step11-clear-bit1-g0 | 3 | 2594 | 00 | 0000 | 0 |
+| 92 | step11-clear-features-g0 | 3 | 2597 | 00 | 0000 | 0 |
+| 93 | step12-set-spare-g0 | 3 | 2600 | 00 | 0000 | 0 |
+| 94 | step12-set-egcw-g1 | 3 | 2603 | 00 | 0000 | 0 |
+| 95 | step12-getfeat18-g1 | 3 | 2606 | 00 | 0000 | 0 |
+| 96 | step13-final-summary | 3 | 2609 | 00 | 0000 | 0 |
+
+The model is `nvme_eg_event_aggregate_model.py` (2119 lines): the decode rules (`status_word`, `getlog_cdw10`, `getlog_cdw11`, `feature18_cdw11`, `group_page`, `aggregate_page`, `page_checksum`, `unit_checksum`, the reset state, the worked controller), the worked scenario as the clean program, the 40-op stress program (seed 484), and the 30 fault sequences. It emits `formal-nvme-eg-event-aggregate-verification-model.json` (1123902 bytes: 343 op records with the full 512-byte page hex after every op, plus the goldens and the totals) and the three op text files the sim testbench reads (`nvme_eg_event_aggregate_ops_clean.txt`, `nvme_eg_event_aggregate_ops_stress.txt`, `nvme_eg_event_aggregate_ops_faults.txt`). The harness `formal_nvme_eg_event_aggregate_verification_model.py` (100 lines) runs the model and the checker and writes `formal-nvme-eg-event-aggregate-verification-trace.json` (599089 bytes, 343 records, the per-op records minus the op inputs and the page hex). The checksums in the op files are byte-sums mod 2^32, not SHA-256, so the SystemVerilog testbench can reproduce them exactly from the DUT outputs; the unit checksum covers the streamed dwords, and the wrapper's SVA does the full page comparison at every `done_o`.
+
+### 8. Fault injection: the thirty fault sequences and what catches them
+
+| Sequence | Ops | What it proves |
+| --- | --- | --- |
+| `fault-wrong-lid` | 6 | `GET_LOG` with a wrong LID (00h, 08h, 0Ah, 10h, FFh) aborts 09h Invalid Log Page and returns no unit |
+| `fault-lpo` | 5 | `GET_LOG` with a misaligned LPO (2, 6) or an LPO past the end of the page (512, 2048) aborts 02h |
+| `fault-numd-past-end` | 4 | `GET_LOG` with NUMD past the end succeeds — including NUMD 65535 (unit 262144 bytes, span 65539); reading past the end is not an abort |
+| `fault-egid` | 6 | `GET_LOG` with EGID 3 or FFFFh on a 09h read aborts 02h; EGID 0, 1, 2 succeed |
+| `fault-nsid` | 4 | `GET_LOG` with NSID 1 or 2 aborts 02h; NSID 0xFFFFFFFF (global) succeeds |
+| `fault-lsp` | 4 | `GET_LOG` with a nonzero LSP (1, FFh) aborts 02h — LSP is unused on this page; LSP 0 succeeds |
+| `fault-csi-ignored` | 4 | `GET_LOG` with CSI 1, 2 or FFh succeeds — CSI is ignored on this page |
+| `fault-aggregate-order` | 13 | The aggregate lists exactly the groups with enabled pending events, in ascending EGID order, even when the events are planted in reverse order (F6, F7) |
+| `fault-aer-09h-rae0-keeps-aer` | 8 | A successful 09h read with RAE=0 clears the group's entry but the AER stays pending (F9, K3); a 0Fh RAE=0 read clears it |
+| `fault-feature18-mask` | 11 | The Feature 18h mask correction (K1): a masked group's event does NOT join the aggregate and raises no AER; unmasking joins it; the aggregate grows to [0, 1, 2] |
+| `fault-spare-both-directions` | 7 | The SPARE bit tracks spare below threshold in both directions — a spare drop latches an event, and a spare recovery ALSO latches one |
+| `fault-degraded-readonly` | 8 | DEGRADED and READ_ONLY set and clear; a clear removes the warning but the pending event stays until a 09h RAE=0 read clears it |
+| `fault-bit1-reserved` | 6 | Reserved bit 1 is stored, never interpreted — setting it moves no warning and the SMART byte 6 stays 0 (F1) |
+| `fault-features-opaque` | 5 | The features byte is carried opaquely — setting it to 0xA5 reads back verbatim and moves no warning |
+| `fault-capacity` | 7 | Total capacity above MEGCAP, or unallocated capacity above total capacity, raises the capacity findings (F3) |
+| `fault-write-amp` | 7 | Write bursts grow DUW/MUW/HWC and the endurance estimate falls by the media units written (twin-assigned) |
+| `fault-estimate-floor` | 4 | The endurance estimate clamps at 0 and raises `f_estimate_clamped` (F5) |
+| `fault-reset-state` | 8 | CONFIG reset restores the worked state (spare 100/85/40, EGCW 0Dh, empty aggregate, AER clear) |
+| `fault-summary-unchanged` | 5 | A SUMMARY changes no state, and a `GET_LOG` changes no group state except the RAE=0 pending-event clear |
+| `fault-0fh-egid-ignored` | 5 | A 0Fh read ignores the EGID entirely — EGID 3 or FFFFh in CDW11 still succeeds (F2) |
+| `fault-plant-warn-byte` | 5 | Planting a warning byte latches a pending event and raises `f_spare_bit_wrong` when the SPARE bit disagrees with spare/threshold |
+| `fault-agg-egcw-gating` | 8 | The EGCW gate (F6, K1): a spare drop with EGCW 0 leaves the aggregate empty and raises no AER; restoring EGCW joins the group with the AER raised; EGCW 0 again empties it with no AER |
+| `fault-agg-count` | 16 | The count and slice rules (F7): the count field equals the entries at 0, 1, 2 and 3 entries; LPO 8 on an empty aggregate aborts, LPO 8 reads the entries of a 1- or 2-entry aggregate, LPO 12 reads the last entry of a 3-entry aggregate, LPO 12 past the end of a 1- or 2-entry aggregate aborts, LPO 16 past the end of a 3-entry aggregate aborts; NUMD 7 past the end succeeds |
+| `fault-agg-egid-zero-valid` | 5 | EGID 0 is a valid entry (F7, K5): a planted group-0 event lists only group 0 |
+| `fault-aer-new-entry-only` | 7 | The newly-added AER (F8, K2): a second warning on the already-listed group 2 raises no new AER; group 0 joining later raises it |
+| `fault-aer-only-0fh-clears` | 7 | The 0Fh-only AER clear (F9, K3): a 09h RAE=0 read clears the entry but the AER stays pending through an empty aggregate read; a 0Fh RAE=1 read retains it; a 0Fh RAE=0 read clears it |
+| `fault-agg-read-no-remove` | 6 | Three aggregate reads leave the group listed (F4) — the second read is a 0Fh RAE=0 read that clears the AER while the entry stays |
+| `fault-egcw-reserved-bit-abort` | 9 | An EGCW bit for a reserved warning bit (1, 4–7) aborts 02h; the mask is unchanged after the abort |
+| `fault-egcw-restore-reentry` | 8 | Restoring a dropped EGCW re-adds the group and the re-entry IS newly added, so the AER fires (K2) |
+| `fault-egcw-endgid0-noop` | 8 | A Set Feature 18h with ENDGID 0 succeeds and changes nothing, whatever EGCW carries (K4); Get Feature 18h with ENDGID 0 selects group 0 |
+
+Every sequence starts with a `CONFIG` reset op, so each proves its rule from a known state. The eight aggregate/AER sequences are the ones that prove the new rules: each targets one of F6–F9/K1–K3 directly.
+
+### 9. Reading an SBY verdict
+
+Run `./run_sby_nvme_eg_event_aggregate.sh` from `hidden_files`. It checks that `sby` is installed and exits 1 with "SBY NOT INSTALLED: no proof run, no verdict claimed" if it is not (the state of this run). With SBY installed it runs mode `prove` at depth 196617 with the default engines and expects PASS: all seventy-five asserts hold and all thirty-eight covers are hit (every cover has a witness op in the three programs — see section 4; there is no unwitnessed cover in this topic). If SBY reports FAIL, the failing property name and the counterexample trace name the violated rule — re-run the Python twin on the same op to see whether the model or the DUT disagrees, and check the trace against the spec section cited in section 2 before touching the property. If SBY reports UNKNOWN (timeout at depth 196617), raise the depth in the `.sby` file — the 3x rule is a starting bound, not a ceiling — and re-run; do not lower the depth to make the run finish. If SBY reports a cover as unreachable, check the witness list in section 4 first: every cover the programs exercise is reachable, so an unreachable report points at a property or mirror bug, not at the cover. Note the scale: the 196617 depth is 3x the 65539-cycle NUMD-65535 read, so an SBY run at this depth is a large unrolling — expect it to be slow, and do not mistake a slow run for a failed one.
+
+### 10. Pitfalls
+
+- The Endurance Group Event Aggregate log page is Log Identifier 0Fh, not 09h — 09h is the per-group Endurance Group Information page; a Get Log Page with LID 09h returns one group's page, not the aggregate.
+- The aggregate lists only groups with an ENABLED pending event — `(warn_byte & egcw) != 0`. A pending warning whose EGCW bit is clear does not list the group (K1, F6); a host that reads the aggregate as "groups with any latched warning" will chase groups that will never fire.
+- The AER fires only when a group NEWLY joins the aggregate — a second warning on an already-listed group raises nothing (K2, F8); a host that expects a notice per warning will re-read the 09h page for nothing.
+- The AER is cleared ONLY by a successful 0Fh read with RAE=0 — a 09h RAE=0 read clears the group's pending event and its aggregate entry but leaves the AER pending (K3, F9); a host that reads the 09h page with RAE=0 expecting the notice to clear will poll forever.
+- Reading the 0Fh aggregate never removes entries — a host that reads the aggregate expecting the entries to clear will find them still there (F4); only a 09h RAE=0 read removes a group, by clearing its pending event.
+- The count field is a count, not a byte size — 3 entries means 14 bytes (8 + 2 x 3), not 3 bytes; a host that sizes its buffer from the count will under-read.
+- The aggregate page size varies with the count — LPO 8 is past the end of an empty aggregate (8 bytes) and LPO 14 is past the end of a 3-entry aggregate (14 bytes); a host that assumes a fixed 512-byte page will get 02h Invalid Field on those reads.
+- EGID 0 IS a valid group — a host that decodes a 0 entry as "no group" is reading the 0Bh rule, not the 0Fh one (K5, F7).
+- The maximum is 2044 entries (the page is at most 4 KiB) — a host that assumes more will overrun its buffer; the 3-group twin proves the count rule for 0..3, not the cap.
+- EGCW is CDW11 bits 23:16, and CDW11 bits 15:0 carry the ENDGID — a host that packs the EGCW mask into CDW11 bits 15:0 enables nothing (K4).
+- A Set Features with ENDGID 0 succeeds and changes nothing — the EGCW field is not used; a host that sets ENDGID 0 expecting a group-0 update will change nothing (K4).
+- An EGCW bit for a reserved warning bit (1, 4–7) aborts 02h — a host that sets EGCW 0xFF will fail the command; only bits 0, 2, 3 are valid (K4).
+- The AER Notice is 06h — a host that waits for a different notice number will miss the aggregate change.
+- The SPARE bit tracks spare below threshold in both directions — a spare recovery latches a fresh pending event just as a spare drop does; a host that assumes only drops raise events will miss the recovery (clean ops 37–38).
+- A 09h read with RAE=0 clears that group's pending event but NOT its warning bits — a warning that persists does not re-list the group without a new transition; a host that sets RAE=0 expecting the warning to clear will find it still set.
+- An EGCW change under a pending event moves the group immediately — a group whose enabled warnings drop to zero leaves the aggregate with no AER raised; restoring the mask re-adds it, and the re-entry IS newly added, so the AER fires (clean ops 40–43).
+- A `CONFIG`-planted warning byte does not by itself join the aggregate in this topic's programs — the plant ops leave the aggregate empty; a testbench that asserts planted events always raise the AER is thinking of #482.
+- Reserved bit 1 is stored, never interpreted — a host that decodes it as a warning is inventing one (F1); the SMART byte 6 summary counts only SPARE, DEGRADED and READ_ONLY.
+- The endurance estimate clamps at 0 — a host that reads a negative estimate is reading a broken controller (F5).
+- Total capacity above MEGCAP, or unallocated capacity above total capacity, raises the capacity findings — a host that programs capacities without checking MEGCAP will trip them (F3).
+- The features byte is carried opaquely — a host that writes 0xA5 and reads back anything else is reading a broken controller.
+- The 128-bit counters are kept in 64 bits in the DUT — every value the twin assigns fits; a host that programs a counter above 2^64 is outside the twin.
+- The EGID (LSI) is ignored on 0Fh reads — a host that packs an EGID into CDW11 bits 31:16 expecting the aggregate to filter by group will still get the whole aggregate (F2).
+- The EGID (LSI) rides in CDW11 bits 31:16 and RAE in CDW11 bit 0 — a host that packs the EGID into LSP will read the wrong group.
+- LSP is unused on this page — a nonzero LSP aborts 02h; a host that packs a group identifier into LSP will fail the read.
+- CSI is ignored on this page — a `GET_LOG` with CSI != 00h succeeds, because the page defines no CSI-dependent content; a testbench that rejects a nonzero CSI is thinking of another page.
+- A NUMD that runs past the end of the page succeeds — the tail streams as zero; a host that treats a past-end NUMD as an abort will fail a legal read (clean op 74, faults op 14).
+- The stream delivers the displayed page — a 09h read with RAE=0 clears the pending event at the execute edge, but the pending event is not on the page, so the streamed unit shows the same bytes as the pre-op snapshot; a testbench that expects the cleared page in the stream is off by one op.
+- The twin keeps a single controller-level AER-pending flag (Notice 06h) — #478 kept per-group flags, which the K3 correction supersedes.
+- CSE is bits 18:16, not bits 6:5 — the #472 correction stands, and this topic never reintroduces "bits 6:5".
+- Namespace Attachment is opcode 15h, not 11h — 11h is Firmware Image Download; the #472 correction stands.
+- The FID numbering of #473's run brief was wrong — NVMe 2.0d Figure 317 is authoritative: Software Progress Marker is 80h, Host Identifier 81h, Reservation Notification Mask 82h, Reservation Persistence 83h, Namespace Write Protection Config 84h, Enhanced Controller Metadata 7Dh, Controller Metadata 7Eh, Namespace Metadata 7Fh.
+- The background topic #57's generic status table is off by one from 0x17 onward and its command-specific range is off by one from 0x22 onward — it lists 0x22 Prohibited by Lockdown and omits 0x28 entirely; this topic's table is verified first-hand from libnvme master `src/nvme/types.h`.
+
+### Summary
+
+Topic #484 proves the NVMe Endurance Group Event Aggregate log page (LID 0Fh) as a cycle-level checker: the 8-byte count plus 2-byte entries in ascending order, the EGCW-gated membership, the count and EGID-0-valid rules, the newly-added AER, the 0Fh-only AER clear, the read-never-removes rule, the spare tracking in both directions, the Feature 18h CDW11 layout with the ENDGID-0 no-op and the reserved-bit abort, the AER Notice 06h, the NVMe 2.4 Get Log Page CDW packing, and the Get Log Page legality rules in their check order, including the varying page size. The Python twin runs 343 ops in 137952 cycles with 0 violations across 21945 checker assert executions; the Verilator replay passes all three programs with 0 mismatches and 0 SVA failures, and the iverilog replay passes all three programs with 0 mismatches; all 38 covers are exercised by the three programs; the negative control proves the EGCW-gate assertion is live; and the topic corrects five of #478's aggregate/AER/Feature-18h rules (K1–K5) against the spec text. The SBY proof is staged at depth 196617 and still to be run.
+
+### Sources
+
+- NVMe Base Specification 2.4, §5.2.13.1.15 / Figure 261 — the Endurance Group Event Aggregate log page (8-byte Number of Entries plus 2-byte EGID entries in ascending order; the enabled-event membership rule; the newly-added AER rule; the 09h RAE=0 removal rule; the page size limited by ENDGIDMAX; zeros past the end of the page). Verified first-hand by the parent this run.
+- NVMe Base Specification 2.4, Figure 155 (Asynchronous Event Information – Notice) — Notice 06h Endurance Group Event Aggregate Log Page Change, cleared by a Get Log Page command requesting the 0Fh aggregate with RAE=0. Verified first-hand by the parent this run.
+- NVMe Base Specification 2.4, §5.2.30.1.17 / Figure 493 — Feature 18h Endurance Group Event Configuration (CDW11 bits 23:16 EGCW, bits 15:0 ENDGID; the ENDGID=0 "not used" rule; EGCW bits for reserved warning bits abort Invalid Field; a nonexistent ENDGID aborts Invalid Field). Verified first-hand by the parent this run.
+- libnvme master, `src/nvme/types.h` — `struct nvme_endurance_group_log` (the 512-byte layout with exact byte offsets), `struct nvme_aggregate_endurance_group_event` (the 8-byte count plus `__le16 entries[]`), `enum nvme_eg_critical_warning_flags` (SPARE `1 << 0`, DEGRADED `1 << 2`, READ_ONLY `1 << 3`; bits 1 and 4–7 have no defined meaning), `NVME_LOG_LID_ENDURANCE_GROUP` (0x09), `NVME_LOG_LID_ENDURANCE_GRP_EVT` (0x0f), `NVME_ID_ENDURANCE_GROUP_LIST_MAX` (2047), and the status-code table.
+- nvme-cli man page `nvme-endurance-event-agg-log` — the 2044 maximum entries. Verified first-hand by the parent this run.
+- The background NVMe Endurance Groups and NVM Sets topic in this wiki's corpus — the Endurance Group / NVM Set hierarchy, ENDGIDMAX 2, MEGCAP 2,000,000, the write-amplification cross-checks (group 1 WA 1.25, group 2 WA 1.30), the data-units-to-bytes conversion (count × 1,000 × 512), the Feature 18h enable model, the SMART byte 6 summary rule, and the aggregate sentence #478 disproves ("the aggregate log is cleared by reading it — a second read with no new events returns count 0", which is WRONG under the spec text quoted above).
+- Topic #451 (Formal NVMe Endurance Groups and NVM Sets verification) — the worked configuration this topic reuses, and the aggregate not-clearing rule (twin decision E7).
+- Topic #478 (Formal NVMe Endurance Group Information verification) — the worked controller state this topic reuses verbatim, the twin-checker pattern, the op-program structure, the SBY depth rule and the 2.0 CDW packing this topic carries; and the five aggregate/AER/Feature-18h rules this topic corrects (K1–K5 above).
+- Topic #482 (Formal NVMe Predictable Latency Event Aggregate Log verification) — the twin file set this topic adapts (model, checker, harness, DUT, formal TB, sim TB, .sby, run script, cover check, article builder, verify script, append script, edit brief), the correction pattern K1–K3 it established, and the SBY depth rule.
+- Topic #479 (Formal NVMe Reservation Notification Log verification) — the twin-checker pattern, the op-program structure, the SBY depth rule and the 2.0 CDW packing this topic carries; its LID 80h page is the one this topic's fault-wrong-lid sequence distinguishes from 09h/0Fh.
+- Topic #483 (Formal NVMe Sanitize Status Log verification) — the twin-checker pattern and the SBY depth rule.
+- Topic #475 (Formal NVMe Supported Log Pages verification) — the Get Log Page legality rules and the twin-checker pattern.
+- Topic #472 (Formal NVMe Command Effects Log verification) — the CSE bits 18:16 and Namespace Attachment 15h corrections.
+
+## Formal NVMe Media Unit Status Log verification — proving the Media Unit Status log page (Log Identifier 10h), the media unit descriptors, the configuration and wear reporting, and the testbench for proving media-unit status reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Media Unit Status Log verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Media Unit Status Log verification (topic #485) is the twenty-second topic of the formal NVMe log-page family after #464 (Firmware Update Download/Commit), #465 (SMART / Health Information), #466 (Error Information Log), #467 (Persistent Event Log), #468 (Firmware Slot Information Log), #469 (Changed Namespace List Log 04h), #470 (Changed Allocated Namespace List Log 1Ch), #471 (Device Self-test Log 06h), #472 (Command Effects Log 05h), #473 (FID Supported and Effects Log 12h), #474 (MI Commands Supported and Effects Log 13h), #475 (Supported Log Pages Log 00h), #476 (Command and Feature Lockdown Log 14h), #477 (Boot Partition Log 15h), #478 (Endurance Group Information Log 09h), #479 (Reservation Notification Log 80h), #480 (Predictable Latency Per NVM Set Log 0Ah), #481 (Asymmetric Namespace Access Log 0Ch), #482 (Predictable Latency Event Aggregate Log 0Bh), #483 (Sanitize Status Log 81h) and #484 (Endurance Group Event Aggregate Log 0Fh); it proves the rules of the Media Unit Status log page (Log Identifier 10h) — the page that reports the configuration and wear of every media unit in a domain: a 16-byte header (NMU, the number of Media Unit Status Descriptors; CCHANS, the number of channels; Selected Configuration, the Configuration Identifier selected by the most recent successful Capacity Management Select Capacity Configuration, 0 when none is selected) plus one variable-length Media Unit Status Descriptor per media unit, in ascending Media Unit Identifier order, MUIDs beginning at 0h and increasing sequentially — each descriptor carrying the MUID, the Domain Identifier (0 when multiple domains are not supported), the ENDGID (0 when the unit is not part of an Endurance Group), the NVMSETID (0 when NVM Sets are not supported), the Capacity Adjustment Factor (FFFFh meaning that value and higher, 0 meaning not reported; all descriptors with the same ENDGID indicate the same CAF), the Available Spare (normalized 0–100%), the Percentage Used (a vendor estimate; 100 means the endurance is consumed but not necessarily a failure; it may exceed 100, and values above 254 are represented as 255), the MUCS (the number of Channels attached, 0 when no Channel Identifiers are reported) and the CIO (the offset of Channel 0 Identifier from the descriptor start, non-zero and a multiple of 16), followed by the Channel Identifiers, 2 bytes each from CIO, ascending, each once, beginning at 0h and increasing sequentially — the descriptor length CIO + 2 × MUCS, so descriptors may be different lengths — and the selcfg-0 rule (when Selected Configuration is 0h, ENDGID, NVMSETID, Capacity Adjustment Factor and MUCS shall be cleared to 0h in every descriptor), the delete rules (deleting an Endurance Group clears ENDGID to 0h in all descriptors that indicated it; deleting an NVM Set clears NVMSETID to 0h in all descriptors that indicated it), the wear rules (Available Spare falls and Percentage Used rises as the unit wears; the Percentage Used byte is the clamp of a 9-bit raw wear counter, raw above 254 encoding as 255), and the Get Log Page legality rules for a page whose size varies with the descriptors (the CDW10/11/14 packing, the OT bit for index-offset reads, the IOS bit, the dword-alignment rule, the past-end rules, the index rules, the NSID and Domain Identifier rules) — for a media-unit-status checker. The DUT is `nvme_media_unit_status`, an original media-unit-status checker written for the wiki — no copied IP — that holds at most 8 media units (at most 4 channels each, ENDGIDMAX 4, NVMSETMAX 4, CCHANS at most 32, CIO always 16, single domain) with the worked baseline (4 live units, NMU 4, CCHANS 8, SELCFG 1, IOS 1), the per-unit ENDGID, NVMSETID, CAF, spare, 9-bit raw Percentage Used counter, MUCS and channel table, the latched setup, the latched verdict and the phase, and answers seven op kinds: `READ` (Get Log Page, one dword per cycle streamed from the page starting at LPO, or from an entry by index when OT is set; span 2 + dwords on success, 2 on abort), `CONFIG` (a test-mode op: mode 0 keeps everything including IOS; mode 1 loads the baseline; mode 2 loads the empty table; mode 3 loads the full/edge table; span 3), `WEAR` (a wear step on one unit: spare falls by the delta, clamped at 0, and the raw Percentage Used counter rises by the delta, clamped at 511; span 3, aborting 02h when the unit is at or above NMU), `DELETE_EG` (clear ENDGID in every descriptor that indicated it; span 3, aborting 02h when the EG is outside 1..ENDGIDMAX), `DELETE_NVMSET` (clear NVMSETID in every descriptor that indicated it; span 3, aborting 02h when the set is outside 1..NVMSETMAX), `SELECT_CFG` (record the selection; with 0 it clears ENDGID, NVMSETID, CAF and MUCS in every descriptor, per the Figure 248 note; span 3) and `SUMMARY` (a 128-byte discovery dump, 8 units × 16 bytes in the twin's format, no state change; span 2). The clean program runs 26 ops (197 cycles: the baseline summary, the header read, the whole-log read, the per-descriptor reads, the mid-descriptor slice, the index-offset header and descriptor reads, the RAE-set read, the wear step on MU1 with its summary, the wear step that pushes MU0's raw Percentage Used to the 255 clamp edge with its summary, the delete-EG-1 with its summary, the delete-NVMSET-2, the select-cfg-0 with its summary and the whole-log read after the clear, the full/edge configuration with the whole-log read of all 208 bytes, the empty configuration with the header read, and the baseline restore); the stress program runs 40 deterministic ops (317 cycles, seed 485) with 26 successes and 14 raises of 02h; the fault program runs 41 ops in 16 sequences (120 cycles), of which 25 complete with code 00h and 16 raise 02h — and the code-00h faults are the ones that prove the state rules (the selcfg-0 clear, the Percentage Used clamp, the CAF FFFFh saturation) rather than merely failing loudly. You reach for it when a driver that reads the 09h page per endurance group is not enough: the 09h page tells you what happened to one group, but only the 10h page tells you which media units back it and how worn each one is — a host that sizes its buffer from NMU instead of the descriptor lengths will under-read a page whose descriptors vary; a host that reads the CAF of a unit in a group without checking the group's other units will miss that the CAF is a per-group value; a host that reads Selected Configuration 0 and still trusts the ENDGID fields will route a unit to a group it no longer belongs to; a host that deletes an Endurance Group and keeps reading the old ENDGID will address a group that no longer exists; a host that reads Percentage Used 255 as "255% worn" instead of "above 254" will misjudge the unit's remaining life; a host that reads a descriptor by index expecting entry 1 to be the first descriptor will read the header instead, because entry 0 IS the header; a host that reads with OT set on a controller whose IOS bit is clear will get 02h Invalid Field; a host that passes a misaligned LPO will get 02h Invalid Field, because this twin checks alignment strictly; a host that reads past the end of the page expecting undefined bytes will get only the defined bytes, because this twin clamps NUMD to what is available; and a host that passes a non-zero Domain Identifier will get 02h Invalid Field, because this twin has one domain. The proof is written, model-checked, and waiting on its SBY run (see the honesty note in section 6). This topic carries the family corrections it inherits and does not reintroduce: CSE is bits 18:16 (the #472 correction — "bits 6:5" never appears in this topic), Namespace Attachment is opcode 15h, not 11h, and the FID numbering is per NVMe 2.0d Figure 317. It adds the LID 10h rules verified first-hand this run: the 16-byte header layout, the variable-length descriptor layout with CIO 16, the selcfg-0 clear rule, the CAF-same-Endurance-Group rule, the Percentage Used clamp, the channel ordering rule, and the Get Log Page legality rules in their check order, including the index-offset entry rule and the strict alignment rule. This topic builds on the background NVMe Endurance Groups and NVM Sets topic in this wiki's corpus, which established the Endurance Group / NVM Set hierarchy this topic's page reports over, on #451 (Formal NVMe Endurance Groups and NVM Sets verification), which established the worked configuration and the Capacity Management rules this topic's page reports, on #478 (Formal NVMe Endurance Group Information verification), which established the per-group page and the ENDGID/NVMSETID fields this topic's descriptors carry, on #475 (Formal NVMe Supported Log Pages verification), which established the Get Log Page legality rules and the twin-checker pattern this topic carries, on #482 (Formal NVMe Predictable Latency Event Aggregate Log verification), which established the aggregate-pattern twin file set and the SBY depth rule this topic adapts, on #483 (Formal NVMe Sanitize Status Log verification), which established the twin-checker pattern and the SBY depth rule, and on #484 (Formal NVMe Endurance Group Event Aggregate Log verification), whose twin file set — model, checker, harness, DUT, formal TB, sim TB, .sby, run script, cover check, article builder, verify script, append script, edit brief — this topic adapts; this topic proves the same class of rules as a cycle-level checker, plus the 10h page decode, the descriptor-length rule, the selcfg-0 clear, the CAF rule and the wear rules no earlier formal topic proves.
+
+### 1. Versions pinned: SBY 0.71 / Yosys 0.71
+
+| Tool | Version | Where it is pinned |
+| --- | --- | --- |
+| SBY | 0.71 | Family-staged version; the `.sby` file pins mode, depth and engines, not a version string (see below) |
+| Yosys | 0.71 | Family-staged version; same `.sby` file (the `read_verilog -sv` and `prep` steps) |
+| Python | 3.12.3 | Verified first-hand this run (`python3 --version`) |
+| iverilog | 12.0 | Verified first-hand this run; cannot elaborate the wrapper (concurrent assertions), but the DUT-direct replay passes all three programs (builds exit 0, 141 `sorry` constant-select notes each; see section 6) |
+| Verilator | 5.020 | Verified first-hand this run; default and `-Wall` lint counts and the simulation replay with `--assert` are in section 6 |
+| Node | v24.22.1 | Verified first-hand this run (`node --version`) |
+
+The `.sby` file pins mode `prove`, depth 162 and engines `smtbmc`; it carries no SBY/Yosys version string, and neither does #484's — the 0.71 figure is the version the family stages against, stated here as the family convention, not as a string the file pins. iverilog 12.0 and Verilator 5.020 were verified first-hand this run with `command -v` (both resolve; the Dec 7 `/usr/bin` installs survived this VM replacement), and `command -v sby yosys` returns nothing. Do not trust a worker claim that the tools are installed — check with `command -v` first-hand.
+
+### 2. What formal proves about an NVMe media-unit-status checker — and what it does not
+
+| Property | What it proves | Witness |
+| --- | --- | --- |
+| `p_unit_match` | The returned unit equals the mirror's expected unit at `done_o` | Clean op 2 (whole-log read, 96 bytes) and clean op 22 (whole-log full read, 208 bytes) |
+| `p_stream` | The streamed dwords equal the mirror's expected unit at `done_o` on a READ success | Clean op 2 (24 dwords) and clean op 22 (52 dwords) |
+| `p_header_fields` | The header NMU, CCHANS and Selected Configuration match the mirror at `done_o` | Clean op 1 (NMU 4, CCHANS 8, SELCFG 1) and clean op 24 (empty header, NMU 0, CCHANS 0, SELCFG 0) |
+| `p_total` | The total page size matches the mirror at `done_o` | Clean op 2 (total 96) and clean op 22 (total 208) |
+| `p_code` | The error flag, code and SCT match the mirror at `done_o` for every op | Clean op 1 (00h) and faults op 2 (02h, wrong LID) |
+| `p_unit_len` | The unit length matches the mirror at `done_o` | Clean op 2 (96) and clean op 3 (20, MU0 descriptor) |
+| `p_read_abort` | A READ the mirror aborts carries Invalid Field 02h, SCT 0h, and a zero unit | Faults op 2 (wrong LID) and faults op 27 (wear on a bad unit) |
+| `p_abort_unit_zero` | Any abort returns a zero unit | Faults op 2 and faults op 29 (delete-EG 9) |
+| `p_order` | MUIDs ascend across a whole-log read | Clean op 2 (MUIDs 0, 1, 2, 3) and clean op 22 (MUIDs 0–7) |
+| `p_selcfg_zero` | With no configuration selected, the summary reports every descriptor's ENDGID, NVMSETID, CAF and MUCS cleared | Clean op 19 (summary-after-select-cfg-0, the first SUMMARY with no configuration selected) and fault `fault-selcfg-zero-clears` |
+| `p_caf_same_eg` | Units in the same non-zero Endurance Group report the same CAF | Clean op 0 (summary-baseline: MU0/MU1 CAF 200) and fault `fault-caf-saturating` |
+| `p_spare_range` | Available Spare is a normalized percentage, 0..100 | Clean op 0 (spares 100, 87, 64, 100) and clean op 22 (spares 100–30) |
+| `p_pct_clamp` | Percentage Used is the clamped raw counter | Stress op 10 (descriptor read of MU0 after its raw Percentage Used reached 262: byte 255, the clamped value) and clean op 3 (MU0 descriptor read: 12, the clamped value of raw 12); the 255 clamp in the full table is proved by the unit match on clean op 22 (the 208-byte unit matches the mirror byte for byte, including the MU6/MU7 Percentage Used bytes of 255) and fault `fault-pct-clamp` |
+| `p_cio` | CIO is always 16 | Clean op 3 (MU0 descriptor, CIO byte 16) and clean op 4 (MU2 descriptor) |
+| `p_channels` | Channel Identifiers ascend and are unique within a fully returned descriptor | Clean op 3 (MU0 channels 0, 1) and clean op 4 (MU2 channels 4, 5, 6, 7) |
+| `p_done_exact` | `done_o` pulses exactly at `op_start` + span cycles, and only then | Clean op 0 (span 2, DONE 2) and clean op 22 (span 54, DONE 185) |
+| `p_reset` | Reset restores the worked baseline: NMU 4, CCHANS 8, SELCFG 1, total 96, no done, no error, no stream | The reset state before clean op 0 |
+
+What formal does **not** prove: no SBY verdict exists yet (the engines are not installed — see section 6), so the universal claims above are proved by the Python twin, the independent checker, and the wrapper-drive simulation, and the SBY proof is still to be run. The twin models the NVMe 2.0a baseline with the twin-assigned items labelled below, each stated as a decision the article states rather than a silent assumption. **T1:** single domain. DOMID is 0 in every descriptor; a non-zero Domain Identifier aborts 02h. IOS is a config bit, default 1. **T2:** LSP must be 0 (reserved for this LID), CSI must be 0, UUID Index must be 0; any non-zero value aborts 02h. **T3:** byte-offset reads check alignment strictly: LPO bits 1:0 != 00b aborts 02h (the spec permits either behaviour). **T4:** index offset entries are entry 0 = the 16-byte header, entries 1..NMU = the descriptors in order. Index > NMU aborts 02h. **T5:** a NUMD that runs past the end of the page (byte mode) or past the end of the entry (index mode) is clamped to what is available; the twin never returns undefined bytes. (The spec allows undefined bytes beyond the end; the twin returns only defined bytes.) **T6:** NSID must be 0h or FFFFFFFFh (spec: "should abort"); any other NSID aborts 02h. **T7:** WEAR on a unit >= NMU, DELETE_EG with EG outside 1..ENDGIDMAX, DELETE_NVMSET with NVMSET outside 1..NVMSETMAX abort 02h. These are test-op legality rules, not spec rules. **T8:** the Percentage Used byte is the clamp of a 9-bit raw wear counter: raw > 254 encodes as 255. **T9:** the twin holds at most 8 units, at most 4 channels each, ENDGIDMAX = 4, NVMSETMAX = 4, CCHANS <= 32. CIO is always 16. **T10:** CONFIG is test-only. Mode 0 keeps everything (including IOS); modes 1/2/3 load the baseline / empty / full-edge tables and take IOS from the op. SELECT_CFG with 0 clears ENDGID, NVMSETID, CAF and MUCS in every descriptor (spec Figure 248 note); with non-zero it only records the selection. Beyond T1–T10, the twin-assigned items are: RAE is decoded but has no visible effect in this twin; the SUMMARY block is a twin format (128 bytes, 8 units × 16 bytes: MUID, DOMID, ENDGID, NVMSETID, CAF, spare, Percentage Used, MUCS, CIO, first channel, second channel, FFFFh when the channel is absent) — the spec defines no such dump; an abort is a completed command with a status code, not a rejected op, so an aborting op changes no state; the DUT streams the page from the post-op displayed page — a read never changes a page's bytes, so the streamed unit shows the same bytes as the pre-op snapshot; the wrapper's `p_pct_clamp` and `p_cio` check only the first descriptor's bytes in the returned unit (the full-page rules are checked by `p_unit_match` against the mirror's whole page); the DUT keeps the Percentage Used raw counter in 9 bits (clamped at 511) and the spare in 8 bits (clamped at 0); the twin's validation order for a READ is LID, NSID, Domain, LSP, CSI, UUID, OT-vs-IOS, then alignment / past-end (byte mode) or index bound (index mode) — the spec states the abort rules but not their order, so the order is a twin decision, labelled. The `assume` is `a_stable_inputs`, implemented as one `assume (` statement: the driver holds the setup stable from `op_start` until the op's work ends (single-cycle state-based: while an op is in flight in W_EXEC the live inputs equal the latched setup), the DONE cycle is exempt (the driver presents the next op's setup there, back-to-back), and the stream outputs follow the wrapper's phase — formal may drive any op, legal or not; the DUT must answer `done_o` with the verdict the rules demand, including 02h for a bad field, and it must never answer 02h for a legal read, because the page is supported whenever the host is valid.
+
+### 3. The DUT: an NVMe media-unit-status checker on one abstract clock
+
+| Register group | Bits | What it holds |
+| --- | --- | --- |
+| Page state | 1105 | `nmu_q` / `cchans_q` / `selcfg_q` (48), `ios_q` (1), `endgid_q[8]` (128), `nvmsetid_q[8]` (128), `caf_q[8]` (128), `spare_q[8]` (64), `pct_raw_q[8]` (72), `mucs_q[8]` (24), `ch_q[8][4]` (512) |
+| Latched setup | 265 | `op_code_q` (3), `cdw10_q` / `cdw11_q` / `cdw14_q` / `nsid_q` (128), `lpo_q` (64), `cfg_mode_q` (2), `cfg_ios_q` (1), `wear_unit_q` (3), `wear_dspare_q` / `wear_dpct_q` (16), `del_eg_q` / `del_nvmset_q` / `selcfg_in_q` (48) |
+| Verdict and phase | 86 | `err_q` (1), `code_q` / `sct_q` (16), `rd_start_q` / `rd_nbytes_q` / `unit_len_q` (48), `span_q` (8), `state_q` (2), `cyc_q` (8), `op_out_q` (3) |
+| DUT total | 1456 | Counted first-hand from the declarations (35 `_q` registers) |
+| Wrapper setup snapshot | 273 | `s_op_q` (3), `s_cdw10_q` / `s_cdw11_q` / `s_cdw14_q` / `s_nsid_q` (128), `s_lpo_q` (64), `s_cfg_mode_q` (2), `s_cfg_ios_q` (1), `s_wear_unit_q` (3), `s_wear_dspare_q` / `s_wear_dpct_q` (16), `s_del_eg_q` / `s_del_nvmset_q` / `s_selcfg_in_q` (48), `s_span_q` (8) |
+| Wrapper mirror | 1105 | An independent copy of the page state (`m_nmu_q`, `m_cchans_q`, `m_selcfg_q`, `m_ios_q`, `m_endgid_q[8]`, `m_nvmsetid_q[8]`, `m_caf_q[8]`, `m_spare_q[8]`, `m_pct_raw_q[8]`, `m_mucs_q[8]`, `m_ch_q[8][4]`) |
+| Wrapper reference verdict | 61 | `m_err_q` (1), `m_code_q` / `m_sct_q` (16), `m_start_q` / `m_nbytes_q` (32), `m_dwords_q` (8), `m_abort_kind_q` (4) |
+| Wrapper unit, stream and phase | 1699 | `stream_acc_q` (1664), `s_word_q` (8), `wphase_q` (2), `wcyc_q` (8), `cyc_q` (8), `start_cyc_q` (8), `op_seen_q` (1) |
+| Wrapper assert snapshots | 4 | `d_s_op_q` (3), `d_s_ot_q` (1) |
+| Wrapper done expectation | 9 | `w_exp_pending_q` (1), `d_exp_done_cyc_q` (8) |
+| Wrapper total | 3151 | Counted first-hand from the declarations (44 `_q` registers; the combinational mirrors `m_page_v` (1664), `m_summary_v` (1024), the `_eff` mux wires, `m_total` and the `v_*` verdict wires are not registers and are not counted) |
+| SV total | 4607 | DUT 1456 plus wrapper 3151 |
+
+The DUT is a three-phase machine (`IDLE`, `EXEC`, `DONE`) on one abstract clock. `IDLE`/`DONE` latches the op setup and the span; `EXEC` applies the state update and latches the verdict at the execute edge (`cyc == 0`) and pulses `done_o` at `cnt == span - 1` entering `DONE`, with `done_o` high during the cycle after that. Zero-gap back-to-back ops share the done edge: the DUT accepts `op_start` at the done edge via the latch branch, and the testbench presents the next op at the negedge before the done edge. A `READ` streams one dword per cycle from the displayed page starting at LPO (or from the entry start in index mode), zero past the end of the returned unit; the stream starts at `cyc == 1`, one cycle after the execute edge. The verdict is latched at the execute edge, not the op-start edge, so the done-cycle outputs still hold the completed op under back-to-back driving — the latch-edge overwrite was Defect 2, fixed this run (see section 6) — and `op_out_q` holds the completed op's code through the next op's latch edge, so the combinational unit stays the completed op's unit. The 96-byte baseline page and the 208-byte full page are built ALGORITHMICALLY from the fields — the DUT never stores a page: the header from NMU/CCHANS/Selected Configuration, each descriptor from its MUID, DOMID, ENDGID, NVMSETID, CAF, spare, clamped Percentage Used, MUCS, CIO 16 and channel table, and the reserved bytes read zero. The wrapper is a second, independent implementation of the same rules (a mirror, not a copy of the DUT's code): it re-derives the expected verdict, page and unit state from the latched op and the pre-op mirror state, rebuilds the expected returned unit from the mirror as a packed vector (a different structure from the DUT's per-byte functions), accumulates the streamed dwords, and the asserts compare the DUT against it at `done_o`; `p_done_exact` is the one cycle-exact assert, comparing `done_o` against the latched done expectation.
+
+The 10h Media Unit Status log page layout, from NVMe Base Specification 2.0a §5.16.1.16 / Figures 248 and 249, is the one fact this whole topic turns on:
+
+| Bytes | Field | Worked value (baseline, clean op 2) |
+| --- | --- | --- |
+| 0–1 | Number of Media Unit Status Descriptors, NMU (le16) | `4` |
+| 2–3 | Channel Count, CCHANS (le16) | `8` |
+| 4–5 | Selected Configuration (le16) | `1` |
+| 6–15 | Reserved | all zero |
+| 16–17 | Descriptor 1: Media Unit Identifier, MUID (le16) | `0` |
+| 18–19 | Descriptor 1: Domain Identifier (le16) | `0` |
+| 20–21 | Descriptor 1: Endurance Group Identifier, ENDGID (le16) | `1` |
+| 22–23 | Descriptor 1: NVM Set Identifier, NVMSETID (le16) | `1` |
+| 24–25 | Descriptor 1: Capacity Adjustment Factor, CAF (le16) | `200` |
+| 26 | Descriptor 1: Available Spare (percent) | `100` |
+| 27 | Descriptor 1: Percentage Used | `12` |
+| 28 | Descriptor 1: Number of Media Unit Channels, MUCS | `2` |
+| 29 | Descriptor 1: Channel Identifier Offset, CIO | `16` |
+| 30–31 | Descriptor 1: Reserved | all zero |
+| 32–35 | Descriptor 1: Channel Identifiers (le16 each) | `0`, `1` |
+
+The worked configuration is the twin's own baseline: NMU 4, CCHANS 8, SELCFG 1, IOS 1. MU0: ENDGID 1, NVMSETID 1, CAF 200, spare 100, Percentage Used raw 12, MUCS 2, channels [0, 1]. MU1: ENDGID 1, NVMSETID 1, CAF 200, spare 87, Percentage Used raw 34, MUCS 2, channels [2, 3]. MU2: ENDGID 2, NVMSETID 2, CAF 150, spare 64, Percentage Used raw 58, MUCS 4, channels [4, 5, 6, 7]. MU3: ENDGID 0, NVMSETID 0, CAF 0, spare 100, Percentage Used raw 2, MUCS 0, no channels. Four zeroed slots sit behind NMU. The full/edge table is 8 live units, CAF FFFFh on MU7, spares 100, 90, 80, 70, 60, 50, 40, 30, raw Percentage Used 0, 50, 100, 150, 200, 254, 255, 300, MUCS 4 everywhere, channels [4i, 4i+1, 4i+2, 4i+3]. The baseline page is 96 bytes (16 + 20 + 20 + 24 + 16); the full page is 208 bytes (16 + 8 × 24), 52 dwords. The baseline page golden, byte 0 first, is `04000800010000000000000000000000 0000000001000100c800640c0210000000000100 0100000001000100c80057220210000002000300 02000000020002009600403a041000000400050006000700 03000000000000000000640200100000`. The Get Log Page encodings are the NVMe 2.0a layout: a 24-dword read, LID 10h → CDW10 `0x00170010`, 1507344; a 4-dword read, LID 10h → CDW10 `0x00030010`, 196624; an index read of entry 1 with OT set → CDW14 `0x00800000`, 8388608. The completion status words are: success `0x0000`; Invalid Field in Command `0x0004` (`SC 02h`, `SCT 0h`). A wrong LID aborts 02h in this twin (the model docstring's reading of §5.16 — "an unsupported LID should abort Invalid Field"), not 09h Invalid Log Page as the #484 twin used for its wrong-LID cases; the two twins differ here because the spec text the model quotes for this page states the Invalid Field abort, and the twin follows it.
+
+### 4. Properties and SVA: the asserts, the one assume, and what each catches
+
+The one assume is `a_stable_inputs`, implemented as one `assume (` statement: the driver holds the setup stable from `op_start` until the op's work ends, drives `op_start` only in IDLE or DONE, and presents no other legality — formal may drive any op, legal or not; the DUT must answer `done_o` with the verdict the rules demand, including 02h for a bad field, and it must never answer 02h for a legal read, because the page is supported whenever the host is valid. The wrapper uses concurrent `assert property`, not immediate assertions in `always` blocks: unlike #484, whose wrapper used immediate asserts precisely because iverilog 12 does not elaborate concurrent `assert property`, this wrapper's 17 asserts are concurrent properties — which is why iverilog 12 cannot elaborate it (see section 6). The covers are plain `cover property` statements, also concurrent. The wrapper has 17 `assert property` statements implementing the 17 named properties the `.sby` file proves, 1 `assume property`, and 24 covers: one per read shape, one per abort outcome, one per config/wear/delete/select/summary outcome, one per page-shape outcome. All twenty-four covers are exercised by the three programs, checked first-hand by `cover-check-nvme-media-unit-status.py` over the model JSON: the successful read by clean op 1, the wrong-LID abort by stress op 35, the bad-NSID abort by faults op 4, the bad-Domain abort by faults op 7, the nonzero-LSP abort by stress op 32, the CSI/UUID abort by faults op 11, the OT-with-IOS-off abort by faults op 16, the misaligned-LPO abort by stress op 0, the past-end-LPO abort by stress op 5, the past-end-index abort by faults op 25, the CONFIG by clean op 21, the WEAR by clean op 11, the DELETE_EG by clean op 15, the DELETE_NVMSET by clean op 17, the SELECT_CFG by clean op 18, the SUMMARY by clean op 0, the empty configuration by clean op 23, the full configuration by clean op 21, the index read by clean op 7, the header read by clean op 1, the descriptor read by clean op 3, the selcfg-0 clear by clean op 18, the Percentage Used clamp by clean op 14, and the CAF FFFFh saturation by stress op 25. No cover is unwitnessed by the three programs.
+
+### 5. The .sby file
+
+```systemverilog
+<!-- NVME-MEDIA-UNIT-STATUS-VERBATIM:tb_formal_nvme_media_unit_status.sv -->
+```
+
+```systemverilog
+<!-- NVME-MEDIA-UNIT-STATUS-VERBATIM:tb_nvme_media_unit_status.sby -->
+```
+
+```sh
+<!-- NVME-MEDIA-UNIT-STATUS-VERBATIM:run_sby_nvme_media_unit_status.sh -->
+```
+
+```python
+<!-- NVME-MEDIA-UNIT-STATUS-VERBATIM:nvme_media_unit_status_model.py -->
+```
+
+```python
+<!-- NVME-MEDIA-UNIT-STATUS-VERBATIM:formal_nvme_media_unit_status_verification_model.py -->
+```
+
+```python
+<!-- NVME-MEDIA-UNIT-STATUS-VERBATIM:nvme_media_unit_status_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-MEDIA-UNIT-STATUS-VERBATIM:tb_dut_nvme_media_unit_status.sv -->
+```
+
+```systemverilog
+<!-- NVME-MEDIA-UNIT-STATUS-VERBATIM:tb_sim_nvme_media_unit_status.sv -->
+```
+
+### 6. Engines, depth, and the honesty note
+
+The `.sby` file runs mode `prove` at depth 162 — three times the 54-cycle longest span, the same 3x rule the SMART topic #465 uses (its depth 390 is 3x its 130-cycle longest span), the Persistent Event Log topic #467 uses (depth 408, 3x its 136-cycle longest span) and the error-log topic #466 uses (depth 54, 3x its 18-cycle longest span) — with the default engines. The depth is the bound, not the proof: an op needs at most 54 cycles to complete (the whole-log read of the full/edge configuration, 208 bytes = 52 dwords), so a proof at depth 162 covers an op plus the two ops around it, and the `p_done_exact` property pins the completion cycle exactly. Yosys and SBY are NOT installed in this environment (`command -v sby yosys` returns nothing), so **no SBY verdict is claimed anywhere in this topic** — the `.sby` file and the run script are staged, the run script fails honestly with exit 1 and "sby is not installed; no proof was run", and the properties are verified instead by the Python twin (the independent checker re-derives all 107 ops: 3531 assert executions, 0 violations), and the Verilator simulation replay with `--assert` (clean, stress and faults, 0 mismatches, zero assertion failures). Do not claim an SBY verdict unless you run it yourself. The wrapper-drive simulation is the closest available stand-in: it drives the formal wrapper with the same op programs and checks the DUT outputs against the model at every `done_o`, with the wrapper's own SVA live — a corrupted DUT must trip an assertion, and the negative control proves it does (see below).
+
+Verilator 5.020 replays all three programs with `--assert`, back-to-back, first-hand this run: clean 26 ops, 0 mismatches, 197 cycles; stress 40 ops, 0 mismatches, 514 cycles cumulative (317 program cycles); faults 41 ops, 0 mismatches, 634 cycles cumulative (120 program cycles) — zero SVA failures in all three runs. The cycle counts are the sums of the op spans the testbench counts, and they agree exactly with the twin's per-program cycle totals (clean ends cycle 197, stress ends cycle 514, faults ends cycle 634, total 634). The gapped cross-check gives identical numbers with 0 firings. The replays run in under 0.1 s each. iverilog 12.0 provides a DUT-direct replay but not a wrapper replay: the wrapper fails elaboration (exit 76, 26 `sorry: concurrent_assertion_item not supported` notes, 50 errors, 18 syntax errors) because it uses concurrent `assert property` with no FORMAL ifdef guard — the #484 finding, reproduced here first-hand — so the sim testbench checks the model goldens itself with the DUT instantiated directly. That path initially failed twice on iverilog limitations, not DUT defects: a zero-argument function `total_bytes()` called from a continuous assign made iverilog 12 emit a malformed `.vvp` (a stray `)` in the `.ufunc` line) so `vvp` died with a syntax error and no simulation output, and the natural repair `assign total_o = total_bytes(nmu_q)` went stale because iverilog does not re-trigger the assign when only an unpacked-array element read inside the function (`mucs_q`) changes — after select-cfg-0 the total stayed 96 instead of dropping to 80, failing clean ops 18–19 and fault ops 33–34. The shipped DUT therefore computes the descriptor-length sum in an `always_comb` block (`total_v`, loop inlined) and assigns `total_o` from it, which is also the clearer code; with that, the iverilog DUT-direct replay passes all three programs first-hand (clean 26 ops, 0 mismatches, 197 cycles; stress 40 ops, 0 mismatches, 514 cycles cumulative; faults 41 ops, 0 mismatches, 634 cycles cumulative; builds exit 0 with 141 `sorry` constant-select notes each, at DUT lines 411 and 448). The wrapper was not edited to make iverilog happy, and Verilator remains the only path that runs the SVA. The negative control proves the assertions are live: a deliberately corrupted DUT copy (in the replay scratch area, removed after the run; the real DUT is untouched) with the selcfg-0 clear flipped to clear-on-nonzero fails the CLEAN Verilator run at once, tripping `p_total` at clean op 18's done (`total 96 != 80`, run exit 134).
+
+No DUT bug was found in this run beyond the three defects below, which were found by the verification run and fixed first-hand in this run, not hidden. First, the wrapper's done-expectation registers were never assigned: `w_exp_pending_q` and `d_exp_done_cyc_q` were declared but no code wrote them, so `p_done_exact` fired at the first done of every program (and Verilator `-Wall` reported 2 UNDRIVEN warnings). The literal fix — assigning them in `latch_w_setup` — was tried and PROVEN insufficient first-hand: `p_done_exact` samples pre-edge values at the edge ending the done cycle, so the done-edge latch overwrote `d_exp_done_cyc_q` with the next op's span before the sample. The corrected variant latches the expectation at the W_EXEC execute edge (`start_cyc_q + s_span_q`), keeps the reset additions, and clears the pending flag in the W_IDLE no-accept branch (with a comment explaining why W_DONE is the wrong home — the clear there would break gap mode, where the pending flag is sampled one cycle after the done edge). Second, the DUT overwrote the verdict registers at the next op's latch edge: the verdict latch sat in the ST_IDLE/ST_DONE + `op_start` branch, the same edge `done_o` pulses for the previous op, so a back-to-back sampling saw the next op's verdict (clean op 0 reported `unit_len 16 != 128`, and `p_unit_match` fired at op 0's done). The fix moves the verdict latch to the execute edge, with combinational abort wires from the latched setup (`w_wear_abort`, `w_deleg_abort`, `w_dnvmset_abort`) used in both the verdict latch and the state-update guards — the guards previously read `!err_q`, which would have read the previous op's error once the verdict moved. The specified fix alone was PROVEN insufficient first-hand: with only the verdict move, clean back-to-back still failed `MISMATCH op 0: unit_o != expected` plus `p_unit_match`, because `unit_v` is combinational on `op_code_q`, which advances to the next op at the done edge, so the unit at the done-sample edge was a chimera (op 1's READ code with op 0's `rd_nbytes_q` of 0, hence a zero unit). The fix adds `op_out_q`, latched at the execute edge, and `unit_v` now reads `op_out_q`, so the completed op's unit survives the next op's latch edge. Third, the abort span rule disagreed between the model/checker and the DUT/mirror: the model's `_abort()` returned span 2 for every abort and the checker's `step()` did the same, while the DUT and the mirror use span 3 for WEAR/DELETE aborts (the model's own docstring says a READ abort costs 2 and WEAR/DELETE/CONFIG/SELECT_CFG cost 3). The fix changes `_abort()` to take the op and return 2 for READ, 3 otherwise, and the checker's WEAR/DELETE aborts from 2 to 3; the model, the `.inc` files and the trace were regenerated (clean unchanged, stress 310 → 317 cycles, faults 117 → 120, total 622 → 632; the 10 affected ops are stress 6, 11, 12, 15, 24, 29, 30 and faults 27, 29, 31). Two sim-driver defects were also found and fixed first-hand during re-verification: the back-to-back loop was off by one cycle for ops 1 and later (the top-of-loop negedge wait consumed the negedge after the previous check, so checks landed one cycle after the done cycle — 24 "done_o low in done cycle" reports with 0 SVA firings, proving the DUT/wrapper timing right and only the driver late; restructured per #484's driver), and the faults program's base cycle was stale (505 → 512 after the regen shifted the stress total). A fourth verification finding was a vacuous property: `p_selcfg_zero` fires only on SUMMARY ops with no configuration selected, and no program ran such an op, so the selcfg-0 clear rule was untested through the SUMMARY path (the READ path was already proved by the whole-log read after the clear). The clean program gained a `summary-after-select-cfg-0` step (clean op 19) so the property fires on a real antecedent and holds, and the clean program grew from 25 to 26 ops (197 cycles; total 107 ops / 634 cycles). The DUT changed where Defect 2 requires and where the iverilog `total_v` repair above requires (md5 `0771ab581eac795a17e03c8f61d84d60` → `d05b742740bddb0be5896231c63fd067`, the landed file re-verified first-hand on all three programs). The twin returns only defined bytes for a NUMD-past-end read (TWIN choice, labelled — the spec allows undefined bytes beyond the end); the checker and the sim TB verify the returned unit byte for byte against the clamped length. The model JSON records the expected unit hex after every op (67402 bytes, 107 records), and the trace JSON carries the per-op records with the op code, span, DONE cycle, verdict and header fields (38403 bytes, 107 records). The twin-assigned items carried from #478 are the estimate decrement model, the features byte opaque, and the SMART byte 6 cross-check in bit 0 (see section 2).
+
+Lint: Verilator default lint is clean on this design, both on the DUT alone and on the wrapper plus DUT (exit 0, no warnings). Verilator `-Wall` on the DUT alone reports 0 warnings, and `-Wall` on the wrapper plus DUT reports 0 warnings — the 3 warnings the first pass found (1 `UNUSEDSIGNAL` for `start_cyc_q`, never read, plus the 2 `UNDRIVEN` for the done-expectation registers) are all gone after the Defect 1 fix, which reads `start_cyc_q` and assigns the expectation registers. All other warnings are waived explicitly; none is a real error.
+
+### 7. Worked example: a clean run, the expected DONE cycles, and the model
+
+The worked controller is the media-unit-status test controller, defined by this topic's clean program: NVMe 2.0a, ENDGIDMAX 4, NVMSETMAX 4, the reset states in section 3. The baseline page is 96 bytes and the full page is 208 bytes; the baseline page golden is in section 3. The clean program reproduces this controller from reset, one op at a time, and the model JSON records the expected unit hex after every op, so any replay can diff the unit byte for byte and the unit length dword for dword. The expected DONE cycles are:
+
+| Op | Name | Span | DONE cycle | Code | Status | Unit bytes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | summary-baseline | 2 | 2 | 00 | 0000 | 128 |
+| 1 | read-header | 6 | 8 | 00 | 0000 | 16 |
+| 2 | read-whole-log | 26 | 34 | 00 | 0000 | 96 |
+| 3 | read-mu0-desc | 7 | 41 | 00 | 0000 | 20 |
+| 4 | read-mu2-desc | 8 | 49 | 00 | 0000 | 24 |
+| 5 | read-mu3-desc | 6 | 55 | 00 | 0000 | 16 |
+| 6 | read-mid-desc-slice | 3 | 58 | 00 | 0000 | 4 |
+| 7 | read-index-header | 6 | 64 | 00 | 0000 | 16 |
+| 8 | read-index-mu1 | 7 | 71 | 00 | 0000 | 20 |
+| 9 | read-index-mu3 | 6 | 77 | 00 | 0000 | 16 |
+| 10 | read-rae-set | 6 | 83 | 00 | 0000 | 16 |
+| 11 | wear-mu1 | 3 | 86 | 00 | 0000 | 0 |
+| 12 | summary-after-wear-mu1 | 2 | 88 | 00 | 0000 | 128 |
+| 13 | wear-mu0-pct-edge | 3 | 91 | 00 | 0000 | 0 |
+| 14 | summary-after-wear-mu0 | 2 | 93 | 00 | 0000 | 128 |
+| 15 | delete-eg-1 | 3 | 96 | 00 | 0000 | 0 |
+| 16 | summary-after-delete-eg-1 | 2 | 98 | 00 | 0000 | 128 |
+| 17 | delete-nvmset-2 | 3 | 101 | 00 | 0000 | 0 |
+| 18 | select-cfg-0 | 3 | 104 | 00 | 0000 | 0 |
+| 19 | summary-after-select-cfg-0 | 2 | 106 | 00 | 0000 | 128 |
+| 20 | read-whole-log-after-clear | 22 | 128 | 00 | 0000 | 80 |
+| 21 | config-full-edge | 3 | 131 | 00 | 0000 | 0 |
+| 22 | read-whole-log-full | 54 | 185 | 00 | 0000 | 208 |
+| 23 | config-empty | 3 | 188 | 00 | 0000 | 0 |
+| 24 | read-header-empty | 6 | 194 | 00 | 0000 | 16 |
+| 25 | config-baseline-restore | 3 | 197 | 00 | 0000 | 0 |
+
+The model is `nvme_media_unit_status_model.py` (816 lines): the decode rules (`pct_enc`, `desc_len`, `desc_bytes`, `header_bytes`, `page_bytes`, `entry_start`, `entry_len`, `summary_bytes`, the reset state, the worked baseline and full/edge tables), the worked scenario as the clean program, the 40-op stress program (seed 485), and the 16 fault sequences. It emits `formal-nvme-media-unit-status-verification-model.json` (67402 bytes: 107 op records with the expected unit hex after every op, plus the fault sequences and the totals) and the six op include files the sim testbench reads (`nvme_media_unit_status_ops_clean.inc`, `nvme_media_unit_status_ops_stress.inc`, `nvme_media_unit_status_ops_faults.inc`, plus the `_iv.inc` per-element variants for iverilog). The harness `formal_nvme_media_unit_status_verification_model.py` (67 lines) runs the model and the checker and writes `formal-nvme-media-unit-status-verification-trace.json` (38403 bytes, 107 records, the per-op records with the op code, span, DONE cycle, verdict and header fields). The checksums in the op files are the expected unit bytes themselves, not hashes, so the SystemVerilog testbench can compare them exactly against the DUT outputs; the unit comparison covers the streamed dwords, and the wrapper's SVA does the full unit comparison at every `done_o`.
+
+### 8. Fault injection: the sixteen fault sequences and what catches them
+
+| Sequence | Ops | What it proves |
+| --- | --- | --- |
+| `fault-wrong-lid` | 3 | `READ` with a wrong LID (0Fh, 00h) aborts 02h Invalid Field and returns no unit |
+| `fault-wrong-nsid` | 3 | `READ` with NSID 1 or 0 aborts 02h; NSID 0xFFFFFFFF (global) succeeds |
+| `fault-wrong-domain` | 2 | `READ` with a non-zero Domain Identifier (5) aborts 02h — this twin has one domain |
+| `fault-lsp-nonzero` | 2 | `READ` with a nonzero LSP (1) aborts 02h — LSP is unused on this page; LSP 0 succeeds |
+| `fault-csi-nonzero` | 2 | `READ` with a nonzero CSI (1) aborts 02h — CSI is unused on this page |
+| `fault-uuid-nonzero` | 2 | `READ` with a nonzero UUID Index (1) aborts 02h — UUID Index must be 0 |
+| `fault-ot-ios-off` | 4 | `READ` with OT set while IOS is 0 aborts 02h; restoring IOS 1 lets the index read succeed |
+| `fault-lpo-misaligned` | 3 | `READ` with a misaligned LPO (18, 22) aborts 02h — this twin checks alignment strictly |
+| `fault-lpo-past-end` | 3 | `READ` with an LPO past the end of the page (96, 100) aborts 02h |
+| `fault-index-past-end` | 2 | `READ` with an index past the last entry (5, NMU 4) aborts 02h |
+| `fault-wear-bad-unit` | 2 | `WEAR` on a unit at or above NMU (7) aborts 02h |
+| `fault-delete-eg-bad` | 2 | `DELETE_EG` with EG 9 aborts 02h — outside 1..ENDGIDMAX |
+| `fault-delete-nvmset-bad` | 2 | `DELETE_NVMSET` with NVMSET 0 aborts 02h — outside 1..NVMSETMAX |
+| `fault-selcfg-zero-clears` | 3 | `SELECT_CFG` 0 clears ENDGID, NVMSETID, CAF and MUCS in every descriptor (code 00h — a state rule, not an abort) |
+| `fault-pct-clamp` | 3 | `WEAR` pushing the raw Percentage Used past 254 clamps the byte to 255 (code 00h — a state rule, not an abort) |
+| `fault-caf-saturating` | 3 | The full/edge table's MU7 reports CAF FFFFh (code 00h — a state rule, not an abort) |
+
+Every sequence starts with a `CONFIG` baseline op, so each proves its rule from a known state. The three code-00h sequences are the ones that prove the state rules: each targets one of the selcfg-0 clear, the Percentage Used clamp and the CAF saturation directly.
+
+### 9. Reading an SBY verdict
+
+Run `./run_sby_nvme_media_unit_status.sh` from `hidden_files`. It checks that `sby` is installed and exits 1 with "sby is not installed; no proof was run" if it is not (the state of this run). With SBY installed it runs mode `prove` at depth 162 with the default engines and expects PASS: all seventeen asserts hold and all twenty-four covers are hit (every cover has a witness op in the three programs — see section 4; there is no unwitnessed cover in this topic). If SBY reports FAIL, the failing property name and the counterexample trace name the violated rule — re-run the Python twin on the same op to see whether the model or the DUT disagrees, and check the trace against the spec section cited in section 2 before touching the property. If SBY reports UNKNOWN (timeout at depth 162), raise the depth in the `.sby` file — the 3x rule is a starting bound, not a ceiling — and re-run; do not lower the depth to make the run finish. If SBY reports a cover as unreachable, check the witness list in section 4 first: every cover the programs exercise is reachable, so an unreachable report points at a property or mirror bug, not at the cover. Note the scale: the 162 depth is 3x the 54-cycle whole-log read, so an SBY run at this depth is a modest unrolling — expect it to finish quickly, and do not mistake a slow run for a failed one.
+
+### 10. Pitfalls
+
+- The Media Unit Status log page is Log Identifier 10h, not 11h — 11h is the Supported Capacity Configuration List (the next topic in this wiki's backlog); a Get Log Page with LID 11h returns the capacity list, not the media units.
+- Index entry 0 IS the header — a host that reads entry 1 expecting the first descriptor will read the header instead; descriptors are entries 1..NMU.
+- With Selected Configuration 0, ENDGID, NVMSETID, CAF and MUCS are cleared in every descriptor — a host that reads Selected Configuration 0 and still trusts the ENDGID fields will route a unit to a group it no longer belongs to (fault `fault-selcfg-zero-clears`).
+- All descriptors with the same ENDGID indicate the same CAF — a host that reads one unit's CAF without checking the group's other units will miss that the CAF is a per-group value (clean op 0: MU0/MU1 CAF 200).
+- Percentage Used 255 means "above 254", not "255% worn" — a host that reads 255 as a percentage will misjudge the unit's remaining life (fault `fault-pct-clamp`); the raw counter behind it can reach 511.
+- CAF FFFFh means "that value and higher", not 65,535 — a host that budgets exactly 65,535 units of capacity against it will under-provision (fault `fault-caf-saturating`).
+- CIO is always 16 in this twin — a host that reads the CIO byte expecting a variable offset will find 16 on every descriptor; the descriptor length varies through MUCS, not through CIO.
+- Channel Identifiers ascend from 0 and are unique — a host that assumes channel 0 of MU1 is channel 0 will collide with MU0's channel 0; channels are numbered across the page (MU0 [0, 1], MU1 [2, 3], MU2 [4, 5, 6, 7]).
+- Descriptors may be different lengths — a host that sizes its buffer from NMU × 20 will under-read a page with a 4-channel unit (24 bytes) and over-read one with a 0-channel unit (16 bytes); the page size is 16 + the sum of the descriptor lengths.
+- A misaligned LPO aborts 02h in this twin — a host that reads at LPO 18 expecting the controller to round down will fail the read (fault `fault-lpo-misaligned`); the spec permits either behaviour and this twin chose the strict one.
+- A NUMD that runs past the end of the page is clamped to what is available — a host that expects undefined bytes past the end will find only the defined bytes (T5); a host that treats a past-end NUMD as an abort will fail a legal read.
+- An index past the last entry aborts 02h — a host that reads index 5 on a 4-unit page will fail (fault `fault-index-past-end`); the valid indices are 0..NMU.
+- OT set with IOS clear aborts 02h — a host that reads by index without checking the IOS bit will fail on a controller that does not support index offsets (fault `fault-ot-ios-off`).
+- NSID must be 0h or FFFFFFFFh — a host that passes its own namespace ID will get 02h Invalid Field (fault `fault-wrong-nsid`); this page is Domain / NVM subsystem scope.
+- A non-zero Domain Identifier aborts 02h — a host that passes a domain ID to a single-domain controller will fail (fault `fault-wrong-domain`); the domain list here is {0}.
+- LSP, CSI and UUID Index must all be 0 — a host that packs a group identifier into LSP, or a CSI value, or a UUID index will fail the read (faults `fault-lsp-nonzero`, `fault-csi-nonzero`, `fault-uuid-nonzero`).
+- RAE has no visible effect in this twin — a host that reads with RAE=1 expecting different bytes will get the same page (clean op 10); a testbench that asserts RAE changes the unit is thinking of another page.
+- WEAR on a unit at or above NMU aborts 02h — a host that wears unit 7 on a 4-unit page will fail (fault `fault-wear-bad-unit`); the valid units are 0..NMU-1.
+- DELETE_EG and DELETE_NVMSET abort outside 1..MAX — a host that deletes EG 9 or NVMSET 0 will fail (faults `fault-delete-eg-bad`, `fault-delete-nvmset-bad`); deleting a group clears the field in the descriptors, it does not delete the units.
+- Deleting an Endurance Group clears ENDGID to 0h in the descriptors — a host that deletes a group and keeps reading the old ENDGID will address a group that no longer exists (clean op 15).
+- An abort is a completed command with a status code, not a rejected op — an aborting WEAR changes no spare and no Percentage Used; a host that assumes the wear applied will misjudge the unit.
+- The SUMMARY block is the twin's format (128 bytes, 8 units × 16 bytes) — a host that parses it as spec bytes will misread it; it exists so the testbench can dump the whole unit table in one op.
+- A wrong LID aborts 02h in this twin, not 09h — a host that expects Invalid Log Page for LID 0Fh on this page is reading #484's rule; this twin follows the §5.16 Invalid Field reading.
+- CSE is bits 18:16, not bits 6:5 — the #472 correction stands, and this topic never reintroduces "bits 6:5".
+- Namespace Attachment is opcode 15h, not 11h — 11h is Firmware Image Download; the #472 correction stands.
+- The FID numbering of #473's run brief was wrong — NVMe 2.0d Figure 317 is authoritative: Software Progress Marker is 80h, Host Identifier 81h, Reservation Notification Mask 82h, Reservation Persistence 83h, Namespace Write Protection Config 84h, Enhanced Controller Metadata 7Dh, Controller Metadata 7Eh, Namespace Metadata 7Fh.
+- The background topic #57's generic status table is off by one from 0x17 onward and its command-specific range is off by one from 0x22 onward — it lists 0x22 Prohibited by Lockdown and omits 0x28 entirely; this topic's table is verified first-hand from libnvme master `src/nvme/types.h`.
+
+### Summary
+
+Topic #485 proves the NVMe Media Unit Status log page (LID 10h) as a cycle-level checker: the 16-byte header, the variable-length descriptors in ascending MUID order, the selcfg-0 clear rule, the CAF-same-Endurance-Group rule, the Percentage Used clamp, the channel ordering rule, the index-offset entry rule, and the Get Log Page legality rules in their check order, including the strict alignment rule. The Python twin runs 107 ops in 634 cycles with 0 violations across 3531 checker assert executions; the Verilator replay passes all three programs back-to-back with 0 mismatches and 0 SVA failures; all 24 covers are exercised by the three programs; the negative control proves the selcfg-0 assertion is live; and three defects found by verification (the unassigned done-expectation registers, the verdict latch edge, and the abort span rule) plus one vacuous property (`p_selcfg_zero`, which no program exercised until a summary-after-select-cfg-0 step was added to the clean program) were fixed first-hand in this run and re-verified. The iverilog DUT-direct replay passes all three programs (the wrapper's concurrent assertions still cannot elaborate under iverilog 12, so Verilator is the only SVA path), and the SBY proof is staged at depth 162 and still to be run.
+
+### Sources
+
+- NVMe Base Specification 2.0a, §5.16.1.16 / Figures 248 and 249 — the Media Unit Status log page (16-byte header: NMU, CCHANS, Selected Configuration; one variable-length descriptor per Media Unit: MUID, Domain Identifier, ENDGID, NVMSETID, Capacity Adjustment Factor, Available Spare, Percentage Used, MUCS, CIO; Channel Identifiers from CIO, ascending, each once; the selcfg-0 clear note). Read first-hand from the 2.0a spec text by the staged model's author on 2026-12-10; the LID 10h assignment is corroborated by nvme-cli below.
+- NVMe Base Specification 2.0a, §8.3 / §8.3.1 — Media Units, Capacity Adjustment Factor (the spec example: 200 means creating an EG with 5 GiB total consumes 10 GiB of unallocated capacity), Fixed and Variable Capacity Management, the delete-EG / delete-NVMSET clear rules, and Select Capacity Configuration allocating each Media Unit to one Endurance Group and one NVM Set. Read first-hand from the 2.0a spec text by the staged model's author on 2026-12-10.
+- NVMe Base Specification 2.0a, §5.16 / Figures 197–201 — Get Log Page (CDW10 NUMDL/RAE/LSP/LID, CDW11 Log Specific Identifier / NUMDU, CDW12 LPOL, CDW13 LPOU, CDW14 CSI/OT/UUID Index; the dword-alignment rule, the past-end rules, the index rules, the OT/IOS rule, the NSID rule). Read first-hand from the 2.0a spec text by the staged model's author on 2026-12-10.
+- NVMe Base Specification 2.0a, Figure 202 — the Media Unit Status log page scope is Domain / NVM subsystem. Figure 204 — the LID Supported and Effects structure carries IOS at bit 1 and LSUPP at bit 0. Read first-hand from the 2.0a spec text by the staged model's author on 2026-12-10.
+- nvme-cli man pages (`nvme-get-log`, `nvme-log-media-unit-stat`) — Log Identifier 0x10 is `media-unit-status` ("Retrieve the configuration and wear of media units"), and 0x11 is `supported-cap-config-list`. Verified first-hand this run.
+- libnvme master, `src/nvme/types.h` — `enum nvme_cmd_get_log_lid` carries `NVME_LOG_LID_MEDIA_UNIT_STATUS` and `NVME_LOG_LID_SUPPORTED_CAP_CONFIG_LIST`, and the status-code table.
+- The background NVMe Endurance Groups and NVM Sets topic in this wiki's corpus — the Endurance Group / NVM Set hierarchy, the write-amplification cross-checks, the data-units-to-bytes conversion (count × 1,000 × 512), the Feature 18h enable model, and the SMART byte 6 summary rule.
+- Topic #451 (Formal NVMe Endurance Groups and NVM Sets verification) — the worked configuration and the Capacity Management rules this topic's page reports.
+- Topic #475 (Formal NVMe Supported Log Pages verification) — the Get Log Page legality rules and the twin-checker pattern.
+- Topic #478 (Formal NVMe Endurance Group Information verification) — the per-group page and the ENDGID/NVMSETID fields this topic's descriptors carry.
+- Topic #482 (Formal NVMe Predictable Latency Event Aggregate Log verification) — the aggregate-pattern twin file set and the SBY depth rule.
+- Topic #483 (Formal NVMe Sanitize Status Log verification) — the twin-checker pattern and the SBY depth rule.
+- Topic #484 (Formal NVMe Endurance Group Event Aggregate Log verification) — the twin file set this topic adapts (model, checker, harness, DUT, formal TB, sim TB, .sby, run script, cover check, article builder, verify script, append script, edit brief), including the cover-check and build-article patterns.
+
+## Formal NVMe Supported Capacity Configuration List verification — proving the Supported Capacity Configuration List log page (Log Identifier 11h), the supported capacity configurations, and the testbench for proving supported-configuration reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Supported Capacity Configuration List verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Supported Capacity Configuration List verification (topic #486) follows #485 (Media Unit Status Log 10h) in the formal NVMe log-page family and proves the rules of the Supported Capacity Configuration List log page (Log Identifier 11h, NVMe Base Specification 2.0e section 5.16.1.17, Figures 255–259) — the page a host reads before it can use Fixed Capacity Management: it lists every capacity configuration the domain supports, each configuration is a set of Endurance Groups, each Endurance Group carries its Capacity Adjustment Factor, total and spare capacity, endurance estimate, NVM Set Identifiers and Channel Configuration Descriptors, and each channel lists its Media Units. The host picks one configuration and issues Capacity Management / Select Capacity Configuration with its identifier; identifier 0 clears the configuration. Reach for this topic when a controller must report supported configurations, when a host must parse the nested variable-length descriptors without trusting any count field, or when a checker must prove that only listed configurations can be selected. The DUT is `nvme_supported_cap_config`, an original checker written for the wiki — no copied IP — holding one of three worked pages (baseline 432 bytes with SCCN 2, empty 16 bytes with SCCN 0, edge 132 bytes with SCCN 1 and every sentinel value) and answering four op kinds: `READ` (Get Log Page by byte or index offset, dwords streamed), `CONFIG` (test-only page load), `SELECT` (select legality: 0 or a listed identifier) and `SUMMARY` (a 64-byte twin discovery block). Reserved op codes abort.
+
+### 1. The page structure: four nested variable-length levels
+
+| Level | Head | Count field | Children | Ordering rule |
+| --- | --- | --- | --- | --- |
+| Log page (Figure 255) | 16 bytes | SCCN at byte 0 | Capacity Configuration Descriptors | ascending Configuration Identifier, each once |
+| Capacity Configuration Descriptor (Figure 256) | 32 bytes | EGCN at bytes 5:4 | Endurance Group Configuration Descriptors | ascending ENDGID, each once |
+| Endurance Group Configuration Descriptor (Figure 257) | 84 + 2×EGSETS bytes before channels | EGSETS at bytes 81:80, EGCHANS after the set ids | Channel Configuration Descriptors | set ids ascending once; channels ascending once |
+| Channel Configuration Descriptor (Figure 258) | 4 bytes | CHMUS at bytes 3:2 | Media Unit Configuration Descriptors | ascending Media Unit Identifier, each once |
+| Media Unit Configuration Descriptor (Figure 259) | 8 + MUDL bytes | MUDL at bytes 7:6, shall be 0 in 2.0e | none | — |
+
+Every level may have a different length from its siblings, so a parser advances by computed lengths, never by a fixed stride: an Endurance Group descriptor is `84 + 2×EGSETS + Σ channel lengths`, a channel is `4 + Σ (8 + MUDL)`, a configuration is `32 + Σ EG lengths`, and the page is `16 + Σ configuration lengths`. The worked baseline checks that arithmetic three ways: configuration 1 is 160 bytes (32 + one 128-byte EG descriptor with EGSETS 2 and two 20-byte channels), configuration 2 is 256 bytes (32 + two 112-byte EG descriptors), and the page is 16 + 160 + 256 = 432 bytes. The edge page is 16 + 32 + 84 = 132 bytes because EGSETS and EGCHANS are both 0. A count of 0 at any level means no children are reported — SCCN 0 is a legal 16-byte page, not an error.
+
+### 2. Fields, sentinels, and the Capacity Adjustment Factor
+
+| Field | Bytes | Meaning | Sentinel |
+| --- | --- | --- | --- |
+| SCCN | page 0 | number of Capacity Configuration Descriptors | 0 = none reported |
+| Capacity Configuration Identifier | cfg 1:0 | the id Select Capacity Configuration takes | unique in the domain, else in the subsystem |
+| Domain Identifier | cfg 3:2 | domain containing the configurations | 0 = not reported; shall be 0 without multiple domains |
+| EGCN | cfg 5:4 | number of EG descriptors | 0 = none reported |
+| ENDGID | EG 1:0 | Endurance Group described | 1 to ENDGIDMAX, never 0 here |
+| Capacity Adjustment Factor | EG 3:2 | consumed ÷ group capacity × 100 | FFFFh = that value and higher; 0 = not reported |
+| TEGCAP | EG 31:16 | total EG capacity in bytes | 0 = not reported |
+| SEGCAP | EG 47:32 | spare EG capacity in bytes | 0 = not reported |
+| Endurance Estimate | EG 63:48 | billions of bytes writable at write amplification 1, rounded up | all-ones = that and higher; 0 = not reported |
+| EGSETS / set ids | EG 81:80, then 2 bytes each | NVM Sets assigned to the group | 0 = none reported |
+| EGCHANS | after set ids, 2 bytes | Channel Configuration Descriptors | 0 = none reported |
+| Channel Identifier | channel 1:0 | channel described | FFFFh = not specified |
+| CHMUS | channel 3:2 | Media Units on the channel | 0 = none reported |
+| Media Unit Identifier | MU 1:0 | Media Unit described | ascending within the channel |
+| MUDL | MU 7:6 | bytes of descriptor information following | shall be 0 in 2.0e, so the descriptor is 8 bytes |
+
+The Capacity Adjustment Factor (section 8.3) is `INTEGER(capacity consumed from Unallocated NVM Capacity ÷ Endurance Group capacity × 100)`: the specification's example is that 200 means creating a 5 GiB group consumes 10 GiB of unallocated capacity. The baseline mirrors the specification's horizontally-organized dual-NAND example: configuration 2 puts a 1 GiB SLC group at CAF 400 (consuming 4 GiB) beside a 3 GiB QLC group at CAF 100 (consuming 3 GiB), while configuration 1 is one 4 GiB group at CAF 100. Same media, two supported organizations — that choice is exactly what this log page exists to offer. Note the asymmetry with the Media Unit Status page (#485): there ENDGID 0 means a unit is in no group, but here every EG descriptor describes a real group, so ENDGID starts at 1.
+
+### 3. Scope, domains, and Get Log Page legality
+
+Figure 207 gives LID 11h Domain / NVM subsystem scope and no CSI use. With multiple domains, the controller reports the page for the domain named in the Log Specific Identifier field of CDW11, if accessible, and the page is not available if it is not; LSI 0 means the domain containing the processing controller. Configuration identifiers are then unique within that domain, otherwise within the subsystem. A Fixed Capacity Management controller shall support this page, the Media Unit Status page, Endurance Groups, and the Select Capacity Configuration operation, and shall set the Fixed Capacity Management bit in CTRATT. The twin is single-domain (twin rule T1): Domain Identifier is 0 in every descriptor and any non-zero LSI aborts Invalid Field in Command (status code 02h, SCT 0). The remaining Get Log Page rules are the family rules: CDW10 packs NUMDL in bits 31:16 (0-based dword count), RAE at bit 15, LSP in bits 14:8 and LID in bits 7:0; CDW11 packs LSI in bits 31:16 and NUMDU in bits 15:0; CDW14 packs CSI in bits 31:24, OT at bit 23 and UUID Index in bits 6:0. Byte offsets are dword-aligned, an offset at or past the page end aborts, an index past the entry count aborts, OT 1 with the IOS bit clear in the LID Supported and Effects structure aborts, and NUMD past the end is clamped by the twin (the specification allows undefined bytes beyond the end; the twin never returns any). LSP, CSI and UUID Index must be 0 in the twin, and NSID must be 0h or FFFFFFFFh for this Domain-scope page.
+
+### 4. The DUT and the twin rules
+
+The DUT holds the mode (baseline, empty or edge), the IOS bit and the selected configuration identifier. `READ` streams the returned slice one dword per cycle with `data_valid_o` and `data_last_o` on the final word; span is 2 + dwords on success and 2 on abort, so the whole baseline page takes 110 cycles (432 bytes = 108 dwords). `CONFIG` loads a worked page and clears the selection (span 3; mode 0 keeps state). `SELECT` records the identifier only when it is 0 or listed in the current page, otherwise it aborts 02h and leaves the selection unchanged (span 3) — the twin form of the Capacity Management rule that a non-zero Element Identifier not corresponding to a supported configuration is Invalid Field in Command. `SUMMARY` returns the 64-byte discovery block (span 2). Index-offset entries are entry 0 = the 16-byte header and entries 1..SCCN = the configuration descriptors (twin rule T4), which is the natural index unit for a host that wants one configuration at a time. `done_o` is a registered pulse in the cycle after work completes, carrying the verdict, the returned unit and its length, SCCN, the selection and the page total.
+
+### 5. Properties and SVA
+
+The formal wrapper mirrors mode, IOS and selection independently, latches a reference verdict at `op_start`, and checks the DUT at `done_o` with 14 asserts, 1 assume and 17 covers. The assume is only that the driver holds the setup stable while an op is busy; no legality is assumed. The asserts pin the status shape (code 00h or 02h, SCT 0, err agrees with code), the reference verdict and unit length, abort units of length 0, mode/SCCN/total consistency (432/2, 16/0, 132/1), the selection mirror, the invariant that the selection is always 0 or a listed configuration, summary length 64, read-success length non-zero, `data_last_o` implying `data_valid_o`, exact done timing, no done in reset, and reserved op codes aborting. Covers witness each op kind, index and whole-page reads, the empty and edge pages, select success, clear and abort, and both baseline and edge selections. The nested-descriptor invariants themselves — ordering, uniqueness, reserved-zero, length arithmetic, sentinels — are proven over the three worked pages by the independent Python checker, which parses the bytes without reusing the encoder and rejects eight mutations (SCCN too large, header and configuration reserved non-zero, duplicate configuration id, ENDGID 0, EGSETS overrun, MUDL non-zero, descending set ids).
+
+### 6. Engines, depth, and the honesty note
+
+The `.sby` file stages a SymbiYosys prove run at depth 330, three times the 110-cycle longest span, the same 3× rule as the earlier formal NVMe topics. SBY and Yosys are not installed in this environment, so no SBY verdict is claimed anywhere in this topic; the run script fails honestly until SBY exists. What was actually run on 2026-12-10: the Python twin and checker (775 checks, 0 violations, 8/8 mutations caught); a Verilator 5.020 `--assert` replay of all 86 ops with 0 mismatches; an Icarus Verilog 12.0 replay of the same 86 ops with 0 mismatches; lint clean at default and `-Wall` for the DUT alone and for wrapper plus DUT; and a negative control in which one expected unit byte was flipped and the replay failed with exactly 1 mismatch. Two first-hand defects were found and fixed while building this topic, and both are instructive: the model's encoder first packed SEGCAP at byte 24 instead of byte 32 of the EG descriptor (the DUT and the checker had the specification offset; the checker gained explicit SEGCAP assertions so the class cannot recur silently), and the sim include first emitted the expected unit in byte order instead of the little-endian literal order SystemVerilog needs (byte 0 is the least significant byte of `unit_o`).
+
+### 7. Worked example: the clean program
+
+| Op | Action | Result |
+| --- | --- | --- |
+| summary-baseline | SUMMARY | 64 bytes, SCCN 2, total 432, selection 0 |
+| header | READ 4 dwords at LPO 0 | 16-byte header, SCCN byte 2 |
+| whole-page | READ 108 dwords | all 432 bytes, span 110 |
+| cfg1 / cfg2 | READ at LPO 16 / 176 | 160 / 256-byte configuration descriptors |
+| eg2-of-cfg2 | READ at LPO 320 | the 112-byte QLC EG descriptor, CAF 100 |
+| index-header / index-cfg1 | OT 1, index 0 / 1 | header / configuration 1 |
+| index-cfg2-clamped | OT 1, index 2, NUMD 200 | clamped to the 256-byte descriptor |
+| select-cfg2, select-clear | SELECT 2, then 0 | selection 2, then cleared |
+| select-unknown-99 | SELECT 99 | abort 02h, selection unchanged |
+| config-edge, edge-whole | CONFIG edge, READ 33 dwords | 132-byte page, CAF FFFFh, endurance all-ones |
+| select-edge-7 | SELECT 7 | success on the edge page |
+| config-empty, empty-header | CONFIG empty, READ | SCCN 0, 16-byte page |
+| select-in-empty | SELECT 1 | abort 02h — nothing is listed |
+| config-baseline-no-ios, index-no-ios | IOS 0, OT 1 read | abort 02h; byte reads still work |
+| config-baseline-restore | CONFIG baseline | SCCN 2, total 432, selection 0 |
+
+The full programs are clean 26 ops, stress 40 deterministic ops (seed 486, mixing reads, selects, config loads, summaries and malformed reads) and faults 20 ops in 16 named sequences: 86 ops, 731 cycles in total, longest span 110. Every op compares err, code, SCT, the full returned unit byte for byte, SCCN, selection and total against the Python twin, and read successes also compare the streamed dword count and the single `data_last_o`.
+
+### 8. Fault injection: what catches what
+
+- Wrong LID (10h or 12h), bad NSID, non-zero LSI domain, LSP, CSI or UUID Index: each aborts 02h in the DUT legality chain and in the twin, in that order, before any offset is examined.
+- OT 1 with IOS clear: aborts; the same read by byte offset succeeds, proving IOS gates only index mode.
+- Unaligned LPO, LPO exactly at the 432-byte end, and LPO far past the end: all abort; the at-end case is the one fixed-stride parsers most often get wrong.
+- Index 3 on a two-configuration page: aborts, because entries are 0..SCCN inclusive.
+- SELECT 99, SELECT 7 on the baseline page, and SELECT 1 on the empty page: all abort and leave the selection unchanged — legality is membership in the current list, not a numeric range.
+- Reserved op code 5: aborts 02h with span 3.
+- Checker mutations (SCCN, reserved bytes, duplicate id, ENDGID 0, EGSETS overrun, MUDL, set-id order) are rejected by the independent parser, proving the structural checks have teeth even where the DUT's worked pages cannot express the fault.
+
+### 9. Reading an SBY verdict
+
+When SBY is available, `./run_sby_nvme_supported_cap_config.sh` runs the prove task at depth 330. A pass means the 14 asserts hold for every input sequence the assume allows up to that depth — in particular that no sequence of reads, config loads and selects can leave the selection pointing at an unlisted configuration, return a unit of the wrong length, or pulse done at the wrong cycle. A counterexample trace should be read from the first `op_start`: the wrapper's snapshot registers name the op, and the mirror registers name the expected mode, selection and verdict at the failing done cycle. Covers are reachability witnesses, not proofs; if a cover is unreachable the corresponding assert is vacuous for that scenario and the twin programs, not the proof, are the evidence. Until SBY runs, treat the formal wrapper as staged and the twin-plus-replay evidence in section 6 as the topic's actual verification result.
+
+### 10. Pitfalls
+
+- **Fixed-stride parsing.** Every level is variable-length; advancing by a constant descriptor size corrupts every descriptor after the first unequal sibling. Compute each length from its count fields.
+- **Trusting counts.** SCCN, EGCN, EGSETS, EGCHANS and CHMUS are device-reported; a host parser must bounds-check each level against the remaining buffer before reading children, exactly as the checker does.
+- **CAF as a percentage of capacity.** CAF 400 does not mean the group is 400% of anything the host sees directly; it means creation consumes four times the group's capacity from UNVMCAP. Budget with consumed capacity, not TEGCAP.
+- **Sentinel blindness.** FFFFh CAF and all-ones endurance mean "that value and higher", and 0 in TEGCAP, SEGCAP, CAF or endurance means "not reported" — none of them is a literal measurement. The edge page exists to keep those paths exercised.
+- **ENDGID 0.** Legal in Media Unit Status descriptors, illegal here; an EG descriptor always describes a real group.
+- **Selection by range.** A configuration id is legal only if listed on the current page for the current domain; ids from another domain, another page, or a previous configuration prove nothing.
+- **MUDL growth.** MUDL shall be 0 in 2.0e, but the length formula is 8 + MUDL; parsers that hard-code 8 will break if a future revision uses the field, and checkers should flag non-zero MUDL today.
+- **Index-offset assumptions.** IOS is per-LID; a controller may support index reads for one log page and not another. Check the LID Supported and Effects structure for 11h specifically.
+- **Domain confusion.** With multiple domains the same configuration id can exist in two domains with different contents; cache pages per domain, keyed by the LSI used to fetch them.
+
+### Summary
+
+The Supported Capacity Configuration List (LID 11h) is a four-level nested, variable-length menu of Endurance Group organizations; proving a checker for it means proving length arithmetic at every level, ascending-unique ordering, sentinel handling, CAF accounting, Get Log Page legality including IOS-gated index reads, and select-only-what-is-listed — which this topic does with a Python twin, an independent byte parser with mutation teeth, an original SystemVerilog DUT replayed under Verilator and Icarus over 86 ops, and a staged SBY proof at depth 330 whose verdict is honestly not yet claimed.
+
+### Code
+
+```systemverilog
+<!-- NVME-SUPPORTED-CAP-CONFIG-VERBATIM:tb_formal_nvme_supported_cap_config.sv -->
+```
+
+```systemverilog
+<!-- NVME-SUPPORTED-CAP-CONFIG-VERBATIM:tb_nvme_supported_cap_config.sby -->
+```
+
+```sh
+<!-- NVME-SUPPORTED-CAP-CONFIG-VERBATIM:run_sby_nvme_supported_cap_config.sh -->
+```
+
+```python
+<!-- NVME-SUPPORTED-CAP-CONFIG-VERBATIM:nvme_supported_cap_config_model.py -->
+```
+
+```python
+<!-- NVME-SUPPORTED-CAP-CONFIG-VERBATIM:formal_nvme_supported_cap_config_verification_model.py -->
+```
+
+```python
+<!-- NVME-SUPPORTED-CAP-CONFIG-VERBATIM:nvme_supported_cap_config_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-SUPPORTED-CAP-CONFIG-VERBATIM:tb_dut_nvme_supported_cap_config.sv -->
+```
+
+```systemverilog
+<!-- NVME-SUPPORTED-CAP-CONFIG-VERBATIM:tb_sim_nvme_supported_cap_config.sv -->
+```
+
+### Sources
+
+- NVM Express Base Specification, Revision 2.0e (July 29, 2024), section 5.16.1.17 and Figures 255–259 (Supported Capacity Configuration List, Capacity Configuration Descriptor, Endurance Group Configuration Descriptor, Channel Configuration Descriptor, Media Unit Configuration Descriptor); Figure 207 (LID 11h scope Domain / NVM subsystem); section 8.3 (Capacity Management, Capacity Adjustment Factor, Fixed Capacity Management requirements); section 3.8.2.3 (horizontally-organized dual-NAND example, CAF approximately 400 beside CAF 100). Read first-hand from the specification text on 2026-12-10.
+- nvme-cli man pages (`nvme-get-log`, `nvme-log-supported-cap-config`) — Log Identifier 0x11 is `supported-cap-config-list` ("Retrieve the list of Supported Capacity Configuration Descriptors"), with a `--dom-id` option for the domain. Verified first-hand this run.
+- libnvme struct definitions — `nvme_supported_cap_config_list_log` (sccn, reserved, capacity configuration descriptors), `nvme_capacity_config_desc` (cap_config_id, domainid, egcn, reserved, EG descriptors). Verified first-hand this run via the libnvme man pages.
+- Topic #485 (Formal NVMe Media Unit Status Log verification) — the companion Fixed Capacity Management page, the twin file set this topic adapts, and the ENDGID-0 asymmetry.
+- Topic #451 (Formal NVMe Endurance Groups and NVM Sets verification) — the capacity hierarchy these configurations organize.
+- Topic #475 (Formal NVMe Supported Log Pages verification) — IOS/LSUPP and Get Log Page legality.
+
+## Formal NVMe Endurance Group Rotational Media Information verification — proving the Endurance Group Rotational Media Information log page (Log Identifier 16h), the rotational media reporting, and the testbench for proving rotational-media reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Endurance Group Rotational Media Information verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Endurance Group Rotational Media Information verification (topic #487) follows #486 (Supported Capacity Configuration List 11h) in the formal NVMe log-page family and proves the rules of the Rotational Media Information log page (Log Identifier 16h, NVMe Base Specification 2.0e section 5.16.1.22, Figure 268) — the page that lets an NVMe host treat a spinning disk like a first-class citizen: for one Endurance Group that stores data on rotational media it reports how many actuators the group has, its nominal rotational speed, and four lifetime counters (successful and failed spinups, successful and failed actuator loads), retained across power cycles and resets. Reach for this topic when a controller must expose HDD health through NVMe, when a host must decide whether a group is rotational at all, or when a checker must prove the counters saturate instead of wrapping. The DUT is `nvme_rotational_media`, an original checker written for the wiki — no copied IP — holding one of three worked configurations (baseline with two rotational groups plus a non-rotational third, empty with no rotational group so the log is unsupported, edge with one group whose counters sit at or one below saturation) and answering six op kinds: `READ` (Get Log Page, Log Specific Identifier = Endurance Group Identifier, dwords streamed), `CONFIG` (test-only configuration load), `EVENT` (test-only spinup/load stimulus), `SUMMARY` (a 64-byte twin discovery block), `RESET` (test-only power cycle, proving retention) and `SPINUP_CFG` (Set Features Spinup Control). Reserved op codes abort.
+
+### 1. The page structure: one fixed 512-byte structure per Endurance Group
+
+| Field | Bytes | Meaning | Special values |
+| --- | --- | --- | --- |
+| Endurance Group Identifier | 1:0 | the group specified by the Get Log Page command | echoes the Log Specific Identifier |
+| Number of Actuators (NUMA) | 3:2 | actuators in this Endurance Group | a rotational group has at least one |
+| Nominal Rotational Speed (NRS) | 5:4 | nominal speed in rpm while Power State is 0 | 0000h not reported; 0001h prohibited; FFFFh reserved |
+| Reserved | 7:6 | — | zero |
+| Spinup Count | 11:8 | successful spinups over the group's lifetime | saturates at FFFFFFFFh |
+| Failed Spinup Count | 15:12 | failed spinup attempts over the lifetime | saturates at FFFFFFFFh |
+| Load Count | 19:16 | successful actuator load events | saturates at FFFFFFFFh |
+| Failed Load Count | 23:20 | failed actuator load events | saturates at FFFFFFFFh |
+| Reserved | 511:24 | — | zero |
+
+Unlike the nested variable-length pages of #485 and #486, this page never changes size: 512 bytes, 24 defined, 488 reserved. The variability is in *which* group you ask about — the Endurance Group Identifier rides in the Log Specific Identifier field of CDW11 (Figure 203 lists Rotational Media Information among the log pages that require one), and the returned page echoes it in bytes 1:0 so a host can confirm it got the group it asked for. The worked baseline makes the per-group nature concrete: EG1 is a dual-actuator 7200 rpm group (NUMA 2, counters 1200/3/45000/2), EG2 is a single-actuator 5400 rpm group (NUMA 1, counters 800/0/20000/1), and EG3 exists but stores data on non-rotational media, so it has no page at all. All fields are little-endian, as everywhere in NVMe.
+
+### 2. The four counters: lifetime, retained, saturating
+
+Each counter increments by one per event **only while it is less than FFFFFFFFh** — the specification's saturation rule, stated identically for all four. A successful spinup is a controller power-state transition from a non-operational to an operational power state; a failed spinup is a failed attempt at that transition. A successful load is an actuator transitioning from a non-operational to an operational state; a failed load is a failed attempt. Success and failure are separate counters, so neither bounds the other: a sick drive can legitimately report more failed spinups than successful ones, and a checker that asserts failed ≤ successful is wrong. The information is retained across power cycles and resets, which the twin proves with a `RESET` op that changes nothing: counters and the Spinup Control setting read back identical afterwards. The edge configuration exists to exercise saturation: EG4 starts at FFFFFFFEh / FFFFFFFFh / FFFFFFFFh / FFFFFFFEh, so one spinup and one failed load reach the ceiling and further events of every kind leave all four counters pinned at FFFFFFFFh — never wrapping to zero, which would make a worn-out drive look new. NRS has its own traps: 0000h means not reported (the edge group's value), 0001h is prohibited to maintain backward compatibility with other standards and shall not be used, and FFFFh is reserved; every other value is rpm at Power State 0, not a live tachometer reading.
+
+### 3. Scope, support rules, and Get Log Page legality
+
+Figure 207 gives LID 16h Endurance Group scope and no CSI use. Support is conditional: if the NVM subsystem contains no Endurance Groups that store data on rotational media, the log should not be supported, and an unsupported LID should abort Invalid Log Page (status code 09h, SCT 0). The twin keeps that distinction sharp — a wrong LID (15h or 17h) and LID 16h in the empty configuration abort 09h, while every other legality failure aborts Invalid Field in Command (02h). A controller that supports namespaces on rotational media shall support this log page, the Spinup Control feature and Endurance Groups, set the Rotational Media bit in NSFEAT for such namespaces, and set the EG Rotational Media bit in EGFEAT in the Endurance Group Information log for each rotational group (section 8.20 — whose cross-reference to "section 5.16.1.21" for this log is a specification typo; the log is defined in 5.16.1.22, as Figure 207 confirms). The twin requires the Log Specific Identifier to name a rotational group of the current configuration: 0, the non-rotational EG3, and unknown identifiers abort 02h (the specification does not name this status, so the twin picks Invalid Field and labels the choice). The remaining Get Log Page rules are the family rules: CDW10 packs NUMDL in bits 31:16 (0-based dword count), RAE at bit 15, LSP in bits 14:8 and LID in bits 7:0; CDW11 packs LSI in bits 31:16 and NUMDU in bits 15:0; CDW14 packs CSI in bits 31:24, OT at bit 23 and UUID Index in bits 6:0. Byte offsets are dword-aligned, an offset at or past 512 aborts, OT 1 with the IOS bit clear in the LID Supported and Effects structure aborts, and NUMD past the end is clamped by the twin (the specification allows undefined bytes beyond the end; the twin never returns any). Index entry 0 is the whole 512-byte page — the page is a single structure — and any higher index aborts. LSP, CSI and UUID Index must be 0 in the twin (CSI is ignored by the specification for this page; the twin is deliberately stricter and says so), RAE is decoded with no effect because this page has no asynchronous event, and NSID must be 0h or FFFFFFFFh.
+
+### 4. Spinup Control: the feature that pairs with the log
+
+The Spinup Control feature (Feature Identifier 1Ah, section 5.27.1.22) configures initial spinup for rotational Endurance Groups: subsystem scope, one persistent enable bit in CDW11 bit 0. If no rotational group exists, Set/Get Features for it abort Invalid Field in Command — the twin's `SPINUP_CFG` op models exactly that, succeeding in the baseline and edge configurations and aborting 02h in the empty one. Enabled means that after an NVM Subsystem Reset, initial spinup of rotational groups in the domain is inhibited until a controller in the domain processes a Set Features (Power Management) command specifying an operational power state — staggered spinup for power budgeting; disabled means initial spinup is initiated during the reset. The setting is persistent, so the twin's `RESET` op retains it alongside the counters. A related section 8.20 rule: if a namespace on rotational media is attached and its spindle is not spinning, the controller shall be in a non-operational power state (NOPS set) — the log's spinup counters are how a host audits whether that machinery is healthy.
+
+### 5. The DUT and the twin rules
+
+The DUT holds the mode (baseline, empty or edge), the IOS bit, the Spinup Control enable, and the four counters for each group. `READ` streams the returned slice one dword per cycle with `data_valid_o` and `data_last_o` on the final word; span is 2 + dwords on success and 2 on abort, so a whole page takes 130 cycles (512 bytes = 128 dwords). `EVENT` applies one of the four counter events to a named group with the saturating increment, aborting 02h for a non-rotational or unknown group (span 3). `CONFIG` loads a worked configuration and clears Spinup Control (span 3; mode 0 keeps state). `RESET` changes nothing (span 3) — retention is the assertion. `SPINUP_CFG` sets the enable bit unless no rotational group exists (span 3). `SUMMARY` returns the 64-byte discovery block (span 2): rotational count, ENDGIDMAX, page total, mode, IOS, Spinup Control, and per-group identifier/NUMA/NRS/SPINC/LDC. `done_o` is a registered pulse in the cycle after work completes, carrying the verdict, the returned unit and its length, the rotational count, the Spinup Control state and the page total.
+
+### 6. Properties and SVA
+
+The formal wrapper mirrors mode, IOS, Spinup Control and all four counters per group independently, latches a reference verdict at `op_start`, and checks the DUT at `done_o` with 16 asserts, 1 assume and 18 covers. The assume is only that the driver holds the setup stable while an op is busy; no legality is assumed. The asserts pin the status shape (code 00h, 02h or 09h, SCT 0, err agrees with code), the reference verdict and code, unit length, abort units of length 0, mode/rotational-count/total consistency (512 with a rotational group, 0 without), the Spinup Control mirror, read success implying a rotational group was named, the ENDGID echo in bytes 1:0, the four counter fields byte-for-byte against the mirror on a header read, reserved bytes 7:6 zero, summary length 64, read-success length non-zero, `data_last_o` implying `data_valid_o`, exact done timing, no done in reset, and reserved op codes aborting. Covers witness read success and both abort codes, index and whole-page reads, the empty and edge configurations, event success and abort, summary, reset retention, Spinup Control on and aborting, and an EG2 read. The structural invariants — reserved-zero across all 488 tail bytes, NRS never 0001h or FFFFh, NUMA non-zero, ENDGID echo — are proven over every worked page by the independent Python checker, which parses the bytes without reusing the encoder and rejects eight mutations (reserved bytes 7:6, reserved tail, NRS 0001h, NRS FFFFh, NUMA 0, ENDGID mismatch, truncated page, ENDGID 0).
+
+### 7. Engines, depth, and the honesty note
+
+The `.sby` file stages a SymbiYosys prove run at depth 390, three times the 130-cycle longest span, the same 3× rule as the earlier formal NVMe topics. SBY and Yosys are not installed in this environment, so no SBY verdict is claimed anywhere in this topic; the run script fails honestly until SBY exists. What was actually run on 2026-12-10: the Python twin and checker (41 checks, 0 violations, 8/8 mutations caught); a Verilator 5.020 `--assert` replay of all 108 ops with 0 mismatches; an Icarus Verilog 12.0 replay of the same 108 ops with 0 mismatches; lint clean at default and `-Wall` for the DUT alone and for wrapper plus DUT; and a negative control in which one expected unit byte was flipped and the replay failed with exactly 1 mismatch. One first-hand defect was found and fixed while building this topic: the DUT's summary function first part-selected function return values directly (`rot_count_of(mode_q)[7:0]`), which neither Verilator nor Icarus accepts — the values now pass through a temporary, and the formal wrapper's dword count was widened after a `-Wall` width-truncation warning. Both are the kind of portability trap a training corpus should show being caught by lint, not by a reader.
+
+### 8. Worked example: the clean program
+
+| Op | Action | Result |
+| --- | --- | --- |
+| summary-baseline | SUMMARY | 64 bytes, 2 rotational groups, total 512 |
+| eg1-header / eg1-whole | READ EG1, 6 / 128 dwords | NUMA 2, NRS 7200, counters 1200/3/45000/2; span 130 whole |
+| eg2-header | READ EG2 | NUMA 1, NRS 5400, counters 800/0/20000/1 |
+| eg1-counters / eg1-tail | READ at LPO 8 / 496 | the four counters; reserved tail zeros |
+| index-eg2 | OT 1, index 0, EG2 | whole EG2 page |
+| spinup-eg1, load-eg1 | EVENT EG1 success ×2 | SPINC 1201, LDC 45001 |
+| failed-spinup-eg2, failed-load-eg2 | EVENT EG2 failure ×2 | FSPINC 1, FLDC 2 |
+| spinup-control-enable | SPINUP_CFG 1 | persistent enable set |
+| power-cycle, eg1-retained | RESET, READ EG1 | counters and Spinup Control unchanged |
+| config-edge, edge-whole | CONFIG edge, READ EG4 | NRS 0, counters at/near FFFFFFFFh |
+| edge events ×4 | spinup ×2, failed spinup, failed load | all four counters pinned at FFFFFFFFh |
+| config-empty, empty-read | CONFIG empty, READ | abort 09h — log not supported |
+| spinup-control-empty | SPINUP_CFG 1 | abort 02h — no rotational group |
+| config-baseline-no-ios, index-no-ios | IOS 0, OT 1 read | abort 02h; byte reads still work |
+| config-baseline-restore | CONFIG baseline | 2 rotational groups, total 512 |
+
+The full programs are clean 35 ops, stress 48 deterministic ops (seed 487, mixing reads, events, config loads, resets, Spinup Control and malformed reads) and faults 25 ops in 19 named sequences: 108 ops, 827 cycles in total, longest span 130. Every op compares err, code, SCT, the full returned unit byte for byte, rotational count, Spinup Control state and total against the Python twin, and read successes also compare the streamed dword count and the single `data_last_o`.
+
+### 9. Fault injection: what catches what
+
+- Wrong LID (15h or 17h) and LID 16h with no rotational group: both abort 09h Invalid Log Page, distinct from every field error — a host can tell "this drive has no spinning media" from "you asked wrong".
+- LSI 0, LSI naming the non-rotational EG3, and LSI 99: all abort 02h; legality is membership in the rotational set, not a numeric range against ENDGIDMAX.
+- Bad NSID, LSP, CSI or UUID Index: each aborts 02h in the DUT legality chain and in the twin, in that order, before any offset is examined.
+- OT 1 with IOS clear: aborts; the same read by byte offset succeeds, proving IOS gates only index mode.
+- Unaligned LPO, LPO exactly at the 512-byte end, and LPO far past the end: all abort; index 1 aborts because entry 0 is the only entry.
+- EVENT on EG3 or EG99: aborts 02h and changes no counter.
+- SPINUP_CFG in the empty configuration: aborts 02h and leaves the enable bit clear, per the feature rule.
+- Reserved op code 6: aborts 02h with span 3.
+- Checker mutations (reserved bytes, NRS 0001h/FFFFh, NUMA 0, ENDGID mismatch/zero, truncation) are rejected by the independent parser, proving the structural checks have teeth even where the DUT's worked pages cannot express the fault.
+
+### 10. Reading an SBY verdict
+
+When SBY is available, `./run_sby_nvme_rotational_media.sh` runs the prove task at depth 390. A pass means the 16 asserts hold for every input sequence the assume allows up to that depth — in particular that no sequence of reads, events, resets and config loads can make a read succeed for a non-rotational group, return counters that differ from the saturating mirror, lose state across a reset, or pulse done at the wrong cycle. A counterexample trace should be read from the first `op_start`: the wrapper's snapshot registers name the op and the group, and the mirror registers name the expected mode, counters and verdict at the failing done cycle. Covers are reachability witnesses, not proofs; if a cover is unreachable the corresponding assert is vacuous for that scenario and the twin programs, not the proof, are the evidence. Until SBY runs, treat the formal wrapper as staged and the twin-plus-replay evidence in section 7 as the topic's actual verification result.
+
+### 11. Pitfalls
+
+- **Asking without an ENDGID.** This page is per-Endurance-Group; LSI 0 does not mean "the first group" or "all groups" the way it means the local domain on the Media Unit Status page. Name the group, and check the echo in bytes 1:0.
+- **Assuming support.** An all-flash subsystem should not support LID 16h at all; probe the Supported Log Pages page (LSUPP for 16h) or handle Invalid Log Page as "no rotational media", not as a drive failure.
+- **Counter wraparound.** The counters saturate at FFFFFFFFh by specification; host code that diffs two readings must treat FFFFFFFFh as "at least this many", and firmware that increments past it breaks the one guarantee that makes lifetime counters trustworthy.
+- **Failed ≤ successful.** Success and failure counts are independent; that inequality is not in the specification and a checker must not invent it.
+- **NRS as a tachometer.** NRS is the nominal speed at Power State 0, with 0000h = not reported, 0001h prohibited and FFFFh reserved; it says nothing about whether the spindle is turning now — that is the power state's job (NOPS).
+- **NUMA and parallelism.** Number of Actuators is a real concurrency hint (dual-actuator drives serve two command streams), but it is per Endurance Group, not per namespace; do not divide queue depth by it blindly.
+- **Retention amnesia.** The counters and Spinup Control survive power cycles and resets; a testbench that resets its golden model on every reset will flag correct hardware as broken.
+- **Index-offset assumptions.** IOS is per-LID; a controller may support index reads for one log page and not another. Check the LID Supported and Effects structure for 16h specifically.
+- **Reserved-tail trust.** 488 of 512 bytes are reserved; a parser must ignore them today and a checker must flag them non-zero today, so a future revision can claim them without breaking hosts.
+
+### Summary
+
+The Rotational Media Information log (LID 16h) is a fixed 512-byte, per-Endurance-Group report of actuators, nominal rpm and four lifetime spinup/load counters; proving a checker for it means proving ENDGID selection and echo, the 09h-versus-02h support distinction, saturating increments, retention across resets, Spinup Control legality, and Get Log Page rules including IOS-gated index reads — which this topic does with a Python twin, an independent byte parser with mutation teeth, an original SystemVerilog DUT replayed under Verilator and Icarus over 108 ops, and a staged SBY proof at depth 390 whose verdict is honestly not yet claimed.
+
+### Code
+
+```systemverilog
+<!-- NVME-ROTATIONAL-MEDIA-VERBATIM:tb_formal_nvme_rotational_media.sv -->
+```
+
+```systemverilog
+<!-- NVME-ROTATIONAL-MEDIA-VERBATIM:tb_nvme_rotational_media.sby -->
+```
+
+```sh
+<!-- NVME-ROTATIONAL-MEDIA-VERBATIM:run_sby_nvme_rotational_media.sh -->
+```
+
+```python
+<!-- NVME-ROTATIONAL-MEDIA-VERBATIM:nvme_rotational_media_model.py -->
+```
+
+```python
+<!-- NVME-ROTATIONAL-MEDIA-VERBATIM:formal_nvme_rotational_media_verification_model.py -->
+```
+
+```python
+<!-- NVME-ROTATIONAL-MEDIA-VERBATIM:nvme_rotational_media_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-ROTATIONAL-MEDIA-VERBATIM:tb_dut_nvme_rotational_media.sv -->
+```
+
+```systemverilog
+<!-- NVME-ROTATIONAL-MEDIA-VERBATIM:tb_sim_nvme_rotational_media.sv -->
+```
+
+### Sources
+
+- NVM Express Base Specification, Revision 2.0e (July 29, 2024), section 5.16.1.22 and Figure 268 (Rotational Media Information Log Page); Figure 207 (LID 16h scope Endurance Group, CSI not used); Figure 203 (Log Specific Identifier is the Endurance Group Identifier for this page); section 8.20 (Rotational Media support requirements, Spinup Control interaction, NOPS rule); section 5.27.1.22 and Figures 361–362 (Spinup Control feature 1Ah); section 5.16 (unsupported LID aborts Invalid Log Page 09h; IOS/OT and offset rules). Read first-hand from the specification text on 2026-12-10.
+- nvme-cli man pages (`nvme-get-log`, `nvme-log-rotational-media-info`) — Log Identifier 0x16 is `rotational-media-info`, retrieved with `--endg-id` naming the Endurance Group. Verified first-hand this run.
+- libnvme struct definitions — `nvme_rotational_media_info_log` (endgid, numa, nrs, reserved, spinc, fspinc, ldc, fldc, 488 reserved bytes = 512 total). Verified first-hand this run via the libnvme man pages.
+- OCP NVMe HDD Specification — Rotational Media Information is optional in the NVMe Base Specification and mandatory for OCP NVMe HDDs, as is Spinup Control. Verified first-hand this run.
+- Topic #486 (Formal NVMe Supported Capacity Configuration List verification) — the previous log page in the family and the twin file set this topic adapts.
+- Topic #451 (Formal NVMe Endurance Groups and NVM Sets verification) — the Endurance Group hierarchy this page reports on.
+- Topic #475 (Formal NVMe Supported Log Pages verification) — IOS/LSUPP and Get Log Page legality.
