@@ -491910,3 +491910,3358 @@ The Rotational Media Information log (LID 16h) is a fixed 512-byte, per-Enduranc
 - Topic #486 (Formal NVMe Supported Capacity Configuration List verification) — the previous log page in the family and the twin file set this topic adapts.
 - Topic #451 (Formal NVMe Endurance Groups and NVM Sets verification) — the Endurance Group hierarchy this page reports on.
 - Topic #475 (Formal NVMe Supported Log Pages verification) — IOS/LSUPP and Get Log Page legality.
+
+## Formal NVMe Discovery Log Page verification — proving the Discovery Log Page (Log Identifier 70h), the discovery log page entries, and the testbench for proving discovery reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Discovery Log Page verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Discovery Log Page verification (topic #488) follows #487 (Endurance Group Rotational Media Information 16h) in the formal NVMe log-page family and proves the rules of the Discovery Log Page (Log Identifier 70h) — the page a Discovery controller returns when an NVMe-over-Fabrics host asks "what subsystems can I connect to, and how?" Each entry is a complete connection recipe: transport, address family, subsystem type, port, controller model, and the ASCII service identifier, subsystem NQN and transport address a Connect command needs. Reach for this topic when a target must advertise subsystems correctly, when a host must enumerate a fabric without connecting to the wrong thing, or when a checker must prove the generation counter and asynchronous-event handshake that keep a host's view fresh. The DUT is `nvme_discovery_log`, an original checker written for the wiki — no copied IP — holding one of three worked configurations (baseline with a current-discovery entry plus TCP and RDMA NVMe entries and an addable FC referral, referral-only, and edge with the generation counter two steps from rollover) and answering five op kinds: `READ` (Get Log Page, dwords streamed), `CONFIG` (test-only configuration load), `CHANGE` (test-only discovery-change stimulus: add, remove, modify, no-change), `SUMMARY` (a 64-byte twin discovery block) and `RESET` (test-only, state retained). Reserved op codes abort.
+
+### 1. The page structure: a 1024-byte header plus 1024-byte entries
+
+| Field | Bytes | Meaning | Special values |
+| --- | --- | --- | --- |
+| Generation Counter (GENCTR) | 7:0 | version of the discovery information | starts at 0, +1 per change, wraps FFFF…Fh → 0 |
+| Number of Records (NUMREC) | 15:8 | entries contained in the log | page length is 1024 × (1 + NUMREC) |
+| Record Format (RECFMT) | 17:16 | format of the records | 0 for this format |
+| Reserved | 1023:18 | — | zero |
+
+| Entry field | Bytes | Meaning | Special values |
+| --- | --- | --- | --- |
+| TRTYPE | 0 | transport type | 1 RDMA, 2 FC, 3 TCP, 254 loopback (host use) |
+| ADRFAM | 1 | address family for TRADDR | 0 PCIe, 1 IPv4, 2 IPv6, 3 InfiniBand, 4 FC |
+| SUBTYPE | 2 | subsystem type | 1 referral, 2 NVMe, 3 current discovery |
+| TREQ | 3 | transport requirements | bits 1:0 secure channel, bit 2 SQ flow-control disable |
+| PORTID | 5:4 | subsystem port | one port may serve several transports |
+| CNTLID | 7:6 | controller ID / model | FFFFh dynamic, 0–FFEFh static, FFFEh static-remember |
+| ASQSZ | 9:8 | Admin Max SQ Size | minimum 32 entries |
+| EFLAGS | 11:10 | entry flags | bit 0 DUPRETINFO, bit 1 EPCSD, bit 2 NCC |
+| Reserved | 31:12 | — | zero |
+| TRSVCID | 63:32 | transport service ID, ASCII | e.g. `8009` TCP, `4420` RDMA |
+| Reserved | 255:64 | — | zero |
+| SUBNQN | 511:256 | subsystem qualified name, ASCII | well-known discovery NQN if no unique NQN |
+| TRADDR | 767:512 | transport address, ASCII | parsed per ADRFAM |
+| TSAS | 1023:768 | transport-specific attributes | RDMA qptype/prtype/cms, TCP sectype |
+
+The worked baseline makes the shapes concrete. Entry 0 is the current discovery subsystem itself (SUBTYPE 3, TCP/IPv4, TRSVCID `8009`, SUBNQN `nqn.2014-08.org.nvmexpress.discovery`, EFLAGS DUPRETINFO|EPCSD — the same information is reachable through the other flagged entries, and explicit persistent discovery connections are supported). Entry 1 is an NVMe subsystem on the same TCP port with a dynamic controller model (CNTLID FFFFh: the host gets whatever controller the Connect creates). Entry 2 is an NVMe subsystem over RDMA/IPv6 with a static CNTLID 0010h, ASQSZ 64, and TSAS bytes for a reliable-connected QP, RoCEv2 provider and RDMA-CM. A fourth entry — an FC referral (SUBTYPE 1) to another discovery service, CNTLID FFFEh — exists only after a `CHANGE` add, which is how the twin exercises NUMREC and total length changing under a host. All fields are little-endian; the three ASCII fields are NUL-padded, and a parser must stop at the first NUL rather than trimming spaces it invents.
+
+### 2. GENCTR, the async event, and RAE: how a host stays fresh
+
+GENCTR is the page's version number: it starts at 0, increments by one for each change to the discovery information, and rolls over from FFFF_FFFF_FFFF_FFFFh to 0 rather than saturating — the opposite choice from the rotational-media counters of #487, because here equality, not magnitude, is what matters: a host that re-reads the header and sees the same GENCTR knows nothing changed, and the twin's no-change `CHANGE` kind proves a non-change must not bump it. When the information does change, the controller raises a discovery-log-change asynchronous event; the host re-reads the page, and that successful Get Log Page clears the pending event unless the Retain Asynchronous Event (RAE) bit in CDW10 is set. The twin models the flag directly: a real `CHANGE` sets it, a `READ` with RAE retains it, a plain `READ` clears it, and an aborted `READ` (wrong LID) leaves it set — clearing on abort would silently drop the only notification that the fabric changed. The edge configuration starts GENCTR at FFFF…FEh so two modify changes walk it through FFFF…FFh to exactly 0, proving the wrap in both the twin and the DUT. The host flow this enables is header-first: read 20 bytes (GENCTR, NUMREC, RECFMT), size the buffer as 1024 × (1 + NUMREC), read the entries, then re-check GENCTR — if it moved mid-read, the entries are a torn snapshot and the host starts over.
+
+### 3. Entry semantics a checker must not invent
+
+SUBTYPE separates three different host actions: 2 (NVMe) means "connect here for storage", 1 (referral) means "ask that discovery service instead — it knows more", and 3 (current discovery) means "this entry describes the very service answering you", which a host uses to keep a persistent discovery connection and must not mistake for a storage target. CNTLID encodes the controller model, not just an ID: FFFFh is dynamic, FFFEh is static-but-remember-the-Connect-result, 0–FFEFh is a specific static controller, and FFF0h–FFFDh are invalid — a checker that accepts any 16-bit value misses a real fault class, so the independent parser rejects FFF0h as a mutation. ASQSZ has a floor of 32 entries for every controller in the subsystem. TREQ bits 1:0 are the secure-channel requirement (0 not specified, 1 required, 2 not required, 3 reserved) and bit 2 says SQ flow-control disable is supported; EFLAGS carries DUPRETINFO (duplicate returned information), EPCSD (explicit persistent connection support for discovery) and NCC (no CDC connectivity). TRTYPE 254 (loopback) is reserved for host use and must never appear in a returned entry — the parser rejects it. TSAS is transport-shaped: RDMA uses qptype/prtype/cms bytes, TCP uses a security-type byte, FC leaves it zero; a checker validates TSAS per TRTYPE, never as one fixed layout.
+
+### 4. Get Log Page legality in the twin
+
+A wrong LID (6Fh, or 71h — the neighbouring Host Discovery page, a different topic) aborts Invalid Log Page (09h, SCT 0); every other legality failure aborts Invalid Field in Command (02h). CDW10 packs NUMDL in bits 31:16 (0-based dword count), RAE at bit 15, LSP in bits 14:8 and LID in bits 7:0; CDW11 packs LSI in bits 31:16 and NUMDU in bits 15:0; CDW14 packs CSI in bits 31:24, OT at bit 23 and UUID Index in bits 6:0. The twin requires NSID 0h or FFFFFFFFh and LSP, LSI, CSI and UUID Index all 0 (labelled twin-strict where the specification is silent). Byte offsets are dword-aligned and must land inside the current page — note "current": after a `CHANGE` removal the same offset that read the FC referral aborts, because the page shrank. Index offsets (OT 1, gated by the IOS bit from the LID Supported and Effects structure) name whole structures: index 0 is the header, index i is entry i−1, and an index past NUMREC aborts. NUMD past the available bytes is clamped, and the twin additionally caps one op at 1024 bytes — one header or one entry per transfer, matching the header-first host flow; the cap is a labelled twin narrowing, not a specification rule, and no undefined bytes are ever returned.
+
+### 5. The DUT and the twin rules
+
+The DUT holds the mode, IOS bit, GENCTR, the pending-event flag, whether the FC referral entry is present, and whether entry 0 has been modified (its DUPRETINFO bit toggled). `READ` streams the returned slice one dword per cycle with `data_valid_o` and `data_last_o` on the final word; span is 2 + dwords on success and 2 on abort, so a whole header or entry takes 258 cycles. The returned unit is registered at the execute edge — computed once per op rather than combinationally — which is both the honest hardware shape and what keeps Icarus replay fast (a combinational 1024-byte unit re-evaluates every cycle; the first build of this topic proved that the slow way). `CHANGE` kinds 0–2 are real changes (GENCTR increments with wrap, pending flag sets); kind 3 is a no-change event that succeeds and changes nothing; adding twice, removing an absent entry, or adding in referral-only mode aborts 02h and bumps nothing. `CONFIG` loads a worked configuration (mode 0 keeps state). `RESET` changes nothing — GENCTR, entries and the pending flag are retained, a labelled twin rule. `SUMMARY` returns the 64-byte discovery block (span 2): NUMREC, total, mode, IOS, pending flag, extra/modified, GENCTR, and per-entry type bytes with PORTID/CNTLID read back through the same page-byte function so summary and page cannot drift. `done_o` is a registered pulse in the cycle after work completes, carrying the verdict, the returned unit and its length, NUMREC, total, GENCTR and the pending flag.
+
+### 6. Properties and SVA
+
+The formal wrapper mirrors mode, IOS, GENCTR, the pending flag, extra and modified independently, latches a reference verdict at `op_start`, and checks the DUT at `done_o` with 16 asserts, 1 assume and 18 covers. The assume is only that the driver holds the setup stable while an op is busy; no legality is assumed. The asserts pin the status shape (code 00h, 02h or 09h, SCT 0, err agrees with code), the reference verdict and code, unit length (never past the 1024-byte cap), abort units of length 0, mode/NUMREC/total consistency (total is always 1024 × (1 + NUMREC)), the GENCTR and pending-flag mirrors, the header fields byte-for-byte on a header read (GENCTR, NUMREC, RECFMT 0), entry 0's SUBTYPE (3 in baseline/edge, 1 in referral-only), summary length 64, read-success length non-zero, `data_last_o` implying `data_valid_o`, exact done timing, no done in reset, reserved op codes aborting, a real change bumping GENCTR by exactly one and setting the pending flag, and a no-change leaving GENCTR untouched. Covers witness read success and both abort codes, index and whole-entry reads, the referral-only and edge configurations, change success and abort, summary, reset retention, GENCTR rollover to 0, the baseline and extra-added shapes, the pending flag cleared by a read, and a baseline op in flight. The structural invariants — reserved-zero across header and entries, RECFMT 0, NUMREC matching length, TRTYPE/ADRFAM/SUBTYPE domains, TREQ and EFLAGS reserved bits, CNTLID domain, ASQSZ floor, printable non-empty ASCII fields — are proven over every worked page by the independent Python checker, which parses the bytes without reusing the encoder and rejects twelve mutations.
+
+### 7. Engines, depth, and the honesty note
+
+The `.sby` file stages a SymbiYosys prove run at depth 774, three times the 258-cycle longest span, the same 3× rule as the earlier formal NVMe topics. SBY and Yosys are not installed in this environment, so no SBY verdict is claimed anywhere in this topic; the run script fails honestly until SBY exists. What was actually run on 2026-12-10: the Python twin and checker (51 checks, 0 violations, 12/12 mutations caught); a Verilator 5.020 `--assert` replay of all 111 ops with 0 mismatches; an Icarus Verilog 12.0 replay of the same 111 ops with 0 mismatches; lint clean at default and `-Wall` for the DUT alone and for wrapper plus DUT; and a negative control in which one expected unit byte was flipped and the replay failed with exactly 1 mismatch. One first-hand defect was found and fixed while building this topic: the summary block first reported the FC referral entry's type bytes even when the entry had not been added, because the per-entry summary slots were not guarded by NUMREC — caught on review of the DUT against the twin's summary definition before the replay ran, and the slots are now NUMREC-guarded.
+
+### 8. Worked example: the clean program
+
+| Op | Action | Result |
+| --- | --- | --- |
+| summary-baseline | SUMMARY | 64 bytes, NUMREC 3, total 4096, GENCTR 7 |
+| header-fields / header-whole | READ 5 / 256 dwords at 0 | GENCTR 7, NUMREC 3, RECFMT 0; span 258 whole |
+| entry0-curr-tcp | READ at LPO 1024 | SUBTYPE 3, `8009`, discovery NQN, EFLAGS 0003h |
+| entry1 / entry2 | READ at 2048 / 3328 | NVMe TCP dynamic; RDMA SUBNQN at entry offset 256 |
+| index-entry2 / index-header | OT 1, index 2 / 0 | entry 1 whole; header fields |
+| change-add-fc-referral | CHANGE add | NUMREC 4, total 5120, GENCTR 8, event pending |
+| header-after-add (RAE) | READ with RAE | GENCTR 8, NUMREC 4, event retained |
+| entry3-fc-referral | READ at 4096 | SUBTYPE 1, CNTLID FFFEh |
+| read-clears-aen | plain READ | pending flag cleared |
+| change-modify / change-noop | CHANGE modify, then no-change | GENCTR 9 then still 9; DUPRETINFO toggled |
+| change-remove-fc | CHANGE remove | NUMREC 3, GENCTR 10 |
+| reset-retained | RESET, READ header | GENCTR and entries unchanged |
+| config-referral-only | CONFIG mode 2 | GENCTR 0, NUMREC 1, SUBTYPE 1 entry |
+| config-edge, changes ×2 | CONFIG mode 3, modify ×2 | GENCTR FFFF…FEh → FFFF…FFh → 0 |
+| config-baseline-no-ios | IOS 0, OT 1 read | abort 02h; byte reads still work |
+| config-baseline-restore | CONFIG baseline | NUMREC 3, total 4096, GENCTR 7 |
+
+The full programs are clean 38 ops, stress 48 deterministic ops (seed 488, mixing reads, changes, config loads, resets and malformed reads) and faults 25 ops in 18 named sequences: 111 ops, 2335 cycles in total, longest span 258. Every op compares err, code, SCT, the full returned unit byte for byte, NUMREC, the pending flag, total and GENCTR against the Python twin, and read successes also compare the streamed dword count and the single `data_last_o`.
+
+### 9. Fault injection: what catches what
+
+- Wrong LID (6Fh or 71h): aborts 09h Invalid Log Page, distinct from every field error — 71h is a real neighbouring page (Host Discovery), so the distinction is load-bearing, not pedantry.
+- Bad NSID, LSP, LSI, CSI or UUID Index: each aborts 02h in the DUT legality chain and in the twin, before any offset is examined.
+- OT 1 with IOS clear: aborts; the same read by byte offset succeeds, proving IOS gates only index mode.
+- Unaligned LPO, LPO exactly at the current end, and LPO far past it: all abort; index NUMREC+1 aborts because the header plus NUMREC entries are the only structures.
+- Add twice, remove absent, add in referral-only mode: abort 02h, and GENCTR does not move — a failed change is not a change.
+- Aborted read with a pending event: the flag survives, so the host still learns the fabric changed.
+- Reserved op codes 5 and 7: abort 02h with span 3.
+- Checker mutations (RECFMT 1, header/entry reserved bytes, NUMREC/length mismatch, truncation, TRTYPE 254, SUBTYPE 0, TREQ secure-channel 3, CNTLID FFF0h, ASQSZ 31, EFLAGS reserved bit, empty SUBNQN) are rejected by the independent parser, proving the structural checks have teeth even where the DUT's worked pages cannot express the fault.
+
+### 10. Reading an SBY verdict
+
+When SBY is available, `./run_sby_nvme_discovery_log.sh` runs the prove task at depth 774. A pass means the 16 asserts hold for every input sequence the assume allows up to that depth — in particular that no sequence of reads, changes, resets and config loads can make NUMREC and total disagree, move GENCTR by anything but one per real change (or at all for a no-change), clear the pending event on an RAE or aborted read, or pulse done at the wrong cycle. A counterexample trace should be read from the first `op_start`: the wrapper's snapshot registers name the op and the GENCTR/NUMREC at acceptance, and the mirror registers name the expected state at the failing done cycle. Covers are reachability witnesses, not proofs; if a cover is unreachable the corresponding assert is vacuous for that scenario and the twin programs, not the proof, are the evidence. Until SBY runs, treat the formal wrapper as staged and the twin-plus-replay evidence in section 7 as the topic's actual verification result.
+
+### 11. Pitfalls
+
+- **Treating every entry as storage.** SUBTYPE 1 is a referral and SUBTYPE 3 is the answering discovery service itself; connecting to either for namespaces is a host bug the log page already gave you the information to avoid.
+- **Caching entries without GENCTR.** The page is a snapshot of a changing fabric. Read the header, read the entries, re-check GENCTR; a mismatch means torn data, and the async event plus RAE discipline is how you learn to re-read at all.
+- **Clearing the event on any read.** Only a successful Get Log Page without RAE clears the pending discovery-change event. Clearing on abort, or ignoring RAE, drops notifications silently.
+- **CNTLID as a plain ID.** FFFFh and FFFEh are model encodings (dynamic; static-remember), FFF0h–FFFDh are invalid, and only 0–FFEFh names a specific static controller. A checker or host that treats the field as opaque will reconnect to the wrong controller.
+- **Parsing TRADDR without ADRFAM.** The same ASCII bytes mean different things per address family, and TRSVCID's meaning is transport-defined (`8009` vs `4420` are not interchangeable defaults).
+- **Assuming NUMREC is stable.** Entries appear and disappear as subsystems and ports change; offsets and index bounds are only valid against the NUMREC you just read, and the twin's remove-then-read fault shows the page shrinking under a stale offset.
+- **ASQSZ and queue sizing.** ASQSZ is the subsystem-wide Admin SQ maximum with a floor of 32; sizing an Admin queue from a different subsystem's entry, or below the floor, fails at Connect time, not discovery time.
+- **Reserved-field trust.** Most of each 1024-byte entry is reserved or ASCII padding; a parser must ignore reserved bytes today and a checker must flag them non-zero today, so a future revision can claim them without breaking hosts. RECFMT is the version gate for exactly that evolution.
+- **EPCSD and persistence.** A persistent discovery connection is only supported where EFLAGS EPCSD says so; assuming persistence everywhere either leaks connections or loses change notifications when the controller drops them.
+
+### Summary
+
+The Discovery Log Page (LID 70h) is a 1024-byte header (GENCTR, NUMREC, RECFMT) plus NUMREC 1024-byte connection recipes (transport, address family, subsystem type, port, controller model, ASCII service/NQN/address, TSAS); proving a checker for it means proving GENCTR increment-and-wrap, the async-event/RAE handshake, NUMREC/total consistency as entries come and go, the SUBTYPE and CNTLID domain rules, and Get Log Page legality including IOS-gated index reads — which this topic does with a Python twin, an independent byte parser with mutation teeth, an original SystemVerilog DUT replayed under Verilator and Icarus over 111 ops, and a staged SBY proof at depth 774 whose verdict is honestly not yet claimed.
+
+### Code
+
+```systemverilog
+<!-- NVME-DISCOVERY-LOG-VERBATIM:tb_formal_nvme_discovery_log.sv -->
+```
+
+```systemverilog
+<!-- NVME-DISCOVERY-LOG-VERBATIM:tb_nvme_discovery_log.sby -->
+```
+
+```sh
+<!-- NVME-DISCOVERY-LOG-VERBATIM:run_sby_nvme_discovery_log.sh -->
+```
+
+```python
+<!-- NVME-DISCOVERY-LOG-VERBATIM:nvme_discovery_log_model.py -->
+```
+
+```python
+<!-- NVME-DISCOVERY-LOG-VERBATIM:formal_nvme_discovery_log_verification_model.py -->
+```
+
+```python
+<!-- NVME-DISCOVERY-LOG-VERBATIM:nvme_discovery_log_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-DISCOVERY-LOG-VERBATIM:tb_dut_nvme_discovery_log.sv -->
+```
+
+```systemverilog
+<!-- NVME-DISCOVERY-LOG-VERBATIM:tb_sim_nvme_discovery_log.sv -->
+```
+
+### Sources
+
+- libnvme man pages — `nvmf_discovery_log` (GENCTR/NUMREC/RECFMT header, 1006 reserved bytes, entries follow; GENCTR increments per change and rolls over to 0), `nvmf_disc_log_entry` (TRTYPE/ADRFAM/SUBTYPE/TREQ/PORTID/CNTLID/ASQSZ/EFLAGS/TRSVCID/SUBNQN/TRADDR/TSAS layout, CNTLID FFFFh dynamic / 0–FFEFh static / FFFEh static-remember, ASQSZ minimum 32, well-known discovery NQN), `nvmf_disc_eflags` (DUPRETINFO, EPCSD, NCC), `nvme_subsys_type` (1 referral, 2 NVMe, 3 current discovery). Verified first-hand this run.
+- Linux kernel `include/linux/nvme.h` enums — TRTYPE (1 RDMA, 2 FC, 3 TCP, 254 loopback host-reserved), ADRFAM (0 PCIe, 1 IPv4, 2 IPv6, 3 IB, 4 FC), TREQ secure-channel values, RDMA TSAS qptype/prtype/cms values, TRSVCID 32 / SUBNQN 256 / TRADDR 256 / TSAS 256 field sizes, RDMA port 4420. Verified first-hand this run.
+- nvme-cli man pages (`nvme-discover`, `nvme-get-log`) — discovery controller flow, well-known NQN `nqn.2014-08.org.nvmexpress.discovery`, LID 0x70 is `discover` (0x71 host-discover and 0x72 ave-discover are separate pages), Get Log Page LPO/NUMD/RAE fields. Verified first-hand this run.
+- Topic #487 (Formal NVMe Endurance Group Rotational Media Information verification) — the previous log page in the family and the twin file set this topic adapts; its saturating counters are the deliberate contrast with GENCTR wrap.
+- Topic #475 (Formal NVMe Supported Log Pages verification) — IOS/LSUPP and Get Log Page legality.
+
+## Formal NVMe Host Discovery Log Page verification — proving the Host Discovery Log Page (Log Identifier 71h), the host extended discovery log page entries, and the testbench for proving host discovery reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Host Discovery Log Page verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Host Discovery Log Page verification (topic #489) follows #488 (Discovery Log Page 70h) in the formal NVMe log-page family and proves the rules of the Host Discovery Log Page (Log Identifier 71h) — the host-side mirror of #488. Where the Discovery Log Page lists subsystems a host can connect to, this page lists host entries: each host extended discovery entry names a host (HOSTNQN), the transport and address family it is reachable on, its transport address and transport-specific attributes, and then a variable-length tail of extended attributes. Reach for this topic when a discovery service must report its known hosts correctly, when a reader must walk entries whose length is data rather than a constant, or when a checker must prove the generation counter, total-length and asynchronous-event handshake that keep a reader's view fresh. The DUT is `nvme_host_discovery_log`, an original checker written for the wiki — no copied IP — holding one of three worked configurations (baseline with three host entries, one carrying extended attributes, plus an addable fourth; single-host; and edge with the generation counter two steps from rollover) and answering five op kinds: `READ` (Get Log Page, dwords streamed), `CONFIG` (test-only configuration load), `CHANGE` (test-only host-change stimulus: add, remove, modify, no-change), `SUMMARY` (a 64-byte twin host-discovery block) and `RESET` (test-only, state retained). Reserved op codes abort.
+
+### 1. The page structure: a 1024-byte header plus variable-length entries
+
+| Field | Bytes | Meaning | Special values |
+| --- | --- | --- | --- |
+| Generation Counter (GENCTR) | 7:0 | version of the host discovery information | starts at 0, +1 per change, wraps FFFF…Fh → 0 |
+| Number of Records (NUMREC) | 15:8 | host entries contained in the log | entries follow the header |
+| Record Format (RECFMT) | 17:16 | format of the records | 0 for this format |
+| Host Discovery Log Page Flags (HDLPF) | 18 | page flags | 0 in worked pages; bits not decoded here |
+| Reserved | 19 | — | zero |
+| Total Host Discovery Log Page Length (THDLPL) | 23:20 | whole page length in bytes | 1024 + sum of entry TELs |
+| Reserved | 1023:24 | — | zero |
+
+| Entry field | Bytes | Meaning | Special values |
+| --- | --- | --- | --- |
+| TRTYPE | 0 | transport type | 1 RDMA, 2 FC, 3 TCP, 254 loopback (host use) |
+| ADRFAM | 1 | address family for TRADDR | 0 PCIe, 1 IPv4, 2 IPv6, 3 InfiniBand, 4 FC |
+| Reserved | 9:2 | — | zero |
+| EFLAGS | 11:10 | entry flags | 0 in worked pages; bits not decoded here |
+| Reserved | 255:12 | — | zero |
+| HOSTNQN | 511:256 | host qualified name, ASCII | NUL-padded |
+| TRADDR | 767:512 | transport address, ASCII | parsed per ADRFAM |
+| TSAS | 1023:768 | transport-specific attributes | transport-shaped |
+| Total Entry Length (TEL) | 1027:1024 | this entry's total bytes | at least the 1032-byte base |
+| Number of Extended Attributes (NUMEXAT) | 1029:1028 | extended attributes following | 0 when TEL is the 1032-byte base |
+| Reserved | 1031:1030 | — | zero |
+| EXAT list | from 1032 | extended attributes | opaque in this topic |
+
+The structural break from #488 is the entry length. A Discovery entry is a fixed 1024 bytes, so entry i lives at 1024 × (i + 1) and the page is 1024 × (1 + NUMREC). A host entry's base is 1032 bytes — the familiar 1024-byte transport block plus TEL, NUMEXAT and a reserved dword — and the EXAT list extends it by however much the attributes need, so entry bases are a walk: 1024, then 1024 + TEL of entry 0, then plus TEL of entry 1, and THDLPL in the header is the walk's end. The worked baseline makes this concrete: a TCP/IPv4 host (TEL 1032), an RDMA/IPv6 host carrying 16 opaque EXAT bytes (NUMEXAT 1, TEL 1048), and an FC host (TEL 1032) sit at bases 1024, 2056 and 3104, and THDLPL is 4136. A fourth TCP host entry exists only after a `CHANGE` add, growing THDLPL to 5168 — exactly the new entry's TEL, which the independent checker asserts arithmetically. All fields are little-endian; HOSTNQN and TRADDR are NUL-padded ASCII, and a parser must stop at the first NUL rather than trimming spaces it invents.
+
+### 2. GENCTR, THDLPL, the async event, and RAE: how a reader stays fresh
+
+GENCTR is the page's version number, with the same discipline as #488: it starts at 0, increments by one for each change to the host discovery information, and rolls over from FFFF_FFFF_FFFF_FFFFh to 0 rather than saturating, because equality is what matters — a reader that re-reads the header and sees the same GENCTR knows nothing changed, and the twin's no-change `CHANGE` kind proves a non-change must not bump it. THDLPL is the second header fact a reader needs before allocating anything: NUMREC alone no longer sizes the page, because entries vary, so the header-first flow is read 24 bytes (GENCTR, NUMREC, RECFMT, HDLPF, THDLPL), size the buffer as THDLPL, read the entries by walking TEL from offset 1024, then re-check GENCTR — if it moved mid-read, the entries are a torn snapshot and the reader starts over. When the information does change, the pending asynchronous-event flag sets; a successful Get Log Page clears it unless the Retain Asynchronous Event (RAE) bit in CDW10 is set, and an aborted read leaves it set, because clearing on abort would silently drop the only notification that the host set changed. The edge configuration starts GENCTR at FFFF…FEh so two modify changes walk it through FFFF…FFh to exactly 0, proving the wrap in both the twin and the DUT.
+
+### 3. What this topic deliberately does not decode
+
+Three parts of the layout are carried but not interpreted, and the distinction is load-bearing. HDLPF (header byte 18) and the host-entry EFLAGS (entry bytes 11:10) have bit meanings this topic does not have verified in hand, so no meaning is invented for them: they stay 0 in every worked page, the DUT drives 0, the formal wrapper asserts the twin value 0 on header and entry-0 reads, and the independent parser reports the fields and rejects non-zero as a mutation — a checker that silently ignored them would also pass a page where a future revision had claimed those bits. The EXAT list is likewise opaque: the baseline RDMA host carries 16 opaque bytes (A0h through AFh) purely so TEL, NUMEXAT and the walk have something real to prove, and no attribute-internal layout is asserted anywhere. What is checked structurally is the arithmetic that makes the walk safe, stated as worked-page rules: TEL is at least the 1032-byte base, TEL is a dword multiple, NUMEXAT is 0 exactly when TEL is 1032, THDLPL equals 1024 plus the sum of TELs, and walking NUMREC entries by TEL lands exactly on THDLPL — never short, never past. TRTYPE and ADRFAM keep the #488 domains (RDMA 1, FC 2, TCP 3; PCIe 0, IPv4 1, IPv6 2, InfiniBand 3, FC 4), and TRADDR is still parsed per ADRFAM: the same ASCII bytes mean different things for an IPv4 host, an IPv6 host and an FC host.
+
+### 4. Get Log Page legality in the twin
+
+A wrong LID aborts Invalid Log Page (09h, SCT 0) — including both neighbours, 70h (the Discovery Log Page of #488) and 72h, because each is a real page with a different entry shape and confusing them is exactly the fault the distinct code exists to surface. Every other legality failure aborts Invalid Field in Command (02h). CDW10 packs NUMDL in bits 31:16 (0-based dword count), RAE at bit 15, LSP in bits 14:8 and LID in bits 7:0; CDW11 packs LSI in bits 31:16 and NUMDU in bits 15:0; CDW14 packs CSI in bits 31:24, OT at bit 23 and UUID Index in bits 6:0. The twin requires NSID 0h or FFFFFFFFh and LSP, LSI, CSI and UUID Index all 0 (labelled twin-strict where the specification is silent). Byte offsets are dword-aligned and must land inside the current THDLPL — note "current": after a `CHANGE` removal the same offset that read the fourth host aborts, because the page shrank. Index offsets (OT 1, gated by the IOS bit from the LID Supported and Effects structure) name whole structures: index 0 is the header, index i is entry i−1 at its TEL-walked base with that entry's TEL bytes available, and an index past NUMREC aborts. NUMD past the available bytes is clamped, and the twin additionally caps one op at 1088 bytes — a labelled twin narrowing, chosen so any single entry fits one transfer (the 1048-byte EXAT entry plus slack) while still proving the clamp; no undefined bytes are ever returned.
+
+### 5. The DUT and the twin rules
+
+The DUT holds the mode, IOS bit, GENCTR, the pending-event flag, whether the fourth host entry is present, and whether entry 0 has been modified (its TRADDR final character toggled — a host address change). Entry bases, TELs and THDLPL are pure functions of mode and the extra-entry flag, and the page-byte function resolves a byte offset to an entry by comparing against the TEL-walked bases, never by shifting — the hardware shape of the walk. `READ` streams the returned slice one dword per cycle with `data_valid_o` and `data_last_o` on the final word; span is 2 + dwords on success and 2 on abort, so a whole EXAT entry takes 264 cycles and a capped read 274. The returned unit is registered at the execute edge — computed once per op rather than combinationally — which is both the honest hardware shape and what keeps Icarus replay fast. `CHANGE` kinds 0–2 are real changes (GENCTR increments with wrap, pending flag sets, THDLPL follows the entry set); kind 3 is a no-change event that succeeds and changes nothing; adding twice, removing an absent entry, or adding in single-host mode aborts 02h and bumps nothing. `CONFIG` loads a worked configuration (mode 0 keeps state). `RESET` changes nothing — GENCTR, entries and the pending flag are retained, a labelled twin rule. `SUMMARY` returns the 64-byte host-discovery block (span 2): NUMREC, THDLPL, mode, IOS, pending flag, extra/modified, GENCTR, and per-entry TRTYPE/ADRFAM/EFLAGS/TEL/NUMEXAT read back through the same page-byte function at each TEL-walked base, with slots guarded by NUMREC so an absent entry reports zeros. `done_o` is a registered pulse in the cycle after work completes, carrying the verdict, the returned unit and its length, NUMREC, THDLPL, GENCTR and the pending flag.
+
+### 6. Properties and SVA
+
+The formal wrapper mirrors mode, IOS, GENCTR, the pending flag, extra and modified independently, latches a reference verdict at `op_start`, and checks the DUT at `done_o` with 17 asserts, 1 assume and 19 covers. The assume is only that the driver holds the setup stable while an op is busy; no legality is assumed. The asserts pin the status shape (code 00h, 02h or 09h, SCT 0, err agrees with code), the reference verdict and code, unit length (never past the 1088-byte cap), abort units of length 0, mode/NUMREC/THDLPL consistency against the mirror's own TEL arithmetic, the GENCTR and pending-flag mirrors, the header fields byte-for-byte on a header read (GENCTR, NUMREC, RECFMT 0, HDLPF twin value 0, THDLPL), entry 0's TRTYPE (TCP in baseline and single-host, RDMA in edge) with EFLAGS at its twin value 0, the EXAT entry's tail (TEL 1048 and NUMEXAT 1 read at entry offset 1024 of the entry based at 2056), summary length 64, read-success length non-zero, `data_last_o` implying `data_valid_o`, exact done timing, no done in reset, reserved op codes aborting, a real change bumping GENCTR by exactly one and setting the pending flag, and a no-change leaving GENCTR untouched. Covers witness read success and both abort codes, index reads, the whole 1048-byte EXAT entry, a capped 1088-byte read, the single-host and edge configurations, change success and abort, summary, reset retention, GENCTR rollover to 0, the baseline and extra-added THDLPL shapes, the pending flag cleared by a read, and a baseline op in flight. The structural invariants — reserved-zero across header and entries, RECFMT 0, HDLPF and EFLAGS twin values, THDLPL matching the TEL walk, TEL base/dword-multiple/NUMEXAT rules, TRTYPE/ADRFAM domains, printable non-empty ASCII fields — are proven over every worked page by the independent Python checker, which parses the bytes without reusing the encoder and rejects fourteen mutations.
+
+### 7. Engines, depth, and the honesty note
+
+The `.sby` file stages a SymbiYosys prove run at depth 822, three times the 274-cycle longest span, the same 3× rule as the earlier formal NVMe topics. SBY and Yosys are not installed in this environment, so no SBY verdict is claimed anywhere in this topic; the run script fails honestly until SBY exists. What was actually run on 2026-12-10: the Python twin and checker (64 checks, 0 violations, 14/14 mutations caught); a Verilator 5.020 `--assert` replay of all 113 ops with 0 mismatches; an Icarus Verilog 12.0 replay of the same 113 ops with 0 mismatches; lint clean at default and `-Wall` for the DUT alone and for wrapper plus DUT; and a negative control in which one expected unit byte was flipped and the replay failed with exactly 1 mismatch.
+
+### 8. Worked example: the clean program
+
+| Op | Action | Result |
+| --- | --- | --- |
+| summary-baseline | SUMMARY | 64 bytes, NUMREC 3, THDLPL 4136, GENCTR 5 |
+| header-fields / header-whole | READ 6 / 256 dwords at 0 | GENCTR 5, NUMREC 3, THDLPL 4136; span 258 whole |
+| entry0-host-tcp | READ 258 dwords at 1024 | whole 1032-byte TCP host entry |
+| entry1-rdma-exat-whole | READ 262 dwords at 2056 | whole 1048-byte entry, span 264 |
+| entry1-tail-tel-exat | READ at 3080 | TEL 1048, NUMEXAT 1, opaque EXAT begins |
+| entry2-host-fc | READ at 3104 | FC host at the TEL-walked base |
+| index-entry2-exat / index-header | OT 1, index 2 / 0 | EXAT entry whole; header fields |
+| capped-read-at-zero | READ 512 dwords at 0 | clamped to the 1088-byte cap, span 274 |
+| change-add-host4 | CHANGE add | NUMREC 4, THDLPL 5168, GENCTR 6, event pending |
+| header-after-add (RAE) | READ with RAE | GENCTR 6, NUMREC 4, event retained |
+| entry3-host4 | READ at 4136 | fourth host entry |
+| read-clears-aen | plain READ | pending flag cleared |
+| change-modify / change-noop | CHANGE modify, then no-change | GENCTR 7 then still 7; TRADDR toggled |
+| change-remove-host4 | CHANGE remove | NUMREC 3, THDLPL 4136, GENCTR 8 |
+| reset-retained | RESET, READ header | GENCTR and entries unchanged |
+| config-single-host | CONFIG mode 2 | GENCTR 0, NUMREC 1, THDLPL 2056 |
+| config-edge, changes ×2 | CONFIG mode 3, modify ×2 | GENCTR FFFF…FEh → FFFF…FFh → 0 |
+| config-baseline-no-ios | IOS 0, OT 1 read | abort 02h; byte reads still work |
+| config-baseline-restore | CONFIG baseline | NUMREC 3, THDLPL 4136, GENCTR 5 |
+
+The full programs are clean 40 ops, stress 48 deterministic ops (seed 489, mixing reads at TEL-walked bases, changes, config loads, resets and malformed reads) and faults 25 ops in 18 named sequences: 113 ops, 2902 cycles in total, longest span 274. Every op compares err, code, SCT, the full returned unit byte for byte, NUMREC, the pending flag, THDLPL and GENCTR against the Python twin, and read successes also compare the streamed dword count and the single `data_last_o`.
+
+### 9. Fault injection: what catches what
+
+- Wrong LID (70h or 72h): aborts 09h Invalid Log Page, distinct from every field error — both are real neighbouring pages, so the distinction is load-bearing, not pedantry.
+- Bad NSID, LSP, LSI, CSI or UUID Index: each aborts 02h in the DUT legality chain and in the twin, before any offset is examined.
+- OT 1 with IOS clear: aborts; the same read by byte offset succeeds, proving IOS gates only index mode.
+- Unaligned LPO, LPO exactly at THDLPL, and LPO far past it: all abort; index NUMREC+1 aborts because the header plus NUMREC entries are the only structures.
+- Add twice, remove absent, add in single-host mode: abort 02h, and GENCTR and THDLPL do not move — a failed change is not a change.
+- Aborted read with a pending event: the flag survives, so the reader still learns the host set changed.
+- Reserved op codes 5 and 7: abort 02h with span 3.
+- Checker mutations (RECFMT 1, HDLPF non-zero, header/entry reserved bytes, THDLPL too large, NUMREC too large, truncation, TRTYPE 0, ADRFAM 5, EFLAGS non-zero, TEL below the 1032 base, TEL not a dword multiple, NUMEXAT 0 with an EXAT-length TEL, empty HOSTNQN) are rejected by the independent parser, proving the walk arithmetic has teeth even where the DUT's worked pages cannot express the fault.
+
+### 10. Reading an SBY verdict
+
+When SBY is available, `./run_sby_nvme_host_discovery_log.sh` runs the prove task at depth 822. A pass means the 17 asserts hold for every input sequence the assume allows up to that depth — in particular that no sequence of reads, changes, resets and config loads can make NUMREC, THDLPL and the TEL-walked bases disagree, move GENCTR by anything but one per real change (or at all for a no-change), clear the pending event on an RAE or aborted read, return more than the 1088-byte cap, or pulse done at the wrong cycle. A counterexample trace should be read from the first `op_start`: the wrapper's snapshot registers name the op and the GENCTR/NUMREC/THDLPL at acceptance, and the mirror registers name the expected state at the failing done cycle. Covers are reachability witnesses, not proofs; if a cover is unreachable the corresponding assert is vacuous for that scenario and the twin programs, not the proof, are the evidence. Until SBY runs, treat the formal wrapper as staged and the twin-plus-replay evidence in section 7 as the topic's actual verification result.
+
+### 11. Pitfalls
+
+- **Fixed-stride entry walks.** The single most likely reader bug: assuming every host entry is the same size. Bases come from accumulating TEL, and a reader that strides 1032 (or, worse, the 1024 of #488) lands inside the EXAT list of the first extended entry and parses attribute bytes as a host.
+- **Sizing the buffer from NUMREC.** NUMREC counts entries; only THDLPL sizes the page. Allocating 1024 × (1 + NUMREC) under-allocates by the EXAT bytes plus 8 bytes per entry.
+- **Trusting TEL without bounding it.** TEL is data from the page: a checker must verify TEL at least 1032, dword-multiple, inside THDLPL, and that the walk lands exactly on THDLPL after NUMREC entries, before following it anywhere.
+- **Caching entries without GENCTR.** The page is a snapshot of a changing host set. Read the header, read the entries, re-check GENCTR; a mismatch means torn data, and the async event plus RAE discipline is how you learn to re-read at all.
+- **Clearing the event on any read.** Only a successful Get Log Page without RAE clears the pending event. Clearing on abort, or ignoring RAE, drops notifications silently.
+- **Inventing HDLPF, EFLAGS or EXAT meanings.** Fields whose bit layout you have not verified get carried, reported and checked against their known twin value — never decoded by guesswork. A guessed flag meaning becomes training data someone else's checker trusts.
+- **Parsing TRADDR without ADRFAM.** The same ASCII bytes mean different things per address family, and HOSTNQN identifies the host while TRADDR merely locates it — keying a host table by address breaks the moment the address changes, which the twin's modify op models.
+- **Assuming NUMREC or THDLPL is stable.** Hosts appear and disappear; offsets and index bounds are only valid against the header you just read, and the twin's remove-then-read fault shows the page shrinking under a stale offset.
+- **Reserved-field trust.** Most of each entry is reserved or ASCII padding; a parser must ignore reserved bytes today and a checker must flag them non-zero today, so a future revision can claim them without breaking readers. RECFMT is the version gate for exactly that evolution.
+
+### Summary
+
+The Host Discovery Log Page (LID 71h) is a 1024-byte header (GENCTR, NUMREC, RECFMT, HDLPF, THDLPL) plus NUMREC variable-length host entries (transport, address family, HOSTNQN, transport address, TSAS, then TEL/NUMEXAT and an opaque EXAT list on a 1032-byte base); proving a checker for it means proving the TEL walk and THDLPL arithmetic, GENCTR increment-and-wrap, the async-event/RAE handshake, honest non-decoding of HDLPF/EFLAGS/EXAT internals, and Get Log Page legality including IOS-gated index reads at TEL-walked bases — which this topic does with a Python twin, an independent byte parser with mutation teeth, an original SystemVerilog DUT replayed under Verilator and Icarus over 113 ops, and a staged SBY proof at depth 822 whose verdict is honestly not yet claimed.
+
+### Code
+
+```systemverilog
+<!-- NVME-HOST-DISCOVERY-LOG-VERBATIM:tb_formal_nvme_host_discovery_log.sv -->
+```
+
+```systemverilog
+<!-- NVME-HOST-DISCOVERY-LOG-VERBATIM:tb_nvme_host_discovery_log.sby -->
+```
+
+```sh
+<!-- NVME-HOST-DISCOVERY-LOG-VERBATIM:run_sby_nvme_host_discovery_log.sh -->
+```
+
+```python
+<!-- NVME-HOST-DISCOVERY-LOG-VERBATIM:nvme_host_discovery_log_model.py -->
+```
+
+```python
+<!-- NVME-HOST-DISCOVERY-LOG-VERBATIM:formal_nvme_host_discovery_log_verification_model.py -->
+```
+
+```python
+<!-- NVME-HOST-DISCOVERY-LOG-VERBATIM:nvme_host_discovery_log_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-HOST-DISCOVERY-LOG-VERBATIM:tb_dut_nvme_host_discovery_log.sv -->
+```
+
+```systemverilog
+<!-- NVME-HOST-DISCOVERY-LOG-VERBATIM:tb_sim_nvme_host_discovery_log.sv -->
+```
+
+### Sources
+
+- libnvme man pages — `nvme_host_discovery_log` (GENCTR/NUMREC/RECFMT/HDLPF/THDLPL header, reserved bytes, host extended discovery entries follow) and `nvme_host_ext_discovery_log` (TRTYPE/ADRFAM/EFLAGS/HOSTNQN/TRADDR/TSAS/TEL/NUMEXAT entry layout, 1032-byte base entry, EXAT list from byte 1032, THDLPL is 1024 plus the sum of entry TELs). Verified first-hand 2026-12-10. HDLPF and host-entry EFLAGS bit meanings and EXAT internal layout were not in hand and are deliberately not decoded in this topic.
+- Topic #488 (Formal NVMe Discovery Log Page verification) — the neighbouring LID 70h page, TRTYPE/ADRFAM values, GENCTR/async-event/RAE discipline and the twin file set this topic adapts; its fixed 1024-byte entries are the deliberate contrast with the TEL walk here.
+- Topic #475 (Formal NVMe Supported Log Pages verification) — IOS/LSUPP and Get Log Page legality.
+
+## Formal NVMe AVE Discovery Log Page verification — proving the AVE Discovery Log Page (Log Identifier 72h), the AVE discovery entries, and the testbench for proving AVE discovery reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe AVE Discovery Log Page verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe AVE Discovery Log Page verification (topic #490) follows #488 (Discovery Log Page 70h) and #489 (Host Discovery Log Page 71h) in the formal NVMe log-page family and proves the rules of the AVE Discovery Log Page (Log Identifier 72h). AVE is the Authentication Verification Entity of DH-HMAC-CHAP authentication: rather than every host and subsystem provisioning each other's verification keys pairwise — a provisioning matrix that grows with the product of hosts and subsystems — an AVE holds the verification keys centrally, and a host or controller that needs a key verified must first discover where an AVE is reachable. That discovery is this page: each entry names one AVE by its AVENQN and lists the transport records (address family, service identifier, transport address) it can be reached on. Reach for this topic when a discovery service must report its AVEs correctly, when a reader must walk entries whose length is a count of nested records rather than a constant, or when a checker must prove the generation counter, total-length and asynchronous-event handshake that keep a reader's view of the AVE set fresh. The DUT is `nvme_ave_discovery_log`, an original checker written for the wiki — no copied IP — holding one of three worked configurations (baseline with three AVE entries carrying 2, 1 and 3 transport records, plus an addable fourth; single-AVE; and edge with the generation counter two steps from rollover) and answering five op kinds: `READ` (Get Log Page, dwords streamed), `CONFIG` (test-only configuration load), `CHANGE` (test-only AVE-change stimulus: add, remove, modify, no-change), `SUMMARY` (a 64-byte twin AVE-discovery block) and `RESET` (test-only, state retained). Reserved op codes abort.
+
+### 1. The page structure: a 1024-byte header plus nested variable-length entries
+
+| Field | Bytes | Meaning | Special values |
+| --- | --- | --- | --- |
+| Generation Counter (GENCTR) | 7:0 | version of the AVE discovery information | starts at 0, +1 per change, wraps FFFF…Fh → 0 |
+| Number of Records (NUMREC) | 15:8 | AVE entries contained in the log | entries follow the header |
+| Record Format (RECFMT) | 17:16 | format of the records | 0 for this format |
+| Reserved | 19:18 | — | zero |
+| Total AVE Discovery Log Page Length (TADLPL) | 23:20 | whole page length in bytes | 1024 + sum of entry TELs |
+| Reserved | 1023:24 | — | zero |
+
+| Entry field | Bytes | Meaning | Special values |
+| --- | --- | --- | --- |
+| Total Entry Length (TEL) | 3:0 | this entry's total bytes | 232 + 20 × NUMATR |
+| AVE NQN (AVENQN) | 227:4 | AVE qualified name, ASCII | NUL-padded, 224-byte field |
+| Number of AVE Transport Records (NUMATR) | 228 | transport records following | at least 1 in worked pages |
+| Reserved | 231:229 | — | zero |
+| AVE Transport Record (ATR) list | from 232 | NUMATR records, 20 bytes each | walked by count |
+
+| ATR field | Bytes | Meaning | Special values |
+| --- | --- | --- | --- |
+| AVE Address Family (AVEADRFAM) | 0 | address family for AVETRADDR | twin values 1 and 2, not decoded |
+| Reserved | 1 | — | zero |
+| AVE Transport Service Identifier (AVETRSVCID) | 3:2 | transport service identifier | twin value 4420, not decoded |
+| AVE Transport Address (AVETRADDR) | 19:4 | transport address, 16 bytes | encoding per family, twin values |
+
+The structural break from both neighbours is nesting. A Discovery entry (#488) is a fixed 1024 bytes; a host entry (#489) is a 1032-byte base plus an opaque extended-attribute tail, so its TEL is data a reader must trust and bound. An AVE entry's TEL is neither fixed nor free: it is exactly 232 + 20 × NUMATR, because the variable part is a counted list of fixed 20-byte transport records. That gives the checker a stronger invariant than either neighbour — TEL and NUMATR must agree arithmetically, so a page where they disagree is corrupt even if the walk happens to land on TADLPL, and the independent parser rejects both directions of that disagreement as separate mutations. Entry bases are still a walk: 1024, then 1024 + TEL of entry 0, then plus TEL of entry 1, and TADLPL in the header is the walk's end. The worked baseline makes this concrete: an AVE with two transport records (TEL 272), an AVE with one (TEL 252) and an AVE with three (TEL 292) sit at bases 1024, 1296 and 1548, and TADLPL is 1840. A fourth single-record AVE entry exists only after a `CHANGE` add, growing TADLPL to 2092 — exactly the new entry's TEL, which the independent checker asserts arithmetically. All fields are little-endian; AVENQN is NUL-padded ASCII in a 224-byte field (note: 224, not the 256 of the neighbouring pages' NQN fields — the entry layout is its own), and a parser must stop at the first NUL and flag non-zero padding.
+
+### 2. GENCTR, TADLPL, the async event, and RAE: how a reader stays fresh
+
+GENCTR is the page's version number, with the same discipline as #488 and #489: it starts at 0, increments by one for each change to the AVE discovery information, and rolls over from FFFF_FFFF_FFFF_FFFFh to 0 rather than saturating, because equality is what matters — a reader that re-reads the header and sees the same GENCTR knows nothing changed, and the twin's no-change `CHANGE` kind proves a non-change must not bump it. TADLPL is the second header fact a reader needs before allocating anything: NUMREC alone does not size the page, because entries vary with their record counts, so the header-first flow is read 24 bytes (GENCTR, NUMREC, RECFMT, TADLPL), size the buffer as TADLPL, read the entries by walking TEL from offset 1024 and each entry's records by NUMATR from entry offset 232, then re-check GENCTR — if it moved mid-read, the entries are a torn snapshot and the reader starts over. That re-check matters more here than on the subsystem pages: an AVE set that changes under a reader means authentication attempts aimed at an AVE that may no longer be reachable, or missing the AVE that replaced it. When the information does change, the pending asynchronous-event flag sets; a successful Get Log Page clears it unless the Retain Asynchronous Event (RAE) bit in CDW10 is set, and an aborted read leaves it set, because clearing on abort would silently drop the only notification that the AVE set changed. The edge configuration starts GENCTR at FFFF…FEh so two modify changes walk it through FFFF…FFh to exactly 0, proving the wrap in both the twin and the DUT.
+
+### 3. What this topic deliberately does not decode
+
+Three parts of the layout are carried but not interpreted, and the distinction is load-bearing. AVEADRFAM values, the AVETRSVCID assignment and the AVETRADDR encoding per address family do not have a verified value layout in hand for this topic, so no assignment is invented for them: the worked pages use labelled twin values — AVEADRFAM 1 with a 4-byte address in the first four AVETRADDR bytes and the rest zero, AVEADRFAM 2 with a full 16-byte address, AVETRSVCID 4420 — the DUT drives exactly those, and the independent parser checks the twin values (family in the worked set, service identifier non-zero, address non-zero, a family-1 address confined to its first four bytes) rather than claiming they are the specification's assignments. What is checked structurally is the arithmetic that makes the nested walk safe, stated as worked-page rules: TEL equals 232 + 20 × NUMATR exactly, NUMATR is at least 1, TADLPL equals 1024 plus the sum of TELs, and walking NUMREC entries by TEL lands exactly on TADLPL — never short, never past. AVENQN is checked as printable non-empty ASCII with zero padding, and every reserved byte (header 19:18 and 1023:24, entry 231:229, ATR byte 1) must be zero, so a future revision can claim those bytes without breaking readers; RECFMT is the version gate for exactly that evolution.
+
+### 4. Get Log Page legality in the twin
+
+A wrong LID aborts Invalid Log Page (09h, SCT 0) — including both neighbours, 70h (the Discovery Log Page of #488) and 71h (the Host Discovery Log Page of #489), because each is a real page with a different entry shape and confusing them is exactly the fault the distinct code exists to surface: a reader that parses AVE entries with the host-entry layout reads TEL where it expects a transport type. Every other legality failure aborts Invalid Field in Command (02h). CDW10 packs NUMDL in bits 31:16 (0-based dword count), RAE at bit 15, LSP in bits 14:8 and LID in bits 7:0; CDW11 packs LSI in bits 31:16 and NUMDU in bits 15:0; CDW14 packs CSI in bits 31:24, OT at bit 23 and UUID Index in bits 6:0. The twin requires NSID 0h or FFFFFFFFh and LSP, LSI, CSI and UUID Index all 0 (labelled twin-strict where the specification is silent). Byte offsets are dword-aligned and must land inside the current TADLPL — note "current": after a `CHANGE` removal the same offset that read the fourth AVE aborts, because the page shrank. Index offsets (OT 1, gated by the IOS bit from the LID Supported and Effects structure) name whole structures: index 0 is the header, index i is entry i−1 at its TEL-walked base with that entry's TEL bytes available, and an index past NUMREC aborts. NUMD past the available bytes is clamped, and the twin additionally caps one op at 1088 bytes — a labelled twin narrowing, chosen so the whole 1024-byte header or any single entry (at most 292 bytes in the worked pages) fits one transfer while still proving the clamp; no undefined bytes are ever returned.
+
+### 5. The DUT and the twin rules
+
+The DUT holds the mode, IOS bit, GENCTR, the pending-event flag, whether the fourth AVE entry is present, and whether entry 0 has been modified (its first transport record's address byte 3 toggled — an AVE address change). Entry bases, TELs and TADLPL are pure functions of mode and the extra-entry flag, and the page-byte function resolves a byte offset to an entry by comparing against the TEL-walked bases and to a transport record by comparing against the 20-byte record boundaries at entry offsets 232, 252 and 272 — never by division or shifting, the hardware shape of the nested walk. `READ` streams the returned slice one dword per cycle with `data_valid_o` and `data_last_o` on the final word; span is 2 + dwords on success and 2 on abort, so a whole three-record entry takes 75 cycles and a capped read 274. The returned unit is registered at the execute edge — computed once per op rather than combinationally — which is both the honest hardware shape and what keeps Icarus replay fast. `CHANGE` kinds 0–2 are real changes (GENCTR increments with wrap, pending flag sets, TADLPL follows the entry set); kind 3 is a no-change event that succeeds and changes nothing; adding twice, removing an absent entry, or adding in single-AVE mode aborts 02h and bumps nothing. `CONFIG` loads a worked configuration (mode 0 keeps state). `RESET` changes nothing — GENCTR, entries and the pending flag are retained, a labelled twin rule. `SUMMARY` returns the 64-byte AVE-discovery block (span 2): NUMREC, TADLPL, mode, IOS, pending flag, extra/modified, GENCTR, and per-entry TEL, NUMATR and first-record AVEADRFAM/AVETRSVCID read back through the same page-byte function at each TEL-walked base, with slots guarded by NUMREC so an absent entry reports zeros. `done_o` is a registered pulse in the cycle after work completes, carrying the verdict, the returned unit and its length, NUMREC, TADLPL, GENCTR and the pending flag.
+
+### 6. Properties and SVA
+
+The formal wrapper mirrors mode, IOS, GENCTR, the pending flag, extra and modified independently, latches a reference verdict at `op_start`, and checks the DUT at `done_o` with 17 asserts, 1 assume and 19 covers. The assume is only that the driver holds the setup stable while an op is busy; no legality is assumed. The asserts pin the status shape (code 00h, 02h or 09h, SCT 0, err agrees with code), the reference verdict and code, unit length (never past the 1088-byte cap), abort units of length 0, mode/NUMREC/TADLPL consistency against the mirror's own TEL arithmetic, the GENCTR and pending-flag mirrors, the header fields byte-for-byte on a header read (GENCTR, NUMREC, RECFMT 0, reserved 19:18 zero, TADLPL), entry 0's TEL (272 in baseline, 252 otherwise) with its AVENQN prefix and NUMATR, the three-record entry at base 1548 (TEL 292, NUMATR 3), summary length 64, read-success length non-zero, `data_last_o` implying `data_valid_o`, exact done timing, no done in reset, reserved op codes aborting, a real change bumping GENCTR by exactly one and setting the pending flag, and a no-change leaving GENCTR untouched. Covers witness read success and both abort codes, index reads, the whole 292-byte three-record entry, a capped 1088-byte read, the single-AVE and edge configurations, change success and abort, summary, reset retention, GENCTR rollover to 0, the baseline and extra-added TADLPL shapes, the pending flag cleared by a read, and a baseline op in flight. The structural invariants — reserved-zero across header, entries and records, RECFMT 0, TADLPL matching the TEL walk, the TEL = 232 + 20 × NUMATR identity, AVENQN printable with zero padding, twin transport-record values — are proven over every worked page by the independent Python checker, which parses the bytes without reusing the encoder and rejects fourteen mutations.
+
+### 7. Engines, depth, and the honesty note
+
+The `.sby` file stages a SymbiYosys prove run at depth 822, three times the 274-cycle longest span, the same 3× rule as the earlier formal NVMe topics. SBY and Yosys are not installed in this environment, so no SBY verdict is claimed anywhere in this topic; the run script fails honestly until SBY exists. What was actually run on 2026-12-10: the Python twin and checker (65 checks, 0 violations, 14/14 mutations caught); an Icarus Verilog 12.0 replay of all 113 ops with 0 mismatches; lint clean at default and `-Wall` for the DUT alone and for wrapper plus DUT under Verilator 5.020 (the Verilator simulation build was OOM-killed in this environment, so no Verilator replay is claimed); and a negative control in which one expected GENCTR was flipped and the replay failed with exactly 1 mismatch.
+
+### 8. Worked example: the clean program
+
+| Op | Action | Result |
+| --- | --- | --- |
+| summary-baseline | SUMMARY | 64 bytes, NUMREC 3, TADLPL 1840, GENCTR 11 |
+| header-fields / header-whole | READ 6 / 256 dwords at 0 | GENCTR 11, NUMREC 3, TADLPL 1840; span 258 whole |
+| entry0-ave1-whole | READ 68 dwords at 1024 | whole 272-byte two-record AVE entry |
+| entry0-atr-list | READ at 1256 | both transport records of entry 0 |
+| entry1-ave2 | READ 63 dwords at 1296 | single-record AVE at the TEL-walked base |
+| entry2-ave3-whole | READ 73 dwords at 1548 | whole 292-byte three-record entry, span 75 |
+| index-entry3-ave3 / index-header | OT 1, index 3 / 0 | three-record entry whole; header fields |
+| capped-read-at-zero | READ 512 dwords at 0 | clamped to the 1088-byte cap, span 274 |
+| change-add-ave4 | CHANGE add | NUMREC 4, TADLPL 2092, GENCTR 12, event pending |
+| header-after-add (RAE) | READ with RAE | GENCTR 12, NUMREC 4, event retained |
+| entry3-ave4 | READ at 1840 | fourth AVE entry |
+| read-clears-aen | plain READ | pending flag cleared |
+| change-modify / change-noop | CHANGE modify, then no-change | GENCTR 13 then still 13; ATR address toggled |
+| change-remove-ave4 | CHANGE remove | NUMREC 3, TADLPL 1840, GENCTR 14 |
+| reset-retained | RESET, READ header | GENCTR and entries unchanged |
+| config-single-ave | CONFIG mode 2 | GENCTR 0, NUMREC 1, TADLPL 1276 |
+| config-edge, changes ×2 | CONFIG mode 3, modify ×2 | GENCTR FFFF…FEh → FFFF…FFh → 0 |
+| config-baseline-no-ios | IOS 0, OT 1 read | abort 02h; byte reads still work |
+| config-baseline-restore | CONFIG baseline | NUMREC 3, TADLPL 1840, GENCTR 11 |
+
+The full programs are clean 40 ops, stress 48 deterministic ops (seed 490, mixing reads at TEL-walked bases, changes, config loads, resets and malformed reads) and faults 25 ops in 18 named sequences: 113 ops, 2134 cycles in total, longest span 274. Every op compares err, code, SCT, the full returned unit byte for byte, NUMREC, the pending flag, TADLPL and GENCTR against the Python twin, and read successes also compare the streamed dword count and the single `data_last_o`.
+
+### 9. Fault injection: what catches what
+
+- Wrong LID (70h or 71h): aborts 09h Invalid Log Page, distinct from every field error — both are real neighbouring pages, so the distinction is load-bearing, not pedantry.
+- Bad NSID, LSP, LSI, CSI or UUID Index: each aborts 02h in the DUT legality chain and in the twin, before any offset is examined.
+- OT 1 with IOS clear: aborts; the same read by byte offset succeeds, proving IOS gates only index mode.
+- Unaligned LPO, LPO exactly at TADLPL, and LPO far past it: all abort; index NUMREC+1 aborts because the header plus NUMREC entries are the only structures.
+- Add twice, remove absent, add in single-AVE mode: abort 02h, and GENCTR and TADLPL do not move — a failed change is not a change.
+- Aborted read with a pending event: the flag survives, so the reader still learns the AVE set changed.
+- Reserved op codes 5 and 7: abort 02h with span 3.
+- Checker mutations (RECFMT 1, header/entry/record reserved bytes, TADLPL too large, NUMREC too large, truncation, TEL below the 232 base, TEL disagreeing with NUMATR in both directions, AVEADRFAM outside the twin set, AVETRSVCID 0, empty AVENQN) are rejected by the independent parser, proving the nested-walk arithmetic has teeth even where the DUT's worked pages cannot express the fault.
+
+### 10. Reading an SBY verdict
+
+When SBY is available, `./run_sby_nvme_ave_discovery_log.sh` runs the prove task at depth 822. A pass means the 17 asserts hold for every input sequence the assume allows up to that depth — in particular that no sequence of reads, changes, resets and config loads can make NUMREC, TADLPL and the TEL-walked bases disagree, move GENCTR by anything but one per real change (or at all for a no-change), clear the pending event on an RAE or aborted read, return more than the 1088-byte cap, or pulse done at the wrong cycle. A counterexample trace should be read from the first `op_start`: the wrapper's snapshot registers name the op and the GENCTR/NUMREC/TADLPL at acceptance, and the mirror registers name the expected state at the failing done cycle. Covers are reachability witnesses, not proofs; if a cover is unreachable the corresponding assert is vacuous for that scenario and the twin programs, not the proof, are the evidence. Until SBY runs, treat the formal wrapper as staged and the twin-plus-replay evidence in section 7 as the topic's actual verification result.
+
+### 11. Pitfalls
+
+- **Fixed-stride entry walks.** Assuming every AVE entry is the same size, or striding by the 1024 of #488 or the 1032 of #489, lands inside a transport-record list and parses record bytes as an AVENQN. Bases come from accumulating TEL.
+- **Trusting TEL without NUMATR, or NUMATR without TEL.** The identity TEL = 232 + 20 × NUMATR is the page's strongest structural check: verify both fields against each other and against TADLPL before following either, because a corrupt count walks the record list into the next entry.
+- **Sizing the buffer from NUMREC.** NUMREC counts entries; only TADLPL sizes the page. Allocating from NUMREC alone under-allocates by every transport record past the first.
+- **Reading AVENQN as a 256-byte field.** The neighbouring pages put NQNs in 256-byte fields; AVENQN is 224 bytes, and NUMATR sits at entry offset 228, not where a copied host-entry parser would look for anything.
+- **Caching entries without GENCTR.** The page is a snapshot of a changing AVE set. Read the header, read the entries, re-check GENCTR; a mismatch means torn data, and the async event plus RAE discipline is how you learn to re-read at all. Authenticating against a stale AVE address is the failure this prevents.
+- **Clearing the event on any read.** Only a successful Get Log Page without RAE clears the pending event. Clearing on abort, or ignoring RAE, drops notifications silently.
+- **Inventing AVEADRFAM, AVETRSVCID or AVETRADDR meanings.** Value layouts you have not verified get carried as labelled twin values and checked structurally — never decoded by guesswork. A guessed address-family meaning becomes training data someone else's checker trusts, and an authentication path aimed by a guessed encoding fails closed at best.
+- **Keying an AVE table by address.** AVENQN identifies the AVE while its transport records merely locate it, and one AVE has several records; the twin's modify op models an address change under a stable name.
+- **Reserved-field trust.** A parser must ignore reserved bytes today and a checker must flag them non-zero today, so a future revision can claim them without breaking readers. RECFMT is the version gate for exactly that evolution.
+
+### Summary
+
+The AVE Discovery Log Page (LID 72h) is a 1024-byte header (GENCTR, NUMREC, RECFMT, TADLPL) plus NUMREC variable-length AVE entries (TEL, AVENQN, NUMATR, then NUMATR 20-byte transport records of AVEADRFAM, AVETRSVCID and AVETRADDR, with TEL exactly 232 + 20 × NUMATR); proving a checker for it means proving the nested TEL/NUMATR walk and TADLPL arithmetic, GENCTR increment-and-wrap, the async-event/RAE handshake, honest non-decoding of the transport-record value assignments, and Get Log Page legality including IOS-gated index reads at TEL-walked bases — which this topic does with a Python twin, an independent byte parser with mutation teeth, an original SystemVerilog DUT replayed under Icarus over 113 ops, and a staged SBY proof at depth 822 whose verdict is honestly not yet claimed.
+
+### Code
+
+```systemverilog
+<!-- NVME-AVE-DISCOVERY-LOG-VERBATIM:tb_formal_nvme_ave_discovery_log.sv -->
+```
+
+```systemverilog
+<!-- NVME-AVE-DISCOVERY-LOG-VERBATIM:tb_nvme_ave_discovery_log.sby -->
+```
+
+```sh
+<!-- NVME-AVE-DISCOVERY-LOG-VERBATIM:run_sby_nvme_ave_discovery_log.sh -->
+```
+
+```python
+<!-- NVME-AVE-DISCOVERY-LOG-VERBATIM:nvme_ave_discovery_log_model.py -->
+```
+
+```python
+<!-- NVME-AVE-DISCOVERY-LOG-VERBATIM:formal_nvme_ave_discovery_log_verification_model.py -->
+```
+
+```python
+<!-- NVME-AVE-DISCOVERY-LOG-VERBATIM:nvme_ave_discovery_log_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-AVE-DISCOVERY-LOG-VERBATIM:tb_dut_nvme_ave_discovery_log.sv -->
+```
+
+```systemverilog
+<!-- NVME-AVE-DISCOVERY-LOG-VERBATIM:tb_sim_nvme_ave_discovery_log.sv -->
+```
+
+### Sources
+
+- libnvme man pages — `nvme_ave_discover_log` (GENCTR/NUMREC/RECFMT/TADLPL header, reserved bytes, AVE discovery entries follow), `nvme_ave_discover_log_entry` (TEL/AVENQN 224 bytes/NUMATR entry layout, transport-record list from byte 232) and `nvme_ave_tr_record` (AVEADRFAM/AVETRSVCID/AVETRADDR 20-byte record). Verified first-hand 2026-12-10. AVEADRFAM values, AVETRSVCID assignment and AVETRADDR encoding were not in hand and are deliberately carried as labelled twin values in this topic.
+- SNIA SDC 2022, Scaling NVMe over IP Fabric Security — AVE as the Authentication Verification Entity for DH-HMAC-CHAP, centralising verification keys instead of pairwise provisioning. Verified first-hand 2026-12-10.
+- Topic #489 (Formal NVMe Host Discovery Log Page verification) — the neighbouring LID 71h page, GENCTR/async-event/RAE discipline and the twin file set this topic adapts; its opaque-tail TEL is the deliberate contrast with the counted-record TEL here.
+- Topic #475 (Formal NVMe Supported Log Pages verification) — IOS/LSUPP and Get Log Page legality.
+
+## Formal NVMe Pull Model DDC Request log verification — proving the Pull Model DDC Request log page (Log Identifier 73h), the DDC request entries, and the testbench for proving pull-model DDC request reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Pull Model DDC Request log verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Pull Model DDC Request log verification (topic #491) follows #488 (Discovery Log Page 70h), #489 (Host Discovery Log Page 71h) and #490 (AVE Discovery Log Page 72h) in the formal NVMe log-page family and proves the rules of the Pull Model DDC Request log page (Log Identifier 73h). The structural break from its three neighbours is direction. Those pages are lists a host or controller reads to learn something — which subsystems exist, which hosts exist, where an Authentication Verification Entity is reachable. This page is a request: a pull model Direct Discovery controller (DDC) does not send commands, so when it needs a Centralized Discovery controller (CDC) to do something — fetch, install or remove a ZoneGroup, or send it a discovery log page — it raises a Pull Model DDC Request asynchronous event (Asynchronous Event Information F3h), the CDC answers with a Get Log Page command for LID 73h, and the returned page tells the CDC what operation is being requested and with what parameters. Reach for this topic when a discovery controller must act on a pull model DDC's behalf without ever losing, misreading or misattributing the request, or when a checker must prove that the operation identifier, the total length and the operation parameters agree before any zoning state is touched. The DUT is `nvme_pull_model_ddc_req_log`, an original checker written for the wiki — no copied IP — holding one pending request in one of three worked configurations (GAZ, Discovery Log Page Request, AAZ) and answering five op kinds: `READ` (Get Log Page, dwords streamed), `CONFIG` (test-only configuration load), `REQUEST` (test-only DDC stimulus selecting any of the four operations and a worked variant), `SUMMARY` (a 64-byte twin request block) and `RESET` (test-only, state retained). Reserved op codes abort.
+
+### 1. The page structure: an 8-byte header plus operation specific parameters
+
+| Field | Bytes | Meaning | Special values |
+| --- | --- | --- | --- |
+| Operation Request Identifier (ORI) | 0 | operation the DDC requests of the CDC | 1 GAZ, 2 AAZ, 3 RAZ, 4 Discovery Log Page Request; 0 and all others reserved |
+| Reserved | 3:1 | — | zero |
+| Total Pull Model DDC Request Log Page Length (TPDRPL) | 7:4 | whole page length in bytes | 266 for ORI 1–3, 12 for ORI 4 |
+| Operation Specific Parameters (OSP) | TPDRPL-1:8 | parameters for the ORI operation | layout is ORI-dependent, below |
+
+| Zoning OSP field (ORI 1/2/3) | OSP bytes | Meaning | Special values |
+| --- | --- | --- | --- |
+| Transaction ID (T_ID) | 3:0 | correlates the request with the follow-up commands | echoed in the Zoning Data Key |
+| ZoneGroup Originator (ZGORIG) | 227:4 | originator of the ZoneGroup, ASCII | NUL-padded, 224-byte field |
+| ZoneGroup Name (ZGNAME) | 257:228 | name of the ZoneGroup, ASCII | NUL-padded, 30-byte field |
+
+| Discovery OSP field (ORI 4) | OSP bytes | Meaning | Special values |
+| --- | --- | --- | --- |
+| Log Page Request Log Page Identifier (LPRLID) | 0 | log page the DDC wants sent | same format and semantics as Get Log Page LID; 71h retrieves Host Discovery |
+| Log Page Request Log Specific Parameter (LPRLSP) | 1 | log specific parameter for that page | same format and semantics as Get Log Page LSP |
+| Reserved | 3:2 | — | zero |
+
+There is no GENCTR, no NUMREC and no entry walk on this page, because there is exactly one request and it is consumed, not versioned: the reader's freshness problem is replaced by a dispatch problem. ORI alone selects both the OSP layout and the page length, so the page's strongest structural invariant is the agreement of the three: ORI 1, 2 or 3 means a 258-byte zoning OSP and TPDRPL 266; ORI 4 means a 4-byte discovery OSP and TPDRPL 12; ORI 0 or 5 and above is reserved and must never be dispatched at all. A page where ORI and TPDRPL disagree is corrupt even if each field is individually plausible — a CDC that trusts TPDRPL 12 on a GAZ request truncates the ZoneGroup identity, and one that trusts TPDRPL 266 on a discovery request reads 254 bytes of whatever follows as parameters. The independent parser therefore rejects both directions of that disagreement as separate mutations. Note also that 266 is not a whole number of dwords: a whole-page read returns 67 dwords whose last dword carries two page bytes and two zero pad bytes, and the returned length is 266, not 268 — a checker that rounds the length up invents two bytes the DDC never sent. All fields are little-endian; ZGORIG and ZGNAME are NUL-padded ASCII (224 and 30 bytes — the same 224 width as #490's AVENQN, not the 256 of the subsystem and host pages), and a parser must stop at the first NUL and flag non-zero padding.
+
+### 2. The four operations and what the CDC does next
+
+ORI 1, Get Active ZoneGroup (GAZ): the DDC wants the named ZoneGroup definition from the CDC. The CDC completes it by issuing one or more Fabric Zoning Send (FZS) commands carrying the ZoneGroup fragments and a status, with the Zoning Data Key in Command Dword 10 set to the request's T_ID. ORI 2, Add/Replace Active ZoneGroup (AAZ): the DDC wants a ZoneGroup installed or replaced on the CDC, so the CDC first retrieves the definition from the DDC with one or more Fabric Zoning Receive (FZR) commands, then reports status with one FZS command; both carry the T_ID as their Zoning Data Key. ORI 3, Remove Active ZoneGroup (RAZ): the CDC removes the named ZoneGroup and reports status with one FZS command, again keyed by T_ID. ORI 4, Discovery Log Page Request: the DDC wants a discovery log page (LPRLID says which, with LPRLSP as its log specific parameter), and the CDC completes it with a Send Discovery Log Page (SDLP) command. The follow-up FZS/FZR payloads carry their own Operation Type values (7h GAZ data, 9h AAZ data, Ah AAZ status, Ch RAZ status) — distinct from ORI, and confusing the two namespaces is a real dispatch bug. Zoning completion status is one shared encoding: 0h Operation Successful, 1h Operation in Progress (non-final GAZ fragments), 2h Zoning Data Structure Not Found, 3h Zoning Data Structure Locked, 4h ZoneGroup Originator Invalid, 5h ZoneGroup Changed (a GAZ definition that moved mid-transfer), all others reserved. Two ordering rules matter to a checker: the receiver must not process ZoneGroup information until every fragment has arrived, and T_ID is the only correlation between the log page and the follow-up commands, so a CDC that drops or rewrites it strands the DDC waiting for a completion it cannot recognise. The twin's SUMMARY block carries a dispatch code per ORI (10 FZS, 11 FZR+FZS, 12 FZS, 13 SDLP) so the dispatch decision itself is checked, not just the page bytes.
+
+### 3. The F3h event, RAE, and request lifetime
+
+The request exists because of the event: Asynchronous Event Information F3h means "a pull model DDC is requesting a CDC to perform an operation", and the CDC's Get Log Page for LID 73h is how it learns which operation. In the twin, a `REQUEST` stimulus (or a `CONFIG` load) sets the pending-event flag, a successful Get Log Page clears it unless the Retain Asynchronous Event (RAE) bit in CDW10 is set, and an aborted read leaves it set — clearing on abort would silently drop the only notification that a DDC is waiting, and honouring RAE is what lets a CDC peek at the request before committing to the dispatch. That RAE discipline is the same one proved on #488–#490 and is labelled a twin rule where the F3h definition itself is silent. A new `REQUEST` replaces the pending request wholesale (ORI, variant, parameters) and re-sets the flag; there is no queue in the twin, matching the page format, which carries exactly one ORI. `RESET` retains the pending request and flag, a labelled twin rule: a checker must not assume a reset quietly cancels a DDC's outstanding ask. What the twin deliberately does not model is the CDC's zoning database itself — whether the named ZoneGroup exists, is locked, or belongs to the requesting DDC decides between status 0h, 2h, 3h and 4h, and that state lives on the CDC side of the follow-up commands, not in this page. The page-side checker proves the request is well-formed and dispatchable; the status semantics are stated above so the follow-up testbench knows what to drive.
+
+### 4. Get Log Page legality in the twin
+
+A wrong LID aborts Invalid Log Page (09h, SCT 0) — including 72h, the AVE Discovery neighbour, and 70h, because each is a real page with a different shape and confusing them is exactly the fault the distinct code exists to surface: a CDC that parses this page with the AVE entry layout reads ORI where it expects a generation counter. Every other legality failure aborts Invalid Field in Command (02h). CDW10 packs NUMDL in bits 31:16 (0-based dword count), RAE at bit 15, LSP in bits 14:8 and LID in bits 7:0; CDW11 packs LSI in bits 31:16 and NUMDU in bits 15:0; CDW14 packs CSI in bits 31:24, OT at bit 23 and UUID Index in bits 6:0. The twin requires NSID 0h or FFFFFFFFh and LSP, LSI, CSI and UUID Index all 0 (labelled twin-strict where the specification is silent). Byte offsets are dword-aligned and must land inside the current TPDRPL — note "current": after a discovery request replaces a zoning request the same offset 264 that read the ZGNAME tail aborts, because the page shrank from 266 to 12 bytes. Index offsets (OT 1, gated by the IOS bit from the LID Supported and Effects structure) name the two structures: index 0 is the 8-byte header, index 1 is the OSP at offset 8 with TPDRPL-8 bytes available, and an index past 1 aborts. NUMD past the available bytes is clamped, and the twin additionally caps one op at 272 bytes — a labelled twin narrowing, chosen so the whole 266-byte zoning page fits one transfer while still proving the clamp; no undefined bytes are ever returned, and the two pad bytes in the final dword are zeros that unit_len does not count.
+
+### 5. The DUT and the twin rules
+
+The DUT holds the mode, IOS bit, ORI, worked variant and the pending-event flag. TPDRPL and T_ID are pure functions of ORI and variant (zoning T_IDs 1001h/1002h/1003h for GAZ/AAZ/RAZ, plus 100h in variant 1; discovery LPRLID 70h, or 71h with LPRLSP 1 in variant 1; ZGNAME zonegroup-alpha, or zonegroup-beta in variant 1), and the page-byte function resolves a byte offset against the header, the zoning OSP fields at offsets 8, 12 and 236, or the discovery OSP at offset 8 — never by division or shifting. `READ` streams the returned slice one dword per cycle with `data_valid_o` and `data_last_o` on the final word; span is 2 + dwords on success and 2 on abort, so a whole zoning page takes 69 cycles and a whole discovery page 5. The returned unit is registered at the execute edge — computed once per op rather than combinationally — which is both the honest hardware shape and what keeps Icarus replay fast. `REQUEST` with aux above 1 aborts 02h and leaves the pending request untouched, because a malformed stimulus must not replace a good request with garbage. `CONFIG` loads a worked configuration (mode 0 keeps state). `SUMMARY` returns the 64-byte request block (span 2): ORI, TPDRPL, mode, IOS, pending flag, variant, T_ID, LPRLID/LPRLSP, dispatch code, and the ZGNAME read back through the same page-byte function so it cannot drift from the page. `done_o` is a registered pulse in the cycle after work completes, carrying the verdict, the returned unit and its length, ORI, TPDRPL, T_ID and the pending flag.
+
+### 6. Properties and SVA
+
+The formal wrapper mirrors mode, IOS, ORI, variant and the pending flag independently, latches a reference verdict at `op_start`, and checks the DUT at `done_o` with 17 asserts, 1 assume and 19 covers. The assume is only that the driver holds the setup stable while an op is busy; no legality is assumed. The asserts pin the status shape (code 00h, 02h or 09h, SCT 0, err agrees with code), the reference verdict and code, unit length (never past the 272-byte cap), abort units of length 0, mode/ORI/TPDRPL consistency against the mirror, the T_ID and pending-flag mirrors, the header fields byte-for-byte on a header read (ORI, reserved 3:1 zero, TPDRPL), the zoning OSP head (T_ID and the ZGORIG prefix), the discovery OSP (LPRLID in the worked set, reserved bytes zero), summary length 64, read-success length non-zero, `data_last_o` implying `data_valid_o`, exact done timing, no done in reset, reserved op codes aborting, a successful `REQUEST` setting the pending flag and landing on the requested ORI, and a bad-variant `REQUEST` leaving ORI untouched. Covers witness read success and both abort codes, index reads, the whole 266-byte zoning page and the whole 12-byte discovery page, the discovery and AAZ configurations, request success and abort, summary, reset retention, the RAZ variant T_ID, the baseline GAZ shape, the discovery variant LPRLID 71h, the pending flag cleared by a read, and a baseline op in flight. The structural invariants — ORI in 1..4, reserved-zero, TPDRPL matching ORI in both directions, ZGORIG/ZGNAME printable with zero padding, T_ID non-zero, LPRLID in the twin worked set — are proven over every worked page by the independent Python checker, which parses the bytes without reusing the encoder and rejects fourteen mutations.
+
+### 7. Engines, depth, and the honesty note
+
+The `.sby` file stages a SymbiYosys prove run at depth 207, three times the 69-cycle longest span, the same 3× rule as the earlier formal NVMe topics. SBY and Yosys are not installed in this environment, so no SBY verdict is claimed anywhere in this topic; the run script fails honestly until SBY exists. What was actually run on 2026-12-10: the Python twin and checker (61 checks, 0 violations, 14/14 mutations caught); an Icarus Verilog 12.0 replay of all 108 ops with 0 mismatches; lint clean at default and `-Wall` for the DUT alone and for wrapper plus DUT under Verilator 5.020; and a negative control in which one expected T_ID was flipped and the replay failed with exactly 1 mismatch.
+
+### 8. Worked example: the clean program
+
+| Op | Action | Result |
+| --- | --- | --- |
+| summary-gaz | SUMMARY | 64 bytes, ORI 1, TPDRPL 266, T_ID 1001h, event pending |
+| header-gaz / whole-gaz-page | READ 2 / 67 dwords at 0, RAE | ORI 1, TPDRPL 266; whole page, span 69, length 266 not 268 |
+| osp-gaz / zgorig-field / zgname-field | READ at 8 / 12 / 236, RAE | T_ID, ZGORIG and ZGNAME fields |
+| index-osp-gaz / index-header | OT 1, index 1 / 0, RAE | OSP whole; 8-byte header |
+| capped-read-at-zero | READ 512 dwords at 0, RAE | clamped to the 266-byte page |
+| read-clears-aen | plain READ | pending flag cleared |
+| request-aaz | REQUEST AAZ | ORI 2, T_ID 1002h, event pending again |
+| request-raz-variant | REQUEST RAZ variant 1 | ORI 3, T_ID 1103h, ZGNAME zonegroup-beta |
+| request-discovery | REQUEST discovery | ORI 4, TPDRPL 12, LPRLID 70h |
+| request-discovery-variant | REQUEST discovery variant 1 | LPRLID 71h, LPRLSP 1 |
+| reset-retained | RESET, READ header | request and flag unchanged |
+| config-discovery / config-aaz | CONFIG mode 2 / 3 | 12-byte discovery page; AAZ header |
+| config-gaz-no-ios | IOS 0, OT 1 read | abort 02h; byte reads still work |
+| config-gaz-restore | CONFIG baseline | ORI 1, TPDRPL 266, T_ID 1001h |
+
+The full programs are clean 35 ops, stress 48 deterministic ops (seed 491, mixing reads at field offsets, requests, config loads, resets and malformed reads) and faults 25 ops in 17 named sequences: 108 ops, 984 cycles in total, longest span 69. Every op compares err, code, SCT, the full returned unit byte for byte, ORI, the pending flag, TPDRPL and T_ID against the Python twin, and read successes also compare the streamed dword count and the single `data_last_o`.
+
+### 9. Fault injection: what catches what
+
+- Wrong LID (72h or 70h): aborts 09h Invalid Log Page, distinct from every field error — both are real neighbouring pages, so the distinction is load-bearing, not pedantry.
+- Bad NSID, LSP, LSI, CSI or UUID Index: each aborts 02h in the DUT legality chain and in the twin, before any offset is examined.
+- OT 1 with IOS clear: aborts; the same read by byte offset succeeds, proving IOS gates only index mode.
+- Unaligned LPO, LPO past the 266-byte zoning page, and LPO at 12 on the discovery page: all abort; index 2 aborts because header plus OSP are the only structures.
+- REQUEST with variant 2: aborts 02h and the pending ORI does not move — a malformed stimulus is not a new request.
+- Aborted read with a pending event: the flag survives, so the CDC still learns a DDC is waiting; an RAE read likewise retains it.
+- Reserved op codes 5 and 7: abort 02h with span 3.
+- Checker mutations (ORI 0, ORI 5, header reserved byte, TPDRPL too large, TPDRPL 12 on a zoning page, truncation, T_ID 0, empty or padded ZGORIG, empty or padded ZGNAME, LPRLID outside the twin set, discovery reserved byte, TPDRPL 266 on a discovery page) are rejected by the independent parser, proving the ORI/TPDRPL agreement has teeth even where the DUT's worked pages cannot express the fault.
+
+### 10. Reading an SBY verdict
+
+When SBY is available, `./run_sby_nvme_pull_model_ddc_req_log.sh` runs the prove task at depth 207. A pass means the 17 asserts hold for every input sequence the assume allows up to that depth — in particular that no sequence of reads, requests, resets and config loads can make ORI and TPDRPL disagree, replace a pending request on a malformed stimulus, clear the pending event on an RAE or aborted read, return more than the 272-byte cap, or pulse done at the wrong cycle. A counterexample trace should be read from the first `op_start`: the wrapper's snapshot registers name the op and the ORI/TPDRPL/T_ID at acceptance, and the mirror registers name the expected state at the failing done cycle. Covers are reachability witnesses, not proofs; if a cover is unreachable the corresponding assert is vacuous for that scenario and the twin programs, not the proof, are the evidence. Until SBY runs, treat the formal wrapper as staged and the twin-plus-replay evidence in section 7 as the topic's actual verification result.
+
+### 11. Pitfalls
+
+- **Treating the page as a list.** There is no GENCTR, NUMREC or entry walk to reuse from #488–#490. One ORI, one OSP, one dispatch; code that walks entries here parses ZGORIG bytes as lengths.
+- **Trusting TPDRPL without ORI, or ORI without TPDRPL.** The agreement (266 zoning, 12 discovery) is the page's strongest structural check. Verify both before dispatching, because each direction of disagreement corrupts a different field.
+- **Dispatching a reserved ORI.** ORI 0 and 5 and above are reserved, not "unknown but harmless". A CDC that guesses at a future operation touches zoning state on a request it does not understand.
+- **Dropping or rewriting T_ID.** It is the only correlation between the request and the FZS/FZR follow-ups, echoed as the Zoning Data Key. Lose it and the DDC cannot recognise its own completion.
+- **Confusing ORI with the follow-up Operation Type.** ORI 1/2/3/4 in the log page and OTYP 7h/9h/Ah/Ch in FZS/FZR payloads are different namespaces; a shared decode table dispatches the wrong operation.
+- **Rounding 266 up to 268.** The last dword is half pad. Lengths, buffer sizes and fragment arithmetic that use the rounded figure invent two bytes and misalign everything downstream.
+- **Reading ZGORIG as a 256-byte field.** It is 224 bytes and ZGNAME follows at OSP offset 228; a copied subsystem-page parser reads the name from inside the originator's padding.
+- **Clearing the event on any read.** Only a successful Get Log Page without RAE clears the pending F3h flag in the twin. Clearing on abort, or ignoring RAE, strands a waiting DDC silently.
+- **Processing ZoneGroup fragments early.** Neither side may act on a ZoneGroup until every fragment has arrived; status 5h exists precisely because the definition can change mid-transfer.
+- **Reserved-field trust.** A parser must ignore reserved bytes today and a checker must flag them non-zero today, so a future revision can claim them without breaking readers.
+
+### Summary
+
+The Pull Model DDC Request log page (LID 73h) is an 8-byte header (ORI, reserved, TPDRPL) plus operation specific parameters — a 258-byte zoning OSP (T_ID, ZGORIG, ZGNAME; TPDRPL 266) for GAZ/AAZ/RAZ or a 4-byte discovery OSP (LPRLID, LPRLSP; TPDRPL 12) — raised by a pull model DDC through the F3h asynchronous event because it cannot send commands itself; proving a checker for it means proving ORI/TPDRPL agreement in both directions, the T_ID correlation into the FZS/FZR follow-ups, the per-ORI dispatch (FZS, FZR+FZS, FZS, SDLP), the pending-event/RAE handshake, and Get Log Page legality including IOS-gated index reads of header and OSP — which this topic does with a Python twin, an independent byte parser with mutation teeth, an original SystemVerilog DUT replayed under Icarus over 108 ops, and a staged SBY proof at depth 207 whose verdict is honestly not yet claimed.
+
+### Code
+
+```systemverilog
+<!-- NVME-PULL-MODEL-DDC-REQ-LOG-VERBATIM:tb_formal_nvme_pull_model_ddc_req_log.sv -->
+```
+
+```systemverilog
+<!-- NVME-PULL-MODEL-DDC-REQ-LOG-VERBATIM:tb_nvme_pull_model_ddc_req_log.sby -->
+```
+
+```sh
+<!-- NVME-PULL-MODEL-DDC-REQ-LOG-VERBATIM:run_sby_nvme_pull_model_ddc_req_log.sh -->
+```
+
+```python
+<!-- NVME-PULL-MODEL-DDC-REQ-LOG-VERBATIM:nvme_pull_model_ddc_req_log_model.py -->
+```
+
+```python
+<!-- NVME-PULL-MODEL-DDC-REQ-LOG-VERBATIM:formal_nvme_pull_model_ddc_req_log_verification_model.py -->
+```
+
+```python
+<!-- NVME-PULL-MODEL-DDC-REQ-LOG-VERBATIM:nvme_pull_model_ddc_req_log_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-PULL-MODEL-DDC-REQ-LOG-VERBATIM:tb_dut_nvme_pull_model_ddc_req_log.sv -->
+```
+
+```systemverilog
+<!-- NVME-PULL-MODEL-DDC-REQ-LOG-VERBATIM:tb_sim_nvme_pull_model_ddc_req_log.sv -->
+```
+
+### Sources
+
+- NVM Express Base Specification Revision 2.4 (2026-07-31), section 5.2.13.3.6 — Pull Model DDC Request Log Page (LID 73h): ORI values 1 GAZ / 2 AAZ / 3 RAZ / 4 Discovery Log Page Request, reserved bytes 3:1, TPDRPL, OSP at TPDRPL-1:8. Section 8.3.2.3.8.3 — pull model GAZ/AAZ/RAZ/discovery flows, zoning OSP (T_ID, ZGORIG 227:4, ZGNAME 257:228), discovery OSP (LPRLID, LPRLSP, reserved), FZS/FZR/SDLP completion, T_ID echoed as Zoning Data Key, zoning status values 0h–5h. Figure 155 — Asynchronous Event Information F3h, Pull Model DDC Request. Verified first-hand 2026-12-10.
+- nvme-cli man pages — `nvme-get-log` LID list (0x73 pull-model-ddc-req) and `nvme-pull-model-ddc-req-log` (retrieve the log, `--rae` retain asynchronous event). Verified first-hand 2026-12-10.
+- Topic #490 (Formal NVMe AVE Discovery Log Page verification) — the neighbouring LID 72h page, async-event/RAE discipline and the twin file set this topic adapts; its counted-record entry walk is the deliberate contrast with the single-request dispatch here.
+- Topic #475 (Formal NVMe Supported Log Pages verification) — IOS/LSUPP and Get Log Page legality.
+
+## Formal NVMe Sanitize Namespace Status List Log verification — proving the Sanitize Namespace Status List log page (Log Identifier 7Fh), the namespace status entries, and the testbench for proving sanitize namespace status reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Sanitize Namespace Status List Log verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Sanitize Namespace Status List Log verification (topic #492) proves the rules of the Sanitize Namespace Status List log page (Log Identifier 7Fh), the controller-scope index a host uses to discover which namespaces have a sanitize operation in progress and which have completed one successfully, without polling every namespace. Per-namespace sanitize creates a discovery problem the subsystem-wide Sanitize Status page (81h) cannot solve alone: with many namespaces, the host needs the list of NSIDs worth asking about. This page is that list, in two flavours selected by one bit. Reach for this topic when a controller must report sanitize progress per namespace, when a host driver must track completions without missing one that finished between polls, or when a checker must prove that the generation counter, the count and the NSID list agree while namespaces move between the two states. The DUT is `nvme_sanitize_ns_status_list`, an original checker written for the wiki — no copied IP — holding both lists in one of three worked configurations (baseline, empty, larger with generation counters at the rollover edge) and answering five op kinds: `READ` (Get Log Page, dwords streamed), `CONFIG` (test-only configuration load), `EVENT` (test-only stimulus: start a namespace sanitize, complete it, write after erase, or toggle a division/pathing fault), `SUMMARY` (a 64-byte twin state block) and `RESET` (test-only, state retained). Reserved op codes abort.
+
+### 1. The page structure: a 16-byte header plus an ascending NSID list
+
+| Field | Bytes | Meaning | Special values |
+| --- | --- | --- | --- |
+| Generation Counter (GENCTR) | 07:00 | 64-bit counter, incremented each time the information in the page changes | FFFF...h rolls to 0 |
+| Number of NSIDs (NUMNSID) | 15:08 | 64-bit count of NSIDs in the list | 0 gives a 16-byte header-only page |
+| NSID List | 19:16, 23:20, ... | one 4-byte NSID per entry, ascending order | last entry at (NUMNSID*4)+15 : ((NUMNSID-1)*4)+16 |
+
+Page length is 16 + 4*NUMNSID bytes, so the count field and the transfer length are two statements of the same fact and a checker must verify both directions: NUMNSID larger than the bytes returned is a truncated list, NUMNSID smaller leaves extra trailing bytes that a host would read as phantom namespaces. The list is ordered by ascending NSID, which makes duplicates and descending steps structural faults, not cosmetic ones — a host binary-searching the list, or diffing two snapshots, silently misbehaves on either. GENCTR is the freshness mechanism: it increments each time the information in the page changes, that is when an NSID is added or removed since the last host read, and FFFF...h rolls to 0, so equality of GENCTR across two reads is the host's evidence that nothing changed — and a checker must prove the increment happens on every add and remove, and only then, including across the roll. All fields are little-endian. The page is controller-scope and optional, with one hard coupling: if the Sanitize Namespace command is supported, this log page shall be supported. Its neighbours frame the dispatch risk: 74h–7Eh are reserved, 80h is Reservation Notification and 81h is Sanitize Status, the per-namespace page this list indexes into.
+
+### 2. The two lists: NLT selects in progress or successfully completed
+
+The page reports the NSIDs each associated with a Sanitize Status log page (81h) that either has a Sanitize State other than Idle — a sanitize operation in progress — or is Idle with the Namespace Data Erased bit set to 1 — a sanitize that successfully completed and whose namespace data has not been written since. CDW10's Log Specific Parameter selects which list is returned: Figure 299 reserves LSP bits 14:09 and puts the NSID List Type (NLT) at bit 08, with 0b In Progress and 1b Successfully Completed. Since CDW10 LSP occupies bits 14:8, NLT is LSP bit 0, and the reserved bits above it must be checked separately from the selector — a driver that writes a whole byte of flags into LSP is asking for a list that does not exist. The two membership rules are mutually exclusive, so an NSID is in at most one list at any time: starting a sanitize puts it in the in-progress list, completion moves it to the completed list, and writing to the namespace after erase removes it from the completed list because the erased state no longer holds. That disjointness is the topic's central invariant, and the twin enforces it in the stimulus legality itself: starting a sanitize for an NSID already in either list aborts, as do completing an NSID that is not in progress and writing-after-erase an NSID that is not completed. Each list carries its own GENCTR in the twin, so a change to one list never masquerades as a change to the other; the worked baseline makes the counters distinct (11h in progress, 22h completed) precisely so a swapped-counter bug cannot hide.
+
+### 3. Division, pathing errors, and when the data is valid
+
+This page has a failure mode its list-page neighbours do not: if the controller cannot report valid data, for example because of a division event in a multi-controller subsystem, Get Log Page is aborted with Controller Pathing Error (Status Code 60h, Status Code Type 3, Path) rather than returning a partial or stale list. A retry on a controller with a different domain id may succeed, which tells the host the error is about which controller it asked, not about the sanitize state itself. Conversely, if the controller is able to report, the data is valid whenever CSTS.RDY is 1 — there is no warm-up window in which the list may be nonsense. For a checker the load-bearing points are that the pathing abort carries its distinct code and SCT (60h/3, not a generic 02h/0), that it returns no bytes, and that the underlying lists are untouched, so the same read succeeds unchanged once the division clears. The twin models this with a division stimulus: while active, an otherwise legal read aborts 60h SCT 3; the twin's labelled check order is LID first (09h), then field legality (02h), then pathing (60h), so a wrong-LID read during a division still reports the dispatch error. Related sanitize machinery the host correlates with this list: the Sanitize Namespace command is crypto-erase only in nvme-cli's `sanitize-ns` (sanact 1 exit failure mode, 4 start crypto erase, 5 exit media verification mode, with EMVS, PREQ and AUSE flags); its status codes include Sanitize Namespace Failed, Sanitize Namespace In Progress and Request Exceeds Maximum Namespace Sanitize Operations In Progress; the namespace-scoped Sanitize Status page (81h) gains the Namespace Data Erased bit (SSTAT bit 10) and a Sanitization Target NSID, while the subsystem-scoped 81h gains Maximum Namespace Sanitization Operations In Progress. Those are the per-namespace facts this list summarises; the twin proves the list, not the erase.
+
+### 4. Get Log Page legality in the twin
+
+A wrong LID aborts Invalid Log Page (09h, SCT 0) — including 73h, 80h and 81h, because each is a real or neighbouring page with a different shape: a host that reads the 81h Sanitize Status layout where it asked for 7Fh, or vice versa, corrupts its sanitize bookkeeping in exactly the way the distinct code exists to surface. Every other legality failure aborts Invalid Field in Command (02h), except the pathing abort of section 3. CDW10 packs NUMDL in bits 31:16 (0-based dword count), RAE at bit 15, LSP in bits 14:8 and LID in bits 7:0; CDW11 packs LSI in bits 31:16 and NUMDU in bits 15:0; CDW14 packs CSI in bits 31:24, OT at bit 23 and UUID Index in bits 6:0. The twin requires NSID 0h or FFFFFFFFh (controller scope, twin-strict and labelled), reserved LSP bits 14:9 zero (twin-strict and labelled — only NLT, LSP bit 0, may be set), and LSI, CSI and UUID Index all 0. RAE is accepted and has no effect in the twin, because this page has no asynchronous-event handshake in the twin. Byte offsets are dword-aligned and must land inside the current page length — note "current": the length depends on the NLT selection, so offset 28 is the last NSID of the baseline completed page (32 bytes) and past the end of the baseline in-progress page (28 bytes), and the same command dword is legal or not depending on one LSP bit. Index offsets (OT 1, gated by the IOS bit from the LID Supported and Effects structure) name the two structures: index 0 is the 16-byte header, index 1 is the NSID list at offset 16 with 4*NUMNSID bytes available — zero bytes for an empty list, a legal zero-length return in the twin — and an index past 1 aborts. NUMD past the available bytes is clamped, and the twin additionally caps one op at 96 bytes, a labelled twin narrowing chosen so the largest worked page (48 bytes) and even a full 16-entry list (80 bytes) fit one transfer while still proving the clamp; no undefined bytes are ever returned.
+
+### 5. The DUT and the twin rules
+
+The DUT holds the mode, IOS bit, division flag, both ascending NSID lists (at most 16 entries each in the twin) and both 64-bit GENCTRs. The three worked configurations are baseline (in progress [2, 5, 9] GENCTR 11h, completed [1, 3, 7, 12] GENCTR 22h), empty (both lists empty, GENCTR 5 and 6, both pages 16-byte header-only) and larger (in progress [10, 20, 30, 40, 50, 60] GENCTR FFFF...FEh, completed [3, 6, 9, 12, 15, 18, 21, 24] GENCTR FFFF...FFh), the last chosen so the next change to each list proves the FFFF...h to 0 roll in the clean program rather than by assertion. The page-byte function resolves a byte offset against GENCTR, NUMNSID or the selected list entry — never by division. `READ` streams the returned slice one dword per cycle with `data_valid_o` and `data_last_o` on the final word; span is 2 + dwords on success and 2 on abort, so the 48-byte larger completed page takes 14 cycles, the longest span in the topic. The returned unit is registered at the execute edge, computed once per op rather than combinationally. `EVENT` inserts and removes with sorted order maintained in hardware (shift-on-insert, compact-on-remove), increments exactly the GENCTRs of the lists that changed — both on completion, one on start or write-after-erase — and aborts 02h changing nothing on any illegal stimulus, including NSID 0 or FFFFFFFFh. `CONFIG` loads a worked configuration (mode 0 keeps state) and clears division. `SUMMARY` returns the 64-byte state block (span 2): mode, IOS, division, both counts, both GENCTRs, both page lengths, first and last NSID of each list and the XOR of each list, so list contents are checked even between page reads. `RESET` retains lists, GENCTRs, IOS and division, a labelled twin rule. `done_o` is a registered pulse in the cycle after work completes, carrying the verdict with its SCT, the returned unit and its length, both counts, both GENCTRs, both page lengths, the division flag and the mode.
+
+### 6. Properties and SVA
+
+The formal wrapper mirrors mode, IOS, division, both lists and both GENCTRs independently, latches a reference verdict at `op_start`, and checks the DUT at `done_o` with 16 asserts, 1 assume and 22 covers. The assume is only that the driver holds the setup stable while an op is busy; no legality is assumed. The asserts pin the status shape (code 00h, 02h, 09h or 60h, SCT 3 exactly for 60h and 0 otherwise, err agrees with code), the reference verdict, code and SCT, unit length (never past the 96-byte cap), abort units of length 0, mode, counts and page lengths against the mirror, both GENCTRs and the division flag against the mirror, the header fields byte-for-byte on a header read (GENCTR and NUMNSID of the NLT-selected list), the first NSID on a list read, summary length 64, the pathing shape (60h implies SCT 3 and division active), `data_last_o` implying `data_valid_o`, exact done timing, no done in reset, reserved op codes aborting, counts bounded by 16, and an aborted `EVENT` leaving both GENCTRs untouched. Covers witness both NLT selections, all three abort codes, index reads, the 16-byte empty page and the 48-byte larger page, the empty and larger configurations, start, complete and write-after-erase events, event abort, division active, summary, reset retention, a rolled GENCTR, reserved ops, the baseline shape, a streamed last word and a baseline op in flight. The structural invariants — NUMNSID accounting for the length in both directions, strictly ascending NSIDs with no duplicates, no NSID 0 or FFFFFFFFh, disjoint lists — are proven over every worked page by the independent Python checker, which parses the bytes without reusing the encoder and rejects sixteen mutations.
+
+### 7. Engines, depth, and the honesty note
+
+The `.sby` file stages a SymbiYosys prove run at depth 42, three times the 14-cycle longest span, the same 3× rule as the earlier formal NVMe topics. SBY and Yosys are not installed in this environment, so no SBY verdict is claimed anywhere in this topic; the run script fails honestly until SBY exists. What was actually run on 2026-12-10: the Python twin and checker (66 checks, 0 violations, 16/16 mutations caught); an Icarus Verilog 12.0 replay of all 134 ops with 0 mismatches; lint clean at default and `-Wall` for the DUT alone and for wrapper plus DUT under Verilator 5.020; and a negative control in which one expected GENCTR was flipped and the replay failed with exactly 1 mismatch.
+
+### 8. Worked example: the clean program
+
+| Op | Action | Result |
+| --- | --- | --- |
+| summary-baseline | SUMMARY | in [2, 5, 9] GENCTR 11h, completed [1, 3, 7, 12] GENCTR 22h |
+| whole-inprog / whole-completed | READ 7 / 8 dwords at 0, NLT 0 / 1 | 28-byte and 32-byte pages, ascending NSIDs |
+| index-header / index-list-completed | OT 1, index 0 / 1 | 16-byte header; completed list alone |
+| capped-read | READ 512 dwords, NLT 1 | clamped to the 32-byte page |
+| start-nsid4 | EVENT start NSID 4 | in [2, 4, 5, 9], GENCTR 12h, completed untouched |
+| complete-nsid2 | EVENT complete NSID 2 | in [4, 5, 9], completed [1, 2, 3, 7, 12], both GENCTRs bump |
+| write-after-erase-nsid1 | EVENT write NSID 1 | completed [2, 3, 7, 12], only its GENCTR bumps |
+| division-on, read-pathing | EVENT division, READ | abort 60h SCT 3, no bytes, lists untouched |
+| division-off, read-after-division | EVENT clear, READ | same read succeeds |
+| config-empty | CONFIG mode 2, READ both NLT | 16-byte header-only pages, GENCTR 5 and 6 |
+| start-nsid7, complete-nsid7 | EVENT pair on empty | one-entry lists each way, GENCTRs count from 5 and 6 |
+| config-larger | CONFIG mode 3 | 6 in progress, 8 completed, GENCTRs at FFFF...FEh and FFFF...FFh |
+| start-nsid5-roll, start-nsid11-roll | EVENT starts | GENCTR in-progress FFFF...FEh to FFFF...FFh to 0 |
+| complete-nsid10-roll | EVENT complete NSID 10 | GENCTR completed FFFF...FFh to 0 |
+| config-baseline-no-ios | IOS 0, OT 1 read | abort 02h; byte reads still work |
+| config-baseline-restore | CONFIG baseline | in [2, 5, 9] GENCTR 11h, completed [1, 3, 7, 12] GENCTR 22h |
+
+The full programs are clean 49 ops, stress 48 deterministic ops (seed 492, mixing reads of both lists, events, config loads, resets and malformed reads) and faults 37 ops in 24 named sequences: 134 ops, 490 cycles in total, longest span 14. Every op compares err, code, SCT, the full returned unit byte for byte, both counts, both GENCTRs, both page lengths, division and mode against the Python twin, and read successes with non-zero length also compare the streamed dword count and the single `data_last_o`.
+
+### 9. Fault injection: what catches what
+
+- Wrong LID (73h, 80h or 81h): aborts 09h Invalid Log Page, distinct from every field error — 81h especially, since it is the per-namespace page this list indexes.
+- Bad NSID, reserved LSP bits (LSP 2, and LSP 3 with NLT set), LSI, CSI or UUID Index: each aborts 02h in the DUT legality chain and in the twin, before any offset is examined.
+- Division active: a legal read aborts 60h SCT 3 with no bytes; a wrong-LID read still aborts 09h and a field error still 02h (the twin's labelled check order); clearing division makes the identical read succeed.
+- OT 1 with IOS clear: aborts; the same read by byte offset succeeds, proving IOS gates only index mode.
+- Unaligned LPO, LPO at 28 on the 28-byte in-progress page (legal on the 32-byte completed page), and index 2: all abort; header plus list are the only structures.
+- Illegal events (start a duplicate, start an already-completed NSID, complete an NSID not in progress, write-after-erase an NSID not completed, NSID 0, NSID FFFFFFFFh, division aux 2): each aborts 02h and the summary afterwards proves lists and GENCTRs did not move.
+- Reserved op codes 5 and 7: abort 02h with span 3.
+- Checker mutations (descending order, duplicate NSID, NUMNSID too large, NUMNSID too small, truncated list, truncated header, NSID 0, NSID FFFFFFFFh, extra trailing dword, extra trailing byte, GENCTR and NUMNSID swapped, NUMNSID 0 with a list present, last NSID out of order, completed-list duplicate, header-only page claiming NUMNSID 1, huge NUMNSID) are rejected by the independent parser, proving the count/length agreement and ascending order have teeth even where the DUT's worked pages cannot express the fault.
+
+### 10. Reading an SBY verdict
+
+When SBY is available, `./run_sby_nvme_sanitize_ns_status_list.sh` runs the prove task at depth 42. A pass means the 16 asserts hold for every input sequence the assume allows up to that depth — in particular that no sequence of reads, events, resets and config loads can make NUMNSID disagree with the page length, put an NSID in both lists, bump a GENCTR on an aborted event, return bytes on a pathing abort, exceed the 96-byte cap, or pulse done at the wrong cycle. A counterexample trace should be read from the first `op_start`: the wrapper's snapshot registers name the op, the NLT selection and the selected GENCTR and count at acceptance, and the mirror registers name the expected lists at the failing done cycle. Covers are reachability witnesses, not proofs; if a cover is unreachable the corresponding assert is vacuous for that scenario and the twin programs, not the proof, are the evidence. Until SBY runs, treat the formal wrapper as staged and the twin-plus-replay evidence in section 7 as the topic's actual verification result.
+
+### 11. Pitfalls
+
+- **Polling 81h per namespace instead of reading the list.** The list exists so the host asks only about namespaces with something to report; a full sweep is slow and still racy.
+- **Treating the two lists as one.** NLT is one bit in LSP; forgetting it returns in-progress NSIDs where completions were expected, and the reserved LSP bits above it are not spare flags.
+- **Trusting NUMNSID without the length, or the length without NUMNSID.** Page length is 16 + 4*NUMNSID; verify both, because truncation and trailing phantom entries corrupt the host's namespace set in opposite directions.
+- **Assuming the length is fixed.** It depends on the NLT selection and changes as sanitizes start and complete; an offset legal on one list or one snapshot aborts on another.
+- **Ignoring GENCTR, or bumping it on reads.** GENCTR increments when the page information changes — an NSID added or removed — and equality across reads is the no-change evidence. A counter that moves on reads, or fails to move on a move between lists, breaks snapshot diffing; FFFF...h rolls to 0, so compare for equality, not for increase.
+- **Forgetting write-after-erase.** A completed NSID leaves the list when the namespace data is written again; a host that caches completions forever believes erased data is still erased.
+- **Reading a pathing abort as empty.** Controller Pathing Error (60h, SCT 3) means this controller cannot report valid data, for example after a division event; retry on a controller with a different domain id instead of concluding no sanitizes are running.
+- **Confusing 7Fh with 81h.** 7Fh is the controller-scope list of NSIDs; 81h is the sanitize status itself, namespace- or subsystem-scoped. Dispatch on the full LID, never on proximity.
+- **Allowing an NSID in both lists.** In progress and Idle-with-erased are mutually exclusive states; a list pair that overlaps is corrupt even if each page parses alone.
+- **Reserved-field trust.** A parser must ignore reserved bits today and a checker must flag them non-zero today, so a future revision can claim them without breaking readers.
+
+### Summary
+
+The Sanitize Namespace Status List log page (LID 7Fh) is a 16-byte header (64-bit GENCTR, 64-bit NUMNSID) plus an ascending list of 4-byte NSIDs, length 16 + 4*NUMNSID, in two NLT-selected flavours — sanitize in progress (NLT 0) and successfully completed with namespace data erased (NLT 1) — mandatory when the Sanitize Namespace command is supported, and aborted with Controller Pathing Error (60h, SCT 3) when the controller cannot report valid data; proving a checker for it means proving count/length agreement in both directions, ascending duplicate-free lists that stay disjoint as NSIDs start, complete and are written after erase, GENCTR increments on exactly the lists that changed including the FFFF...h to 0 roll, the pathing abort's distinct code and SCT, and Get Log Page legality including IOS-gated index reads of header and list — which this topic does with a Python twin, an independent byte parser with mutation teeth, an original SystemVerilog DUT replayed under Icarus over 134 ops, and a staged SBY proof at depth 42 whose verdict is honestly not yet claimed.
+
+### Code
+
+```systemverilog
+<!-- NVME-SANITIZE-NS-STATUS-LIST-VERBATIM:tb_formal_nvme_sanitize_ns_status_list.sv -->
+```
+
+```systemverilog
+<!-- NVME-SANITIZE-NS-STATUS-LIST-VERBATIM:tb_nvme_sanitize_ns_status_list.sby -->
+```
+
+```sh
+<!-- NVME-SANITIZE-NS-STATUS-LIST-VERBATIM:run_sby_nvme_sanitize_ns_status_list.sh -->
+```
+
+```python
+<!-- NVME-SANITIZE-NS-STATUS-LIST-VERBATIM:nvme_sanitize_ns_status_list_model.py -->
+```
+
+```python
+<!-- NVME-SANITIZE-NS-STATUS-LIST-VERBATIM:formal_nvme_sanitize_ns_status_list_log_verification_model.py -->
+```
+
+```python
+<!-- NVME-SANITIZE-NS-STATUS-LIST-VERBATIM:nvme_sanitize_ns_status_list_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-SANITIZE-NS-STATUS-LIST-VERBATIM:tb_dut_nvme_sanitize_ns_status_list.sv -->
+```
+
+```systemverilog
+<!-- NVME-SANITIZE-NS-STATUS-LIST-VERBATIM:tb_sim_nvme_sanitize_ns_status_list.sv -->
+```
+
+### Sources
+
+- NVM Express Base Specification Revision 2.3 (2025-07-31), incorporating TP4153 Sanitize Per Namespace, section 5.2.12.1.34 and Figures 299–300 — Sanitize Namespace Status List Log Page (LID 7Fh): controller scope, optional, shall be supported if the Sanitize Namespace command is supported; NSIDs whose Sanitize Status (81h) is other than Idle, or Idle with Namespace Data Erased set; LSP bits 14:09 reserved, bit 08 NSID List Type (0b In Progress, 1b Successfully Completed); GENCTR bytes 07:00 incremented on change with FFFF...h rolling to 0, NUMNSID bytes 15:08, ascending NSID list from byte 16, page length 16 + 4*NUMNSID; Controller Pathing Error (SC 60h, SCT 3) when valid data cannot be reported, retry on a different domain id, data valid whenever CSTS.RDY is 1 if the controller is able to report. Neighbours 74h–7Eh reserved, 80h Reservation Notification, 81h Sanitize Status.
+- nvme-cli man page `nvme-sanitize-ns` — Sanitize Namespace is crypto-erase only (sanact 1 exit failure mode, 4 start crypto erase, 5 exit media verification mode; EMVS, PREQ, AUSE flags); related status codes Sanitize Namespace Failed, Sanitize Namespace In Progress, Request Exceeds Maximum Namespace Sanitize Operations In Progress; namespace-scoped 81h Namespace Data Erased bit (SSTAT bit 10) and Sanitization Target NSID, subsystem-scoped 81h Maximum Namespace Sanitization Operations In Progress.
+- Topic #491 (Formal NVMe Pull Model DDC Request log verification) — the twin file set, legality chain and staged-SBY honesty pattern this topic adapts; its single-request dispatch is the deliberate contrast with the two-list membership invariant here.
+- Topic #475 (Formal NVMe Supported Log Pages verification) — IOS/LSUPP and Get Log Page legality.
+
+## Formal NVMe Changed Zone List Log verification — proving the Changed Zone List log page (Log Identifier BFh), the changed zone entries, and the testbench for proving changed zone reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Changed Zone List Log verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Changed Zone List Log verification (topic #493) proves the rules of the Changed Zone List log page (Log Identifier BFh), the namespace-scope page a zoned-namespace host uses to discover which zones have a Zone Descriptor Changed event pending, without sweeping Report Zones over every zone after each asynchronous event. Zoned namespaces change state under the host — writes open and fill zones, the controller closes or finishes zones on its own — and the host's cached zone descriptors go stale silently. This page is the controller's list of exactly the zones worth re-reading. Reach for this topic when a ZNS controller must report descriptor changes, when a host driver must drain change notifications without losing one between polls, or when a checker must prove the event lifecycle: which transitions generate an event, which are suppressed, what an RAE=0 read clears, and what the FFFFh sentinel means when the controller cannot name the zones. The DUT is `nvme_changed_zone_list`, an original checker written for the wiki — no copied IP — holding the pending changed-zone list in one of three worked configurations (baseline, empty, larger including a valid ZSLBA 0 entry) and answering five op kinds: `READ` (Get Log Page, dwords streamed), `CONFIG` (test-only configuration load), `EVENT` (test-only stimulus: a qualifying change, one of the eight suppressed causes, or a flag toggle), `SUMMARY` (a 64-byte twin state block) and `RESET` (pending list and event cleared). Reserved op codes abort.
+
+### 1. The page structure: a fixed 4096-byte page, NZID plus up to 511 entries
+
+| Field | Bytes | Meaning | Special values |
+| --- | --- | --- | --- |
+| Number of Zone Identifiers (NZID) | 01:00 | 16-bit count of valid Zone Identifier entries | FFFFh is the unable-to-populate sentinel |
+| Reserved | 07:02 | reserved, zero-filled | — |
+| Zone Identifier entries | 15:08, 23:16, ... | one 8-byte Zone Start LBA (ZSLBA) per entry, entry N at bytes N*8+15:N*8+8 | each ZSLBA at most once; unused entries zero-filled |
+
+The page is fixed at 4096 bytes: an 8-byte header plus 511 entries of 8 bytes is exactly 4096, so unlike a variable-length list page there is no length field to disagree with — the transfer size is constant and NZID alone says how many entries are valid. That makes the zero-fill rule load-bearing: entries past NZID must be zero, because a host that scans past the count, or a checker that diffs two snapshots byte for byte, must never see a stale ZSLBA from an earlier, longer list. Each ZSLBA appears at most once, so a duplicate is a structural fault, not a hint. ZSLBA 0 is a perfectly valid entry — the first zone starts at LBA 0 — so validity comes from NZID, never from testing an entry for non-zero; a parser that stops at the first zero entry silently drops zone 0 and everything after it. The specification states no ordering requirement for the entries. The twin keeps ascending order as a labelled model policy, and the independent checker deliberately does not require ascending: it accepts a descending-order page, because a checker stricter than the specification rejects legal controllers. All fields are little-endian. The page is namespace-scope (NSID other than 0h or FFFFFFFFh), optional, and belongs to the Zoned Namespace command set (CSI 02h); `nvme zns changed-zone-list -n <nsid> [--rae]` is the nvme-cli reader.
+
+### 2. The event lifecycle: AEI EFh, ZDCN/OAES bit 27, and the RAE handshake
+
+The page indicates the zones with a Zone Descriptor Changed event pending. The host learns there is something to read from an asynchronous event notification with AEI Notice value EFh, enabled by the ZDCN bit (bit 27 of CDW11 of the Asynchronous Event Configuration feature, FID 0Bh) and advertised by OAES bit 27. The handshake is the Get Log Page RAE bit: reading with RAE=0 clears the event, reading with RAE=1 retains it, and the specification tells the host to read the entire page with RAE=0. Two consequences shape the checker. First, the page is dynamic — data read at an offset without the header may differ from a previous read, because zones keep changing between the header read and the list read — so a host must not stitch a header from one snapshot to entries from another, and a checker must treat each read as its own snapshot. Second, after reading, the host issues Zone Management Receive (Report Zones or Extended Report Zones) for each listed ZSLBA to fetch the new descriptors; the list names zones, it does not carry the descriptors themselves. In the twin, a successful RAE=0 read returns a snapshot of the page and then clears the pending list and the event, even a partial read — a labelled twin rule that makes the specification's read-the-entire-page instruction concrete as a pitfall: a host that reads only the 8-byte header with RAE=0 has acknowledged changes it never saw. RAE=1 retains both list and event, and an aborted read clears nothing. A qualifying change with ZDCN and OAES both set adds its ZSLBA once (a duplicate succeeds without duplicating) and sets the event; with either clear, the twin adds nothing and sets no event, a labelled model of notices being disabled.
+
+### 3. Suppression: the eight causes that generate no event
+
+Not every zone transition is news. No Zone Descriptor Changed event is generated and the list is not modified when a Zone Management Send specifies that zone, when a Zone Management Send specifies all zones, when a write causes Empty to Implicitly Opened, Implicitly Opened to Full, Explicitly Opened to Full or Closed to Implicitly Opened, when the controller transitions a zone to Full due to an NVM Subsystem Reset, or when the controller transitions a zone to Closed. The logic is that the host either caused the transition itself (its own Zone Management Send, its own writes) or the transition is one it must tolerate without notification. For a checker these eight causes are eight distinct stimulus kinds that must each prove a negative: success, no entry added, no event set — and, just as important, no existing pending entry or event cleared, because a suppressed transition on one zone must not erase news about another. The twin's `EVENT` kinds 1 to 8 are exactly these causes in order (ZMS that zone, ZMS all zones, the four write transitions, controller to Full on subsystem reset, controller to Closed), kind 0 is a qualifying change, and kinds 9 to 11 toggle the unable, ZDCN and OAES flags. Every kind 0 to 8 stimulus still validates its ZSLBA — aligned to the zone size and inside the namespace — because a suppressed cause naming a non-existent zone is a malformed stimulus, not a suppressed event.
+
+### 4. The FFFFh sentinel and reset retention
+
+If the controller is unable to populate any valid entries and at least one Zone Descriptor Changed event has occurred since the last read, NZID is FFFFh and the remainder of the page is zero-filled. The sentinel is an honest "something changed, I cannot say what": the host may then read the entire Report Zones data to discover the changed zones itself. The two conditions both matter — unable with no event since the last read is simply NZID 0, an empty page, not a sentinel — and the sentinel page's tail must be all zero, because a half-populated list under an FFFFh count would be read as 65535 entries of garbage. In the twin the pending list is retained under the sentinel until an RAE=0 read clears it, so clearing the unable flag before reading recovers the real list. Content should not be retained after an NVM Subsystem Reset, so the twin's `RESET` clears the pending list and the event while retaining the configuration and flags; a host that trusts a pre-reset list after a reset is acting on zones that may no longer exist in that state.
+
+### 5. Get Log Page legality in the twin
+
+A wrong LID aborts Invalid Log Page (09h, SCT 0) — including 80h, 81h, BEh and C0h, the neighbouring values a dispatch bug would land on. Every other legality failure aborts Invalid Field in Command (02h), in the twin's labelled check order: NSID not equal to the configured namespace (so 0h, FFFFFFFFh and a sibling namespace all abort — this page is namespace-scope, unlike controller-scope list pages), LSP non-zero, LSI non-zero, CSI not 02h (CSI 0h, the NVM command set, is the classic wrong-CSI fault for a ZNS page), UUID Index non-zero, OT 1 without IOS, byte LPO unaligned or at or past 4096, and index LPO past 1. CDW10 packs NUMDL in bits 31:16 (0-based dword count), RAE at bit 15, LSP in bits 14:8 and LID in bits 7:0; CDW11 packs LSI in bits 31:16 and NUMDU in bits 15:0; CDW14 packs CSI in bits 31:24, OT at bit 23 and UUID Index in bits 6:0. Byte offsets are dword-aligned and must land inside the fixed 4096-byte page — offset 4088 reads the last entry slot, offset 4096 aborts. Index offsets (OT 1, gated by the IOS bit from the LID Supported and Effects structure) name the two structures: index 0 is the 8-byte header, index 1 is the 4088-byte entry list, and an index past 1 aborts. NUMD past the available bytes is clamped, and the twin additionally caps one op at 96 bytes, a labelled twin narrowing: the fixed page is 4096 bytes, so one op always returns a slice and the cap proves the clamp on every whole-page request; no undefined bytes are ever returned.
+
+### 6. The DUT and the twin rules
+
+The DUT holds the mode, IOS bit, namespace geometry (NSID, zone size, zone count), the pending ZSLBA list (at most 16 entries in the twin; the page itself holds 511), and the ZDCN, OAES, unable and event-pending flags. The three worked configurations are baseline (NSID 1, zone size 10000h, 16 zones, pending [10000h, 30000h, 70000h], event pending), empty (NSID 2, zone size 8000h, 8 zones, pending empty, no event) and larger (NSID 3, zone size 4000h, 32 zones, pending zones [0, 2, 4, 6, 8, 10, 12, 14] times 4000h, so the first entry is the valid ZSLBA 0). The page-byte function resolves a byte offset against NZID, the reserved field or the selected entry — never by division — and returns zero for sentinel and unused slots. A `READ` latches a snapshot of the pending list at its execute edge, so the streamed dwords show the pre-clear page even though an RAE=0 read clears the live list on that same edge; span is 2 + dwords on success (26 cycles for a 96-byte capped read, the longest span in the topic) and 2 on abort. `EVENT` inserts qualifying ZSLBAs in ascending order in hardware, aborts 02h changing nothing on any illegal stimulus, and leaves state untouched for the eight suppressed kinds. `CONFIG` loads a worked configuration (mode 0 keeps state). `SUMMARY` returns the 64-byte state block (span 2): mode, IOS, ZDCN, OAES, unable, event, count, NZID effective, NSID, zone size, zone count, first and last pending ZSLBA, their XOR, the 4096 page size, 511 page entries and 16 twin entries, so list contents are checked even between page reads. `RESET` clears pending and event. `done_o` is a registered pulse in the cycle after work completes, carrying the verdict, the returned unit and its length, count, NZID effective, the four flags, NSID and mode.
+
+### 7. Properties and SVA
+
+The formal wrapper mirrors mode, IOS, namespace geometry, the pending list and all four flags independently, latches a reference verdict at `op_start`, and checks the DUT at `done_o` with 17 asserts, 1 assume and 22 covers. The assume is only that the driver holds the setup stable while an op is busy; no legality is assumed. The asserts pin the status shape (code 00h, 02h or 09h, SCT always 0, err agrees with code), the reference verdict and code, unit length (never past the 96-byte cap), abort units of length 0, mode, count, NZID and NSID against the mirror, all four flags against the mirror, the header fields byte for byte on a header read (NZID of the pre-clear snapshot and the zero reserved field), the first entry on a list read (zero under the sentinel), an RAE=0 success leaving count 0 and no event, the sentinel shape (NZID FFFFh implies unable and event pending), summary length 64, `data_last_o` implying `data_valid_o`, exact done timing, no done in reset, reserved op codes aborting, count bounded by 16, and a suppressed event leaving count and event exactly as mirrored. Covers witness RAE retain and RAE=0 clear, both abort codes, index reads, the capped 96-byte read, the empty page, the sentinel, the empty and larger configurations (including ZSLBA 0 at the head), qualifying, suppressed and disabled events, event abort, unable set, summary, reset clearing, reserved ops, the baseline shape, a streamed last word, a baseline op in flight and a full 16-entry list. The structural invariants — fixed 4096 length, zero reserved field, NZID at most 511 or the FFFFh sentinel with a zero tail, unique zone-aligned in-range entries, zero-filled unused slots, and no ordering requirement — are proven over every worked page by the independent Python checker, which parses the bytes without reusing the encoder, accepts a descending-order page, and rejects eighteen mutations.
+
+### 8. Engines, depth, and the honesty note
+
+The `.sby` file stages a SymbiYosys prove run at depth 78, three times the 26-cycle longest span, the same 3× rule as the earlier formal NVMe topics. SBY and Yosys are not installed in this environment, so no SBY verdict is claimed anywhere in this topic; the run script fails honestly until SBY exists. What was actually run on 2026-12-10: the Python twin and checker (77 checks, 0 violations, 18/18 mutations caught); an Icarus Verilog 12.0 replay of all 156 ops with 0 mismatches; lint clean at default and `-Wall` for the DUT alone and for wrapper plus DUT under Verilator 5.020; and a negative control in which one expected unit byte was flipped and the replay failed with exactly 1 mismatch.
+
+### 9. Worked example: the clean program
+
+| Op | Action | Result |
+| --- | --- | --- |
+| summary-baseline | SUMMARY | NSID 1, pending [10000h, 30000h, 70000h], NZID 3, event pending |
+| header-rae-retain / entries-rae-retain | READ RAE 1 at 0 / 8 | NZID 3 header; the three ZSLBAs; list and event retained |
+| capped-read-rae | READ 512 dwords RAE 1 | clamped to 96 bytes, span 26 |
+| index-header-rae / index-list-rae | OT 1, index 0 / 1 | 8-byte header; entry list from byte 8 |
+| qualifying-50000h | EVENT kind 0, ZSLBA 50000h | pending grows to four, ascending |
+| qualifying-duplicate | EVENT kind 0, ZSLBA 50000h again | success, still four entries, no duplicate |
+| suppressed-kind-1 to 8 | EVENT kinds 1-8, ZSLBA 90000h | eight successes, pending and event unchanged |
+| partial-rae0-clears | READ 2 dwords RAE 0 | snapshot NZID 4, then pending and event cleared |
+| qualifying-zslba0 | EVENT kind 0, ZSLBA 0 | zone 0 pending as a valid entry |
+| unable-on, sentinel-rae-retain | EVENT kind 9 aux 1, READ RAE 1 | NZID FFFFh, zero tail, pending retained underneath |
+| sentinel-rae0-clears | READ RAE 0 | sentinel snapshot, then cleared; NZID 0 while still unable |
+| qualifying-zdcn-disabled | ZDCN 0, EVENT kind 0 | success, nothing added, no event |
+| qualifying-oaes-disabled | OAES 0, EVENT kind 0 | success, nothing added, no event |
+| qualifying-enabled | ZDCN and OAES restored, EVENT kind 0 | ZSLBA 40000h pending, event set |
+| reset-clears | RESET | pending and event cleared, config and flags retained |
+| config-empty | CONFIG mode 2, READ NSID 2 RAE 0 | NZID 0 empty page |
+| config-larger | CONFIG mode 3, READ NSID 3 | NZID 8, first entry ZSLBA 0, last 38000h |
+| config-baseline-no-ios | IOS 0, OT 1 read | abort 02h; byte reads still work |
+| config-baseline-restore | CONFIG baseline | pending [10000h, 30000h, 70000h], NZID 3 |
+
+The full programs are clean 61 ops, stress 48 deterministic ops (seed 493, mixing reads across namespaces, qualifying and suppressed events, flag toggles, config loads, resets and malformed reads) and faults 47 ops in 29 named sequences: 156 ops, 555 cycles in total, longest span 26. Every op compares err, code, SCT, the full returned unit byte for byte, count, event, unable, ZDCN, OAES, NZID, NSID and mode against the Python twin, and read successes with non-zero length also compare the streamed dword count and the single `data_last_o`.
+
+### 10. Fault injection: what catches what
+
+- Wrong LID (80h, 81h, BEh or C0h): aborts 09h Invalid Log Page, distinct from every field error, and an aborted RAE=0 read leaves the pending list and event untouched.
+- Bad NSID (0h, FFFFFFFFh or the sibling namespace 2), LSP, LSI, CSI 0h, CSI 1h or UUID Index: each aborts 02h in the DUT legality chain and in the twin, with LID checked before NSID.
+- OT 1 with IOS clear: aborts; the same read by byte offset succeeds, proving IOS gates only index mode.
+- Unaligned LPO, LPO 4096 and index 2: all abort; header plus entry list are the only structures, and the fixed page ends at 4096.
+- Unaligned ZSLBA, out-of-range ZSLBA, and a suppressed cause naming an unaligned ZSLBA: each aborts 02h and the summary afterwards proves the pending list did not move.
+- Suppressed cause on an already-pending zone: succeeds and keeps the existing entry and event — suppression never erases news.
+- Bad event kinds 12 and 15, and flag toggles with aux 2: abort 02h.
+- Full twin list: eight qualifying events fill mode 3 to 16 entries, the 17th distinct qualifying ZSLBA aborts 02h with the list unchanged, and a duplicate qualifying event on the full list still succeeds.
+- Reserved op codes 5 and 7: abort 02h with span 3.
+- Checker mutations (reserved bytes 02 and 07 set, NZID 512, NZID FFFEh, duplicate ZSLBA, unaligned ZSLBA, out-of-range ZSLBA, unused entry non-zero, unused tail byte set, sentinel tail non-zero, sentinel reserved set, truncated page, extra trailing dword, header only, NZID too small stranding an entry, NZID 0 with entries present, last entry unaligned, entry past the last zone) are rejected by the independent parser, while a descending-order page is accepted — proving the structural rules have teeth and the absent ordering rule is not invented.
+
+### 11. Reading an SBY verdict
+
+When SBY is available, `./run_sby_nvme_changed_zone_list.sh` runs the prove task at depth 78. A pass means the 17 asserts hold for every input sequence the assume allows up to that depth — in particular that no sequence of reads, events, resets and config loads can make NZID disagree with the pending count, return a non-zero reserved field, clear the list on an RAE=1 or aborted read, fail to clear it on an RAE=0 success, add an entry or set the event on a suppressed cause, show the sentinel without unable and a pending event, exceed the 96-byte cap, or pulse done at the wrong cycle. A counterexample trace should be read from the first `op_start`: the wrapper's snapshot registers name the op, the RAE bit and the pre-clear NZID and first entry at acceptance, and the mirror registers name the expected pending list at the failing done cycle. Covers are reachability witnesses, not proofs; if a cover is unreachable the corresponding assert is vacuous for that scenario and the twin programs, not the proof, are the evidence. Until SBY runs, treat the formal wrapper as staged and the twin-plus-replay evidence in section 8 as the topic's actual verification result.
+
+### 12. Pitfalls
+
+- **Reading only the header with RAE=0.** The clear is the acknowledgement; a partial RAE=0 read acknowledges zone changes the host never saw. Read the entire page with RAE=0, or peek with RAE=1.
+- **Stitching snapshots.** The page is dynamic and offset data may differ from a previous read; a header from one read and entries from the next describe no state the controller ever held.
+- **Stopping the scan at a zero entry.** ZSLBA 0 is the first zone, a valid entry. NZID is the count; zero-fill is what follows the valid entries, not a terminator inside them.
+- **Assuming an entry order.** The specification states no ordering requirement. A host or checker that demands ascending order rejects legal controllers; sort locally if order is needed.
+- **Expecting events for host-caused transitions.** Zone Management Send (that zone or all zones) and the four write-caused transitions are suppressed, as are controller transitions to Full on subsystem reset and to Closed. Polling for those notifications waits forever.
+- **Treating the sentinel as empty, or as 65535 entries.** NZID FFFFh means unable to populate with an event since the last read: fall back to reading the entire Report Zones data. Unable with no event is NZID 0, a different page entirely.
+- **Forgetting the enable bits.** Notices need ZDCN (Asynchronous Event Configuration FID 0Bh, CDW11 bit 27) set and OAES bit 27 support; AEI Notice EFh is the notification value, not a log page.
+- **Confusing BFh the log page with BFh the status code.** Log Identifier BFh is this page; BFh as a status code is Invalid Zone State Transition. Same byte, different namespaces of values — dispatch on which field it came from.
+- **Wrong scope or wrong CSI.** The page is namespace-scope (NSID 0h and FFFFFFFFh abort in the twin) and ZNS-only (CSI 02h); a controller-scope or CSI 0h read is a different command.
+- **Trusting the list across a reset.** Content should not be retained after an NVM Subsystem Reset; re-read rather than acting on a pre-reset list.
+- **Reserved-field trust.** A parser must ignore reserved bytes today and a checker must flag them non-zero today, so a future revision can claim them without breaking readers.
+
+### Summary
+
+The Changed Zone List log page (LID BFh, namespace scope, CSI 02h) is a fixed 4096-byte page — NZID in bytes 01:00, reserved bytes 07:02, up to 511 unique 8-byte ZSLBA entries from byte 08 with unused slots zero-filled and no specified entry order — reporting zones with a Zone Descriptor Changed event pending, notified as AEI Notice EFh under ZDCN/OAES bit 27, cleared by an RAE=0 Get Log Page read (the host should read the entire page, then Report Zones per listed ZSLBA), suppressed for the eight host-caused or tolerated transition causes, replaced by the FFFFh zero-tailed sentinel when the controller cannot populate any entry after an event, and not retained across an NVM Subsystem Reset; proving a checker for it means proving NZID/count agreement with ZSLBA 0 valid, zero-fill and uniqueness without inventing an ordering rule, the RAE snapshot-then-clear handshake including the partial-read trap, suppression that neither adds nor erases, the sentinel's two conditions, and Get Log Page legality including IOS-gated index reads of header and list — which this topic does with a Python twin, an independent byte parser with mutation teeth, an original SystemVerilog DUT replayed under Icarus over 156 ops, and a staged SBY proof at depth 78 whose verdict is honestly not yet claimed.
+
+### Code
+
+```systemverilog
+<!-- NVME-CHANGED-ZONE-LIST-VERBATIM:tb_formal_nvme_changed_zone_list.sv -->
+```
+
+```systemverilog
+<!-- NVME-CHANGED-ZONE-LIST-VERBATIM:tb_nvme_changed_zone_list.sby -->
+```
+
+```sh
+<!-- NVME-CHANGED-ZONE-LIST-VERBATIM:run_sby_nvme_changed_zone_list.sh -->
+```
+
+```python
+<!-- NVME-CHANGED-ZONE-LIST-VERBATIM:nvme_changed_zone_list_model.py -->
+```
+
+```python
+<!-- NVME-CHANGED-ZONE-LIST-VERBATIM:formal_nvme_changed_zone_list_log_verification_model.py -->
+```
+
+```python
+<!-- NVME-CHANGED-ZONE-LIST-VERBATIM:nvme_changed_zone_list_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-CHANGED-ZONE-LIST-VERBATIM:tb_dut_nvme_changed_zone_list.sv -->
+```
+
+```systemverilog
+<!-- NVME-CHANGED-ZONE-LIST-VERBATIM:tb_sim_nvme_changed_zone_list.sv -->
+```
+
+### Sources
+
+- NVM Express Zoned Namespace Command Set Specification 1.1a, sections 4.1 and 4.1.4.1, Figures 42–46 — Changed Zone List log page (LID BFh): namespace scope, optional, CSI 02h; fixed 4096 bytes, NZID bytes 01:00, reserved 07:02, up to 511 Zone Identifier entries of 8 bytes from byte 08 (entry N at N*8+15:N*8+8), each a ZSLBA at most once, unused zero-filled, NZID the number of valid entries, no ordering requirement; Zone Descriptor Changed event pending indication, AEI Notice EFh, clear by Get Log Page RAE=0, host should read the entire page with RAE=0, dynamic page whose offset data may differ from a previous read, then Zone Management Receive Report/Extended Report Zones per ZSLBA; the eight suppression causes (ZMS that zone, ZMS all zones, the four write transitions, controller to Full due to NVM Subsystem Reset, controller to Closed); the FFFFh sentinel with zero-filled remainder when unable to populate any valid entry after an event, with full Report Zones as the host fallback; content not retained after NVM Subsystem Reset; ZDCN bit 27 in Asynchronous Event Configuration (FID 0Bh) CDW11 and OAES bit 27.
+- NVM Express Zoned Namespace Command Set Specification 1.4 (2025-07-30), Figures 46–47, and 1.2 — corroborating layout, with the count field named NZID in 1.4; suppression and sentinel text cited from 1.1a.
+- nvme-cli `nvme zns changed-zone-list -n <nsid> [--rae]` — the host reader for this page; BFh also being the Invalid Zone State Transition status code is the dispatch pitfall in section 12.
+- Topic #492 (Formal NVMe Sanitize Namespace Status List Log verification) — the twin file set, legality chain and staged-SBY honesty pattern this topic adapts; its ascending-order list is the deliberate contrast with the no-ordering-rule entries here.
+- Topic #475 (Formal NVMe Supported Log Pages verification) — IOS/LSUPP and Get Log Page legality.
+
+## Formal NVMe Asynchronous Event Request verification — proving the Asynchronous Event Request command, event types and notices, RAE clearing, and the testbench for proving asynchronous event reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Asynchronous Event Request verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Asynchronous Event Request verification (topic #494) proves the mechanism every earlier NVMe log-page topic relied on but none owned: how the controller tells the host something changed. The host posts Asynchronous Event Request (AER) commands — Admin opcode 0Ch — and the controller completes one when an event is to be reported; if no AER is outstanding, the controller queues the event internally and reports it when an AER arrives. Reach for this topic when a controller must report namespace, ANA, firmware, SMART, error, zone-descriptor or discovery changes, when a host driver must keep AERs posted without exceeding the limit or losing an event between polls, or when a checker must prove the full lifecycle: posting, queueing, coalescing, gating by configuration, delivery in completion DW0, and clearing through the associated log page with the Retain Asynchronous Event (RAE) bit. The DUT is `nvme_aer`, an original checker written for the wiki — no copied IP — holding outstanding AERs, a pending-event queue and a delivered-but-uncleared active list in one of three worked configurations, and answering six op kinds: `POST` (an AER command), `CONFIG` (test-only configuration/mask load), `EVENT` (test-only event stimulus), `SUMMARY` (a 64-byte twin state block), `RESET`, and `GETLOG` (test-only Get Log Page stimulus carrying LID, RAE and a simulated-failure flag). Reserved op codes abort.
+
+### 1. The command and the completion: opcode 0Ch, DW0 type/info/LID
+
+| DW0 bits | Field | Values |
+| --- | --- | --- |
+| 02:00 | Asynchronous Event Type | 0h Error, 1h SMART/Health, 2h Notice, 3h–5h reserved, 6h I/O Command Set specific, 7h Vendor specific |
+| 07:03 | Reserved | zero |
+| 15:08 | Asynchronous Event Information | meaning depends on the type |
+| 23:16 | Log Page Identifier | the log page to read to clear the event |
+| 31:24 | Reserved | zero |
+
+The three fields must be decoded together: the information byte is meaningless without the type (Notice EFh is Zone Descriptor Changed; the same byte under another type is a different event), and the LID is the clearing handle, not decoration. Notice values used in this topic are 00h Attached Namespace Attribute Changed (clear via the Changed Namespace List, LID 04h), 01h Firmware Activation Starting (Firmware Slot Information, 03h), 02h Telemetry Log Changed, 03h Asymmetric Namespace Access Change (ANA log, 0Ch), 04h Predictable Latency Event Aggregate Log Change (0Bh), 05h LBA Status Information Alert (0Eh), 06h Endurance Group Event Aggregate Log Page Change (0Fh), EFh Zone Descriptor Changed (Changed Zone List, BFh, the event topic #493 consumed) and F0h Discovery Log Page Change. Error information 00h–05h covers an invalid submission-queue doorbell, an invalid doorbell write value, a diagnostic failure, a persistent internal device error, a transient internal device error and a firmware image load error, cleared by reading Error Information (01h). A SMART/Health event (type 1h) points at LID 02h. Reserved type values 3h–5h and non-zero reserved DW0 bits are structural faults a checker must reject, and the independent Python checker here does exactly that over every delivered DW0, plus seven DW0 mutations.
+
+### 2. Posting and the AERL limit
+
+Identify Controller AERL is a 0-based field: AERL+1 AER commands may be concurrently outstanding, so AERL 3 means four, and AERL 0 still means one — the classic off-by-one that either starves the host of notifications or posts one too many. Posting past the limit completes with Asynchronous Event Request Limit Exceeded, status code 05h with status code type 1 (command specific) — not a generic error, and the SCT is part of the verdict. A posted AER is not a poll: it stays outstanding, with no timeout expectation, until an event completes it, so the host's job is to repost after every completion and keep the pipeline full up to AERL+1. In the twin, `POST` checks the opcode first (anything but 0Ch aborts 01h Invalid Opcode, SCT 0), then the limit (05h, SCT 1, checked before draining the pending queue — a labelled twin policy), then drains the pending head if one exists, completing immediately and moving a log-cleared event to the active list; otherwise the outstanding count increments. The worked limit sequence posts four AERs in mode 1 (AERL 3), watches the fifth abort 05h/SCT 1, then delivers a Discovery Log Page Change notice (F0h) to one of the four.
+
+### 3. Queueing, coalescing, and why counts are not incidents
+
+An event that occurs with no AER outstanding is not lost: the controller queues it internally and reports it when an AER is received, in order. Identical reports may be coalesced — a second Zone Descriptor Changed notice while the first is still pending or still uncleared need not produce a second completion — so a host must treat a notification as "at least one, go read the log", never as an incident count, and a checker must not demand one completion per stimulus. The twin makes both rules concrete: pending and active lists each hold at most 8 entries (a labelled twin cap), an `EVENT` identical in type/info/LID to a pending or active entry is coalesced and counted, a queue-full event aborts 02h while a duplicate on a full queue still coalesces successfully, and draining is strictly FIFO. The fault program fills all 8 pending slots, proves the ninth distinct event aborts, the duplicate still coalesces, then drains all eight into a full active list.
+
+### 4. Gating: Asynchronous Event Configuration (FID 0Bh) and OAES
+
+Optional notices are doubly gated: Identify Controller OAES advertises which optional asynchronous events the controller supports, and the Asynchronous Event Configuration feature (FID 0Bh, CDW11 enable bits) controls which of them the host wants reported. Known bit positions used here are bit 8 Attached Namespace Attribute, bit 9 Firmware Activation, bit 11 ANA Change, bit 27 Zone Descriptor Changed and bit 31 Discovery Log Page Change, in both OAES and the feature. An event whose enable bit is clear in either mask is simply not reported — the failure mode is silence, which is why "the drive never told us" is usually a configuration bug, not a lost interrupt. The twin carries both 32-bit masks; each `EVENT` stimulus names its enable bit (0–31, or 32 for always-reported classes such as the error events modelled here), and a gated-off event is dropped and counted with success status. The fault program proves gating from each side separately — OAES clear with AEC set, then AEC clear with OAES set — and mode 2 (both masks zero, AERL 0) proves a gated notice drops while an always-reported error event still delivers to the single outstanding AER.
+
+### 5. Clearing: RAE, failed reads, immediate and persistent events
+
+Delivery is not acknowledgement. For a log-cleared event, a successful Get Log Page of the associated LID with RAE=0 clears the event; RAE=1 retains it (the peek a host uses for a multi-chunk read, clearing only on the last chunk), and an unsuccessful read retains it — a host that clears on a failed read has acknowledged news it never received. Immediate or one-shot events have no log-clearing step: once delivered they are done, and reading the named log afterwards clears nothing. Persistent conditions are the opposite trap: if the condition still holds after clearing (temperature still over threshold), the event may report again, and the host should mask it in the Asynchronous Event Configuration feature or fix the threshold before reposting, or it will spin on repeated notifications. The twin's active list is exactly the delivered-but-uncleared set: `GETLOG` with RAE=0 removes every active entry with that LID, RAE=1 and simulated failure retain, and the clean program walks the whole matrix — EFh coalesced while active, retained under RAE=1, retained under failure, cleared under RAE=0; an immediate vendor event leaving nothing to clear; a persistent SMART temperature event re-reporting after delivery, then dropping once masked.
+
+### 6. The DUT and the twin rules
+
+The DUT holds the mode, AERL, both masks, the outstanding count, the pending queue, the active list and delivered/coalesced/dropped/cleared counters. The three worked configurations are baseline (AERL 3, masks with bits {0,1,8,9,11,27,31}, one pending Notice EFh/LID BFh), empty (AERL 0, masks zero, nothing pending) and larger (AERL 7, masks all ones, two AERs already outstanding, three pending events — namespace changed, error, vendor — and one active SMART event). `EVENT` validates in twin order: reserved type 3–5, reserved class 3, or enable bit above 32 abort 02h; then gating drops, duplicates coalesce, delivery consumes an outstanding AER (unless a log-cleared event would overflow a full active list, in which case it queues instead), queue-full aborts 02h. `GETLOG` aborts 02h on non-zero LSP or the simulated-failure flag, both retaining active state. `CONFIG` mode 0 updates only the masks; modes 1–3 load a preset and apply the supplied masks. `RESET` clears outstanding, pending, active and counters, retaining mode, AERL and masks. `SUMMARY` returns the 64-byte state block: mode, AERL, counts, both masks, the four counters, pending DW0s in FIFO order with zero slots past the count, the AERL+1 limit, both caps, opcode 0Ch and feature 0Bh. Every op has span 3 cycles and `done_o` is a registered one-cycle pulse carrying the verdict, the 8-byte unit (DW0, outstanding, pending, active, flags) or the summary, and the counts and mode.
+
+### 7. Properties and SVA
+
+The formal wrapper mirrors AERL, masks, outstanding, both queues and counters independently, latches a reference verdict at the execute edge, and checks the DUT at `done_o` with 28 asserts, 2 assumes and 18 covers. The assumes are only that reset comes first and the driver posts `op_start` only when idle; no legality is assumed. The asserts pin the status shape (codes 01h/02h/05h only, SCT 1 exactly for 05h), the reference verdict, code, SCT, unit length, counts and mode against the mirror, the full 8-byte unit including DW0 and flags, summary length and trailer, DW0 reserved bits zero and type never 3–5 whenever an event was delivered, pending/active bounded by 8, outstanding bounded by AERL+1, and exact done timing. Covers witness delivery of the EFh notice and of Error, SMART, I/O-Command-Set-specific and Vendor events, limit-exceeded, coalesced, dropped, cleared, queued and posted outcomes, summary, modes 2 and 3, full pending and full active lists, and both abort families. The structural DW0 and summary invariants are proven over every delivered completion by the independent Python checker, which parses the bytes without reusing the encoder and rejects 17 mutations.
+
+### 8. Engines, depth, and the honesty note
+
+The `.sby` file stages a SymbiYosys prove run at depth 48 — sixteen ops at span 3, enough for post/event/getlog sequences, queue fill and drain. SBY and Yosys are not installed in this environment, so no SBY verdict is claimed anywhere in this topic; the run script fails honestly until SBY exists. What was actually run on 2026-12-10: the Python twin and checker (160 checks, 0 violations, 34 delivered DW0s parsed, 17/17 mutations caught); an Icarus Verilog 12.0 replay of all 160 ops with 0 mismatches; lint clean at default and `-Wall` for the DUT alone and for wrapper plus DUT under Verilator 5.020; and a negative control in which one expected unit byte was flipped and the replay failed with exactly 1 mismatch.
+
+### 9. Worked example: the clean program
+
+| Op | Action | Result |
+| --- | --- | --- |
+| summary-baseline | SUMMARY | AERL 3, pending Notice EFh/LID BFh |
+| post-drains-pending-ef | POST 0Ch | DW0 00BFEF02h delivered, event active |
+| event-ef-coalesced-active | EVENT EFh again | coalesced, still one active |
+| getlog-bf-rae1-retains / fail / rae0 | GETLOG BFh | retained, retained, cleared |
+| post x2, event-smart-temp, event-notice-ana | POST/EVENT | DW0 00020101h, 000C0302h delivered in turn |
+| queue-ns-changed, queue-fw-starting, duplicate | EVENT x3, none outstanding | two queued FIFO, duplicate coalesced |
+| drain x2 | POST x2 | 00040002h then 00030102h, order preserved |
+| event-immediate-vendor | POST, EVENT type 7 class immediate | DW0 00C01007h, nothing active to clear |
+| event-persistent-temp x2, masked | EVENT class persistent | re-reports, then drops when AEC bit cleared |
+| post-limit-1..4, post-limit-exceeded | POST x5 at AERL 3 | four outstanding, fifth aborts 05h SCT 1 |
+| event-disc-changed | EVENT F0h/LID 70h | delivered to an outstanding AER, cleared by GETLOG |
+| config-mode2 | AERL 0, masks 0 | gated EFh drops; one POST ok, second aborts 05h |
+| config-mode3 | AERL 7, masks all ones | drains namespace/error/vendor pending FIFO |
+| config-baseline-restore | CONFIG mode 1 | pending EFh again, summary matches baseline |
+
+The full programs are clean 58 ops, stress 56 deterministic ops (seed 494, mixing posts, events across all types, getlogs with RAE and failures, config loads, summaries and resets) and faults 46 ops in named sequences: 160 ops, 480 cycles in total, span 3 throughout. Every op compares err, code, SCT, the full returned unit byte for byte, outstanding, pending, active and mode against the Python twin.
+
+### 10. Fault injection: what catches what
+
+- Wrong opcode (02h Get Log Page, 0Dh Namespace Management posted as an AER): aborts 01h SCT 0, pending event untouched — dispatch is on the opcode field, not on intent.
+- Reserved event types 3, 4 and 5, reserved class 3, enable bits 33 and 63: each aborts 02h with no state change, proven by the summary afterwards.
+- GETLOG with non-zero LSP and GETLOG simulated failure: abort 02h and retain the active event; only a successful RAE=0 read clears.
+- Gating from each side: OAES bit 27 clear drops EFh with AEC set, and AEC bit 27 clear drops it with OAES set; restoring both makes the same stimulus coalesce against the still-pending original.
+- Queue full: eight distinct pending events fill the twin queue, the ninth aborts 02h, a duplicate of a queued event still coalesces, and eight POSTs drain FIFO into a full active list.
+- Active full: a further log-cleared event queues instead of delivering, POST against it aborts 02h, and clearing one active LID (BFh) lets the next POST deliver it — backpressure is explicit, never a silent drop.
+- Limit exceeded at AERL 3 and at AERL 0: aborts 05h with SCT 1, distinct from every generic abort; the summary proves outstanding never passes AERL+1.
+- Reserved op codes 6 and 7: abort 02h.
+- Checker mutations (DW0 reserved bits 24, 31, 3 and 7 set; types 3, 4, 5; summary outstanding 99, pending/active 9, limit field wrong, cap/opcode/feature trailer wrong, bad mode, duplicate pending slot, non-zero slot past the pending count) are rejected by the independent parser.
+
+### 11. Reading an SBY verdict
+
+When SBY is available, `./run_sby_nvme_aer.sh` runs the prove task at depth 48. A pass means the 28 asserts hold for every input sequence the assumes allow up to that depth — in particular that no sequence of posts, events, getlogs, config loads and resets can push outstanding past AERL+1, deliver a DW0 with reserved bits set or a reserved type, lose the FIFO order the mirror expects, clear an active event on RAE=1 or a failed read, fail to clear it on a successful RAE=0 read, report a gated-off event, or pulse done at the wrong cycle. A counterexample trace should be read from the first `op_start`: the wrapper's snapshot registers name the op and its CDWs at acceptance, and the mirror registers name the expected queues at the failing done cycle. Covers are reachability witnesses, not proofs; if a cover is unreachable the corresponding assert is vacuous for that scenario and the twin programs, not the proof, are the evidence. Until SBY runs, treat the formal wrapper as staged and the twin-plus-replay evidence in section 8 as the topic's actual verification result.
+
+### 12. Pitfalls
+
+- **Reading AERL as a count.** AERL is 0-based: AERL 3 allows four outstanding AERs and AERL 0 allows one. Both directions of the off-by-one bite — starvation or limit-exceeded aborts.
+- **Not reposting.** An AER completes once. A host that posts one AER, handles one event and forgets to repost hears nothing further, however many events queue inside the controller.
+- **Decoding info without type.** The information byte's meaning is per-type; EFh is a Notice value, and dispatching on the byte alone misroutes other types. Reserved types 3–5 and reserved DW0 bits are faults, not future-proofing to ignore silently in a checker.
+- **Clearing on RAE=1 or on failure.** RAE=1 retains by design (peek / multi-chunk reads clear only at the end), and an unsuccessful Get Log Page retains too. Clearing is the acknowledgement; only a successful RAE=0 read of the associated LID performs it.
+- **Counting notifications as incidents.** Identical events coalesce, in the pending queue and while active. The log page is the record; the AER is only the doorbell.
+- **Forgetting either gate.** Optional notices need OAES support and the Asynchronous Event Configuration (FID 0Bh) enable bit. Silence usually means a mask, not a missing event.
+- **Spinning on a persistent condition.** Clearing a still-true condition re-reports it. Mask the event or fix the threshold before reposting.
+- **Treating immediate events as log-cleared.** One-shot events leave nothing active; waiting to clear them, or expecting a second completion, stalls the host state machine.
+- **Confusing 05h the status with 05h the notice.** Asynchronous Event Request Limit Exceeded is status code 05h, SCT 1; Notice 05h is LBA Status Information Alert. Same byte, different namespaces — dispatch on which field it came from, and check the SCT.
+- **Assuming queueing means loss.** With no AER outstanding the controller queues events internally; the host that posts late still gets them, in order — but only up to what it then drains and clears.
+
+### Summary
+
+The Asynchronous Event Request command (Admin opcode 0Ch) is NVMe's doorbell: the host keeps up to AERL+1 AERs outstanding (AERL is 0-based; exceeding it aborts 05h, SCT 1), the controller completes one per event — queueing events internally when none is outstanding, coalescing identical reports, and gating optional notices on both OAES support and the Asynchronous Event Configuration feature (FID 0Bh) — with completion DW0 carrying type in bits 02:00 (0 Error, 1 SMART/Health, 2 Notice, 6 I/O Command Set specific, 7 Vendor specific), information in bits 15:08 and the clearing log page in bits 23:16; log-cleared events stay active until a successful Get Log Page with RAE=0 for that LID (RAE=1 and failed reads retain, immediate events need no clearing, persistent conditions re-report until masked); proving a checker for it means proving the limit and its status shape, FIFO queueing and coalescing, two-sided gating, DW0 structure including reserved types and bits, and the RAE clearing matrix — which this topic does with a Python twin, an independent DW0/summary parser with mutation teeth, an original SystemVerilog DUT replayed under Icarus over 160 ops, and a staged SBY proof at depth 48 whose verdict is honestly not yet claimed.
+
+### Code
+
+```systemverilog
+<!-- NVME-AER-VERBATIM:tb_formal_nvme_aer.sv -->
+```
+
+```systemverilog
+<!-- NVME-AER-VERBATIM:tb_nvme_aer.sby -->
+```
+
+```sh
+<!-- NVME-AER-VERBATIM:run_sby_nvme_aer.sh -->
+```
+
+```python
+<!-- NVME-AER-VERBATIM:nvme_aer_model.py -->
+```
+
+```python
+<!-- NVME-AER-VERBATIM:formal_nvme_asynchronous_event_request_verification_model.py -->
+```
+
+```python
+<!-- NVME-AER-VERBATIM:nvme_aer_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-AER-VERBATIM:tb_dut_nvme_aer.sv -->
+```
+
+```systemverilog
+<!-- NVME-AER-VERBATIM:tb_sim_nvme_aer.sv -->
+```
+
+### Sources
+
+- NVM Express Base Specification, Asynchronous Event Request command (Admin opcode 0Ch) and completion DW0 — type bits 02:00 (0h Error, 1h SMART/Health, 2h Notice, 3h–5h reserved, 6h I/O Command Set specific, 7h Vendor specific), reserved bits 07:03 and 31:24, information bits 15:08, Log Page Identifier bits 23:16; internal queueing when no AER is outstanding; persistent-condition re-reporting and masking guidance.
+- NVM Express Base Specification, Identify Controller AERL (0-based maximum concurrently outstanding AERs) and OAES (optional asynchronous events supported, including bits 8, 9, 11, 27, 31); Asynchronous Event Configuration feature FID 0Bh CDW11 enable bits; Asynchronous Event Request Limit Exceeded status code 05h, SCT 1.
+- Get Log Page Retain Asynchronous Event (RAE) semantics — successful RAE=0 clears the associated event, RAE=1 and unsuccessful commands retain it; immediate/one-shot events and coalescing of identical reports.
+- libnvme `nvme_ae_info_notice` — Notice values Attached Namespace Attribute Changed, Firmware Activation Starting, Telemetry Log Changed, Asymmetric Namespace Access Change, Predictable Latency Event Aggregate Log Change, LBA Status Information Alert, Endurance Group Event Aggregate Log Page Change, Zone Descriptor Changed (EFh), Discovery Log Page Change (F0h).
+- Topic #493 (Formal NVMe Changed Zone List Log verification) — the EFh/ZDCN consumer this topic generalises; topic #475 (Formal NVMe Supported Log Pages verification) — Get Log Page legality.
+
+## Formal NVMe Abort command verification — proving the Abort command (Admin opcode 08h), Abort Command Limit, abort completion status, and the testbench for proving command abortion with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Abort command verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Abort command verification (topic #495) proves the mechanism a host reaches for when one specific command must die: a hung I/O command, an outstanding Asynchronous Event Request (topic #494) that must be withdrawn, a firmware or self-test operation that has outstayed its welcome. The Abort command — mandatory Admin opcode 08h — requests abort of one previously submitted command, named by its Submission Queue Identifier and Command Identifier. It is best effort by design: the target may already have completed, may be executing, or may be deeply queued, and the completion tells the host only whether an *immediate* abort was performed. Reach for this topic when a controller must stop a command without side effects, when a host driver must interpret the Abort completion correctly (including the deferred case, where the verdict lives in the target's own completion), or when a checker must prove the concurrency limit, the naming rule, and the race against normal completion. The DUT is `nvme_abort`, an original checker written for the wiki — no copied IP — holding a target list and a list of concurrently executing Abort commands in one of three worked configurations, and answering seven op kinds: `ABORT` (submit an Abort command), `CONFIG` (test-only configuration load), `SUBMIT` (test-only target stimulus), `RESOLVE` (test-only completion of an executing Abort), `SUMMARY` (a 64-byte twin state block), `RESET`, and `COMPLETE` (test-only target completion stimulus). Op 7 is reserved and aborts.
+
+### 1. Naming the target: CDW10 is (SQID, CID), never CID alone
+
+| CDW10 bits | Field | Meaning |
+| --- | --- | --- |
+| 15:00 | Submission Queue Identifier (SQID) | Queue the target was submitted to; 0 is the Admin queue |
+| 31:16 | Command Identifier (CID) | The CDW0.CID the host assigned the target |
+
+The Abort command uses CDW10 only; all other command-specific fields are reserved. The pair is the name: CID 0010h on SQ1 and CID 0010h on SQ2 are two different commands, and an Abort aimed at the right CID on the wrong queue finds nothing — the clean program proves exactly that, aborting (SQ2, CID 0011h) while the real target sits at (SQ1, CID 0011h) and receiving the not-found outcome with the target untouched. Admin commands are abortable targets too: SQID 0 with the CID of an outstanding AER is how a host withdraws one, which the baseline configuration models as target (SQ0, CID 0020h). Two naming faults are distinct and must not be conflated: submitting a target whose (SQID, CID) pair is already outstanding is Command ID Conflict (generic status 03h, SCT 0), and so is an Abort command whose own Admin-queue CID collides with an Abort already executing. The Abort command itself occupies a CID on the Admin queue, and that CID is part of the state a checker must track.
+
+### 2. The Abort Command Limit: ACL is 0-based, like AERL
+
+Identify Controller byte 258 is the Abort Command Limit (ACL): the maximum number of concurrently executing Abort commands, a 0-based value. ACL+1 Abort commands may execute concurrently, so ACL 3 means four — the recommended minimum concurrent execution — and ACL 0 still means one. This is the same off-by-one family as AERL in topic #494, and it bites in both directions: a host that reads ACL as a count under-uses the controller by one slot, and a host that submits ACL+2 Aborts earns Abort Command Limit Exceeded, status code 03h with status code type 1 (command specific). Note the trap the twin is built to expose: 03h SCT 0 is Command ID Conflict and 03h SCT 1 is Abort Command Limit Exceeded — same code, different SCT, different cause, different host response (fix your CID allocation versus wait for a slot). The host should not submit past ACL+1 in the first place; the limit-exceeded completion is the controller's defence, not a flow-control mechanism to lean on. Because an Abort completes only when the controller has acted (or decided it cannot), concurrency is real state: the twin therefore splits submission (`ABORT`, which records the executing Abort and checks opcode, reserved bits, own-CID conflict, then the limit, in that labelled order) from completion (`RESOLVE`), so four executing Aborts at ACL 3 and a fifth refused can be staged deterministically. Resolving one frees its slot for the next submission.
+
+### 3. Completion DW0: Immediate Abort Not Performed, and the deferred case
+
+| DW0 bits | Field | Meaning |
+| --- | --- | --- |
+| 00 | Immediate Abort Not Performed | 0 = immediate abort performed; 1 = not performed, for any reason |
+| 31:01 | Reserved | zero |
+
+This is the NVMe 2.0 semantics (TP4097a, Abort Enhancements); pre-2.0 text read bit 0 simply as aborted/not-aborted with the target completion posted first, so a checker must state which reading it enforces. Under the current reading, bit 0 cleared means an immediate abort was performed before the Abort completion queue entry (CQE) was posted: the target is stopped, its CQE carries Command Abort Requested (generic status 07h, SCT 0), and the two CQEs may be posted in either order provided the target has no subsequent effects. Bit 0 set means no immediate abort — target not found, already completed, or immediate-abort requirements not met — and it does **not** prove the target survived: the controller may still perform a deferred abort afterwards, in which case the target's own CQE carries Command Abort Requested and the host must examine that CQE to learn the final outcome. A host that treats DW0 bit 0 = 1 as "command still running, carry on" and reuses the target's buffers is racing a deferred abort. The twin's three resolve outcomes make the matrix concrete: queued or executing-without-effects targets abort immediately (DW0 = 0, target status 07h, target removed); an executing target whose effects have started resolves deferred (DW0 = 1, no target status yet, target marked deferred-pending and still present, completing later with 07h); a missing target resolves not-found (DW0 = 1, no target status, nothing marked). Deferred and not-found share DW0 = 1 and are distinguished only by what happens to the target afterwards — which is precisely the spec's point.
+
+### 4. Immediate-abort requirements: no subsequent effects
+
+An immediate abort is a guarantee, not a hope: other than posting the target's CQE, there must be no effects of the target after the Abort CQE — no host-memory access, no modification of media, namespace, controller, or subsystem state. If the controller cannot ensure that, it must not perform an immediate abort. The canonical example is a data transfer that has been initiated and not completed while the target CQE has not been posted: immediate abort is prohibited, and the honest outcomes are deferred abort or no abort. This is why the twin's target states are queued, executing-no-effects, and executing-effects-started rather than merely present/absent: the first two can stop cleanly, the third cannot promise silence. A verification plan that only checks "target CQE says 07h" misses the actual requirement — the checker must also show no writes land after the Abort completion, which in a real design means monitoring the DMA and media paths past the abort point, and in this twin means the state class decides the outcome and the deferred target remains visible until its own completion. The controller should process the Abort command as soon as it is fetched; an Abort that itself queues deeply behind the work it is meant to kill is a liveness bug the host can only work around, not fix.
+
+### 5. Races, scale-out, and neighbouring statuses
+
+Three races define correct Abort handling. First, normal completion versus abort: if the target completes before the Abort acts, the target CQE carries its normal status (00h on success) and the Abort resolves not-found with DW0 bit 0 set — the clean program stages this by completing the target between `ABORT` and `RESOLVE`. Second, abort versus abort: two Aborts aimed at the same effects-started target both resolve deferred, the target is marked once, and its eventual completion is a single 07h — deferred-pending is a flag, not a counter. Third, CID reuse: a CID names a command only while it is outstanding, so an Abort issued against a stale (SQID, CID) after completion and reuse can hit an innocent new command; the host owns that hazard by not reusing a CID until the Abort outcome is known. For scale-out, Abort is the wrong tool past ACL+1 concurrent targets: the host should use the optional I/O Cancel command (which aborts commands on its own I/O queue, by namespace or singly) if supported, or delete and recreate the I/O Submission Queue. Those paths have their own statuses and a checker must keep them apart: Command Abort Requested is 07h SCT 0 (Abort or Cancel), Command Aborted due to SQ Deletion is 08h SCT 0, and the fused-operation and power-loss aborts are 09h, 0Ah and 05h respectively — all generic SCT 0, all meaning different things about what the host may assume.
+
+### 6. The DUT and the twin rules
+
+The DUT holds the mode, ACL, the target list (at most 8, a labelled twin cap; SQID bounded to 0–15, also a twin bound — SQID is a 16-bit field), the executing-Abort list (at most 8), and eight counters (immediate, deferred, not-found, limit-exceeded, targets submitted, normal completions, Command-Abort-Requested completions, Aborts submitted). The three worked configurations are baseline (ACL 3, targets (SQ1,0010h,queued), (SQ1,0011h,effects-started), (SQ0,0020h,queued)), empty (ACL 0, nothing held) and larger (ACL 7, six targets across SQ0/SQ1/SQ2 in all three states including CID 0010h on both SQ1 and SQ2, and two Aborts already executing against targets that do not exist). `ABORT` validates in twin order: opcode other than 08h aborts 01h SCT 0, reserved CDW11 bits abort 02h, own-CID conflict aborts 03h SCT 0, limit aborts 03h SCT 1 with the limit flag; otherwise the Abort is recorded. `RESOLVE` completes the named executing Abort (or the oldest for own CID FFFFh; unknown own CID aborts 02h) with the outcome matrix of section 3. `SUBMIT` aborts 02h on SQID over the twin bound, reserved state 3, or reserved bits, 03h SCT 0 on a duplicate pair, and 02h on a ninth target. `COMPLETE` aborts 02h on an unknown target, completes a deferred-pending target with 07h and any other with 00h. `CONFIG` mode 0 sets ACL (values above 7 abort 02h) retaining all state; modes 1–3 load a preset. `RESET` clears targets, executing Aborts and counters, retaining mode and ACL. Every non-summary op returns an 8-byte unit: DW0 (bit 0 only), target status code and SCT (FFh when there is no target completion), target SQID low byte, and flags (immediate, deferred-set, not-found, limit-exceeded, target-present, target-removed). `SUMMARY` returns the 64-byte state block: mode, ACL, counts, the ACL+1 limit, both caps, the eight counters, target slots in order with zero slots past the count, and a trailer carrying opcode 08h, the ACL byte offset 258, and the 07h/03h/SCT-1/08h status constants. Every op has span 3 cycles and `done_o` is a registered one-cycle pulse.
+
+### 7. Properties and SVA
+
+The formal wrapper mirrors mode, ACL, the target list and the executing-Abort list independently, latches a reference verdict at the execute edge, and checks the DUT at `done_o` with 29 asserts, 2 assumes and 15 covers. The assumes are only that reset comes first and the driver posts `op_start` only when idle; no legality is assumed. The asserts pin the status shape (codes 01h/02h/03h only, SCT 1 exactly for limit-exceeded and never for CID conflict), the reference verdict, code, SCT, unit length, counts and mode against the mirror, the unit's DW0/target-status/SQID/flags bytes, summary header, limit field and trailer, target and executing-Abort counts bounded by 8, deferred bounded by targets, immediate implying DW0 = 0 with target status 07h, deferred or not-found implying DW0 = 1, and exact done timing. Covers witness immediate, deferred and not-found resolves, limit-exceeded, CID conflict, normal completion winning the race, deferred completion at 07h, summary, modes 2 and 3, a full target list, four executing Aborts at the ACL 3 limit, both generic abort families, and an immediate abort of an Admin-queue target. The structural DW0 and summary invariants are proven over every emitted unit by the independent Python checker, which parses the bytes without reusing the encoder and rejects 17 mutations.
+
+### 8. Engines, depth, and the honesty note
+
+The `.sby` file stages a SymbiYosys prove run at depth 48 — sixteen ops at span 3, enough for submit/abort/resolve/complete sequences and ACL fill-and-drain. SBY and Yosys are not installed in this environment, so no SBY verdict is claimed anywhere in this topic; the run script fails honestly until SBY exists. What was actually run on 2026-12-10: the Python twin and checker (151 checks, 0 violations, 137 DW0 units parsed, 17/17 mutations caught); an Icarus Verilog 12.0 replay of all 151 ops with 0 mismatches; lint clean at default and `-Wall` for the DUT alone and for wrapper plus DUT under Verilator 5.020; and a negative control in which one expected unit byte was flipped and the replay failed with exactly 1 mismatch.
+
+### 9. Worked example: the clean program
+
+| Op | Action | Result |
+| --- | --- | --- |
+| summary-baseline | SUMMARY | ACL 3, three targets, none executing |
+| abort-submit-sq1-cid10 / resolve | ABORT (SQ1,0010h), RESOLVE | DW0 bit 0 = 0, immediate, target status 07h |
+| abort-submit-sq2-cid11-wrong-queue | ABORT (SQ2,0011h) | resolves not-found, DW0 = 1, real target untouched |
+| abort-submit-sq1-cid11-effects | ABORT (SQ1,0011h), RESOLVE | deferred, DW0 = 1, target marked and present |
+| complete-deferred-target-07 | COMPLETE (SQ1,0011h) | target completes 07h Command Abort Requested |
+| abort-submit-admin-cid20 | ABORT (SQ0,0020h), RESOLVE | Admin target aborted immediately |
+| submit/abort/complete cid40 | COMPLETE before RESOLVE | normal 00h wins; Abort resolves not-found |
+| abort-concurrent-1..4, fifth | ABORT x5 at ACL 3 | four executing, fifth aborts 03h SCT 1 |
+| abort-resolve-oldest-frees-slot | RESOLVE FFFFh, ABORT again | slot freed, resubmission accepted |
+| config-mode2-acl0 | ACL 0 | first Abort accepted, second aborts 03h SCT 1 |
+| config-mode3-acl7 | ACL 7, preset Aborts | preset Aborts resolve not-found; (SQ2,0010h) and (SQ1,0010h) abort independently |
+| config-baseline-restore | CONFIG mode 1 | summary matches baseline |
+
+The full programs are clean 47 ops, stress 58 deterministic ops (seed 495, mixing submits, Aborts, resolves, completions, ACL changes and summaries in mode 3) and faults 46 ops in named sequences: 151 ops, 453 cycles in total, span 3 throughout. Every op compares err, code, SCT, the full returned unit byte for byte, executing-Abort count, target count, deferred count and mode against the Python twin.
+
+### 10. Fault injection: what catches what
+
+- Wrong opcode (0Ch Asynchronous Event Request, 02h Get Log Page posted as an Abort): aborts 01h SCT 0, no Abort recorded — dispatch is on the opcode field, not on intent.
+- Reserved CDW11 bits above the own-CID field: aborts 02h; CDW10 has no reserved bits to hide in, every bit names the target.
+- Own-CID conflict at and below the limit: aborts 03h SCT 0, checked before the limit, so a conflict at a full ACL still reports conflict — while a fresh CID at the same full ACL reports 03h SCT 1. The SCT is the diagnosis.
+- Limit exceeded at ACL 3 and at ACL 0: aborts 03h SCT 1 with the limit flag, and the summary proves executing Aborts never pass ACL+1.
+- Resolve of an unknown own CID, and resolve-oldest with none executing: abort 02h with no state change.
+- Duplicate (SQID,CID) target submission aborts 03h SCT 0, while the same CID on another queue is accepted — the pair is the name, proven in both directions.
+- Target state 3, SQID past the twin bound, reserved SUBMIT bits, and a ninth target at the cap: each aborts 02h.
+- Double abort of an effects-started target: both resolve deferred, one deferred mark, one eventual 07h completion.
+- ACL shrink to 0 with state retained, then grow to 7: the limit follows the new ACL immediately; ACL 8 (past the twin bound) aborts 02h.
+- Reserved op 7 aborts 02h; RESET clears targets, executing Aborts and counters while retaining mode and ACL, proven by the summary afterwards.
+- Checker mutations (DW0 bits 1 and 31 set, immediate with DW0 = 1, target status 08h instead of 07h, target SCT 1, reserved flag bits, target both present and removed, summary ACL 9, wrong limit field, target/deferred counts of 9, mode 0, opcode trailer 0Ch, wrong ACL offset, wrong status trailer, duplicate target slot, non-zero slot past the target count) are rejected by the independent parser.
+
+### 11. Reading an SBY verdict
+
+When SBY is available, `./run_sby_nvme_abort.sh` runs the prove task at depth 48. A pass means the 29 asserts hold for every input sequence the assumes allow up to that depth — in particular that no sequence of submits, Aborts, resolves, completions, config loads and resets can execute more than ACL+1 Aborts, report limit-exceeded with the wrong SCT, clear DW0 bit 0 without an immediate abort at 07h, set it on an immediate abort, lose or duplicate a target, mark a deferred target absent, or pulse done at the wrong cycle. A counterexample trace should be read from the first `op_start`: the wrapper's snapshot registers name the op and its CDWs at acceptance, and the mirror registers name the expected target and executing-Abort lists at the failing done cycle. Covers are reachability witnesses, not proofs; if a cover is unreachable the corresponding assert is vacuous for that scenario and the twin programs, not the proof, are the evidence. Until SBY runs, treat the formal wrapper as staged and the twin-plus-replay evidence in section 8 as the topic's actual verification result.
+
+### 12. Pitfalls
+
+- **Reading ACL as a count.** ACL is 0-based: ACL 3 allows four concurrent Aborts and ACL 0 allows one, exactly like AERL. Both directions of the off-by-one bite.
+- **Naming by CID alone.** The target is (SQID, CID). The same CID on another queue is another command, and SQID 0 is how Admin commands such as AERs are aborted.
+- **Treating DW0 bit 0 = 1 as "still running".** It means no *immediate* abort. A deferred abort may still complete the target with Command Abort Requested; only the target's own CQE settles it, so do not reuse its buffers until that CQE arrives.
+- **Treating DW0 bit 0 = 0 as bookkeeping.** It is a no-subsequent-effects guarantee. If a data transfer has started, immediate abort is prohibited and claiming it is a correctness bug, not an optimisation.
+- **Confusing 03h with 03h.** Abort Command Limit Exceeded is 03h SCT 1; Command ID Conflict is 03h SCT 0. Dispatch on code and SCT together.
+- **Confusing the abort statuses.** Command Abort Requested 07h (Abort/Cancel), aborted due to SQ deletion 08h, failed/missing fused 09h/0Ah, power loss 05h — all SCT 0, each with different host obligations.
+- **Reusing a CID too early.** A stale (SQID, CID) Abort after completion and CID reuse kills the new command. Hold the CID until the Abort outcome is known.
+- **Using Abort at scale.** Past ACL+1 concurrent targets, use the optional I/O Cancel command or delete and recreate the queue; serialising hundreds of Aborts through a four-deep limit is a latency trap.
+- **Assuming not-found is an error.** Best effort means not-found is a normal outcome with DW0 bit 0 set and success status for the Abort itself; the race against normal completion is expected, not exceptional.
+- **Forgetting the Abort's own CID.** The Abort command occupies an Admin-queue CID while executing; colliding with it is Command ID Conflict, and the slot counts against ACL until it completes.
+
+### Summary
+
+The Abort command (Admin opcode 08h) is NVMe's scalpel: CDW10 names one target by (SQID in bits 15:00, CID in bits 31:16) — SQID 0 for Admin targets such as an outstanding AER — Identify Controller byte 258 (ACL) caps concurrent execution at ACL+1 because it is 0-based (ACL 3 = four, the recommended minimum; exceeding it aborts 03h SCT 1, distinct from Command ID Conflict at 03h SCT 0), and completion DW0 bit 0 reports Immediate Abort Not Performed with bits 31:01 reserved: cleared only when an immediate abort with no subsequent target effects completes the target at Command Abort Requested (07h SCT 0), set for not-found and for deferred aborts whose target may still complete at 07h afterwards, so the target's own CQE is the final verdict; proving a checker for it means proving the pair naming, the ACL limit and its SCT shape, the immediate/deferred/not-found matrix, and the race against normal completion — which this topic does with a Python twin, an independent DW0/summary parser with mutation teeth, an original SystemVerilog DUT replayed under Icarus over 151 ops, and a staged SBY proof at depth 48 whose verdict is honestly not yet claimed.
+
+### Code
+
+```systemverilog
+<!-- NVME-ABORT-VERBATIM:tb_formal_nvme_abort.sv -->
+```
+
+```systemverilog
+<!-- NVME-ABORT-VERBATIM:tb_nvme_abort.sby -->
+```
+
+```sh
+<!-- NVME-ABORT-VERBATIM:run_sby_nvme_abort.sh -->
+```
+
+```python
+<!-- NVME-ABORT-VERBATIM:nvme_abort_model.py -->
+```
+
+```python
+<!-- NVME-ABORT-VERBATIM:formal_nvme_abort_command_verification_model.py -->
+```
+
+```python
+<!-- NVME-ABORT-VERBATIM:nvme_abort_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-ABORT-VERBATIM:tb_dut_nvme_abort.sv -->
+```
+
+```systemverilog
+<!-- NVME-ABORT-VERBATIM:tb_sim_nvme_abort.sv -->
+```
+
+### Sources
+
+- NVM Express Base Specification, Abort command (Admin opcode 08h) — best-effort abort of a specific command on the Admin or an I/O Submission Queue; CDW10 SQID bits 15:00 and CID bits 31:16, all other command-specific fields reserved; process as soon as fetched; Cancel command or SQ delete/recreate for aborting many commands.
+- NVM Express Base Specification as amended by TP4097a (Abort Enhancements, NVMe 2.0) — immediate versus deferred abort, completion DW0 bit 0 Immediate Abort Not Performed with bits 31:01 reserved, deferred abort completing the target with Command Abort Requested, and the immediate-abort no-subsequent-effects requirements including the started-data-transfer prohibition.
+- Identify Controller data structure byte 258, Abort Command Limit (ACL) — maximum concurrently executing Abort commands, 0-based, recommended minimum of four concurrent; Abort Command Limit Exceeded status code 03h, SCT 1; Command ID Conflict 03h, SCT 0.
+- Generic status values — Command Abort Requested 07h, Command Aborted due to SQ Deletion 08h, failed/missing fused command 09h/0Ah, aborted due to power loss 05h, all SCT 0; libnvme `nvme_admin_abort_cmd` and `nvme_id_ctrl` ACL/AERL definitions.
+- Topic #494 (Formal NVMe Asynchronous Event Request verification) — the AERL 0-based limit and the outstanding AER as an abortable Admin target; topic #475 (Formal NVMe Supported Log Pages verification) — Admin command legality.
+
+## Formal NVMe Cancel command verification — proving the Cancel command (I/O opcode 18h), Single and Multiple Command Cancel, Commands Aborted and Commands Eligible for Deferred Abort, and the testbench for proving queue-scoped command cancellation with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Cancel command verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Cancel command verification (topic #496) proves the queue-scoped sibling of the Abort command (topic #495): where Abort is an Admin command that names one target on any queue, Cancel is an optional I/O command, opcode 18h, submitted on the very I/O Submission Queue whose commands it cancels. Reach for it when a host must kill one command on a queue without an Admin round trip, or clear a whole queue's work for one namespace — or for every namespace — in a single command, for example when a namespace is being torn down or a queue's outstanding work has gone stale. Cancel may apply to a single namespace or multiple namespaces, may itself be deeply queued, and its targets may have completed, be processing, or be deeply queued, so like Abort it is a request with a reported outcome, not a guarantee. If Cancel is supported, the Commands Supported and Effects log page shall be supported, which is how a host discovers it. The DUT is `nvme_cancel`, an original checker written for the wiki — no copied IP — holding a target list and the queue the Cancel is submitted on (`own_sq`) in one of three worked configurations, and answering seven op kinds: `CANCEL`, `CONFIG` (test-only configuration load), `SUBMIT` (test-only target stimulus), `FETCH` (test-only fetch stimulus), `SUMMARY` (a 64-byte twin state block), `RESET`, and `COMPLETE` (test-only target completion stimulus). Op 7 is reserved and aborts.
+
+### 1. Queue-scoped naming: CDW10, CDW11, and the NSID field
+
+| Field | Bits | Meaning |
+| --- | --- | --- |
+| CDW10 | 31:16 | CID of the command to abort |
+| CDW10 | 15:00 | SQID associated with that command |
+| CDW11 | 31:02 | Reserved |
+| CDW11 | 01:00 | Action: 00b Single, 01b Multiple, others reserved |
+| NSID | command field | Namespace the cancel applies to |
+
+Cancel uses CDW10 and CDW11; other command-specific fields are reserved, and the namespace is the command NSID field. The defining rule is queue scope: the SQID in CDW10 must match the I/O Submission Queue the Cancel command itself was submitted to, and a mismatch aborts Invalid Field in Command (02h, SCT 0). A Cancel therefore cannot reach across queues — CID 0010h on SQ1 and CID 0010h on SQ2 are different commands, and only the one on the Cancel's own queue is in scope; the twin's baseline holds both, and cancelling on SQ1 leaves the SQ2 command untouched, proven by the summary. This is the structural difference from Abort (topic #495), whose CDW10 SQID may name the Admin queue or any I/O queue because Abort travels on the Admin queue. Cancel's queue scope is also what makes Multiple Command Cancel well-defined: "all other commands on that I/O SQ" needs no queue search, only a namespace filter.
+
+### 2. Single versus Multiple Command Cancel
+
+Single Command Cancel (Action 00b) cancels the specific CID on the specified NSID. NSID FFFFFFFFh means any NSID — the CID alone, on that queue, is enough. An NSID other than FFFFFFFFh that the named CID is not associated with aborts Invalid Field in Command (02h, SCT 0): the host named a command that does not exist as described, which is a host bug worth reporting, not a silent no-op. But a CID that is simply not found completes successfully with both DW0 counts zero — the target may already have completed, and that race is normal. Two further Single rules: a CID equal to the Cancel command's own CID aborts Invalid Command ID (84h, SCT 1, command-specific I/O) — a command cannot cancel itself by name — while Multiple Command Cancel (Action 01b) requires the CDW10 CID to be FFFFh, any other value aborting Invalid Field 02h, because Multiple names a set, not a command. Multiple cancels all other commands on that I/O SQ for the specified NSID, with NSID FFFFFFFFh meaning all namespaces, and it excludes the Cancel command itself. The twin stages the exclusion explicitly: a target carrying the Cancel's own CID survives a Multiple cancel of its namespace while its neighbours are aborted or marked deferred. Note the asymmetry a checker must encode: Single not-found is success with zero counts, Single with the wrong NSID for a found CID is an error, and Multiple with no matching commands is success with zero counts.
+
+### 3. Fetched scope, and immediate versus deferred abort
+
+Cancel applies to outstanding commands fetched prior to processing the Cancel command. It may or may not apply to commands fetched after processing starts but before the Cancel completes, and there is no requirement at all for commands not yet fetched. The twin models fetched as an explicit target flag for exactly this reason: the baseline's unfetched target (SQ1, CID 0013h) survives both a Single naming it — completing successfully with zero counts, the not-found outcome — and a Multiple cancel of all namespaces, and only becomes cancellable after the `FETCH` stimulus marks it fetched. A verification plan that treats "submitted" and "fetched" as the same state will both over- and under-claim here. Each abort action is then either immediate — performed before the Cancel completion queue entry (CQE), meeting the immediate-abort no-subsequent-effects requirements for that command, the same guarantee family as topic #495 — or deferred, which may or may not occur before the Cancel CQE with no CQE ordering requirement. Any abort action, immediate or deferred, completes the target with Command Abort Requested (07h, SCT 0). Because a deferred abort can land after the Cancel CQE, the host examines the target CQE(s) to learn the final outcome: for Single when Commands Aborted is 0, and always for Multiple. In the twin, a fetched queued or executing-without-effects target aborts immediately and is removed, while an executing target whose effects have started is marked deferred and stays until its own completion, which then carries 07h.
+
+### 4. Completion DW0: Commands Aborted and Commands Eligible for Deferred Abort
+
+| DW0 bits | Field | Meaning |
+| --- | --- | --- |
+| 31:16 | Commands Eligible for Deferred Abort | Matching commands on which a deferred abort may be performed |
+| 15:00 | Commands Aborted | Commands aborted immediately |
+
+DW0 is two counts, and reading it as one number is the first bug. Commands Aborted counts immediate aborts. Commands Eligible for Deferred Abort counts matching commands on which a deferred abort may be performed: 0 means none are eligible or deferred abort is unsupported — the host cannot distinguish those two from DW0 alone — and FFFFh means FFFFh or more. Single pins both ends: a Single with an immediate abort reports Commands Aborted 1 and Commands Eligible for Deferred Abort 0, a Single that defers reports 0 and 1 in the twin's model, and a Single that finds nothing reports 0 and 0 with success status. Multiple reports the true tallies, so a Multiple cancel of a namespace holding one queued and one effects-started fetched command reports DW0 00010001h — one aborted, one eligible — and the host must still examine every target CQE, because eligible is a may, not a did. The twin's flags mirror the counts (any-immediate, any-deferred-set, Single-not-found, Multiple) so the independent checker can prove count/flag consistency over every emitted unit without reusing the encoder.
+
+### 5. Validation faults, neighbouring statuses, and scale-out
+
+The twin validates in a labelled order, and the order is observable when faults coincide: opcode other than 18h aborts 01h SCT 0; reserved CDW11 bits or a reserved Action aborts 02h; SQID mismatch with the submission queue aborts 02h; NSID 0 aborts 02h; Multiple with CID other than FFFFh aborts 02h; Single naming the Cancel's own CID aborts 84h SCT 1; Single whose found CID belongs to a different NSID aborts 02h. So a Single that both names its own CID and carries the wrong SQID reports Invalid Field, not Invalid Command ID — the fault program proves exactly that pair. Keep the statuses apart: Invalid Field in Command is 02h SCT 0, Invalid Command ID is 84h SCT 1 (command-specific I/O, the only SCT 1 in this topic), Command Abort Requested is 07h SCT 0, and Command Aborted due to SQ Deletion is 08h SCT 0. For scale-out, Multiple Cancel with NSID FFFFFFFFh clears a queue in one command, or the host deletes and recreates the I/O SQ, whose victims complete 08h rather than 07h. Admin commands are not Cancel targets at all — abort those with the Abort command (topic #495). A Cancel command itself can be aborted three ways: with Abort, with a second Single Cancel naming its CID (legal, because the second Cancel's own CID differs), or by deleting and recreating the SQ.
+
+### 6. The DUT and the twin rules
+
+The DUT holds the mode, `own_sq`, the target list (at most 8, a labelled twin cap; SQID bounded to 0–15 and NSID to 1–255, also twin bounds — SQID is a 16-bit field and NSID 32-bit, and the summary slot holds one NSID byte), and six counters (immediate aborts, eligible-deferred marks, Single not-founds, successful Cancels, Command-Abort-Requested completions, Invalid Command ID faults). A target is (sqid, cid, nsid, state queued / executing-no-effects / executing-effects-started, fetched, deferred). The three worked configurations are baseline (`own_sq` 1; fetched queued, effects and ns2 targets, one unfetched exec-clean target, and a same-CID target on SQ2), empty (`own_sq` 1, nothing held) and larger (`own_sq` 2; six targets across SQ1/SQ2, three namespaces, all three states, one unfetched). The opcode and the Cancel's own CID are packed into `cdw11` by twin encoding — in a real command both live in CDW0 — and the NSID travels in `cdw14`. `SUBMIT` aborts 02h on bounds, reserved state 3, reserved bits or NSID outside 1–255, 03h SCT 0 on a duplicate (sqid, cid) pair, and 02h on a ninth target. `FETCH` marks a target fetched idempotently and aborts 02h on an unknown target. `COMPLETE` aborts 02h on an unknown target, completes a deferred target with 07h and any other with 00h — normal completion winning the race. `CONFIG` mode 0 sets `own_sq` (values outside 1–15 abort 02h) retaining all state and the mode; modes 1–3 load a preset. `RESET` clears targets and counters, retaining mode and `own_sq`. Re-cancelling an already-deferred effects target counts eligible again. Every non-summary op returns an 8-byte unit: DW0 (the Cancel counts; 0 for other ops and errors), target status code and SCT (07h if any immediate abort or a deferred completion, 00h for a normal completion, FFh when no target completed), `own_sq` after the op, and flags (any-immediate, any-deferred-set, Single-not-found, Multiple, any target remains on `own_sq`, any removed). `SUMMARY` returns the 64-byte state block: mode, `own_sq`, target/deferred/fetched counts, the cap, opcode 18h, version, the six counters, eight 5-byte target slots (sqid, cid, nsid, packed state/fetched/deferred) with zero slots past the count, and a trailer carrying 07h, 84h, SCT 1 and 08h. Port counts are outstanding = targets, pending = deferred, active = fetched. Every op has span 3 cycles and `done_o` is a registered one-cycle pulse.
+
+### 7. Properties and SVA
+
+The formal wrapper mirrors mode, `own_sq` and the target list independently, latches a reference verdict at the execute edge, and checks the DUT at `done_o` with 33 asserts, 2 assumes and 16 covers. The assumes are only that reset comes first and the driver posts `op_start` only when idle; no legality is assumed. The asserts pin the status shape (codes 01h/02h/03h/84h only, SCT 1 exactly for Invalid Command ID), the reference verdict, code, SCT, DW0, unit length, counts and mode against the mirror, the unit's target-status/`own_sq`/flags bytes, summary header, opcode field and trailer, target count bounded by 8 with deferred and fetched bounded by targets, any-immediate implying a non-zero Commands Aborted with target status 07h, any-deferred implying non-zero Commands Eligible, Single-not-found implying DW0 zero, the Single DW0 shape (0, 1 or 00010000h on success), and exact done timing. Covers witness Single immediate, Single deferred, Single not-found, Multiple with both counts non-zero, Invalid Command ID at 84h SCT 1, Command ID Conflict on duplicate submit, normal completion winning the race, deferred completion at 07h, summary, modes 2 and 3, a full and an empty target list, both generic abort families, and a Multiple cancel matching nothing. The structural DW0 and summary invariants are proven over every emitted unit by the independent Python checker, which parses the bytes without reusing the encoder and rejects 23 mutations.
+
+### 8. Engines, depth, and the honesty note
+
+The `.sby` file stages a SymbiYosys prove run at depth 48 — sixteen ops at span 3, enough for submit/fetch/cancel/complete sequences and queue drain-and-refill. Icarus Verilog, Verilator, SBY and Yosys are not installed in this environment, so no simulation, lint or SBY verdict is claimed anywhere in this topic; the simulation replay testbench, the run script and the formal wrapper are staged for an environment that has the tools, and the run script fails honestly until SBY exists. What was actually run on 2026-12-10: the Python twin and the independent checker (141 checks, 0 violations, 125 DW0 units parsed, 23/23 mutations caught), the article code-block byte-identity check (8/8) and the corpus round-trip check in the article builder. The SystemVerilog is written in the same IEEE 1800, Icarus-compatible subset as topic #495 and mirrors the Python twin op-for-op, but until a simulator replays the generated ops include against it, that equivalence is by construction and review, not by execution — this topic says so rather than borrowing topic #495's replay result.
+
+### 9. Worked example: the clean program
+
+| Op | Action | Result |
+| --- | --- | --- |
+| summary-baseline | SUMMARY | own_sq 1, five targets, one unfetched |
+| cancel-single-cid10-immediate | Single (SQ1,0010h,ns1) | DW0 aborted 1, target status 07h |
+| cancel-single-cid11-effects-deferred | Single (SQ1,0011h,ns1) | DW0 eligible 1, target marked and present |
+| complete-deferred-cid11-07 | COMPLETE (SQ1,0011h) | target completes 07h Command Abort Requested |
+| cancel-single-notfound-00 | Single (SQ1,0099h,ns1) | success, DW0 0/0, not-found flag |
+| cancel-single-nsid-mismatch-02 | Single (SQ1,0012h,ns1) | aborts 02h, target is ns2 |
+| cancel-single-any-nsid-immediate | Single (SQ1,0012h,FFFFFFFFh) | DW0 aborted 1 |
+| cancel-single-unfetched-notfound | Single (SQ1,0013h,ns2) | success 0/0, unfetched, untouched |
+| fetch-cid13, cancel again | FETCH then Single | DW0 aborted 1, exec-clean |
+| cancel-multiple-ns1 | Multiple ns1 from baseline | DW0 00010001h, ns2 and SQ2 untouched |
+| cancel-multiple-all-ns | Multiple FFFFFFFFh | fetched ns2 aborted, unfetched survives |
+| cancel-multiple-excludes-self | Multiple ns1, own CID on queue | neighbours hit, self target remains |
+| config-mode2-empty | empty queue | Multiple and Single both success 0/0 |
+| cancel-multiple-mode3-ns1 | Multiple ns1 on SQ2 | DW0 00010001h |
+| cancel-multiple-mode3-all-ns | Multiple FFFFFFFFh on SQ2 | DW0 eligible 2 (deferred CID 0011h re-counted, CID 0013h newly deferred), unfetched and SQ1 untouched |
+| config-own-sq1-retain | CONFIG own_sq 1, state kept | SQ1 target now cancellable, aborted 1 |
+| config-baseline-restore-3 | CONFIG mode 1 | summary matches baseline |
+
+The full programs are clean 41 ops, stress 58 deterministic ops (seed 496, mixing Single and Multiple cancels with wrong opcodes, own-CID collisions, NSID 0 and FFFFFFFFh, submits, fetches, completions, `own_sq` changes and summaries in mode 3) and faults 42 ops in named sequences: 141 ops, 423 cycles in total, span 3 throughout. Every op records err, code, SCT, the full returned unit byte for byte, target count, deferred count, fetched count and mode from the Python twin for the staged replay to compare.
+
+### 10. Fault injection: what catches what
+
+- Wrong opcode (08h Abort, 00h posted as a Cancel): aborts 01h SCT 0, no state change — dispatch is on the opcode field, not on intent.
+- Reserved CDW11 bits above the Action, and reserved Actions 10b and 11b: each aborts 02h.
+- SQID mismatch with the submission queue: aborts 02h even when the CID exists on that other queue — queue scope is checked before target lookup.
+- NSID 0: aborts 02h. Multiple with CID other than FFFFh: aborts 02h. Single naming the Cancel's own CID: aborts 84h SCT 1, and the same command with a mismatched SQID reports 02h instead, proving validation order.
+- Single CID found only on another queue: success 0/0 not-found, the other queue's command untouched. Multiple for an NSID with no matches: success 0/0.
+- Re-cancel of an already-deferred effects target: eligible counted again, one deferred mark, one eventual 07h completion.
+- Duplicate (sqid, cid) submission aborts 03h SCT 0, while the same CID on another queue is accepted — the pair is the name, proven in both directions.
+- SQID past the twin bound, target state 3, reserved SUBMIT bits, NSID 0 and NSID 256 past the twin bound, and a ninth target at the cap: each aborts 02h.
+- FETCH and COMPLETE of unknown targets abort 02h; FETCH of an already-fetched target succeeds idempotently.
+- `own_sq` 0 and 16 abort 02h; after moving `own_sq` to 2, a Cancel addressed to SQ1 mismatches and a Multiple on SQ2 cancels the SQ2 target — scope follows the submission queue, not the target.
+- Reserved op 7 aborts 02h; RESET clears targets and counters while retaining mode and `own_sq`, proven by the summary and a zero-count Multiple afterwards.
+- Checker mutations (target status 08h instead of 07h, target SCT 1, aborted count without the immediate flag, Single aborted 2, Single aborted-plus-eligible, reserved flag bits, `own_sq` 0, Multiple relabelled Single, eligible without the deferred flag, not-found with immediate flag or aborted 1, code/SCT FF mismatch, summary mode 0, summary `own_sq` 0, target/deferred/fetched counts of 9, cap 7, opcode trailer 08h, 84h trailer replaced, slot NSID 0, duplicate target slot, non-zero slot past the target count) are rejected by the independent parser.
+
+### 11. Reading an SBY verdict
+
+When SBY is available, `./run_sby_nvme_cancel.sh` runs the prove task at depth 48. A pass means the 33 asserts hold for every input sequence the assumes allow up to that depth — in particular that no sequence of submits, fetches, cancels, completions, config loads and resets can cancel a command on another queue, cancel an unfetched command, report SCT 1 for anything but Invalid Command ID, set the immediate flag with Commands Aborted zero, set the deferred flag with Commands Eligible zero, give a successful Single a DW0 outside 0/1/00010000h, lose or duplicate a target, or pulse done at the wrong cycle. A counterexample trace should be read from the first `op_start`: the wrapper's snapshot registers name the op and its CDWs at acceptance, and the mirror registers name the expected target list at the failing done cycle. Covers are reachability witnesses, not proofs; if a cover is unreachable the corresponding assert is vacuous for that scenario and the twin programs, not the proof, are the evidence. Until SBY and a simulator run, treat the formal wrapper and replay as staged and the twin-plus-checker evidence in section 8 as the topic's actual verification result.
+
+### 12. Pitfalls
+
+- **Treating Cancel as Abort on a different queue.** Cancel is queue-scoped: the CDW10 SQID must match the submission queue, Admin commands are out of scope, and Multiple has no Abort analogue. Abort (topic #495) is the cross-queue, Admin-queue tool.
+- **Reading DW0 as one number.** It is two counts: Commands Aborted in bits 15:00, Commands Eligible for Deferred Abort in bits 31:16. DW0 00010001h is one of each, not 65537 of anything.
+- **Treating eligible as aborted.** Eligible means a deferred abort may be performed; 0 can also mean deferred abort is unsupported. Only the target CQEs settle outcomes — always for Multiple, and for Single when Commands Aborted is 0.
+- **Expecting unfetched commands to die.** Cancel applies to commands fetched before processing; for unfetched commands there is no requirement. A deeply queued target can survive a Multiple cancel of its whole namespace and execute later.
+- **Confusing not-found with an error.** Single not-found and Multiple no-match complete successfully with zero counts; the race against normal completion is expected. But Single with a found CID and the wrong NSID is Invalid Field 02h — found-but-misdescribed is a host bug, absent is not.
+- **Cancelling yourself by name.** Single with CID equal to the Cancel's own CID aborts Invalid Command ID 84h SCT 1; Multiple excludes the Cancel itself. To kill a Cancel, use Abort, a second Single Cancel naming its CID, or SQ delete/recreate.
+- **Forgetting the Multiple CID rule.** Multiple requires CDW10 CID FFFFh; naming a real CID with Action 01b aborts Invalid Field, it does not mean "this one and the rest".
+- **Confusing the abort statuses.** Command Abort Requested 07h SCT 0 (Abort or Cancel, immediate or deferred) versus Command Aborted due to SQ Deletion 08h SCT 0 — the queue-clearing path you chose is visible in the target CQE.
+- **Assuming support.** Cancel is optional; discover it through the Commands Supported and Effects log page, which shall be supported if Cancel is, and keep the Abort and SQ-deletion fallbacks.
+- **Reusing buffers on a deferred target.** An effects-started target marked eligible may still be running and may still complete 07h later; its buffers are not safe until its own CQE arrives.
+
+### Summary
+
+The Cancel command (optional I/O opcode 18h) is NVMe's queue-scoped broom: submitted on the I/O Submission Queue whose commands it cancels, CDW10 names the CID in bits 31:16 and the SQID in bits 15:00 — a mismatch with the submission queue aborts Invalid Field 02h SCT 0 — CDW11 bits 01:00 select Single (00b, one CID on the specified NSID, FFFFFFFFh for any NSID, wrong-NSID-for-a-found-CID aborts 02h, not-found succeeds with zero counts, naming its own CID aborts Invalid Command ID 84h SCT 1) or Multiple (01b, CID must be FFFFh, all other fetched commands on that queue for the NSID, FFFFFFFFh for all namespaces, itself excluded), it applies to commands fetched before processing with no requirement for unfetched ones, immediate aborts meet the no-subsequent-effects requirements before the Cancel CQE while deferred aborts may land afterwards, any abort completes the target at Command Abort Requested 07h SCT 0, and completion DW0 reports Commands Aborted in bits 15:00 and Commands Eligible for Deferred Abort in bits 31:16 — so proving a checker for it means proving queue scope, the Single/Multiple validation matrix and its order, fetched-only reach, self-exclusion, and the two-count DW0 against the target CQEs, which this topic does with a Python twin over 141 ops, an independent DW0/summary parser with 23 mutation teeth, an original SystemVerilog DUT and formal wrapper staged for replay and SBY at depth 48, with the simulation, lint and proof verdicts honestly not yet claimed because those tools are absent from this environment.
+
+### Code
+
+```systemverilog
+<!-- NVME-CANCEL-VERBATIM:tb_formal_nvme_cancel.sv -->
+```
+
+```systemverilog
+<!-- NVME-CANCEL-VERBATIM:tb_nvme_cancel.sby -->
+```
+
+```sh
+<!-- NVME-CANCEL-VERBATIM:run_sby_nvme_cancel.sh -->
+```
+
+```python
+<!-- NVME-CANCEL-VERBATIM:nvme_cancel_model.py -->
+```
+
+```python
+<!-- NVME-CANCEL-VERBATIM:formal_nvme_cancel_command_verification_model.py -->
+```
+
+```python
+<!-- NVME-CANCEL-VERBATIM:nvme_cancel_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-CANCEL-VERBATIM:tb_dut_nvme_cancel.sv -->
+```
+
+```systemverilog
+<!-- NVME-CANCEL-VERBATIM:tb_sim_nvme_cancel.sv -->
+```
+
+### Sources
+
+- NVM Express Base Specification as amended by TP4097a (Abort Enhancements, NVMe 2.0), Cancel command (optional I/O opcode 18h) — submitted on the I/O Submission Queue whose commands it cancels, single or multiple namespaces, deeply queueable, Commands Supported and Effects log page shall be supported if Cancel is supported; CDW10 CID bits 31:16 and SQID bits 15:00 with SQID mismatch aborting Invalid Field in Command 02h SCT 0; CDW11 Action bits 01:00 (00b Single, 01b Multiple, others reserved) and reserved bits 31:02; NSID field semantics including FFFFFFFFh.
+- TP4097a Single and Multiple Command Cancel rules — Single own-CID aborting Invalid Command ID 84h SCT 1, Single NSID mismatch aborting Invalid Field, Single not-found completing successfully with both DW0 counts zero, Multiple requiring CID FFFFh and excluding the Cancel command itself; fetched-before-processing scope with no requirement for unfetched commands.
+- TP4097a completion semantics — immediate versus deferred abort, Command Abort Requested 07h SCT 0 for any abort action, host examination of target CQE(s), and completion DW0 Commands Aborted bits 15:00 and Commands Eligible for Deferred Abort bits 31:16 including the 0 and FFFFh readings.
+- Neighbouring mechanisms — Abort command (Admin opcode 08h, topic #495) for Admin targets and for aborting a Cancel, second Single Cancel naming a Cancel's CID, SQ delete/recreate with Command Aborted due to SQ Deletion 08h SCT 0, and Multiple Cancel with NSID FFFFFFFFh for queue-wide scale-out.
+
+## Formal NVMe Delete I/O Submission Queue verification — proving the Delete I/O Submission Queue command (Admin opcode 00h), queue deletion completion, Command Aborted due to SQ Deletion (08h), and the testbench for proving queue teardown with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Delete I/O Submission Queue verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Delete I/O Submission Queue verification (topic #497) proves the queue-teardown command that the previous two topics pointed at as the bulk escape hatch: where Abort (topic #495) kills one named command from the Admin queue and Cancel (topic #496) kills one or many commands from inside an I/O queue, Delete I/O Submission Queue (Admin opcode 00h) removes the queue itself, aborting everything still outstanding on it. Reach for it when a queue's work has gone stale wholesale — a hung queue, a namespace or tenant being torn down, a driver reset path — and per-command aborts would take too many round trips: the specification's recommended procedure to abort a large number of commands is to delete and recreate the I/O Submission Queue. The DUT is `nvme_delete_sq`, an original checker written for the wiki — no copied IP — holding up to 8 submission queues, their associated completion queues, and up to 12 outstanding commands in one of three worked configurations, and answering eight op kinds: `DELETE_SQ`, `CONFIG` (test-only preset load), `CREATE_SQ` (recreate stimulus), `SUBMIT` (command stimulus), `COMPLETE` (normal-completion stimulus), `SUMMARY` (a 64-byte twin state block), `RESET`, and `DELETE_CQ` (the ordering partner, Admin opcode 04h).
+
+### 1. Command shape: one field does all the work
+
+| Field | Bits | Meaning |
+| --- | --- | --- |
+| CDW0 | 07:00 | Opcode 00h (Admin command set) |
+| CDW10 | 15:00 | QID of the I/O Submission Queue to delete |
+| CDW10 | 31:16 | Reserved |
+| CDW11–CDW15 | all | Reserved |
+
+Delete I/O Submission Queue is an Admin command, submitted on the Admin Submission Queue (QID 0), and CDW10 bits 15:00 are its only parameter: the identifier of the I/O Submission Queue to delete. Everything else is reserved. That minimalism is the point — there is no namespace filter, no CID list, no action field; the queue is the unit of destruction. The host should ensure the queue is idle before deleting it, but idleness is a recommendation, not a precondition: submitting the deletion causes any pending commands on that queue to be aborted. A checker therefore has two regimes to prove — the idle delete, which is pure bookkeeping, and the busy delete, which is a mass abort — and the twin exercises both, from an empty SQ3 to a full SQ1 carrying 10 commands.
+
+### 2. Completion semantics: the Admin CQE comes last, the 08h CQEs tell the story
+
+After all commands submitted to the indicated I/O Submission Queue are either completed or aborted, a completion queue entry is posted to the Admin Completion Queue when the queue has been deleted, and the completion shall indicate if commands were aborted. The ordering guarantee is the load-bearing part: when the host sees the Delete SQ completion, every command that was on the queue has a final outcome — none is still running, none will complete later, and the queue's memory and doorbell can be reclaimed or reused. Each aborted command completes on the associated I/O Completion Queue with **Command Aborted due to SQ Deletion (08h, SCT 0, Generic)**. That status is deliberately distinct from Command Abort Requested (07h, SCT 0), the Abort/Cancel status: the target CQE records which broom was used, so a driver (or a checker) can tell a queue teardown from a targeted abort after the fact. Commands that completed normally before the deletion keep their normal status; deletion does not rewrite history. In the twin, the 8-byte unit's DW0 is twin-defined — bits 15:00 the number aborted by the op, bits 31:16 the number outstanding on the queue before it — because the real completion DW0 is not a count; the indication that commands were aborted is carried by their 08h CQEs. The checker asserts the two halves agree on every successful delete: deletion leaves none behind.
+
+### 3. Invalid Queue Identifier: deleting nothing is an error
+
+| Status | SCT | Meaning for Delete I/O SQ |
+| --- | --- | --- |
+| 00h | 0 | Successful completion; queue deleted |
+| 01h | 1 | Invalid Queue Identifier — QID invalid, including QID 0 |
+| 08h | 0 | Command Aborted due to SQ Deletion — on each aborted target |
+| 0Ch | 1 | Invalid Queue Deletion — Delete I/O CQ while an SQ is associated |
+| 00h | 1 | Completion Queue Invalid — Create I/O SQ naming a missing CQ |
+
+Invalid Queue Identifier (01h, SCT 1, Command Specific) is reported when the QID specified in the command is invalid — explicitly including QID 0, the Admin Submission Queue identifier, which can never be deleted this way. A QID naming a queue that does not exist is the same error. Two consequences a checker must pin down: deleting the same queue twice fails the second time (it is not an idempotent no-op, so a double-free bug in the host is reported, not hidden), and the error leaves all state untouched — no queue is half-deleted by a failed command. The twin's validation order is opcode, then reserved bits (Invalid Field 02h SCT 0), then QID validity, so a malformed command is rejected for its shape before its target is even looked up; the fault program proves each rung, including a wrong-opcode delete of QID 0 reporting the opcode error, not the queue error.
+
+### 4. The completion queue survives: sharing and teardown order
+
+Deleting a submission queue does not delete its completion queue. Several SQs may share one CQ, and the CQ must outlive each of them — it is where the 08h CQEs land, and it is what the recreated SQ will complete on. The twin's baseline makes this concrete: SQ1 and SQ3 both complete on CQ1, so deleting SQ1 (3 aborts) leaves CQ1 standing for SQ3, and the unit's CQ-retained flag asserts it on every delete. The ordering rule runs the other way for the CQ: Delete I/O Completion Queue (Admin opcode 04h) reports **Invalid Queue Deletion (0Ch, SCT 1)** when an associated I/O Submission Queue has not been deleted — the typical and, in the twin, only reason — and Invalid Queue Identifier (01h, SCT 1) for an invalid QID including the Admin Completion Queue. So teardown is SQ first, then CQ; bring-up is the mirror image, CQ first, then SQ, because Create I/O Submission Queue (opcode 01h) reports Completion Queue Invalid (00h, SCT 1) when its CQID does not exist and Invalid Queue Identifier (01h, SCT 1) for a QID already in use or out of range. Mode 3 proves the full dance: CQ2 is blocked by SQ5 and SQ7 together, still blocked after SQ5 is deleted, and only deletable once SQ7 goes too — association is a set, not a pairing.
+
+### 5. Delete/recreate versus Abort and Cancel
+
+The three mechanisms form a scale ladder, and choosing is a scope decision. Abort (Admin opcode 08h, topic #495) names one CID on any queue, including the Admin queue, and reports whether that one command was aborted. Cancel (I/O opcode 18h, topic #496) works from inside the queue, single or multiple, namespace-filtered, but only reaches commands already fetched and leaves the queue alive. Delete/recreate is the coarsest and the most final: every outstanding command on the queue is aborted at 08h regardless of namespace or fetch state, the queue ceases to exist, and recreation starts from a clean slate — at the cost of the queue itself, its doorbell state, and any commands the host actually wanted to keep. It is also the cleanup of last resort for the other two: a hung Cancel command can be cleared by deleting and recreating its queue. A checker for the ladder proves the statuses never blur — 07h for Abort/Cancel targets, 08h for SQ-deletion targets — because that distinction is how a host audits which mechanism fired.
+
+### 6. The twin and the DUT
+
+The Python twin (`nvme_delete_sq_model.py`) and the SystemVerilog DUT (`nvme_delete_sq`, synthesizable subset, span 3 cycles, registered one-cycle `done_o`) implement the same rules. Twin bounds are labelled as such: QID/CQID 1..15 (real QIDs are 16-bit, 0 is Admin), at most 8 SQs and 12 outstanding commands, command state queued or executing. The opcode is packed into `cdw11[7:0]` as a twin encoding — in a real command it is CDW0 bits 07:00 — and reserved-bit checks abort Invalid Field 02h SCT 0. Mode 1 is the shared-CQ baseline (SQ1→CQ1 with three commands, SQ2→CQ2 with one, SQ3→CQ1 empty); mode 2 is a lone CQ with no SQ, for full-lifecycle tests; mode 3 has SQ5 and SQ7 sharing CQ2 beside SQ6 on CQ1. `RESET` deletes all I/O SQs and commands and clears counters while retaining the CQ set and mode — the twin's controller-reset shape, since a controller reset deletes the I/O queues wholesale. Port counts report outstanding commands, SQ count, and CQ count. The formal wrapper (`tb_formal_nvme_delete_sq.sv`) mirrors the queue/command/CQ state independently, latches the reference verdict at the execute edge, and asserts DUT outputs against the mirror at `done_o`, with 2 assumes (reset first, `op_start` only when idle), 24 asserts, and 12 covers; the SBY script proves at depth 48 (16 ops at span 3).
+
+### 7. Worked example: delete, recreate, refill, delete
+
+From the mode 1 baseline, `DELETE_SQ` QID 1 aborts CID 0010h, 0011h, and 0012h at 08h SCT 0 — twin DW0 `00030003h`, three outstanding before, three aborted — while SQ2's CID 0010h (same CID, different queue) is untouched and CQ1 survives for SQ3. `CREATE_SQ` then recreates SQ1 on the surviving CQ1, two fresh commands are submitted, and a second `DELETE_SQ` aborts both: the delete/recreate bulk-abort cycle in five ops. The idle path follows: SQ3 deletes with zero aborts, CQ1 — now with no associated SQ — deletes cleanly, SQ2's last command completes normally at 00h first (the idle-first discipline), then SQ2 and CQ2 delete in order, leaving nothing. The fault program closes the loop at scale: SQ1 is filled to 10 commands and one delete aborts all 10 at once, which is the entire point of the command.
+
+### 8. Verification results — and what is not claimed
+
+The Python twin runs clean 32 / stress 58 (seed 497) / faults 46 = 136 ops, 408 cycles; the independent checker parses all 136 records (120 eight-byte units plus summaries) with 0 violations and catches 18/18 mutations, including an aborted-count decrement, a target status flipped to 07h, CQ-retained and QID-free flags cleared, a summary SQ pointing at a missing CQ, and the Admin bit set in the CQ bitmap. Unlike the previous topics in this series, the SystemVerilog was actually executed in this run: Verilator 5.020 lints the DUT and the formal wrapper clean under `-Wall`, and the simulation replay (`tb_sim_nvme_delete_sq.sv`, Verilator `--binary --timing`) replays all 136 model ops against the DUT with **0 mismatches** — err/code/SCT, unit bytes, counts, and mode compared at every `done_o`. What is not claimed: SBY and Yosys are not installed in this environment, so the depth-48 formal proof is staged only, with no proof verdict; Icarus is likewise absent, so the replay verdict is Verilator's alone. The article says exactly that wherever a verdict is mentioned.
+
+### 9. Pitfalls
+
+- **Treating delete as idempotent.** The second delete of the same QID aborts Invalid Queue Identifier 01h SCT 1. A host that double-deletes has a bug; the controller reports it rather than absorbing it.
+- **Deleting QID 0.** QID 0 is the Admin Submission Queue and is explicitly invalid for this command — same 01h SCT 1, not a controller reset.
+- **Expecting the CQ to die with the SQ.** The associated CQ is retained — it carries the 08h CQEs and serves the recreated SQ, and other SQs may share it. Delete it explicitly, after its last SQ.
+- **Deleting the CQ first.** With an SQ still associated, Delete I/O CQ aborts Invalid Queue Deletion 0Ch SCT 1. Teardown order is SQ, then CQ; bring-up is CQ, then SQ.
+- **Reading the Delete SQ DW0 as a count.** The real completion DW0 is not an aborted-command count; the indication is the 08h CQEs on the associated CQ. The twin's DW0 counts are labelled twin-defined for exactly this reason.
+- **Confusing 07h and 08h.** Command Abort Requested 07h means Abort or Cancel fired; Command Aborted due to SQ Deletion 08h means the queue was deleted. Both are SCT 0 — the code, not the type, carries the distinction.
+- **Reusing queue memory before the Admin CQE.** The guarantee is that the Admin completion posts only after every command on the queue has completed or aborted. Before that CQE, commands may still be running and touching their buffers.
+- **Assuming busy delete is illegal.** Idleness is recommended, not required; a busy delete is the specified bulk-abort procedure. The checker must prove both regimes, not reject one.
+- **Forgetting same-CID-different-queue.** CID 0010h on SQ1 and SQ2 are different commands; deleting SQ1 aborts only its own. Queue scope is the whole semantics.
+
+### Summary
+
+Delete I/O Submission Queue (Admin opcode 00h, CDW10 bits 15:00 = QID, the rest reserved) is NVMe's coarsest broom: submitted on the Admin queue, it aborts every outstanding command on the named I/O Submission Queue — each completing on the associated, retained Completion Queue at Command Aborted due to SQ Deletion 08h SCT 0, distinct from Abort/Cancel's 07h — and posts its Admin CQE only after all of them have completed or aborted, which is the host's licence to reclaim or recreate the queue; QID 0 and nonexistent QIDs abort Invalid Queue Identifier 01h SCT 1 (double delete included), the CQ survives sharing SQs and can only be deleted after its last SQ (else Invalid Queue Deletion 0Ch SCT 1), and recreate goes through Create I/O SQ with its own Completion Queue Invalid 00h SCT 1 check — so proving a checker for it means proving mass-abort completeness, CQ retention and association sets, teardown ordering, and the invalid-QID matrix, which this topic does with a Python twin over 136 ops, an independent checker with 18 mutation teeth, an original SystemVerilog DUT that is Verilator-lint-clean and simulation-replayed at 136 ops with 0 mismatches, and a formal wrapper staged for SBY at depth 48 with the proof verdict honestly not claimed because sby/yosys are absent from this environment.
+
+### Code
+
+```systemverilog
+<!-- NVME-DELETE-SQ-VERBATIM:tb_formal_nvme_delete_sq.sv -->
+```
+
+```systemverilog
+<!-- NVME-DELETE-SQ-VERBATIM:tb_nvme_delete_sq.sby -->
+```
+
+```sh
+<!-- NVME-DELETE-SQ-VERBATIM:run_sby_nvme_delete_sq.sh -->
+```
+
+```python
+<!-- NVME-DELETE-SQ-VERBATIM:nvme_delete_sq_model.py -->
+```
+
+```python
+<!-- NVME-DELETE-SQ-VERBATIM:formal_nvme_delete_io_submission_queue_verification_model.py -->
+```
+
+```python
+<!-- NVME-DELETE-SQ-VERBATIM:nvme_delete_sq_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-DELETE-SQ-VERBATIM:tb_dut_nvme_delete_sq.sv -->
+```
+
+```systemverilog
+<!-- NVME-DELETE-SQ-VERBATIM:tb_sim_nvme_delete_sq.sv -->
+```
+
+### Sources
+
+- NVM Express Base Specification, Delete I/O Submission Queue (Admin opcode 00h) — CDW10 bits 15:00 QID of the queue to delete, other command-specific fields reserved; host should ensure the queue is idle before deleting, and submitting the deletion causes pending commands to be aborted; after all commands on the queue are completed or aborted, the completion is posted to the Admin Completion Queue when the queue has been deleted and shall indicate if commands were aborted.
+- NVM Express status definitions — Command Aborted due to SQ Deletion 08h SCT 0 (Generic) versus Command Abort Requested 07h SCT 0; Invalid Queue Identifier 01h SCT 1 (Command Specific) for Delete I/O Submission Queue including the Admin Submission Queue identifier; Invalid Queue Deletion 0Ch SCT 1 for Delete I/O Completion Queue with an associated SQ not yet deleted; Completion Queue Invalid 00h SCT 1 and Invalid Queue Identifier 01h SCT 1 for Create I/O Submission Queue.
+- NVM Express queue management guidance — to abort a large number of commands, delete and recreate the I/O Submission Queue; after successful deletion all commands have completed or aborted, then recreate with Create I/O Submission Queue. Neighbouring mechanisms: Abort (Admin opcode 08h, topic #495), Cancel (I/O opcode 18h, topic #496), and IOQ deletion/recreate as cleanup for a hung Cancel (TP4097a).
+- Verification evidence from this run — Python twin clean 32 / stress 58 (seed 497) / faults 46 = 136 ops; independent checker 136 checks, 18/18 mutations caught; Verilator 5.020 lint clean (`-Wall`) on DUT and formal wrapper; Verilator simulation replay 136 ops, 0 mismatches; SBY depth 48 staged only (sby/yosys not installed, no proof verdict claimed).
+
+## Formal NVMe Create I/O Submission Queue verification — proving the Create I/O Submission Queue command (Admin opcode 01h), queue creation completion, Completion Queue Invalid (00h) and Invalid Queue Identifier (01h), and the testbench for proving queue bring-up with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Create I/O Submission Queue verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Create I/O Submission Queue verification (topic #498) proves the bring-up mirror of the previous topic: where Delete I/O Submission Queue (topic #497, Admin opcode 00h) tears a queue down and aborts everything on it, Create I/O Submission Queue (Admin opcode 01h) is how every I/O queue comes into existence — at initial bring-up, after a controller reset, and in the delete/recreate cycle that is the specification's recommended bulk-abort procedure. Reach for it whenever a driver or controller checker must get queue creation exactly right, because creation is where the geometry is fixed: the queue identifier, the ring size, the completion queue it will report on, whether its memory is physically contiguous, and its arbitration priority class are all decided in this one Admin command, and every later doorbell write assumes they were validated. The DUT is `nvme_create_sq`, an original checker written for the wiki — no copied IP — holding up to 8 submission queues and 8 completion queues in one of three worked configurations (different CAP.MQES, queue-ID allocation, contiguous-queues-required, and NVM set shapes), and answering eight op kinds: `CREATE_SQ`, `CONFIG` (test-only preset load), `CREATE_CQ` (Admin opcode 05h, the ordering partner), `DELETE_SQ` (00h), `DELETE_CQ` (04h), `SUMMARY` (a 64-byte twin state block), `RESET`, and `SUBMIT` (submit / complete-one stimulus that proves a created ring's usable capacity).
+
+### 1. Command shape: five fields, all load-bearing
+
+| Field | Bits | Meaning |
+| --- | --- | --- |
+| CDW0 | 07:00 | Opcode 01h (Admin command set) |
+| DPTR1 (PRP1) | 63:00 | Queue base address |
+| CDW10 | 15:00 | QID of the I/O Submission Queue to create |
+| CDW10 | 31:16 | QSIZE, 0-based queue size |
+| CDW11 | 00 | PC, physically contiguous |
+| CDW11 | 13:01 | Reserved |
+| CDW11 | 15:14 | QP, queue priority class |
+| CDW11 | 31:16 | CQID, the associated I/O Completion Queue |
+| CDW12 | 15:00 | NVMSETID, associated NVM set (current revisions) |
+
+Create I/O Submission Queue is an Admin command, submitted on the Admin Submission Queue (QID 0). QID names the new queue and shall not be 0, the Admin Submission Queue identifier. CQID names the already-existing I/O Completion Queue that completions for this queue will be posted to — the association is fixed at creation and cannot be retargeted later; changing it means delete and recreate. PC says whether PRP1 points at one physically contiguous buffer (PC=1) or at a PRP list describing scattered pages (PC=0). QP is the priority class used by weighted round robin arbitration. NVMSETID, present in current revisions of the command, binds the queue to an NVM set. In the twin the opcode and NVMSETID are packed into `cdw14` (a labelled twin encoding — in a real command the opcode is CDW0 bits 07:00 and NVMSETID is CDW12 bits 15:00); CDW10 and CDW11 keep their real layouts so the field extraction under test is the real one.
+
+### 2. Queue geometry: QSIZE is 0-based, one entry is never usable
+
+QSIZE is a 0-based field: the ring has QSIZE + 1 entries. The minimum queue size is two entries, so QSIZE = 0 is not a one-entry queue, it is an error. The maximum is bounded by CAP.MQES, itself a 0-based field in the Controller Capabilities register giving the maximum individual queue size the controller supports for each I/O Submission and Completion Queue the host creates. And one entry in each queue is not available for use due to the head and tail entry pointer definition — the ring is full when advancing the tail would make it equal the head, so a ring of QSIZE + 1 entries holds at most QSIZE outstanding commands. Three numbers, three different off-by-ones, and the checker must keep them separate: entries = QSIZE + 1 (memory to allocate, 64 bytes per submission entry), usable = QSIZE (commands that may be outstanding), limit = MQES (the largest legal QSIZE field value). The twin makes each boundary concrete: a minimum queue at QSIZE = 1 accepts exactly one submitted command and refuses the second; a maximum queue at QSIZE = MQES = 127 in mode 1 (128 entries) is created successfully; QSIZE = MQES + 1 and QSIZE = 0 both abort. The 8-byte unit's DW0 is twin-defined — bits 15:00 entries, bits 31:16 usable — because the real completion DW0 carries no queue geometry; the checker asserts entries = usable + 1 on every unit, and the independent checker re-derives it without reusing the encoder.
+
+### 3. Bring-up order: completion queue first, then submission queue
+
+| Status | SCT | Meaning for Create I/O SQ |
+| --- | --- | --- |
+| 00h | 0 | Successful completion; queue created |
+| 00h | 1 | Completion Queue Invalid — CQID does not exist |
+| 01h | 1 | Invalid Queue Identifier — QID in use or out of range |
+| 02h | 1 | Maximum Queue Size Exceeded — QSIZE 0 or over MQES |
+| 02h | 0 | Invalid Field in Command — reserved bits, PC=0 under CQR, bad NVMSETID |
+| 0Ch | 1 | Invalid Queue Deletion — Delete I/O CQ while an SQ is associated |
+
+The CQ must exist before any SQ can name it: creating an SQ whose CQID does not exist aborts **Completion Queue Invalid (00h, SCT 1, Command Specific)** — note the code value 00h with SCT 1, which is an error, not success; a checker that compares only the status code byte will read it as success. This is the bring-up ordering rule, and it mirrors teardown: delete SQs before their CQ (else Invalid Queue Deletion 0Ch SCT 1), create the CQ before its SQs. Several SQs may share one CQ, so creation does not consume the CQ; the twin's baseline already has SQ1 on CQ1, the clean program adds SQ2 on the same CQ1, and the summary invariant — every SQ in the table points at a CQ present in the bitmap — is asserted on every summary the twin emits. After a controller reset all I/O queues are deleted, and the ordering rule bites immediately: the clean program resets, tries to create SQ1 first and gets Completion Queue Invalid, then creates CQ1, then SQ1 succeeds and accepts a submission. That four-op sequence is the whole host bring-up discipline in miniature.
+
+### 4. Invalid Queue Identifier: in use, out of range, or the Admin queue
+
+**Invalid Queue Identifier (01h, SCT 1)** covers three distinct host bugs with one status: QID 0 (the Admin Submission Queue, which is created through registers, never through this command), a QID already in use (creating the same queue twice — the second create must fail rather than silently reconfiguring a live ring whose doorbell the host may already be ringing), and a QID outside the range the controller supports — in a real system the range negotiated through the Number of Queues feature, in the twin each preset's `max_qid` cap (8 in modes 1 and 3, 4 in mode 2). The fault program proves all three, plus the mode-2 boundary pair: QID 5 over a cap of 4 aborts 01h SCT 1, QID 4 at the cap succeeds. Just as important is what a failed create leaves behind: nothing. The fault program fires nine failing creates at SQ2 in a row — bad QID, bad CQID, bad QSIZE, bad PC, bad NVM set, wrong opcode, reserved bits — and then creates SQ2 successfully with the originally intended geometry, proving no half-created queue or poisoned identifier survives an aborted command. The same no-residue property is what makes driver retry-after-error safe.
+
+### 5. Contiguity, priority, and NVM set: the capability-dependent fields
+
+PC interacts with CAP.CQR (Contiguous Queues Required): if CQR is set, the controller does not support PRP lists for queues, and a create with PC=0 aborts Invalid Field in Command (02h, SCT 0). If CQR is clear, PC=0 is legal and PRP1 is a PRP list pointer. The twin runs both shapes — modes 1 and 3 have CQR=1 and reject PC=0; mode 2 has CQR=0 and the clean program creates a non-contiguous SQ and CQ there. A checker that hard-codes either behaviour fails on the other class of controller, which is why the capability is a preset parameter, not a constant. QP (queue priority, CDW11 bits 15:14) records the priority class for weighted round robin arbitration; under plain round robin or urgent-priority arbitration it has little or no effect, so the twin records and echoes it (the unit's byte 5 and the summary packing) rather than enforcing scheduling — the honest scope for a creation checker. NVMSETID must name an NVM set the controller has; mode 3 provides sets 0 and 1 and creates a queue on set 1, while mode 1 has only set 0 and rejects set 1 as Invalid Field. All three fields share a lesson: creation validation is capability-relative, so the testbench must parameterise the capabilities and prove each field against both settings.
+
+### 6. Validation order and the error matrix
+
+When several fields are wrong at once, which status comes back is a checker decision the specification leaves largely to the implementation — so the twin defines an order, labels it twin-defined, and proves it: opcode first (01h SCT 0), then reserved bits (02h SCT 0), then QID (01h SCT 1), then CQID (00h SCT 1), then QSIZE (02h SCT 1), then PC-versus-CQR and NVMSETID (02h SCT 0). The fault program pins the order with paired faults: a wrong-opcode create of QID 0 with reserved bits set reports the opcode error; an in-use QID with a nonexistent CQID and QSIZE 0 reports Invalid Queue Identifier; a good QID with a bad CQID and QSIZE 0 reports Completion Queue Invalid; an over-MQES QSIZE with PC=0 under CQR reports Maximum Queue Size Exceeded. Whatever order a real controller chooses, its checker needs the same paired-fault discipline, because single-fault tests cannot distinguish any two orders. The Create I/O CQ partner command (opcode 05h) is held to the mirror-image matrix — same QID, QSIZE, and PC rules, with IEN and the interrupt vector in CDW11 — and its faults are proven alongside, since a bring-up bug can sit on either side of the pair.
+
+### 7. The twin and the DUT
+
+The Python twin (`nvme_create_sq_model.py`) and the SystemVerilog DUT (`tb_dut_nvme_create_sq.sv`, synthesizable subset, span 3 cycles, registered one-cycle `done_o` pulse) implement the same contract: three presets, eight ops, the validation order above, counters for created / invalid-QID / CQ-invalid / QSIZE-exceeded / deleted / CQ-created, and a 64-byte summary carrying mode, counts, caps, counters, the SQ table (QID, CQID, QSIZE, PC/QP/outstanding packing), the CQ bitmap, and the status-code trailer. The independent checker (`nvme_create_sq_checker.py`) parses every emitted unit and summary without reusing the twin's encoder and asserts the structural rules: entries = usable + 1, created-flag discipline, error code/SCT shape per op (00h SCT 1 only from CREATE_SQ, 02h SCT 1 only from the create ops, 0Ch only from DELETE_CQ), every SQ pointing at an existing CQ, QSIZE within 1..MQES, outstanding within usable capacity, and no PC=0 queue under CQR=1. The formal wrapper (`tb_formal_nvme_create_sq.sv`) tracks the in-flight op and asserts at `done_o`: span, unit length, DW0 geometry, error-shape rules, and for a successful CREATE_SQ the full echo — QID, CQID, QP, PC flag, usable = commanded QSIZE, reserved bits clear — plus the reset postcondition that no I/O queue survives.
+
+### 8. Worked example: bring-up, minimum ring, reset, recreate
+
+The clean program (28 ops) walks the lifecycle end to end. From the mode-1 baseline (CQ1, CQ2, SQ1 on CQ1) it creates SQ2 sharing CQ1 and SQ3 on CQ2 at QP=2, then a minimum-size SQ4 at QSIZE = 1: one submission fills its single usable slot, a second is refused as ring-full, a completion frees the slot, and a resubmission succeeds — the entries-versus-usable distinction proven on the smallest legal ring. SQ5 is created at QSIZE = MQES = 127, the largest legal geometry. SQ2 is deleted and recreated with different geometry and priority, the topic-#497 cycle. Mode 2 (CQR=0) creates non-contiguous queues; mode 3 creates SQ8 at QSIZE = 255 on NVM set 1. Then reset deletes every I/O queue, SQ-before-CQ fails with Completion Queue Invalid, CQ1 and SQ1 are recreated in order, and a submission lands on the new ring. The stress program (58 ops, seed 498) randomises creates, deletes, submissions, and reconfigurations across the mode-3 shape; the fault program (35 ops) is the error matrix of sections 4–6.
+
+### 9. Verification results — and what is not claimed
+
+- Python twin: clean 28 / stress 58 (seed 498) / faults 35 = 121 ops, 363 cycles at span 3.
+- Independent checker: 121 checks, 121 units parsed, 17/17 mutations caught, 0 violations.
+- Verilator 5.020 lint clean (`-Wall`) on the DUT and on the formal wrapper.
+- Verilator simulation replay of all 121 ops against the DUT: 0 mismatches (err, code, SCT, unit bytes, counts, mode compared at `done_o`).
+- The SBY proof (`tb_nvme_create_sq.sby`, mode prove, depth 48, two assumes, tracked-op asserts, 12 covers) is staged only: sby/yosys are not installed in this environment, so no proof verdict is claimed anywhere in this topic. The formal wrapper is lint-clean and its assertions are the ones the simulation replay exercises indirectly through the twin; a real proof run remains future work wherever the tools exist.
+
+### 10. Pitfalls
+
+- **Reading 00h as success.** Completion Queue Invalid is code 00h with SCT 1. Compare the (SCT, code) pair, never the code alone.
+- **QSIZE off-by-ones.** Entries = QSIZE + 1, usable = QSIZE, minimum QSIZE = 1, maximum QSIZE = MQES. Each boundary has a dedicated op in the clean and fault programs; a checker missing one will pass a queue that is one entry too small, too large, or overfillable.
+- **Creating the SQ before its CQ.** The single most common bring-up ordering bug, and the reset sequence in the clean program exists to catch it: after reset there are no I/O queues at all, so the CQ must be recreated first.
+- **Double-create as reconfigure.** Creating an in-use QID aborts Invalid Queue Identifier; it does not resize or retarget the live queue. Resize means delete and recreate.
+- **Hard-coding contiguity.** PC=0 is an error only when CAP.CQR is set. Parameterise the capability and test both settings, or the checker fails on the other class of controller.
+- **Assuming failed creates leave residue — or assuming they do not.** Prove it: fire the fault matrix at one QID, then create that QID successfully.
+- **Single-fault-only error testing.** Without paired faults, any validation order passes. Pin the order your implementation chose.
+
+### Summary
+
+Create I/O Submission Queue (Admin opcode 01h; CDW10 = QSIZE<<16|QID, CDW11 = CQID<<16|QP<<14|PC, PRP1 = queue base) is NVMe's queue bring-up command: the CQ named by CQID must already exist or the command aborts Completion Queue Invalid 00h SCT 1, the QID must be nonzero, unused, and within the allocated range or it aborts Invalid Queue Identifier 01h SCT 1, QSIZE is 0-based with a two-entry minimum and a CAP.MQES ceiling (entries = QSIZE + 1, usable = QSIZE, violations abort Maximum Queue Size Exceeded 02h SCT 1), PC=0 is legal only when CAP.CQR is clear, and QP/NVMSETID bind the queue to an arbitration class and an NVM set — so proving a checker for it means proving the geometry boundaries, the CQ-first ordering including after reset, the capability-relative fields in both settings, the paired-fault validation order, and no-residue failure, which this topic does with a Python twin over 121 ops, an independent checker with 17 mutation teeth, an original SystemVerilog DUT that is Verilator-lint-clean and simulation-replayed at 121 ops with 0 mismatches, and a formal wrapper staged for SBY at depth 48 with the proof verdict honestly not claimed because sby/yosys are absent from this environment.
+
+### Code
+
+```systemverilog
+<!-- NVME-CREATE-SQ-VERBATIM:tb_formal_nvme_create_sq.sv -->
+```
+
+```systemverilog
+<!-- NVME-CREATE-SQ-VERBATIM:tb_nvme_create_sq.sby -->
+```
+
+```sh
+<!-- NVME-CREATE-SQ-VERBATIM:run_sby_nvme_create_sq.sh -->
+```
+
+```python
+<!-- NVME-CREATE-SQ-VERBATIM:nvme_create_sq_model.py -->
+```
+
+```python
+<!-- NVME-CREATE-SQ-VERBATIM:formal_nvme_create_io_submission_queue_verification_model.py -->
+```
+
+```python
+<!-- NVME-CREATE-SQ-VERBATIM:nvme_create_sq_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-CREATE-SQ-VERBATIM:tb_dut_nvme_create_sq.sv -->
+```
+
+```systemverilog
+<!-- NVME-CREATE-SQ-VERBATIM:tb_sim_nvme_create_sq.sv -->
+```
+
+### Sources
+
+- NVM Express Base Specification, Create I/O Submission Queue (Admin opcode 01h) — CDW10 bits 15:00 QID (0, the Admin Submission Queue, shall not be specified), bits 31:16 QSIZE; CDW11 bit 0 PC, bits 15:14 QP, bits 31:16 CQID; CDW12 bits 15:00 NVMSETID in current revisions; DPTR1 is the queue base address. Create I/O Completion Queue is opcode 05h, Delete I/O Submission Queue 00h, Delete I/O Completion Queue 04h.
+- NVM Express queue model — QSIZE and CAP.MQES are 0-based fields; the minimum queue size is two entries; one entry in each queue is not available for use due to head and tail entry pointer definition; CAP.CQR indicates contiguous queues are required, and PC=0 with CQR set returns Invalid Field in Command.
+- NVM Express status definitions — Completion Queue Invalid 00h SCT 1 (the CQID in Create I/O Submission Queue does not exist), Invalid Queue Identifier 01h SCT 1 (QID currently in use or outside the supported range), Maximum Queue Size Exceeded 02h SCT 1 (QSIZE zero or over CAP.MQES), Invalid Queue Deletion 0Ch SCT 1 (Delete I/O CQ with an associated SQ); Generic SCT 0 Invalid Command Opcode 01h and Invalid Field in Command 02h.
+- Neighbouring mechanisms — Delete I/O Submission Queue (topic #497) and the delete/recreate bulk-abort procedure; Abort (topic #495) and Cancel (topic #496) as the finer-grained alternatives once queues exist.
+- Verification evidence from this run — Python twin clean 28 / stress 58 (seed 498) / faults 35 = 121 ops; independent checker 121 checks, 17/17 mutations caught; Verilator 5.020 lint clean (`-Wall`) on DUT and formal wrapper; Verilator simulation replay 121 ops, 0 mismatches; SBY depth 48 staged only (sby/yosys not installed, no proof verdict claimed).
+
+## Formal NVMe Create I/O Completion Queue verification — proving the Create I/O Completion Queue command (Admin opcode 05h), interrupt enable and vector, Invalid Interrupt Vector (08h) and Invalid Queue Identifier (01h), and the testbench for proving completion-queue bring-up with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Create I/O Completion Queue verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Create I/O Completion Queue verification (topic #499) proves the first half of queue bring-up: where Create I/O Submission Queue (topic #498, Admin opcode 01h) creates the ring commands are submitted on, Create I/O Completion Queue (Admin opcode 05h) creates the ring completions are posted to — and it must come first, because an SQ names its CQ at creation. Reach for it whenever a driver or controller checker must get completion-queue creation exactly right, because this one Admin command fixes the queue identifier, the ring size, whether its memory is physically contiguous, and how the host learns about completions: interrupts enabled or polling, and on which interrupt vector. The DUT is `nvme_create_cq`, an original checker written for the wiki — no copied IP — holding up to 8 completion queues and 8 submission queues in one of three worked configurations (different CAP.MQES, queue-ID allocation, contiguous-queues-required, and interrupt-vector shapes), and answering eight op kinds: `CREATE_CQ`, `CONFIG` (test-only preset load), `CREATE_SQ` (Admin opcode 01h, the ordering partner), `DELETE_CQ` (04h), `DELETE_SQ` (00h), `SUMMARY` (a 64-byte twin state block), `RESET`, and `POST` (post / consume-one stimulus that proves a created ring's usable capacity and its interrupt behaviour).
+
+### 1. Command shape: five fields, all load-bearing
+
+| Field | Bits | Meaning |
+| --- | --- | --- |
+| CDW0 | 07:00 | Opcode 05h (Admin command set) |
+| DPTR1 (PRP1) | 63:00 | Queue base address |
+| CDW10 | 15:00 | QID of the I/O Completion Queue to create |
+| CDW10 | 31:16 | QSIZE, 0-based queue size |
+| CDW11 | 00 | PC, physically contiguous |
+| CDW11 | 01 | IEN, interrupts enabled |
+| CDW11 | 15:02 | Reserved |
+| CDW11 | 31:16 | IV, interrupt vector (transport-specific) |
+
+Create I/O Completion Queue is an Admin command, submitted on the Admin Submission Queue (QID 0), and its own completion is posted to the Admin Completion Queue. QID names the new queue and shall not be 0, the Admin Completion Queue identifier, nor exceed the Number of Queues allocation for I/O Completion Queues. PC says whether PRP1 points at one physically contiguous buffer (PC=1) or at a PRP list describing scattered pages (PC=0). IEN and IV together bind the queue to the host's notification mechanism, covered in section 4. In the twin the opcode is packed into `cdw14` (a labelled twin encoding — in a real command the opcode is CDW0 bits 07:00); CDW10 and CDW11 keep their real layouts so the field extraction under test is the real one.
+
+### 2. Queue geometry: QSIZE is 0-based, one entry is never usable
+
+QSIZE is a 0-based field: the ring has QSIZE + 1 entries. The minimum queue size is two entries, so QSIZE = 0 is not a one-entry queue, it is an error. The maximum is bounded by CAP.MQES, itself a 0-based field in the Controller Capabilities register giving the maximum individual queue size the controller supports for each I/O Submission and Completion Queue the host creates. And one entry in each queue is not available for use due to the head and tail entry pointer definition — a ring of QSIZE + 1 entries (16 bytes per completion entry) holds at most QSIZE unconsumed completions. Three numbers, three different off-by-ones: entries = QSIZE + 1 (memory to allocate), usable = QSIZE (completions that may be pending), limit = MQES (the largest legal QSIZE field value). The twin makes each boundary concrete: a minimum queue at QSIZE = 1 accepts exactly one posted completion and refuses the second; a maximum queue at QSIZE = MQES = 127 in mode 1 (128 entries) is created successfully; QSIZE = MQES + 1 and QSIZE = 0 both abort. The 8-byte unit's DW0 is twin-defined — bits 15:00 entries, bits 31:16 usable — because the real completion DW0 carries no queue geometry; the checker asserts entries = usable + 1 on every unit, and the independent checker re-derives it without reusing the encoder.
+
+### 3. Bring-up and teardown order: completion queue first, deleted last
+
+| Status | SCT | Meaning for Create I/O CQ |
+| --- | --- | --- |
+| 00h | 0 | Successful completion; queue created |
+| 01h | 1 | Invalid Queue Identifier — QID in use or out of range |
+| 02h | 1 | Maximum Queue Size Exceeded — QSIZE 0 or over MQES |
+| 08h | 1 | Invalid Interrupt Vector — IV beyond supported messages |
+| 02h | 0 | Invalid Field in Command — reserved bits, PC=0 under CQR |
+| 00h | 1 | Completion Queue Invalid — Create SQ naming a missing CQ |
+| 0Ch | 1 | Invalid Queue Deletion — Delete CQ with an associated SQ |
+
+The CQ must exist before any SQ can name it: creating an SQ whose CQID does not exist aborts **Completion Queue Invalid (00h, SCT 1, Command Specific)** — the code value 00h with SCT 1 is an error, not success. Teardown mirrors bring-up: Delete I/O Completion Queue (04h) while an SQ is still associated aborts **Invalid Queue Deletion (0Ch, SCT 1)**; the SQs go first, then their CQ. Several SQs may share one CQ, so creation does not consume the CQ, and the summary invariant — every CQ in the table is in the bitmap, pending never over usable — is asserted on every summary the twin emits. After a controller reset all I/O queues are deleted, and the ordering rule bites immediately: the clean program resets, tries to create SQ1 first and gets Completion Queue Invalid, then creates CQ1, then SQ1 succeeds and a completion posts to the new ring. That four-op sequence is the whole host bring-up discipline in miniature.
+
+### 4. Interrupts: IEN, IV, sharing, and polling
+
+IEN (CDW11 bit 1) says whether the controller signals an interrupt when completions are posted to this queue. IV (CDW11 bits 31:16) is transport-specific: on PCIe it is the MSI-X or multiple-message MSI vector to use, it shall be cleared to 0 for single-message MSI or pin-based interrupts, and it shall not exceed the number of messages the controller supports — beyond that, creation aborts **Invalid Interrupt Vector (08h, SCT 1)**. Three behaviours a checker must pin down. First, sharing is legal: several CQs may use the same vector (the host then scans each queue on that vector), and the twin's mode-3 baseline already has CQ1 and CQ2 sharing IV=2 while the clean program adds CQ3 sharing IV=1 with CQ1. Second, IEN=0 means polling: completions still post and the phase bit still flips, but no interrupt is signalled, and the twin records IV without validating it on a polling queue — a labelled twin rule, since the vector is only initialised when interrupts are enabled; the fault program creates a polling CQ with IV=99, posts to it, and proves nothing is signalled. Third, the interrupt is level-like in the twin's stimulus model: asserted while IEN=1 and at least one completion is pending, cleared when the host consumes the last one — the clean program posts to an interrupt queue and a polling queue side by side and consumes to clear. Interrupt coalescing and vector configuration are separate features and out of scope here; what creation must get right is the binding itself.
+
+### 5. Invalid Queue Identifier: in use, out of range, or the Admin queue
+
+**Invalid Queue Identifier (01h, SCT 1)** covers three distinct host bugs with one status: QID 0 (the Admin Completion Queue, created through registers, never through this command), a QID already in use (creating the same queue twice — the second create must fail rather than silently reconfiguring a live ring whose head doorbell the host may already be ringing), and a QID outside the range the controller supports — in a real system the Number of Queues allocation, in the twin each preset's `max_qid` cap (8 in modes 1 and 3, 4 in mode 2). The fault program proves all three, plus the mode-2 boundary pair: QID 5 over a cap of 4 aborts 01h SCT 1, QID 4 at the cap succeeds. Just as important is what a failed create leaves behind: nothing. The fault program fires the fault matrix at CQ3 — bad QID, bad QSIZE, bad IV, bad PC, wrong opcode, reserved bits — and then creates CQ3 successfully with the originally intended geometry and vector, proving no half-created queue or poisoned identifier survives an aborted command. The same no-residue property is what makes driver retry-after-error safe.
+
+### 6. Contiguity and validation order
+
+PC interacts with CAP.CQR (Contiguous Queues Required): if CQR is set, the controller does not support PRP lists for queues, and a create with PC=0 aborts Invalid Field in Command (02h, SCT 0). If CQR is clear, PC=0 is legal and PRP1 is a PRP list pointer. The twin runs both shapes — modes 1 and 3 have CQR=1 and reject PC=0; mode 2 has CQR=0 and the clean program creates a non-contiguous CQ there. A checker that hard-codes either behaviour fails on the other class of controller, which is why the capability is a preset parameter, not a constant. When several fields are wrong at once, which status comes back is a checker decision the specification leaves largely to the implementation — so the twin defines an order, labels it twin-defined, and proves it: opcode first (01h SCT 0), then reserved bits (02h SCT 0), then QID (01h SCT 1), then QSIZE (02h SCT 1), then IV (08h SCT 1), then PC-versus-CQR (02h SCT 0). The fault program pins the order with paired faults: a wrong-opcode create of QID 0 with reserved bits set reports the opcode error; an in-use QID with QSIZE 0 reports Invalid Queue Identifier; a good QID with QSIZE 0 and an out-of-range IV reports Maximum Queue Size Exceeded; an out-of-range IV with PC=0 under CQR reports Invalid Interrupt Vector. Whatever order a real controller chooses, its checker needs the same paired-fault discipline, because single-fault tests cannot distinguish any two orders.
+
+### 7. The twin and the DUT
+
+The Python twin (`nvme_create_cq_model.py`) and the SystemVerilog DUT (`tb_dut_nvme_create_cq.sv`, synthesizable subset, span 3 cycles, registered one-cycle `done_o` pulse) implement the same contract: three presets, eight ops, the validation order above, counters for created / invalid-QID / invalid-IV / QSIZE-exceeded / deleted / SQ-created, and a 64-byte summary carrying mode, counts, caps, counters, the CQ table (QID, IV, QSIZE, PC/IEN/pending packing), the CQ and SQ bitmaps, and the opcode/status trailer. The independent checker (`nvme_create_cq_checker.py`) parses every emitted unit and summary without reusing the twin's encoder and asserts the structural rules: entries = usable + 1, created-flag discipline, interrupt asserted only with IEN=1 and never on a fresh queue, error code/SCT shape per op (08h SCT 1 only from CREATE_CQ, 00h SCT 1 only from CREATE_SQ, 02h SCT 1 only from the create ops, 0Ch only from DELETE_CQ), IV within the preset maximum whenever IEN=1, QSIZE within 1..MQES, pending within usable capacity, and no PC=0 queue under CQR=1. The formal wrapper (`tb_formal_nvme_create_cq.sv`) tracks the in-flight op and asserts at `done_o`: span, unit length, DW0 geometry, error-shape rules, and for a successful CREATE_CQ the full echo — QID, IV, PC, IEN, usable = commanded QSIZE, reserved bits clear, no interrupt and no associated SQ yet — plus the reset postcondition that no I/O queue survives.
+
+### 8. Worked example: shared vector, polling, minimum ring, reset, recreate
+
+The clean program (33 ops) walks the lifecycle end to end. From the mode-1 baseline (CQ1 on IV=1 with interrupts, CQ2 polling, SQ1 on CQ1) it creates CQ3 sharing IV=1 and CQ4 as a second polling queue, then a minimum-size CQ5 at QSIZE = 1: one posted completion fills its single usable slot and asserts its interrupt, a second post is refused as ring-full, a consume clears both slot and interrupt, and a repost succeeds — the entries-versus-usable distinction proven on the smallest legal ring. Posting to CQ3 asserts; posting to polling CQ4 does not; consuming CQ3 clears. CQ6 is created at QSIZE = MQES = 127 and IV = 7, the largest legal geometry and vector in mode 1, an SQ is bound to it, deletion is refused while associated (0Ch), then SQ and CQ are deleted in order and CQ6 is recreated on a new vector. Mode 2 (CQR=0) creates non-contiguous queues at its IV bound; mode 3 creates CQ8 at QSIZE = 255 and IV = 15. Then reset deletes every I/O queue, SQ-before-CQ fails with Completion Queue Invalid, CQ1 and SQ1 are recreated in order, and a completion posts to the new ring. The stress program (58 ops, seed 499) randomises creates, deletes, posts, and reconfigurations across the mode-3 shape; the fault program (33 ops) is the error matrix of sections 3–6.
+
+### 9. Verification results — and what is not claimed
+
+- Python twin: clean 33 / stress 58 (seed 499) / faults 33 = 124 ops, 372 cycles at span 3.
+- Independent checker: 124 checks, 124 units parsed, 19/19 mutations caught, 0 violations.
+- Verilator 5.020 lint clean (`-Wall`) on the DUT and on the formal wrapper.
+- Verilator simulation replay of all 124 ops against the DUT: 0 mismatches (err, code, SCT, unit bytes, counts, mode compared at `done_o`).
+- The SBY proof (`tb_nvme_create_cq.sby`, mode prove, depth 48, two assumes, tracked-op asserts, 12 covers) is staged only: sby/yosys are not installed in this environment, so no proof verdict is claimed anywhere in this topic. The formal wrapper is lint-clean and its assertions are the ones the simulation replay exercises indirectly through the twin; a real proof run remains future work wherever the tools exist.
+
+### 10. Pitfalls
+
+- **Creating the SQ before its CQ.** The single most common bring-up ordering bug, and the reset sequence in the clean program exists to catch it: after reset there are no I/O queues at all, so the CQ must be recreated first — and deleted last, after its SQs.
+- **Reading 00h as success.** Completion Queue Invalid is code 00h with SCT 1. Compare the (SCT, code) pair, never the code alone.
+- **QSIZE off-by-ones.** Entries = QSIZE + 1, usable = QSIZE, minimum QSIZE = 1, maximum QSIZE = MQES. Each boundary has a dedicated op in the clean and fault programs; a checker missing one will pass a queue that is one entry too small, too large, or overfillable.
+- **Assuming one vector per queue.** Sharing an IV across CQs is legal and common when vectors are scarce; rejecting a duplicate IV breaks real drivers. What is invalid is an IV beyond the supported message count (08h SCT 1).
+- **Validating IV on a polling queue — or signalling for one.** With IEN=0 the host polls the phase bit; no interrupt may be signalled, and the twin accepts any recorded IV. Pin whichever rule your implementation chose with a dedicated op.
+- **Double-create as reconfigure.** Creating an in-use QID aborts Invalid Queue Identifier; it does not resize the live queue or move it to a new vector. Resize or rebind means delete (SQs first) and recreate.
+- **Hard-coding contiguity.** PC=0 is an error only when CAP.CQR is set. Parameterise the capability and test both settings, or the checker fails on the other class of controller.
+- **Single-fault-only error testing.** Without paired faults, any validation order passes. Pin the order your implementation chose.
+
+### Summary
+
+Create I/O Completion Queue (Admin opcode 05h; CDW10 = QSIZE<<16|QID, CDW11 = IV<<16|IEN<<1|PC, PRP1 = queue base) is the first half of NVMe queue bring-up: the CQ must exist before any SQ names it (else Completion Queue Invalid 00h SCT 1) and must be deleted only after its SQs (else Invalid Queue Deletion 0Ch SCT 1), the QID must be nonzero, unused, and within the Number of Queues allocation (else Invalid Queue Identifier 01h SCT 1), QSIZE is 0-based with a two-entry minimum and a CAP.MQES ceiling (entries = QSIZE + 1, usable = QSIZE, violations abort Maximum Queue Size Exceeded 02h SCT 1), PC=0 is legal only when CAP.CQR is clear, and IEN/IV bind the queue to an interrupt vector — shareable across queues, bounded by the supported message count (else Invalid Interrupt Vector 08h SCT 1), and silent when IEN=0 makes the host poll — so proving a checker for it means proving the geometry boundaries, the CQ-first ordering including after reset, shared-vector and polling behaviour, the capability-relative fields in both settings, the paired-fault validation order, and no-residue failure, which this topic does with a Python twin over 124 ops, an independent checker with 19 mutation teeth, an original SystemVerilog DUT that is Verilator-lint-clean and simulation-replayed at 124 ops with 0 mismatches, and a formal wrapper staged for SBY at depth 48 with the proof verdict honestly not claimed because sby/yosys are absent from this environment.
+
+### Code
+
+```systemverilog
+<!-- NVME-CREATE-CQ-VERBATIM:tb_formal_nvme_create_cq.sv -->
+```
+
+```systemverilog
+<!-- NVME-CREATE-CQ-VERBATIM:tb_nvme_create_cq.sby -->
+```
+
+```sh
+<!-- NVME-CREATE-CQ-VERBATIM:run_sby_nvme_create_cq.sh -->
+```
+
+```python
+<!-- NVME-CREATE-CQ-VERBATIM:nvme_create_cq_model.py -->
+```
+
+```python
+<!-- NVME-CREATE-CQ-VERBATIM:formal_nvme_create_io_completion_queue_verification_model.py -->
+```
+
+```python
+<!-- NVME-CREATE-CQ-VERBATIM:nvme_create_cq_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-CREATE-CQ-VERBATIM:tb_dut_nvme_create_cq.sv -->
+```
+
+```systemverilog
+<!-- NVME-CREATE-CQ-VERBATIM:tb_sim_nvme_create_cq.sv -->
+```
+
+### Sources
+
+- NVM Express Base Specification, Create I/O Completion Queue (Admin opcode 05h) — CDW10 bits 15:00 QID (0, the Admin Completion Queue, shall not be specified; shall not exceed the Number of Queues allocation for I/O Completion Queues), bits 31:16 QSIZE; CDW11 bit 0 PC, bit 1 IEN, bits 15:02 reserved, bits 31:16 IV; DPTR1 is the queue base address. Create I/O Submission Queue is opcode 01h, Delete I/O Submission Queue 00h, Delete I/O Completion Queue 04h.
+- NVM Express queue model — QSIZE and CAP.MQES are 0-based fields; the minimum queue size is two entries; one entry in each queue is not available for use due to head and tail entry pointer definition; CAP.CQR indicates contiguous queues are required, and PC shall be set when CQR is set.
+- NVM Express over PCIe Transport Specification — when interrupts are enabled the Interrupt Vector field shall also be initialised; IV corresponds to the MSI-X or multiple-message MSI vector, shall be cleared to 0 for single-message MSI or pin-based interrupts, and shall not exceed the number of messages the controller supports.
+- NVM Express status definitions — Invalid Queue Identifier 01h SCT 1 (QID currently in use or outside the supported range), Maximum Queue Size Exceeded 02h SCT 1 (QSIZE zero or over CAP.MQES), Invalid Interrupt Vector 08h SCT 1 (invalid interrupt vector in Create I/O Completion Queue), Completion Queue Invalid 00h SCT 1 (Create SQ naming a CQ that does not exist), Invalid Queue Deletion 0Ch SCT 1 (Delete I/O CQ with an associated SQ); Generic SCT 0 Invalid Command Opcode 01h and Invalid Field in Command 02h.
+- Neighbouring mechanisms — Create I/O Submission Queue (topic #498) as the bring-up partner, Delete I/O Submission Queue (topic #497) and the delete/recreate bulk-abort procedure; Abort (topic #495) and Cancel (topic #496) as the finer-grained alternatives once queues exist.
+- Verification evidence from this run — Python twin clean 33 / stress 58 (seed 499) / faults 33 = 124 ops; independent checker 124 checks, 19/19 mutations caught; Verilator 5.020 lint clean (`-Wall`) on DUT and formal wrapper; Verilator simulation replay 124 ops, 0 mismatches; SBY depth 48 staged only (sby/yosys not installed, no proof verdict claimed).
+
+## Formal NVMe Delete I/O Completion Queue verification — proving the Delete I/O Completion Queue command (Admin opcode 04h), Invalid Queue Deletion (0Ch) and Invalid Queue Identifier (01h), and the testbench for proving completion-queue teardown with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Delete I/O Completion Queue verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Delete I/O Completion Queue verification (topic #500) proves the teardown half of the queue lifecycle: Create I/O Completion Queue (topic #499, Admin opcode 05h) brings a completion ring into existence before any submission queue may name it, and Delete I/O Completion Queue (Admin opcode 04h) is how that ring is retired — last, after every submission queue associated with it has itself been deleted (Delete I/O Submission Queue, topic #497, opcode 00h). Reach for it whenever a driver or controller checker must tear queues down safely, because this one Admin command is where three classic bugs live: deleting a completion queue that submission queues still point at, deleting a queue identifier that does not exist (or the Admin queue, or one already deleted), and assuming a freed identifier comes back with its old geometry, vector, or pending state. The DUT is `nvme_delete_cq`, an original checker written for the wiki — no copied IP — holding up to 8 completion queues and 8 submission queues in one of three worked configurations, and answering eight op kinds: `DELETE_CQ` (the command under test), `CONFIG` (test-only preset load), `CREATE_CQ` (05h, the recreate partner), `CREATE_SQ` (01h), `DELETE_SQ` (00h), `SUMMARY` (a 64-byte twin state block), `RESET`, and `POST` (post / consume-one stimulus that proves pending and interrupt state before and after deletion).
+
+### 1. Command shape: one field, everything else reserved
+
+| Field | Bits | Meaning |
+| --- | --- | --- |
+| CDW0 | 07:00 | Opcode 04h (Admin command set) |
+| CDW10 | 15:00 | QID of the I/O Completion Queue to delete |
+| CDW10 | 31:16 | Reserved |
+| CDW11 | 31:00 | Reserved |
+| Other CDWs | — | Reserved |
+
+Delete I/O Completion Queue is an Admin command, submitted on the Admin Submission Queue (QID 0), and its own completion is posted to the Admin Completion Queue — never to the queue being deleted, which is exactly why the Admin queue can retire I/O queues. The command is deliberately minimal: QID is the only field, so almost every encoding bug is a reserved-bit bug. In the twin the opcode is packed into `cdw14` (a labelled twin encoding — in a real command the opcode is CDW0 bits 07:00), CDW10 keeps its real layout, and the reserved checks cover CDW10 bits 31:16, all of CDW11, and the twin's `cdw14` bits 31:8. A wrong opcode aborts Invalid Command Opcode (01h, SCT 0); note that 05h here is not a near-miss, it is Create I/O Completion Queue, and the fault program uses it as the wrong-opcode case. Reserved bits abort Invalid Field in Command (02h, SCT 0).
+
+### 2. The association rule: submission queues first, completion queue last
+
+| Status | SCT | Meaning for Delete I/O CQ |
+| --- | --- | --- |
+| 00h | 0 | Successful completion; queue deleted, QID freed |
+| 0Ch | 1 | Invalid Queue Deletion — an SQ is still associated |
+| 01h | 1 | Invalid Queue Identifier — QID 0, nonexistent, already deleted, or out of range |
+| 01h | 0 | Invalid Command Opcode — opcode is not 04h |
+| 02h | 0 | Invalid Field in Command — reserved bits set |
+| 00h | 1 | Completion Queue Invalid — Create SQ naming a missing CQ (partner) |
+
+The governing rule is the mirror of bring-up: associated Submission Queues must be deleted first, and deleting a completion queue while an SQ is still associated with it aborts **Invalid Queue Deletion (0Ch, SCT 1, Command Specific)**. Several SQs may share one CQ, so the rule is about the last associated SQ, not the first: deleting one of two SQs on a CQ leaves the delete just as refused, and only deleting the final SQ unblocks it. The clean program proves this twice — once by binding two SQs to a recreated CQ1 and walking delete-CQ (refused), delete-SQ, delete-CQ (still refused), delete-SQ, delete-CQ (succeeds), and once in the mode-3 preset where CQ2 starts with SQ5 and SQ7 already associated. A checker that tracks association as a boolean per CQ set at SQ creation and cleared at any SQ deletion passes the single-SQ case and fails exactly here; association is a count, or a set, never a flag.
+
+### 3. Invalid Queue Identifier: Admin, nonexistent, already deleted, out of range
+
+**Invalid Queue Identifier (01h, SCT 1)** covers four distinct host bugs with one status: QID 0 (the Admin Completion Queue, which is created and retired through controller registers and reset, never through this command), a QID that was never created, a QID that was already deleted (the double-delete, the teardown twin of double-create), and a QID outside the range the controller supports — in a real system the Number of Queues allocation, in the twin each preset's `max_qid` cap (8 in modes 1 and 3, 4 in mode 2, so the fault program deletes QID 5 in mode 2 and gets 01h even though mode 1 would have allowed the identifier). The already-deleted case deserves its own op because it is the one real teardown code hits: error paths that run cleanup twice, or a reset racing a queued delete. After a controller reset all I/O queues are deleted, so the clean program resets and immediately deletes CQ1, expecting 01h SCT 1, before recreating CQ then SQ in bring-up order. The same status also guards the stimulus path: no completion is posted to a deleted CQ, and the programs post to a just-deleted QID and expect 01h rather than a silent drop into freed ring memory.
+
+### 4. What a successful delete frees — and what recreate must not inherit
+
+A successful deletion frees the QID completely. The identifier may be recreated, possibly with a different QSIZE, a different interrupt vector, interrupts enabled where the old queue polled (or the reverse), and different physical contiguity; the clean program deletes a polling CQ2 and recreates it smaller with interrupts on a new vector, deletes CQ1 and recreates it as a smaller polling queue, and recreates mode-3 CQ2 on a new vector at a new size. The recreated queue starts empty with no interrupt asserted — the summary after recreation shows zero pending — because nothing about the old queue's state may leak into the new one: not its pending completions, not its interrupt assertion, not its SQ associations (a recreated CQ has none until an SQ names it), and not its geometry. The twin's 8-byte unit reports the deleted queue's geometry (DW0 bits 15:00 entries = QSIZE + 1, bits 31:16 usable = QSIZE; twin-defined, since the real completion DW0 carries no geometry) together with its IV and PC/IEN, and the flags say deleted, CQ no longer exists, no association, no interrupt. The independent checker asserts that exact flag shape on every successful delete, and the formal wrapper asserts it at `done_o` together with opcode 04h, reserved fields clear, and QID nonzero and echoed.
+
+### 5. Pending completions at delete time: the pinned twin rule
+
+What happens to completions still pending in a CQ when it is deleted is the one behaviour this topic pins as an explicitly labelled twin rule rather than a specification claim. The twin's rule: once no SQ is associated, deletion is allowed even with pending entries; the pending entries are discarded, the interrupt deasserts, and a recreated queue with the same QID starts empty. The clean program posts to CQ1, deletes its SQ, deletes CQ1 with the entry still pending, proves a post to the deleted QID aborts 01h, recreates CQ1 polling, and shows it empty. This is a twin-defined stimulus rule, not a claim about what the specification mandates — a host normally drains the queue first, or consciously accepts losing the entries, before teardown. What a checker must not do is leave the behaviour accidental: whichever rule an implementation chooses (refuse, discard, or drain-first as a host obligation), it needs a dedicated op sequence that posts, deletes, and recreates, because stale pending state surfacing in a recreated queue is indistinguishable from a completion for a command the new queue never saw.
+
+### 6. Failed deletes leave no residue; validation order is pinned
+
+A refused delete changes nothing. When the 0Ch refusal fires, the queue still exists, its pending completions are still there, its interrupt is still asserted if it was, and its SQ association is unchanged — the fault program posts to CQ1, attempts the delete, gets 0Ch, and then consumes the entry successfully, proving the pending completion survived the refused command; the later correct sequence (delete SQ, then delete CQ) then succeeds. The unit flags encode the intactness directly: a 0Ch unit reports CQ-exists and associated, never deleted, and the checker and formal wrapper both assert that shape. When several fields are wrong at once, which status comes back is a checker decision the specification leaves largely to the implementation, so the twin defines an order, labels it twin-defined, and proves it with paired faults: opcode first (01h SCT 0), then reserved bits (02h SCT 0), then QID validity (01h SCT 1), then association (0Ch SCT 1). The fault program pins each adjacent pair: wrong opcode with reserved bits and QID 0 reports the opcode error; reserved bits with QID 0 reports Invalid Field; reserved bits on an associated CQ reports Invalid Field rather than 0Ch; the Delete SQ opcode 00h aimed at an associated CQ reports Invalid Command Opcode. Single-fault tests cannot distinguish any two orders, so the paired faults are the proof.
+
+### 7. The twin and the DUT
+
+The Python twin (`nvme_delete_cq_model.py`) and the SystemVerilog DUT (`tb_dut_nvme_delete_cq.sv`, synthesizable subset, span 3 cycles, registered one-cycle `done_o` pulse) implement the same contract: three presets (mode 1 with SQ1 on CQ1 and a polling CQ2, mode 2 with a sole non-contiguous CQ and a tighter QID cap, mode 3 with CQ2 shared by two SQs), eight ops, the validation order above, counters for deleted-CQ / invalid-QID / invalid-deletion / created-CQ / deleted-SQ / created-SQ, and a 64-byte summary carrying mode, counts, caps, counters, the CQ table (QID, IV, QSIZE, PC/IEN/pending packing), the CQ and SQ bitmaps, and the opcode/status trailer. Partner ops keep their real shapes: Create I/O CQ (05h) with QSIZE 0-based and bounded by CAP.MQES, IV bounded when IEN=1, PC=0 refused under CAP.CQR=1; Create I/O SQ (01h) aborting Completion Queue Invalid (00h SCT 1) when its CQ does not exist; Delete I/O SQ (00h). The independent checker (`nvme_delete_cq_checker.py`) parses every emitted unit and summary without reusing the twin's encoder and asserts the structural rules: entries = usable + 1, deleted-flag discipline (a successful DELETE_CQ reports geometry, no CQ-exists, no association, no interrupt; a 0Ch refusal reports the queue existing and associated), interrupt asserted only with IEN=1, error code/SCT shape per op (0Ch only from DELETE_CQ, 00h SCT 1 only from CREATE_SQ, 08h SCT 1 only from CREATE_CQ), and the summary invariants. The formal wrapper (`tb_formal_nvme_delete_cq.sv`) tracks the in-flight op and asserts at `done_o`: span, unit length, DW0 geometry, error-shape rules, the full successful-delete shape, the 0Ch intactness shape, recreated queues starting empty, and the reset postcondition that no I/O queue survives.
+
+### 8. Worked example: shared CQ, pending discard, recreate, reset
+
+The clean program (40 ops) walks teardown end to end. From the mode-1 baseline it deletes the unassociated polling CQ2 and recreates it smaller with interrupts on IV=6, posts and consumes. CQ1 is refused while SQ1 is associated; a completion is posted so the interrupt is asserted, the delete is refused again with pending and interrupt preserved, SQ1 is deleted, and CQ1 is deleted with the entry still pending — discarded under the pinned twin rule — after which a post to the deleted QID aborts 01h. CQ1 is recreated as a smaller polling queue, shown empty in the summary, and posted to without signalling. Two SQs are then bound to CQ1 and the last-SQ rule is walked op by op. Mode 3 repeats the rule on the preset's two-SQ CQ2, discards a pending entry at deletion, and recreates CQ2 on IV=9. Mode 2 deletes its sole CQ and recreates it non-contiguous. Finally reset deletes every I/O queue, a delete aborts Invalid Queue Identifier, and CQ1 then SQ1 are recreated in bring-up order. The stress program (58 ops, seed 500) randomises deletes, creates, posts, and reconfigurations across the mode-3 shape; the fault program (38 ops) is the error matrix of sections 1, 3, and 6, ending with the mode-2 range boundary.
+
+### 9. Verification results — and what is not claimed
+
+- Python twin: clean 40 / stress 58 (seed 500) / faults 38 = 136 ops, 408 cycles at span 3.
+- Independent checker: 136 checks, 136 units parsed, 19/19 mutations caught, 0 violations.
+- Verilator 5.020 lint clean (`-Wall`) on the DUT and on the formal wrapper.
+- Verilator simulation replay of all 136 ops against the DUT: 0 mismatches (err, code, SCT, unit bytes, counts, mode compared at `done_o`).
+- The SBY proof (`tb_nvme_delete_cq.sby`, mode prove, depth 48, two assumes, tracked-op asserts, 12 covers) is staged only: sby/yosys are not installed in this environment, so no proof verdict is claimed anywhere in this topic. The formal wrapper is lint-clean and its assertions are the ones the simulation replay exercises indirectly through the twin; a real proof run remains future work wherever the tools exist.
+
+### 10. Pitfalls
+
+- **Deleting the CQ before its SQs.** The teardown ordering bug: associated SQs must be deleted first, else Invalid Queue Deletion (0Ch SCT 1). Bring-up is CQ first, teardown is CQ last.
+- **Treating association as a boolean.** Several SQs may share one CQ; deleting one associated SQ does not unblock the CQ. Track a count or a set, and test the two-SQ walk explicitly.
+- **Double-delete and delete-after-reset.** An already-deleted QID, and any I/O QID after a controller reset, abort Invalid Queue Identifier (01h SCT 1). Cleanup paths that can run twice must expect it.
+- **Deleting QID 0.** The Admin Completion Queue is never deleted by this command; QID 0 is 01h SCT 1, not a shortcut to controller teardown.
+- **Letting state leak into the recreated queue.** A freed QID recreated with new QSIZE/IV/IEN/PC starts empty, unassociated, and silent. Stale pending entries or a stale interrupt in the new queue are completions for commands it never saw.
+- **Posting to a deleted CQ.** Completions must not land in freed ring memory; the twin aborts the post stimulus with 01h SCT 1, and a real checker needs the same guard on its completion path.
+- **Assuming a refused delete partially applied.** A 0Ch (or shape-error) refusal leaves pending, interrupt, and association fully intact, so the corrected sequence can simply be retried. Prove it by consuming after the refusal.
+- **Leaving pending-at-delete behaviour accidental.** Drain-first, refuse, or discard are all defensible; unexamined is not. Pin the rule, label whose rule it is, and test post-delete-recreate as one sequence.
+- **Single-fault-only error testing.** Without paired faults, any validation order passes. Pin the order your implementation chose.
+
+### Summary
+
+Delete I/O Completion Queue (Admin opcode 04h; CDW10 bits 15:00 QID, everything else reserved) is the teardown mirror of completion-queue bring-up: associated submission queues must be deleted first — all of them, since several SQs may share one CQ and only the last deletion unblocks — else Invalid Queue Deletion (0Ch SCT 1); QID 0, a nonexistent QID, an already-deleted QID, a QID outside the supported range, and any I/O QID after reset abort Invalid Queue Identifier (01h SCT 1); a successful delete frees the QID for recreation with different QSIZE, IV, IEN, or PC, starting empty with no interrupt and no association, and no completion may be posted to the deleted queue; pending entries at delete time follow this topic's explicitly labelled twin rule (discarded once unassociated, interrupt deasserted, recreate empty — a host normally drains first, and no specification mandate is claimed); and a failed delete leaves queue, pending, interrupt, and association fully intact under a twin-defined, paired-fault-pinned validation order (opcode, reserved, QID, association) — all of which this topic proves with a Python twin over 136 ops, an independent checker with 19 mutation teeth, an original SystemVerilog DUT that is Verilator-lint-clean and simulation-replayed at 136 ops with 0 mismatches, and a formal wrapper staged for SBY at depth 48 with the proof verdict honestly not claimed because sby/yosys are absent from this environment.
+
+### Code
+
+```systemverilog
+<!-- NVME-DELETE-CQ-VERBATIM:tb_formal_nvme_delete_cq.sv -->
+```
+
+```systemverilog
+<!-- NVME-DELETE-CQ-VERBATIM:tb_nvme_delete_cq.sby -->
+```
+
+```sh
+<!-- NVME-DELETE-CQ-VERBATIM:run_sby_nvme_delete_cq.sh -->
+```
+
+```python
+<!-- NVME-DELETE-CQ-VERBATIM:nvme_delete_cq_model.py -->
+```
+
+```python
+<!-- NVME-DELETE-CQ-VERBATIM:formal_nvme_delete_io_completion_queue_verification_model.py -->
+```
+
+```python
+<!-- NVME-DELETE-CQ-VERBATIM:nvme_delete_cq_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-DELETE-CQ-VERBATIM:tb_dut_nvme_delete_cq.sv -->
+```
+
+```systemverilog
+<!-- NVME-DELETE-CQ-VERBATIM:tb_sim_nvme_delete_cq.sv -->
+```
+
+### Sources
+
+- NVM Express Base Specification, Delete I/O Completion Queue (Admin opcode 04h) — CDW10 bits 15:00 QID, bits 31:16 reserved, other command dwords reserved; submitted on the Admin Submission Queue with its completion on the Admin Completion Queue. Create I/O Completion Queue is opcode 05h, Create I/O Submission Queue 01h, Delete I/O Submission Queue 00h.
+- NVM Express queue model — associated Submission Queues are deleted before their Completion Queue; several SQs may share one CQ; after a controller reset the I/O queues are deleted and the host recreates CQ(s) then SQ(s); QSIZE and CAP.MQES are 0-based fields with a two-entry minimum queue size.
+- NVM Express status definitions — Invalid Queue Deletion 0Ch SCT 1 (Delete I/O CQ while an SQ is associated), Invalid Queue Identifier 01h SCT 1 (QID 0, nonexistent, already deleted, or outside the supported range), Completion Queue Invalid 00h SCT 1 (Create SQ naming a CQ that does not exist); Generic SCT 0 Invalid Command Opcode 01h and Invalid Field in Command 02h.
+- Twin-defined rules, labelled as such in the topic — opcode packing into `cdw14`, the three preset configurations and caps, the validation order (opcode, reserved, QID, association), the pending-entries-discarded-on-delete rule, and the twin DW0 geometry and flag encoding.
+- Neighbouring mechanisms — Create I/O Completion Queue (topic #499) as the bring-up partner, Delete I/O Submission Queue (topic #497) and Create I/O Submission Queue (topic #498) completing the queue lifecycle; Abort (topic #495) and Cancel (topic #496) as the finer-grained alternatives once queues exist.
+- Verification evidence from this run — Python twin clean 40 / stress 58 (seed 500) / faults 38 = 136 ops; independent checker 136 checks, 19/19 mutations caught; Verilator 5.020 lint clean (`-Wall`) on DUT and formal wrapper; Verilator simulation replay 136 ops, 0 mismatches; SBY depth 48 staged only (sby/yosys not installed, no proof verdict claimed).
+
+## Formal NVMe Set Features Number of Queues verification — proving the Set Features command (Admin opcode 09h) with Feature ID 07h, NCQR/NSQR allocation, and the testbench for proving queue-count negotiation with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Number of Queues verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Set Features Number of Queues verification (topic #501) proves the negotiation that bounds every queue topic before it: Create I/O Completion Queue (topic #499, Admin opcode 05h), Create I/O Submission Queue (topic #498, opcode 01h), and their delete partners (topics #497 and #500) all assume some maximum QID, and that maximum comes from Set Features with Feature ID 07h, Number of Queues. Reach for it at controller bring-up, because this one Admin command is where three classic bugs live: reading the 0-based request and allocation fields as counts (off by one in both directions), assuming the controller granted what was requested instead of reading the allocation back, and creating queues beyond the allocation the controller actually made. The DUT is `nvme_num_queues`, an original checker written for the wiki — no copied IP — holding an allocation, three worked controller configurations, and the created-queue bitmaps, and answering eight op kinds: `SET_QUEUES` (the command under test), `CONFIG` (test-only preset load), `GET_QUEUES` (Get Features, opcode 0Ah), `CREATE_CQ` (05h), `CREATE_SQ` (01h), `SUMMARY` (a 64-byte twin state block), `RESET`, and `DELETE_Q` (04h/00h teardown stimulus).
+
+### 1. Command shape: Set Features, FID 07h, one dword of request
+
+| Field | Bits | Meaning |
+| --- | --- | --- |
+| CDW0 | 07:00 | Opcode 09h (Admin command set) |
+| CDW10 | 07:00 | Feature Identifier (FID) 07h, Number of Queues |
+| CDW10 | 30:08 | Reserved in this checker |
+| CDW10 | 31 | Save (SV) |
+| CDW11 | 15:00 | NSQR, I/O Submission Queues Requested, 0-based |
+| CDW11 | 31:16 | NCQR, I/O Completion Queues Requested, 0-based |
+| Completion DW0 | 15:00 | NSQA, I/O Submission Queues Allocated, 0-based |
+| Completion DW0 | 31:16 | NCQA, I/O Completion Queues Allocated, 0-based |
+
+Set Features is an Admin command, submitted on the Admin Submission Queue (QID 0) with its completion on the Admin Completion Queue. In the twin the opcode is packed into `cdw14` (a labelled twin encoding — in a real command the opcode is CDW0 bits 07:00), CDW10 and CDW11 keep their real layouts, and the namespace identifier is not modelled because Number of Queues is not namespace specific: the setting applies to the whole controller. A wrong opcode aborts Invalid Command Opcode (01h, SCT 0); note that 0Ah here is not a near-miss, it is Get Features, and the fault program uses it as the wrong-opcode case. Reserved bits abort Invalid Field in Command (02h, SCT 0), and so does an FID other than 07h in this checker — 06h (Volatile Write Cache) and 08h (Interrupt Coalescing) are real features, simply out of scope for a Number of Queues checker, and the twin labels that scope decision rather than claiming the controller would reject those features.
+
+### 2. Both sides are 0-based, with a ceiling at field value 65,534
+
+NCQR and NSQR are 0-based values: field 0 requests one queue, field 3 requests four. The counts exclude the Admin queues, a minimum of one I/O queue of each kind shall be requested, and the maximum field value that may be specified is 65,534, indicating 65,535 queues. The completion is symmetric: NCQA and NSQA are 0-based, so a DW0 of `0x00030003` allocates four completion queues and four submission queues, and `0x00000000` allocates one of each — the single most misread value in bring-up code, since it looks like "no queues" and means the minimum working configuration. The ceiling gives the fault program its sharpest edge: field value 65,535 on either side is above the maximum that may be specified and aborts Invalid Field in Command (02h, SCT 0), while 65,534 is a legal request for 65,535 queues that the controller simply answers with whatever it can allocate. Asking for the maximum is a negotiation; asking past it is an encoding error. A checker that clamps both cases, or errors on both, has the boundary wrong, so the fault program pins all three: NCQR at the ceiling-plus-one, NSQR at the ceiling-plus-one, both together, and then the maximum legal request succeeding with a clamped allocation.
+
+### 3. The controller may allocate fewer — independently per side
+
+| Status | SCT | Meaning for Set Features Number of Queues |
+| --- | --- | --- |
+| 00h | 0 | Successful completion; DW0 carries NCQA/NSQA |
+| 0Dh | 1 | Feature Identifier Not Saveable — SV=1 on FID 07h |
+| 01h | 0 | Invalid Command Opcode — opcode is not 09h |
+| 02h | 0 | Invalid Field in Command — reserved bits, wrong FID in this checker, or a request field of 65,535 |
+| 01h | 1 | Invalid Queue Identifier — create beyond the allocation (partner) |
+| 00h | 1 | Completion Queue Invalid — Create SQ naming a missing CQ (partner) |
+| 0Ch | 1 | Invalid Queue Deletion — Delete CQ with an SQ associated (partner) |
+
+The request is not the allocation. The controller may allocate fewer queues than requested, and it decides the completion-queue and submission-queue counts independently, so the allocation may be asymmetric: the clean program requests 8/8 from the mode-2 preset (caps 2 CQ / 4 SQ) and is allocated 2/4, and negotiates 2 CQ / 6 SQ on purpose in mode 1. Host code that builds queue pairs is bounded by the smaller side — the Linux driver's queue-count path takes `min(NSQA, NCQA) + 1` pairs — while a host that shares completion queues can use every allocated submission queue against fewer completion queues, which the clean program proves by creating SQ6 against CQ2 under a 2/6 allocation. The twin's unit makes the distinction machine-checkable: DW0 is the real NCQA/NSQA encoding, byte 4 and byte 5 are the allocated counts, and the flags say which side clamped, whether the request was granted in full, whether the allocation is asymmetric, and whether pairs are limited by the CQ side. The independent checker asserts the clamp flags are set exactly when allocation differs from request, so a granted-in-full flag can never ride along with a silent clamp.
+
+### 4. The allocation bounds creation: negotiate first, then create
+
+Host bring-up order is fixed: configure the Admin queues, submit Set Features Number of Queues and read the allocation from the completion, then create I/O Completion Queues within the allocated count, then I/O Submission Queues within theirs. The allocation is therefore a bound on QID, not a hint: under a 4/4 allocation, CQ4 and SQ4 are creatable and CQ5 and SQ5 abort Invalid Queue Identifier (01h, SCT 1) — the same status the create topics use for QID 0 and in-use QIDs, here reached purely by exceeding the negotiated count. This is the link back to topics #497–#500: their per-preset QID caps were this allocation in disguise. The clean program walks the bound in both directions — create at the bound, refuse one past it, grow the allocation to 8/8, create the previously refused CQ5 — and the fault program proves the pre-negotiation state too: in mode 2 the preset allocation is 1/1, so CQ2 is not creatable until a Set Features raises the allocation, after which the identical create succeeds. A driver that creates first and negotiates later, or that caches the requested count instead of the allocated count, fails exactly at these ops.
+
+### 5. Not saveable, not namespace specific: SV=1 aborts 0Dh
+
+Number of Queues is changeable, not namespace specific, and not saveable. Get Features (opcode 0Ah) with SEL=3, supported capabilities, says so in DW0: bit 2 changeable set, bit 1 namespace-specific clear, bit 0 saveable clear — DW0 equals 4, and the clean program reads it before negotiating. The consequence for Set Features is the one command-specific status in this topic: SV=1 asks the controller to persist the attribute through power states and resets, and a feature that is not saveable aborts **Feature Identifier Not Saveable (0Dh, SCT 1, Command Specific)**. Queue counts are re-negotiated at every bring-up; there is no saved value to restore. The partner `GET_QUEUES` op covers the other selects: SEL=0 returns the current allocation in the same NCQA/NSQA encoding, SEL=1 returns the default, and SEL=2 (saved) returns the default in the twin, labelled as a twin rule since a non-saveable feature has no saved value of its own — the twin's default allocation is 1/1, also labelled, because the specification's bring-up sequence has the host negotiate explicitly rather than rely on a power-on count. SEL above 3, a wrong FID, reserved bits, and the Get/Set opcode swap are all pinned in the fault program.
+
+### 6. Re-negotiation and failure leave no residue; validation order is pinned
+
+What a second Set Features may do after queues exist is the behaviour this topic pins as an explicitly labelled twin rule rather than a specification claim, because the specification's sequence negotiates before creating. The twin's rule has two halves. Growing is always allowed, up to the controller caps, with queues already created. Shrinking never drops the allocation below the number of queues already created on that side: request 1/1 with five CQs and four SQs created and the allocation clamps up to 5/4, with DW0 reporting the clamped value, so a host that reads DW0 always learns the true bound and no created queue ever sits outside the allocation. Only after teardown does the same 1/1 request grant in full. Whichever rule a real implementation chooses, the invariant worth proving is the one the checker and formal wrapper assert on every op: created counts never exceed the allocation, and the allocation never drops below one queue of each kind. A failed Set Features changes nothing at all — after the SV=1 refusal and after each field-ceiling refusal, a Get Features SEL=0 returns the pre-fault allocation byte for byte, which the twin makes directly checkable by reporting the unchanged allocation in DW0 on error ops (labelled twin-defined; a real error completion DW0 is not something host code may rely on). When several fields are wrong at once, the twin defines the validation order, labels it, and proves it with paired faults: opcode first (01h SCT 0), then reserved bits (02h SCT 0), then FID (02h SCT 0), then SV (0Dh SCT 1), then the field ceiling (02h SCT 0). Single-fault tests cannot distinguish any two orders, so the paired faults are the proof.
+
+### 7. The twin and the DUT
+
+The Python twin (`nvme_num_queues_model.py`) and the SystemVerilog DUT (`tb_dut_nvme_num_queues.sv`, synthesizable subset, span 3 cycles, registered one-cycle `done_o` pulse) implement the same contract: three presets (mode 1 caps 8/8, mode 2 caps 2 CQ / 4 SQ with CQ scarce, mode 3 caps 4 CQ / 2 SQ with SQ scarce and queues already created), eight ops, the validation order above, counters for successful sets, clamped sets, not-saveable refusals, invalid fields, and created queues, and a 64-byte summary carrying mode, allocation, created counts, caps, pair count, counters, the CQ and SQ bitmaps with SQ associations, NCQA/NSQA and cap bytes, and the opcode/status trailer. Partner ops keep their real shapes: Get Features (0Ah) with SEL in CDW10 bits 10:08; Create I/O CQ (05h) with QSIZE 0-based and bounded by CAP.MQES, IV bounded when IEN=1, PC=0 refused under CAP.CQR=1, and QID bounded by the CQ allocation; Create I/O SQ (01h) bounded by the SQ allocation and aborting Completion Queue Invalid (00h SCT 1) when its CQ does not exist; Delete I/O CQ/SQ (04h/00h) with Invalid Queue Deletion (0Ch SCT 1) while an SQ is associated. The independent checker (`nvme_num_queues_checker.py`) parses every emitted unit and summary without reusing the twin's encoder and asserts the structural rules: DW0 equals the 0-based encoding of the byte-4/5 counts, allocation at least 1/1 and never below the created counts, clamp and granted flags exact against the request, error code/SCT shape per op (0Dh only from a Set Features with SV=1, 0Ch only from DELETE_Q, 00h SCT 1 only from CREATE_SQ), Get Features select values, and the summary invariants. The formal wrapper (`tb_formal_nvme_num_queues.sv`) tracks the in-flight op and asserts at `done_o`: span, unit length, allocation bounds and flag discipline, the DW0 encoding, the full successful-set shape including clamp-flag exactness and over-request allocation only to cover created queues, and the reset postcondition that the allocation is back to 1/1 with no queues.
+
+### 8. Worked example: negotiate, create at the bound, clamp, re-negotiate
+
+The clean program (59 ops) walks negotiation end to end. From the mode-1 baseline it reads current, supported, and default through Get Features, negotiates 4/4 (fields 3/3, DW0 `0x00030003`), creates CQ4 and SQ4 at the bound, and is refused CQ5 and SQ5 one past it. It grows the allocation to 8/8 with queues live, creates the previously refused CQ5 plus CQ1–CQ3 and SQ1–SQ3, then requests 1/1 and watches the allocation clamp to the created 5/4 instead of stranding queues. After full teardown it negotiates an asymmetric 2 CQ / 6 SQ, shares CQ2 with SQ6, and is refused CQ3. Mode 2 requests 8/8 against caps 2/4 and pairs down to two; mode 3 starts with queues already created, clamps a 1/1 request to the created 2/1, tears down, and grants the same request. Finally reset deletes the queues and returns the allocation to 1/1, CQ2 is refused until re-negotiation, and CQ3/SQ3 are created under a fresh 3/3 allocation. The stress program (58 ops, seed 501) randomises sets (including SV=1), gets, creates, deletes, and reconfigurations across the mode-3 shape; the fault program (41 ops) is the error matrix of sections 1, 2, 5, and 6, ending with the mode-2 negotiate-before-create boundary.
+
+### 9. Verification results — and what is not claimed
+
+- Python twin: clean 59 / stress 58 (seed 501) / faults 41 = 158 ops, 474 cycles at span 3.
+- Independent checker: 158 checks, 158 units parsed, 19/19 mutations caught, 0 violations.
+- Verilator 5.020 lint clean (`-Wall`) on the DUT and on the formal wrapper.
+- Verilator simulation replay of all 158 ops against the DUT: 0 mismatches (err, code, SCT, unit bytes, counts, mode compared at `done_o`).
+- The SBY proof (`tb_nvme_num_queues.sby`, mode prove, depth 48, two assumes, tracked-op asserts, 12 covers) is staged only: sby/yosys are not installed in this environment, so no proof verdict is claimed anywhere in this topic. The formal wrapper is lint-clean and its assertions are the ones the simulation replay exercises indirectly through the twin; a real proof run remains future work wherever the tools exist.
+
+### 10. Pitfalls
+
+- **Reading 0-based fields as counts.** Field 0 requests one queue and DW0 `0x00000000` allocates one of each. Every request and allocation field in this feature is count-minus-one, in both directions.
+- **Assuming the request was granted.** The controller may allocate fewer, independently per side. The only allocation that exists is the one in the completion DW0 (or a later Get Features SEL=0); cache that, never the request.
+- **Pairing by the larger side.** Queue pairs are bounded by min(NCQA, NSQA) + 1. Extra submission queues are only usable by sharing completion queues; extra completion queues only help if submission queues can spread across them.
+- **Creating before negotiating, or past the allocation.** QID beyond the allocated count aborts Invalid Queue Identifier (01h SCT 1), including QID 2 under the 1/1 starting allocation. Negotiate, read DW0, then create.
+- **Setting SV=1.** Number of Queues is not saveable; SV=1 aborts Feature Identifier Not Saveable (0Dh SCT 1) and changes nothing. Re-negotiate at every bring-up, including after reset.
+- **Treating the field ceiling as a clamp.** Field 65,534 is a legal request for 65,535 queues and clamps to the controller's caps; field 65,535 is above the maximum that may be specified and aborts Invalid Field. The boundary is one field value wide.
+- **Shrinking under live queues without a rule.** Grow freely; shrink only with a pinned behaviour (this twin clamps to the created count and reports it in DW0). An allocation that silently drops below created queues strands them outside the bound every later check relies on.
+- **Single-fault-only error testing.** Without paired faults, any validation order passes. Pin the order your implementation chose.
+
+### Summary
+
+Set Features Number of Queues (Admin opcode 09h, FID 07h; CDW11 NCQR bits 31:16 and NSQR bits 15:00, both 0-based, minimum one queue requested, maximum field value 65,534 indicating 65,535 queues, Admin queues excluded) is the negotiation that bounds all queue creation: the completion DW0 reports the allocation as NCQA/NSQA in the same 0-based encoding, the controller may allocate fewer than requested independently per side so pairs are bounded by the smaller side, and Create I/O CQ/SQ QIDs beyond the allocation abort Invalid Queue Identifier (01h SCT 1) — which is why bring-up negotiates first and creates second; the feature is changeable, not namespace specific, and not saveable (Get Features SEL=3 DW0 equals 4), so SV=1 aborts Feature Identifier Not Saveable (0Dh SCT 1) and the count is re-negotiated after every reset; a request field of 65,535 aborts Invalid Field while the maximum legal request merely clamps; and under this topic's labelled twin rules a later shrink clamps to the created count with DW0 reporting the true bound, a failed set leaves allocation and queues untouched, and the validation order (opcode, reserved, FID, SV, field ceiling) is pinned by paired faults — all of which this topic proves with a Python twin over 158 ops, an independent checker with 19 mutation teeth, an original SystemVerilog DUT that is Verilator-lint-clean and simulation-replayed at 158 ops with 0 mismatches, and a formal wrapper staged for SBY at depth 48 with the proof verdict honestly not claimed because sby/yosys are absent from this environment.
+
+### Code
+
+```systemverilog
+<!-- NVME-NUM-QUEUES-VERBATIM:tb_formal_nvme_num_queues.sv -->
+```
+
+```systemverilog
+<!-- NVME-NUM-QUEUES-VERBATIM:tb_nvme_num_queues.sby -->
+```
+
+```sh
+<!-- NVME-NUM-QUEUES-VERBATIM:run_sby_nvme_num_queues.sh -->
+```
+
+```python
+<!-- NVME-NUM-QUEUES-VERBATIM:nvme_num_queues_model.py -->
+```
+
+```python
+<!-- NVME-NUM-QUEUES-VERBATIM:formal_nvme_set_features_number_of_queues_verification_model.py -->
+```
+
+```python
+<!-- NVME-NUM-QUEUES-VERBATIM:nvme_num_queues_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-NUM-QUEUES-VERBATIM:tb_dut_nvme_num_queues.sv -->
+```
+
+```systemverilog
+<!-- NVME-NUM-QUEUES-VERBATIM:tb_sim_nvme_num_queues.sv -->
+```
+
+### Sources
+
+- NVM Express Base Specification, Set Features (Admin opcode 09h) and Get Features (Admin opcode 0Ah) — CDW10 bits 07:00 Feature Identifier, Set Features bit 31 Save (SV), Get Features bits 10:08 Select (SEL: 0 current, 1 default, 2 saved, 3 supported capabilities); SV=1 on a feature that is not saveable aborts Feature Identifier Not Saveable. Number of Queues is FID 07h.
+- NVM Express Number of Queues feature — CDW11 NCQR bits 31:16 and NSQR bits 15:00, both 0-based, excluding the Admin queues, a minimum of one shall be requested, maximum field value 65,534 indicating 65,535 queues; completion DW0 NCQA bits 31:16 and NSQA bits 15:00 in the same 0-based encoding; the controller may allocate fewer queues than requested. Host bring-up: Set Features Number of Queues, then create I/O Completion Queues and I/O Submission Queues within the allocated counts.
+- NVM Express feature capabilities — Get Features SEL=3 DW0 bit 0 saveable, bit 1 namespace specific, bit 2 changeable; Number of Queues is changeable only. Partner status definitions: Invalid Queue Identifier 01h SCT 1, Completion Queue Invalid 00h SCT 1, Invalid Queue Deletion 0Ch SCT 1; Generic SCT 0 Invalid Command Opcode 01h and Invalid Field in Command 02h; Feature Identifier Not Saveable 0Dh SCT 1.
+- Host behaviour reference — the Linux NVMe driver's queue-count negotiation requests equal submission/completion counts and bounds queue pairs by min(NSQA, NCQA) + 1 from the completion result.
+- Twin-defined rules, labelled as such in the topic — opcode packing into `cdw14`, the three preset configurations and caps, the 1/1 default allocation and saved-equals-default select, the shrink-clamps-to-created re-negotiation guard, DW0 reporting the unchanged allocation on error ops, the validation order (opcode, reserved, FID, SV, field ceiling), and the twin unit flag encoding.
+- Neighbouring mechanisms — Create I/O Completion Queue (topic #499) and Create I/O Submission Queue (topic #498) as the creation partners this allocation bounds, Delete I/O Submission Queue (topic #497) and Delete I/O Completion Queue (topic #500) completing the queue lifecycle.
+- Verification evidence from this run — Python twin clean 59 / stress 58 (seed 501) / faults 41 = 158 ops; independent checker 158 checks, 19/19 mutations caught; Verilator 5.020 lint clean (`-Wall`) on DUT and formal wrapper; Verilator simulation replay 158 ops, 0 mismatches; SBY depth 48 staged only (sby/yosys not installed, no proof verdict claimed).
+
+## Formal NVMe Set Features Arbitration verification — proving the Set Features command (Admin opcode 09h) with Feature ID 01h, Arbitration Burst and the High/Medium/Low Priority Weights, CAP.AMS/CC.AMS mechanism selection, and the testbench for proving weighted round-robin queue arbitration with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Arbitration verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Set Features Arbitration verification (topic #502) proves how a controller chooses which Submission Queue launches commands next, and how the host configures that choice. It follows Number of Queues (topic #501, FID 07h), which negotiated how many queues exist; this topic is about the queues that exist competing for the controller, through Set Features with Feature ID 01h, Arbitration. Reach for it whenever a queue starves, an Admin command waits behind bulk I/O, or a latency-sensitive queue loses to a throughput queue, because three different mechanisms can be in force — Round Robin, Weighted Round Robin with Urgent Priority Class, or a vendor specific mechanism — and the host selects between the ones the controller advertises before it enables the controller. The DUT is `nvme_arbitration`, an original checker written for the wiki — no copied IP — holding the current/default/saved arbitration values, the CAP.AMS/CC.AMS mechanism state, per-class WRR credits, and a small queue table with pending counts, and answering nine op kinds: `SET_ARB` (the command under test), `CONFIG` (test-only preset load), `GET_ARB` (Get Features, opcode 0Ah), `CREATE_SQ` (01h, carrying Queue Priority), `SUBMIT` (twin stimulus that queues pending commands), `SUMMARY` (a 64-byte twin state block), `RESET`, `ARBITRATE` (one arbitration step), and `SELECT_AMS` (twin stimulus for a CC.AMS write while disabled).
+
+### 1. Command shape: Set Features, FID 01h, burst plus three weights
+
+| Field | Bits | Meaning |
+| --- | --- | --- |
+| CDW0 | 07:00 | Opcode 09h (Admin command set) |
+| CDW10 | 07:00 | Feature Identifier (FID) 01h, Arbitration |
+| CDW10 | 30:08 | Reserved in this checker |
+| CDW10 | 31 | Save (SV) |
+| CDW11 | 02:00 | AB, Arbitration Burst: at most 2^AB commands launched at one time from a particular SQ; 111b = no limit |
+| CDW11 | 07:03 | Reserved |
+| CDW11 | 15:08 | LPW, Low Priority Weight, 0-based |
+| CDW11 | 23:16 | MPW, Medium Priority Weight, 0-based |
+| CDW11 | 31:24 | HPW, High Priority Weight, 0-based |
+| Completion DW0 | 31:00 | Get Features returns the same HPW/MPW/LPW/AB layout |
+
+Set Features is an Admin command, submitted on the Admin Submission Queue (QID 0) with its completion on the Admin Completion Queue. In the twin the opcode is packed into `cdw14` (a labelled twin encoding — in a real command the opcode is CDW0 bits 07:00), CDW10 and CDW11 keep their real layouts, and the namespace identifier is not modelled because Arbitration is not namespace specific: the setting applies to the whole controller. A wrong opcode aborts Invalid Command Opcode (01h, SCT 0); note that 0Ah here is not a near-miss, it is Get Features, and the fault program uses it as the wrong-opcode case. Reserved bits abort Invalid Field in Command (02h, SCT 0) — including CDW11 bits 07:03, the gap between AB and LPW that a careless field packer fills with part of a weight — and so does an FID other than 01h in this checker: 07h (Number of Queues, topic #501) and 06h (Volatile Write Cache) are real features, simply out of scope for an Arbitration checker, and the twin labels that scope decision rather than claiming the controller would reject those features.
+
+### 2. AB is a burst exponent; the weights are 0-based credits
+
+AB is not a count, it is an exponent: AB values 0 through 6 cap a launch from a particular SQ at 1, 2, 4, 8, 16, 32, or 64 commands at one time, and AB 111b means no limit. The weights are the opposite encoding trap: HPW, MPW, and LPW are 0-based, so field 0 means 1 command per arbitration round for that class and field 255 means 256. The two encodings compose in the launch rule for the weighted class: per SQ per round, launches are min(AB burst, remaining WRR credits for the class), so a large weight with a small burst still launches in small pieces (round-robining within the class between pieces), and an unlimited burst with a small weight still stops at the credit. The clean program pins both compositions: AB=0 launches one command at a time with credits to spare, and AB=7 with weights of 9 launches six from a High queue — bounded by its pending count and credit, not by any burst. Identify Controller carries RAB, the Recommended Arbitration Burst, and the host should configure AB as close to RAB as possible considering latency: a burst far above RAB lets one queue monopolise launch slots and hurts the latency of every other queue, while a burst far below it pays arbitration overhead for no fairness gain.
+
+### 3. CAP.AMS advertises, CC.AMS selects, and selection happens while disabled
+
+| Register field | Bits / value | Meaning |
+| --- | --- | --- |
+| CAP.AMS | bit 17 | Weighted Round Robin with Urgent Priority Class supported (optional) |
+| CAP.AMS | bit 18 | Vendor Specific mechanism supported (optional) |
+| CAP.AMS | — | Round Robin is mandatory and is not listed |
+| CC.AMS | 000b | Round Robin selected |
+| CC.AMS | 001b | Weighted Round Robin with Urgent Priority Class selected |
+| CC.AMS | 010b–110b | Reserved encodings |
+| CC.AMS | 111b | Vendor Specific mechanism selected |
+
+CAP.AMS bits 18:17 are bit-significant: each bit independently advertises one optional mechanism, and Round Robin, being mandatory, has no bit. CC.AMS is the 3-bit select the host writes, and it carries two obligations: it shall only change when CC.EN=0 — mechanism selection is part of controller configuration, before enabling, not a runtime knob — and it shall only be set to a supported mechanism, with an unsupported value being undefined behaviour in the specification rather than a defined error. That second point is exactly where a checker must be honest about what it pins: the twin's `SELECT_AMS` stimulus refuses reserved encodings and unsupported mechanisms with Invalid Field in Command (02h, SCT 0), labelled as a twin rule, because a verification twin needs a deterministic verdict where the specification deliberately leaves behaviour undefined. The three presets walk the advertisement space: mode 1 advertises WRR only and starts in WRR, mode 2 advertises nothing optional (CAP.AMS=0) and runs Round Robin, and mode 3 advertises WRR plus Vendor and starts in the vendor mechanism, so the clean program can select between mechanisms where they exist and be refused where they do not.
+
+### 4. Round Robin: every queue equal, Admin included
+
+Under Round Robin, all Submission Queues including the Admin Submission Queue have equal priority, and each queue in turn may launch up to its AB burst. Queue Priority values written at Create I/O SQ time are ignored when WRR is not the mechanism in force — they are configuration for a mechanism that is not running. The twin's deterministic scheduling rule (labelled, since the specification fixes the equality and the burst but not a tie-break order for a checker) is cyclic over QIDs including Admin 0 in ascending order starting after the last served, launching min(burst, pending). The clean program proves the equality directly: in mode 1 after selecting Round Robin, Admin, a High queue, and a Low queue with three pending each and AB=1 launch in the order Admin 2, High 2, Low 2, Admin 1 — the Low queue is not deprioritised, the High queue is not favoured, and Admin takes its turn like everyone else.
+
+### 5. WRR with Urgent: strict classes first, weights share what remains
+
+| Status | SCT | Meaning for Set Features Arbitration |
+| --- | --- | --- |
+| 00h | 0 | Successful completion; Get Features DW0 carries HPW/MPW/LPW/AB |
+| 0Dh | 1 | Feature Identifier Not Saveable — SV=1 on a preset where Arbitration is not saveable |
+| 01h | 0 | Invalid Command Opcode — opcode is not 09h |
+| 02h | 0 | Invalid Field in Command — reserved bits, wrong FID in this checker, reserved/unsupported CC.AMS in the twin stimulus |
+| 01h | 1 | Invalid Queue Identifier — Create SQ QID 0/in use/out of twin range, or submit to a nonexistent queue |
+
+Weighted Round Robin with Urgent Priority Class is a strict-class mechanism with a weighted class at the bottom. The Admin Submission Queue has the highest priority. Below it, I/O queues in the Urgent class are served before any weighted queue. Only the bandwidth remaining after Admin and Urgent is shared by the weighted class, where High, Medium, and Low queues divide it by their HPW/MPW/LPW weights, round-robin within the same priority level, each launch bounded by min(AB burst, remaining credits). A queue's class comes from Queue Priority, QP in Create I/O Submission Queue CDW11 bits 15:14: 00 Urgent, 01 High, 10 Medium, 11 Low — and QP is ignored if WRR is not supported, so the same create command means different things on different controllers. The clean program walks the class order with all classes backlogged: Admin launches its burst of 4 and then its last 1, the Urgent queue launches 4 and then 1, and only then does the weighted class resume — a checker that served any weighted command during those four steps would have the strict order wrong.
+
+### 6. The credit walk: weights 2/1/0 become launches 3/2/1, then refill
+
+The twin's weighted-class accounting (deterministic scheduling labelled as a twin rule where the specification leaves order within the rules) initialises each class credit to weight+1 — High 3, Medium 2, Low 1 under the mode-1 default — chooses the first class in High, Medium, Low order with credit and pending, round-robins within the class, launches min(burst, credit, pending), and decrements the credit by the launched count; if no weighted class has both pending and credit but weighted pending exists, credits refill and the same arbitration step retries. With AB=2 (burst 4) and four queues holding ten pending each, the walk is exact: High launches 3 from SQ1 (credit-bound, not burst-bound — the single most instructive number in the topic, since burst 4 would have launched 4), Medium launches 2 from SQ2, Low launches 1 from SQ3, credits refill, and High round-robins to SQ4 for its next 3 before Medium and Low take 2 and 1 again. Over a full round the classes launch 3:2:1, which is the configured 2:1:0 fields read as 0-based shares.
+
+### 7. Saveable is a controller property here; failure leaves no residue
+
+Arbitration is not namespace specific, but this topic does not assert that it is saveable on every controller: saveable is defined per twin preset (modes 1 and 3 saveable, mode 2 not), and the Get Features SEL=3 supported-capabilities DW0 reflects the preset — bit 2 changeable set, bit 1 namespace-specific clear, bit 0 saveable mirroring the preset, so DW0 is 5 in mode 1 and 4 in mode 2. Where the feature is saveable, SV=1 persists the value: the clean program saves AB=1 with weights 1/2/3, changes the current value without saving, resets, and reads back the saved value, with queues and pending cleared and the mechanism kept (the reset behaviour is labelled twin-defined). Where it is not saveable, SV=1 aborts **Feature Identifier Not Saveable (0Dh, SCT 1, Command Specific)** and changes nothing. That no-residue property holds for every failed set: after each fault — wrong opcode, reserved bits in any of CDW10/CDW11/CDW14, wrong FID, SV on a non-saveable preset — a Get Features SEL=0 returns the pre-fault current value byte for byte, which the twin makes directly checkable by reporting the current encoding in DW0 on error ops (labelled twin-defined; a real error completion DW0 is not something host code may rely on). When several fields are wrong at once, the twin defines the validation order, labels it, and proves it with paired faults: opcode first (01h SCT 0), then reserved bits (02h SCT 0), then FID (02h SCT 0), then SV-saveable (0Dh SCT 1). Single-fault tests cannot distinguish any two orders, so the paired faults are the proof.
+
+### 8. The vendor mechanism is out of scope — and the twin says so
+
+The vendor specific arbitration mechanism is outside the scope of the specification: CAP.AMS bit 18 and CC.AMS 111b select it, and nothing about its scheduling is defined for a host or a checker to rely on. A verification twin still needs deterministic behaviour when a preset starts in that mechanism, so the twin defines one and labels it: the queue with the most pending commands launches first, ties break to the lowest QID, and the AB burst still caps the launch. Mode 3 exercises exactly that labelled rule — preset Urgent (2 pending), High (5), and Low (9) queues under an unlimited burst launch Low 9, High 5, Urgent 2, an order no spec mechanism would produce, which is the point: the topic proves the selection plumbing (advertisement, select, refusal where unsupported, burst capping) without claiming anything about a real vendor scheduler. Selecting WRR in mode 3 restores spec behaviour immediately, with the Urgent queue launching before the Low queue, and selecting back to vendor with AB=0 shows the burst cap binding the twin rule to one command.
+
+### 9. The twin and the DUT
+
+The Python twin (`nvme_arbitration_model.py`) and the SystemVerilog DUT (`tb_dut_nvme_arbitration.sv`, synthesizable subset, span 3 cycles, registered one-cycle `done_o` pulse) implement the same contract: three presets (mode 1 WRR-only, saveable, AB=2, LPW 0 / MPW 1 / HPW 2, RAB 2; mode 2 Round-Robin-only, not saveable, AB=0, weights 0/0/0, RAB 0, preset Medium queue; mode 3 WRR+Vendor, saveable, AB=7 unlimited, weights 255/255/255, RAB 3, preset Urgent/High/Low queues), nine ops, the validation order above, counters (sets, saved sets, not-saveable, invalid fields, arbitration steps, launched), and a 64-byte summary with mode, CAP.AMS, CC.AMS, saveable, RAB, current/default/saved, credits, the queue table (QID, QP, pending), and the opcode/status trailer. Partner ops keep their real shapes: Get Features (0Ah) SEL in CDW10 bits 10:08; Create I/O SQ (01h) QP in CDW11 bits 15:14. The unit flags byte makes the mechanism machine-checkable every op: exactly one of RR/WRR/vendor, saveable, saved-differs, and which classes have pending work. The independent checker (`nvme_arbitration_checker.py`) parses every unit/summary without reusing the twin encoder and asserts DW0 reserved bits and value, mechanism/flag discipline, launched only on ARBITRATE and never over the AB burst, error shape per op, Get select values, and summary invariants (CAP/CC support, credits within weight+1). The formal wrapper (`tb_formal_nvme_arbitration.sv`) asserts at `done_o`: span, unit length, flag discipline, burst bound, successful-set shape, supported-capabilities encoding, select-takes-effect, and the reset postcondition.
+
+### 10. Worked example: credit walk, strict classes, save/restore, three mechanisms
+
+The clean program (78 ops) walks arbitration end to end: Get current/supported/default in mode 1, create High/Medium/Low/High queues with ten pending each, and run the credit walk (3, 2, 1, refill, 3 from the second High queue, 2, 1). An Urgent queue plus Admin/Urgent backlogs then show the strict order (Admin 4, Admin 1, Urgent 4, Urgent 1, weighted resumes). AB=0 shows burst-1 launches; AB=7 with weights 9 shows unlimited burst bounded by credit/pending. A saved value survives an unsaved overwrite plus reset, and arbitration with nothing pending succeeds launching 0. Vendor and reserved selects are refused in mode 1, Round Robin is accepted (Admin/High/Low equal), then WRR again. Mode 2 shows the 0Dh not-saveable refusal, preset Round Robin equality, WRR select refused, weights ignored under RR, and reset to default. Mode 3 shows the labelled vendor rule (Low 9, High 5, Urgent 2), WRR restoring Urgent-before-Low, and vendor with burst cap 1. Stress (52 ops, seed 502) randomises all op kinds; faults (39 ops) is the error matrix, including paired faults, SEL above 3, reserved/unsupported CC.AMS, and queue-identifier faults.
+
+### 11. Verification results — and what is not claimed
+
+- Python twin: clean 78 / stress 52 (seed 502) / faults 39 = 169 ops, 507 cycles at span 3.
+- Independent checker: 169 checks, 169 units parsed, 19/19 mutations caught, 0 violations.
+- Verilator 5.020 lint clean (`-Wall`) on the DUT and on the formal wrapper.
+- Verilator simulation replay of all 169 ops against the DUT: 0 mismatches (err, code, SCT, unit bytes, counts, mode compared at `done_o`).
+- The SBY proof (`tb_nvme_arbitration.sby`, mode prove, depth 48, two assumes, tracked-op asserts, 13 covers) is staged only: sby/yosys are not installed in this environment, so no proof verdict is claimed anywhere in this topic. The formal wrapper is lint-clean and its assertions are the ones the simulation replay exercises indirectly through the twin; a real proof run remains future work wherever the tools exist.
+- The vendor scheduling rule, the deterministic tie-breaks within spec rules, the CC.AMS refusal verdict, per-preset saveable, and the reset behaviour are labelled twin rules, not specification claims; unsupported CC.AMS is undefined behaviour in the specification and the vendor mechanism is outside its scope.
+
+### 12. Pitfalls
+
+- **Reading AB as a count.** AB is an exponent: AB=2 launches up to 4, AB=0 launches 1, and only 111b is unlimited. A host that writes AB=4 expecting four gets a burst of 16.
+- **Reading weights as counts.** HPW/MPW/LPW are 0-based: field 0 is one command per round, not exclusion. Shares are (field+1) ratios, so 2/1/0 fields divide bandwidth 3:2:1.
+- **Expecting weights to beat strict classes.** Admin and Urgent are served before the weighted class entirely; no HPW value outranks them, and a backlogged Urgent queue can starve High/Medium/Low with no fairness protocol to save them.
+- **Assuming Admin is always first.** Under Round Robin Admin is an equal queue; only WRR gives it the highest priority. The mechanism in force decides, so check CC.AMS before reasoning about Admin latency.
+- **Writing CC.AMS at runtime or to an unsupported value.** CC.AMS shall only change when CC.EN=0 and only to a mechanism CAP.AMS advertises (Round Robin always); anything else is undefined behaviour, not a defined error to catch.
+- **Ignoring RAB.** Configure AB as close to Identify Controller RAB as latency allows; a much larger burst trades other queues' latency for launch efficiency.
+- **Assuming saveable.** Discover it through Get Features SEL=3 bit 0. SV=1 where the feature is not saveable aborts 0Dh SCT 1 and changes nothing; where it is saveable, an unsaved change is lost at reset in favour of the saved value.
+- **Treating QP as universal.** Queue Priority only has meaning under WRR; it is ignored if WRR is not supported, and under Round Robin or a vendor mechanism the same queue behaves entirely differently.
+- **Single-fault-only error testing.** Without paired faults, any validation order passes. Pin the order your implementation chose.
+
+### Summary
+
+Set Features Arbitration (Admin opcode 09h, FID 01h; CDW11 HPW bits 31:24, MPW 23:16, LPW 15:08, all 0-based so field 0 is one command per round and 255 is 256, reserved bits 07:03, AB bits 02:00 capping a launch from a particular SQ at 2^AB commands with 111b unlimited, Get Features 0Ah returning the same layout in DW0) configures how queues compete: CAP.AMS bits 18:17 advertise the optional mechanisms (bit 17 Weighted Round Robin with Urgent, bit 18 Vendor Specific, Round Robin mandatory and unlisted), CC.AMS selects among them (000 Round Robin, 001 WRR with Urgent, 010–110 reserved, 111 Vendor) and shall only change when CC.EN=0 and only to a supported mechanism, with the host configuring AB near Identify Controller RAB; Round Robin treats all queues including Admin equally at burst per round, while WRR serves Admin first, then Urgent I/O, then High/Medium/Low sharing the remaining bandwidth by weights with round robin within a level and launches of min(AB burst, remaining credits) per SQ per round, Queue Priority in Create I/O SQ CDW11 bits 15:14 (00 Urgent, 01 High, 10 Medium, 11 Low) assigning the class and being ignored without WRR, Urgent able to starve the weighted levels with no fairness protocol, and the vendor mechanism outside specification scope; the feature is not namespace specific, saveable is discovered per controller through Get Features SEL=3 (SV=1 aborting Feature Identifier Not Saveable 0Dh SCT 1 where it is not), and under this topic's labelled twin rules the deterministic scheduling tie-breaks, the vendor most-pending rule, the CC.AMS refusal verdict, per-preset saveable, and reset-to-saved behaviour are pinned and proved with a Python twin over 169 ops, an independent checker with 19 mutation teeth, an original SystemVerilog DUT that is Verilator-lint-clean and simulation-replayed at 169 ops with 0 mismatches, and a formal wrapper staged for SBY at depth 48 with the proof verdict honestly not claimed because sby/yosys are absent from this environment.
+
+### Code
+
+```systemverilog
+<!-- NVME-ARBITRATION-VERBATIM:tb_formal_nvme_arbitration.sv -->
+```
+
+```systemverilog
+<!-- NVME-ARBITRATION-VERBATIM:tb_nvme_arbitration.sby -->
+```
+
+```sh
+<!-- NVME-ARBITRATION-VERBATIM:run_sby_nvme_arbitration.sh -->
+```
+
+```python
+<!-- NVME-ARBITRATION-VERBATIM:nvme_arbitration_model.py -->
+```
+
+```python
+<!-- NVME-ARBITRATION-VERBATIM:formal_nvme_set_features_arbitration_verification_model.py -->
+```
+
+```python
+<!-- NVME-ARBITRATION-VERBATIM:nvme_arbitration_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-ARBITRATION-VERBATIM:tb_dut_nvme_arbitration.sv -->
+```
+
+```systemverilog
+<!-- NVME-ARBITRATION-VERBATIM:tb_sim_nvme_arbitration.sv -->
+```
+
+### Sources
+
+- NVM Express Base Specification, Set Features (Admin opcode 09h) and Get Features (Admin opcode 0Ah) — CDW10 bits 07:00 Feature Identifier, Set Features bit 31 Save (SV), Get Features bits 10:08 Select (SEL: 0 current, 1 default, 2 saved, 3 supported capabilities: DW0 bit 0 saveable, bit 1 namespace-specific, bit 2 changeable); SV=1 on a feature that is not saveable aborts Feature Identifier Not Saveable. Arbitration is FID 01h and is not namespace specific.
+- NVM Express Arbitration feature — CDW11 HPW bits 31:24, MPW bits 23:16, LPW bits 15:08, all 0-based (0 = 1 command per arbitration round for the class, 255 = 256), bits 07:03 reserved, AB bits 02:00 Arbitration Burst (maximum 2^AB commands launched at one time from a particular SQ; 111b = no limit); Get Features returns the same layout in completion DW0.
+- NVM Express arbitration mechanisms — CAP.AMS bits 18:17 bit-significant optional mechanisms (bit 17 Weighted Round Robin with Urgent Priority Class, bit 18 Vendor Specific; Round Robin mandatory and not listed); CC.AMS 000 Round Robin, 001 WRR with Urgent, 010–110 reserved, 111 Vendor Specific, shall only change when CC.EN=0 and only to supported mechanisms, host sets CC.AMS before enabling; Round Robin equal priority including Admin; WRR strict Admin, then Urgent, then weighted High/Medium/Low by weights, round robin within a level, min(AB burst, remaining credits) per SQ per round, Urgent may starve weighted levels with no fairness protocol; vendor specific mechanism outside specification scope.
+- NVM Express Create I/O Submission Queue (Admin opcode 01h) — Queue Priority QP in CDW11 bits 15:14 (00 Urgent, 01 High, 10 Medium, 11 Low), ignored if WRR is not supported; Invalid Queue Identifier 01h SCT 1. Identify Controller RAB, Recommended Arbitration Burst — host should configure AB as close to RAB as possible considering latency.
+- Status definitions — Generic SCT 0 Invalid Command Opcode 01h and Invalid Field in Command 02h; Feature Identifier Not Saveable 0Dh SCT 1.
+- Twin-defined rules, labelled as such in the topic — opcode packing into `cdw14`, the three preset configurations (CAP/CC AMS, saveable, defaults, RAB, preset queues), deterministic scheduling tie-breaks within the spec rules (RR cyclic order, WRR class order and credit refill, vendor most-pending), the SELECT_AMS refusal of reserved/unsupported CC.AMS with 02h SCT 0, reset behaviour, DW0 reporting the current value on error ops, the validation order (opcode, reserved, FID, SV-saveable), and the twin unit flag encoding.
+- Neighbouring mechanisms — Set Features Number of Queues (topic #501) as the preceding feature that bounds how many queues exist, Create I/O Submission Queue (topic #498) carrying the Queue Priority this mechanism consumes.
+- Verification evidence from this run — Python twin clean 78 / stress 52 (seed 502) / faults 39 = 169 ops; independent checker 169 checks, 19/19 mutations caught; Verilator 5.020 lint clean (`-Wall`) on DUT and formal wrapper; Verilator simulation replay 169 ops, 0 mismatches; SBY depth 48 staged only (sby/yosys not installed, no proof verdict claimed).
+
+## Formal NVMe Set Features Interrupt Coalescing verification — proving the Set Features command (Admin opcode 09h) with Feature ID 08h, Aggregation Threshold and Aggregation Time, and the testbench for proving completion-interrupt coalescing with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Interrupt Coalescing verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Set Features Interrupt Coalescing verification (topic #503) proves how a controller decides when completed I/O commands become an interrupt, and how the host trades interrupt rate against completion latency. It follows Arbitration (topic #502, FID 01h), which chose which Submission Queue launches next; this topic is the mirror image at the end of the pipeline, where Completion Queue entries accumulate per interrupt vector and the controller signals the host through Set Features with Feature ID 08h, Interrupt Coalescing. Reach for it whenever interrupts arrive one per completion and burn host CPU, or the opposite failure, a completion sits un-signaled and latency spikes, because the two knobs interact in a way that surprises: either field at zero disables coalescing entirely, no matter what the other field says. The DUT is `nvme_coalesce`, an original checker written for the wiki — no copied IP — holding the current/default/saved THR/TIME values, per-vector pending counts, timer ages, Coalescing Disable bits and latched interrupts, and answering nine op kinds: `SET_COALESCE` (the command under test), `CONFIG` (test-only preset load), `GET_COALESCE` (Get Features, opcode 0Ah), `SET_VECTOR_CONFIG` (the partner FID 09h, Interrupt Vector Configuration), `COMPLETE` (twin stimulus that posts completions), `SUMMARY` (a 64-byte twin state block), `RESET`, `TICK` (advance time in 100 us units), and `ACK` (the host drains a vector and re-arms coalescing).
+
+### 1. Command shape: Set Features, FID 08h, threshold plus time
+
+| Field | Bits | Meaning |
+| --- | --- | --- |
+| CDW0 | 07:00 | Opcode 09h (Admin command set) |
+| CDW10 | 07:00 | Feature Identifier (FID) 08h, Interrupt Coalescing |
+| CDW10 | 30:08 | Reserved in this checker |
+| CDW10 | 31 | Save (SV) |
+| CDW11 | 07:00 | THR, Aggregation Threshold, 0-based desired minimum CQ entries per interrupt vector |
+| CDW11 | 15:08 | TIME, Aggregation Time, recommended maximum delay in 100 us increments |
+| CDW11 | 31:16 | Reserved |
+| Completion DW0 | 31:00 | Get Features returns the same TIME/THR layout |
+
+Set Features is an Admin command, submitted on the Admin Submission Queue with its completion on the Admin Completion Queue — which is itself never coalesced, a point section 5 returns to. In the twin the opcode is packed into `cdw14` (a labelled twin encoding — in a real command the opcode is CDW0 bits 07:00), CDW10 and CDW11 keep their real layouts, and the namespace identifier is not modelled because Interrupt Coalescing is not namespace specific: the setting applies controller-wide, with per-vector relief only through the partner feature in section 6. A wrong opcode aborts Invalid Command Opcode (01h, SCT 0); 0Ah here is not a near-miss, it is Get Features, and the fault program uses it as the wrong-opcode case. Reserved bits abort Invalid Field in Command (02h, SCT 0) — including CDW11 bits 31:16, the upper half a careless field packer might fill with a wider threshold — and so does an FID other than 08h in this checker: 01h (Arbitration, topic #502) and 09h (Interrupt Vector Configuration, the partner feature) are real features, simply not this one, and the twin labels that scope decision rather than claiming the controller would reject those features.
+
+### 2. THR is 0-based entries; TIME is 100 us units; both reset to zero
+
+THR is the desired minimum number of Completion Queue entries to aggregate per interrupt vector before signaling, and it is 0-based: field 0 means 1 entry, field 3 means 4 entries, field 255 means 256 entries. TIME is the recommended maximum delay before signaling, in 100 us increments: field 5 means 500 us, field 255 means 25.5 ms, and field 0 means no delay. The reset value of both fields is 0, so a freshly reset controller does not coalesce at all — the clean program proves this first, with a single completion interrupting immediately before any Set Features is issued, and Get Features SEL=1 (default) returning zero in every preset. The twin presets therefore keep default, current, and saved all at zero and differ only in saveable and vector count (mode 1 saveable with vectors 0 to 3, mode 2 not saveable with vectors 0 to 1, mode 3 saveable with vectors 0 to 7), which is the honest shape: a preset that booted with coalescing already on would contradict the reset value. The maximum encoding is exercised at the end of the clean program: THR=255 and TIME=255, where 255 completions on vector 7 stay quiet, 254 ticks (25.4 ms) stay quiet, and the 256th completion fires by threshold, while a lone completion on vector 0 fires by time at exactly 255 ticks, 25.5 ms.
+
+### 3. Either condition fires; either field zero disables
+
+| THR field | TIME field | Behaviour |
+| --- | --- | --- |
+| 0 | 0 | Reset state; interrupt per completion, no coalescing |
+| 0 | 5 | Still no coalescing; does not wait 500 us |
+| 9 | 0 | Still no coalescing; does not wait for 10 entries |
+| 3 | 5 | Signal at 4 entries per vector or 500 us, whichever comes first |
+
+The controller should signal an interrupt when either the aggregation time or the aggregation threshold condition is met — the two conditions race, and whichever completes first wins. The trap is the disable rule: if either THR or TIME is 0, an interrupt may be generated for each completion, so coalescing is implicitly disabled. THR=0 with TIME=5 does not produce a pure 500 us delay line, and THR=9 with TIME=0 does not produce a pure 10-entry batcher; both interrupt immediately, and the clean program pins both directions because host code that sets only one field and expects the other mechanism alone is a real and silent performance bug — silent because everything still works, just at full interrupt rate. With THR=3 and TIME=5 the race is exact in the twin's deterministic policy (labelled, since the specification words are desired, recommended, and should rather than a hard latency guarantee): three completions and four ticks (400 us) produce no interrupt, the fourth completion fires by threshold; separately, two completions stay quiet through four ticks and fire on the fifth tick, at 500 us, by time. One twin tick is 100 us, so TIME is directly a tick count, and the timer runs from the first un-notified completion on that vector, retaining its age across later completions that do not reach the threshold.
+
+### 4. Per-vector state: pending, age, and a latched interrupt
+
+Coalescing state is per interrupt vector: each vector accumulates its own pending Completion Queue entries, ages its own timer, and latches its own interrupt. The clean program proves independence directly — vector 0 holding three entries and vector 1 holding one, both ageing three ticks, then vector 0 firing by threshold on its fourth entry while vector 1 stays quiet until two more ticks fire it by time. TIME may be applied per vector or across all vectors; the twin applies it per vector and labels that choice, since a checker must pick one where the specification allows either. Once an interrupt latches it stays latched while more completions accumulate, with no second interrupt counted, until the host drains the vector: the twin `ACK` op models the host consuming the pending entries, clearing pending, age, and the latched interrupt so the next batch coalesces from a clean slate, and acknowledging an idle vector is a successful no-op. Pending counts saturate at 511 in the twin so the 256-entry maximum threshold is representable with headroom, and ages saturate at 255 ticks. A settings change while entries are pending is another place the specification leaves the checker to pin a rule: the twin re-evaluates pending un-notified vectors immediately on a successful set, so lowering THR below the pending count fires by threshold at once, shrinking TIME below the retained age fires by time at once, and disabling coalescing (either field to zero) interrupts immediately rather than stranding the pending entries — each labelled as a twin rule and walked in the clean program.
+
+### 5. What is never coalesced: Admin completions and error completions
+
+| Status | SCT | Meaning for Set Features Interrupt Coalescing |
+| --- | --- | --- |
+| 00h | 0 | Successful completion; Get Features DW0 carries TIME and THR |
+| 0Dh | 1 | Feature Identifier Not Saveable — SV=1 on a preset where the feature is not saveable |
+| 01h | 0 | Invalid Command Opcode — opcode is not 09h for Set, 0Ah for Get |
+| 02h | 0 | Invalid Field in Command — reserved bits, wrong FID in this checker, SEL above 3, unconfigured IV in the twin |
+
+Interrupt coalescing applies only to I/O queues: Admin completions are not coalesced, so the Set Features command's own completion, and every other Admin completion, interrupts immediately regardless of THR and TIME. It is also recommended that error completions are not coalesced — an error is exactly the completion the host most needs to see promptly, and delaying it behind an aggregation timer to save one interrupt is a poor trade. The twin implements both bypasses deterministically and labels them: an Admin completion (vector 255 in the stimulus encoding) interrupts at once even with THR=3 and TIME=5 in force, and an error-flagged I/O completion interrupts at once even when it lands on a vector already holding coalescing entries below threshold, setting a sticky error-seen flag in the unit until CONFIG or RESET. The feature is valid across interrupt mechanisms — pin-based, MSI, multiple MSI, and MSI-X — but there is no requirement to persist the settings if the interrupt mode changes, so the host is recommended to re-issue Set Features after a mode change rather than assume the old THR and TIME survived it.
+
+### 6. Partner FID 09h: Coalescing Disable per vector
+
+Interrupt Vector Configuration (FID 09h) is the partner feature, and the next topic in this series; here it is modelled as the op that proves the per-vector interaction. Its CDW11 carries IV in bits 15:00, the interrupt vector being configured, and CD, Coalescing Disable, at bit 16: when CD is 1, the Interrupt Coalescing settings shall not apply for that vector, so that vector interrupts per completion while every other vector keeps coalescing under the controller-wide THR and TIME. Bits 31:17 are reserved. The host shall configure the specified IV with a valid I/O Completion Queue before issuing the command; an IV naming no configured vector here aborts Invalid Field in Command (02h, SCT 0), labelled as the twin's deterministic verdict for a host obligation the specification states as a shall. The clean program sets CD on vector 2 under THR=3 and TIME=5: vector 2 interrupts on its first completion while vector 3, holding two entries, coalesces quietly and fires by time five ticks later, with vector 2's interrupt still latched beside it. Clearing CD restores coalescing for that vector. In the twin the partner op requires SV=0 (labelled twin-reserved, since this topic does not assert the partner feature's saveability), and setting CD on a vector with pending un-notified entries re-evaluates and interrupts immediately under the same rule as a settings change.
+
+### 7. Saveable is a controller property here; failure leaves no residue
+
+Interrupt Coalescing is not namespace specific, but this topic does not assert that it is saveable on every controller: saveable is defined per twin preset (modes 1 and 3 saveable, mode 2 not), and the Get Features SEL=3 supported-capabilities DW0 reflects the preset — bit 2 changeable set, bit 1 namespace-specific clear, bit 0 saveable mirroring the preset, so DW0 is 5 in mode 1 and 4 in mode 2. Where the feature is saveable, SV=1 persists the value: the clean program saves THR=3 and TIME=5, overwrites the current value without saving, resets, and reads back the saved value with pending, interrupts, ages, and CD bits cleared (the reset behaviour is labelled twin-defined). Where it is not saveable, SV=1 aborts **Feature Identifier Not Saveable (0Dh, SCT 1, Command Specific)** and changes nothing; in mode 2 an unsaved THR=1 and TIME=2 works until reset returns the current value to the zero default. That no-residue property holds for every failed set: after each fault — wrong opcode, reserved bits in any of CDW10, CDW11, or CDW14, wrong FID, SV on a non-saveable preset — a Get Features SEL=0 returns the pre-fault current value byte for byte, which the twin makes directly checkable by reporting the current encoding in DW0 on error ops (labelled twin-defined; a real error completion DW0 is not something host code may rely on). When several fields are wrong at once, the twin defines the validation order, labels it, and proves it with paired faults: opcode first (01h SCT 0), then reserved bits (02h SCT 0), then FID (02h SCT 0), then SV-saveable (0Dh SCT 1). Single-fault tests cannot distinguish any two orders, so the paired faults are the proof.
+
+### 8. Desired and recommended are not guarantees — and the twin says so
+
+The specification language for this feature is deliberately soft: THR is the desired minimum aggregation, TIME is the recommended maximum delay, and the controller should signal when either condition is met. A host cannot treat TIME as a hard latency bound, and a checker cannot fail a controller for signaling early. What a verification twin can do is pin one deterministic policy inside those words and prove the plumbing exactly: enabled iff THR and TIME are both nonzero and CD is clear for an I/O vector, threshold at THR+1 pending entries, time at age reaching TIME ticks from the first un-notified completion, immediate interrupts for disabled, CD, Admin, and error completions, latched interrupts until the host drains, and immediate re-evaluation when settings change under pending entries. Every one of those choices is labelled a twin rule in the model header, the DUT header, and this topic, so the training data never presents the twin's determinism as a specification guarantee. The parts that are specification — the field layouts, the 0-based threshold, the 100 us time unit, the zero reset value, either-zero disabling, I/O-only scope, the CD bit, and the status codes — are proved as specification; the scheduling exactness inside them is proved as the twin's labelled policy.
+
+### 9. The twin and the DUT
+
+The Python twin (`nvme_coalesce_model.py`) and the SystemVerilog DUT (`tb_dut_nvme_coalesce.sv`, synthesizable subset, span 3 cycles, registered one-cycle `done_o` pulse) implement the same contract: three presets (mode 1 saveable, vectors 0 to 3; mode 2 not saveable, vectors 0 to 1; mode 3 saveable, vectors 0 to 7; all default/current/saved zero), nine ops, the validation order above, counters (sets, saved sets, not-saveable, invalid fields, threshold interrupts, time interrupts, immediate interrupts, completions), and a 64-byte summary with mode, vector count, saveable, supported byte, interrupt and CD masks, current/default/saved, the per-vector table (pending, age, CD, interrupt, exists), and the opcode/FID trailer. Partner ops keep their real shapes: Get Features (0Ah) SEL in CDW10 bits 10:08; Interrupt Vector Configuration (FID 09h) IV in CDW11 bits 15:00 and CD at bit 16. The unit flags byte makes the state machine-checkable every op: globally enabled, saveable, saved-differs, any interrupt latched, any pending, any CD set, error-immediate seen, Admin pending, beside the interrupt mask and total pending. The independent checker (`nvme_coalesce_checker.py`) parses every unit and summary without reusing the twin encoder and asserts DW0 reserved bits and value, the enabled-flag equivalence with THR and TIME both nonzero, flag discipline, that a pending un-notified vector is always below threshold, below TIME, CD-clear, and globally enabled, error shape per op, Get select values, and summary invariants (vector count per mode, default zero, vector table agreement). The formal wrapper (`tb_formal_nvme_coalesce.sv`) asserts at `done_o`: span, unit length, flag discipline, no interrupt on a nonexistent vector, pending-while-disabled implies an interrupt, successful-set and partner-op shape, supported-capabilities encoding, ACK draining, and the reset postcondition.
+
+### 10. Worked example: threshold race, time race, disable both ways, CD, save/restore, maximum
+
+The clean program (80 ops) walks coalescing end to end: Get current, default, and supported at the zero reset state, an immediate interrupt while disabled, then THR=3 and TIME=5 with the threshold race (three entries and 400 us quiet, fourth entry fires) and the time race (two entries quiet for four ticks, fifth tick fires at 500 us), each drained by ACK to re-arm. Either-zero disabling is pinned both ways (THR=0 with TIME=5, THR=9 with TIME=0, both immediate). CD on vector 2 interrupts immediately while vector 3 coalesces to a time interrupt; an error completion bypasses a coalescing vector; an Admin completion is never coalesced. Independent vectors fire on their own threshold and timer. Settings changes under pending entries re-evaluate by threshold, by retained age against a shrunken TIME, and by disabling. A saved value survives an unsaved overwrite plus reset. Mode 2 shows the 0Dh not-saveable refusal, a working unsaved setting, and reset losing it to the zero default. Mode 3 shows the maximum encoding, 256 entries and 25.5 ms, on both the threshold and time paths. Stress (52 ops, seed 503) randomises all op kinds; faults (40 ops) is the error matrix, including paired faults, SEL above 3, partner-op reserved and unconfigured-IV faults, and stimulus faults.
+
+### 11. Verification results — and what is not claimed
+
+- Python twin: clean 80 / stress 52 (seed 503) / faults 40 = 172 ops, 516 cycles at span 3.
+- Independent checker: 172 checks, 172 units parsed, 22/22 mutations caught, 0 violations.
+- Verilator 5.020 lint clean (`-Wall`) on the DUT and on the formal wrapper.
+- Verilator simulation replay of all 172 ops against the DUT: 0 mismatches (err, code, SCT, unit bytes, counts, mode compared at `done_o`).
+- The SBY proof (`tb_nvme_coalesce.sby`, mode prove, depth 48, two assumes, tracked-op asserts, 14 covers) is staged only: sby/yosys are not installed in this environment, so no proof verdict is claimed anywhere in this topic. The formal wrapper is lint-clean and its assertions are the ones the simulation replay exercises indirectly through the twin; a real proof run remains future work wherever the tools exist.
+- The deterministic threshold/time policy, per-vector TIME application, settings-change re-evaluation, per-preset saveable, the partner-op SV and unconfigured-IV verdicts, and the reset behaviour are labelled twin rules, not specification claims; the specification wording for THR, TIME, and signaling is desired, recommended, and should.
+
+### 12. Pitfalls
+
+- **Setting only one field.** If either THR or TIME is 0, coalescing is implicitly disabled. THR=0 with TIME=5 is not a delay line and THR=9 with TIME=0 is not a batcher; both interrupt per completion.
+- **Reading THR as a count.** THR is 0-based: field 3 aggregates 4 entries, field 255 aggregates 256. A host that writes THR=4 expecting four entries waits for five.
+- **Reading TIME as microseconds or milliseconds.** TIME is in 100 us increments: field 5 is 500 us, field 255 is 25.5 ms, and field 0 is no delay, which disables the feature rather than expiring instantly.
+- **Expecting coalescing at reset.** Both fields reset to 0, so nothing coalesces until the host programs both fields nonzero. An interrupt-per-completion boot path is the specified default, not a controller bug.
+- **Treating TIME as a latency guarantee.** The words are desired, recommended, and should. Design host latency budgets for earlier signaling and do not fail a controller for it.
+- **Expecting Admin or error completions to batch.** Coalescing applies only to I/O queues, and error completions are recommended not coalesced. Admin latency is never traded for interrupt rate here.
+- **Forgetting the per-vector escape hatch.** CD in FID 09h exempts one latency-sensitive vector from controller-wide coalescing; without it, the only choices are global settings or none.
+- **Assuming settings survive an interrupt-mode change.** There is no persistence requirement across pin-based, MSI, multiple MSI, or MSI-X mode changes; re-issue Set Features after changing mode.
+- **Assuming saveable.** Discover it through Get Features SEL=3 bit 0. SV=1 where the feature is not saveable aborts 0Dh SCT 1 and changes nothing; where it is saveable, an unsaved change is lost at reset in favour of the saved value.
+- **Single-fault-only error testing.** Without paired faults, any validation order passes. Pin the order your implementation chose.
+
+### Summary
+
+Set Features Interrupt Coalescing (Admin opcode 09h, FID 08h; CDW11 THR bits 07:00, the 0-based desired minimum Completion Queue entries to aggregate per interrupt vector so field 0 is 1 entry and 255 is 256, TIME bits 15:08, the recommended maximum delay in 100 us increments so field 5 is 500 us and 255 is 25.5 ms, reserved bits 31:16, both fields resetting to 0, Get Features 0Ah returning the same layout in DW0) trades interrupt rate against completion latency: the controller should signal when either the threshold or the time condition is met, but if either THR or TIME is 0 coalescing is implicitly disabled and an interrupt may be generated per completion, it applies only to I/O queues with Admin completions never coalesced and error completions recommended not coalesced, it is valid for pin-based, MSI, multiple MSI, and MSI-X with no persistence requirement across interrupt-mode changes, and partner FID 09h Interrupt Vector Configuration (IV bits 15:00, CD bit 16) exempts a single vector from the settings entirely; the feature is not namespace specific, saveable is discovered per controller through Get Features SEL=3 (SV=1 aborting Feature Identifier Not Saveable 0Dh SCT 1 where it is not), and under this topic's labelled twin rules — a deterministic threshold/time policy inside the specification's desired/recommended/should wording, per-vector timers, latched interrupts drained by host ACK, immediate re-evaluation on settings changes, per-preset saveable, and reset-to-saved behaviour — the behaviour is pinned and proved with a Python twin over 172 ops, an independent checker with 22 mutation teeth, an original SystemVerilog DUT that is Verilator-lint-clean and simulation-replayed at 172 ops with 0 mismatches, and a formal wrapper staged for SBY at depth 48 with the proof verdict honestly not claimed because sby/yosys are absent from this environment.
+
+### Code
+
+```systemverilog
+<!-- NVME-COALESCE-VERBATIM:tb_formal_nvme_coalesce.sv -->
+```
+
+```systemverilog
+<!-- NVME-COALESCE-VERBATIM:tb_nvme_coalesce.sby -->
+```
+
+```sh
+<!-- NVME-COALESCE-VERBATIM:run_sby_nvme_coalesce.sh -->
+```
+
+```python
+<!-- NVME-COALESCE-VERBATIM:nvme_coalesce_model.py -->
+```
+
+```python
+<!-- NVME-COALESCE-VERBATIM:formal_nvme_set_features_interrupt_coalescing_verification_model.py -->
+```
+
+```python
+<!-- NVME-COALESCE-VERBATIM:nvme_coalesce_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-COALESCE-VERBATIM:tb_dut_nvme_coalesce.sv -->
+```
+
+```systemverilog
+<!-- NVME-COALESCE-VERBATIM:tb_sim_nvme_coalesce.sv -->
+```
+
+### Sources
+
+- NVM Express Base Specification, Set Features (Admin opcode 09h) and Get Features (Admin opcode 0Ah) — CDW10 bits 07:00 Feature Identifier, Set Features bit 31 Save (SV), Get Features bits 10:08 Select (SEL: 0 current, 1 default, 2 saved, 3 supported capabilities: DW0 bit 0 saveable, bit 1 namespace-specific, bit 2 changeable); SV=1 on a feature that is not saveable aborts Feature Identifier Not Saveable. Interrupt Coalescing is FID 08h and is not namespace specific.
+- NVM Express Interrupt Coalescing feature — CDW11 THR bits 07:00 Aggregation Threshold, the 0-based desired minimum number of Completion Queue entries to aggregate per interrupt vector before signaling (0 = 1 entry, 255 = 256), TIME bits 15:08 Aggregation Time, the recommended maximum delay in 100 us increments (255 = 25.5 ms, 0 = no delay), bits 31:16 reserved, reset value 0 for both fields; Get Features returns the same layout in completion DW0.
+- NVM Express coalescing rules — the controller should signal when either the time or the threshold condition is met; if either THR or TIME is 0 an interrupt may be generated per completion and coalescing is implicitly disabled; applies only to I/O queues, Admin completions are not coalesced; recommended that error completions are not coalesced; valid for pin-based, MSI, multiple MSI, and MSI-X, with no requirement to persist settings across an interrupt-mode change and a host recommendation to re-issue; TIME may be applied per vector or across all vectors; wording is desired, recommended, and should, not a hard latency guarantee.
+- NVM Express Interrupt Vector Configuration feature (FID 09h) — CDW11 IV bits 15:00, CD bit 16 Coalescing Disable (1 = coalescing settings shall not apply for that vector), bits 31:17 reserved; the host shall configure the specified IV with a valid I/O Completion Queue before issuing.
+- Status definitions — Generic SCT 0 Invalid Command Opcode 01h and Invalid Field in Command 02h; Feature Identifier Not Saveable 0Dh SCT 1.
+- Twin-defined rules, labelled as such in the topic — opcode packing into `cdw14`, the three preset configurations (saveable, vector counts), the deterministic threshold/time policy (enabled iff THR and TIME nonzero and CD clear, timer from first un-notified completion, per-vector TIME, latched interrupt until ACK, immediate re-evaluation on settings change), the partner-op SV-must-be-zero and unconfigured-IV 02h verdicts, reset behaviour, DW0 reporting the current value on error ops, the validation order (opcode, reserved, FID, SV-saveable), and the twin unit flag encoding.
+- Neighbouring mechanisms — Set Features Arbitration (topic #502) as the preceding feature that chooses which queue launches, Interrupt Vector Configuration (FID 09h) as the partner feature modelled here and the next topic in the series.
+- Verification evidence from this run — Python twin clean 80 / stress 52 (seed 503) / faults 40 = 172 ops; independent checker 172 checks, 22/22 mutations caught; Verilator 5.020 lint clean (`-Wall`) on DUT and formal wrapper; Verilator simulation replay 172 ops, 0 mismatches; SBY depth 48 staged only (sby/yosys not installed, no proof verdict claimed).
+
+## Formal NVMe Set Features Interrupt Vector Configuration verification — proving the Set Features command (Admin opcode 09h) with Feature ID 09h, Interrupt Vector and Coalescing Disable, and the testbench for proving per-vector coalescing control with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Interrupt Vector Configuration verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Set Features Interrupt Vector Configuration verification (topic #504) proves the per-vector escape hatch from controller-wide interrupt coalescing: how the host exempts one interrupt vector from the aggregation settings, or puts it back, without disturbing any other vector. It follows Interrupt Coalescing (topic #503, FID 08h), which set one Aggregation Threshold and Aggregation Time for the whole controller; this topic is its partner, Set Features with Feature ID 09h, Interrupt Vector Configuration, whose Coalescing Disable bit decides vector by vector whether those settings apply at all. Reach for it whenever one latency-sensitive queue shares a controller with throughput queues that want coalescing, because the failure modes are asymmetric: set CD on the wrong vector and the sensitive queue still waits behind an aggregation timer, clear it on the wrong vector and a throughput queue interrupts per completion, and either mistake is silent because completions still arrive. The DUT is `nvme_vector`, an original checker written for the wiki — no copied IP — holding the current, saved, and default CD masks, the partner THR and TIME values, per-vector pending counts, timer ages, and latched interrupts, and answering nine op kinds: `SET_VECTOR_CONFIG` (the command under test), `CONFIG` (test-only preset load), `GET_VECTOR_CONFIG` (Get Features, opcode 0Ah), `SET_COALESCE` (the partner FID 08h), `COMPLETE` (twin stimulus that posts completions), `SUMMARY` (a 64-byte twin state block), `RESET`, `TICK` (advance time in 100 us units), and `ACK` (the host drains a vector and re-arms coalescing).
+
+### 1. Command shape: Set Features, FID 09h, one vector per command
+
+| Field | Bits | Meaning |
+| --- | --- | --- |
+| CDW0 | 07:00 | Opcode 09h (Admin command set) |
+| CDW10 | 07:00 | Feature Identifier (FID) 09h, Interrupt Vector Configuration |
+| CDW10 | 30:08 | Reserved in this checker |
+| CDW10 | 31 | Save (SV) |
+| CDW11 | 15:00 | IV, Interrupt Vector, the vector being configured |
+| CDW11 | 16 | CD, Coalescing Disable for that vector |
+| CDW11 | 31:17 | Reserved |
+| Completion DW0 | 31:00 | Get Features returns IV in bits 15:00 and CD at bit 16 in this twin |
+
+Set Features is an Admin command, submitted on the Admin Submission Queue with its completion on the Admin Completion Queue — which is itself never coalesced, a point section 5 returns to. One command configures exactly one vector: IV names it, CD carries the new value for that vector alone, and every other vector keeps its previous CD value, which is why the twin state is a mask rather than a scalar and why saving, in section 7, saves the whole mask. In the twin the opcode is packed into `cdw14` (a labelled twin encoding — in a real command the opcode is CDW0 bits 07:00), CDW10 and CDW11 keep their real layouts, and Get Features carries the queried IV in CDW11 bits 15:00 with bits 31:16 twin-reserved, returning IV and the selected CD value in completion DW0; the supported-capabilities select returns the usual DW0 with bit 0 saveable, bit 1 namespace-specific, and bit 2 changeable. A wrong opcode aborts Invalid Command Opcode (01h, SCT 0); 0Ah here is not a near-miss, it is Get Features, and the fault program uses it as the wrong-opcode case. Reserved bits abort Invalid Field in Command (02h, SCT 0) — including CDW11 bits 31:17, above the CD bit a careless field packer might widen into — and so does an FID other than 09h in this checker: 08h (Interrupt Coalescing, the partner feature) is a real feature, simply not this one, and the twin labels that scope decision rather than claiming the controller would reject the partner feature.
+
+### 2. IV names the vector, CD decides, and the host shall configure first
+
+CD is a single bit with a shall behind it: when CD is 1, the Interrupt Coalescing settings shall not apply for that vector, so that vector interrupts per completion no matter what THR and TIME say; when CD is 0, the settings apply and the vector coalesces like any other. The host side carries the other shall: the host shall configure the specified IV with a valid I/O Completion Queue before issuing the command, because configuring coalescing for a vector that no queue uses is meaningless. The twin turns that host obligation into a deterministic verdict, labelled as such: an IV naming no configured vector aborts Invalid Field in Command (02h, SCT 0) and changes nothing. The boundary is walked exactly — in mode 1, with vectors 0 to 3, vector 3 toggles CD off and on as the last valid IV, IV 4 aborts as the first invalid one for both Set and Get, and the fault program extends the same check to IV 255 and IV 65535, the largest value the 16-bit field can carry, so a checker that truncated IV to a byte or to the vector-count width would be caught. A valid IV is required even for a Get Features SEL=3 supported-capabilities query in the twin, also labelled, because the query still names a vector in this command shape. On a primary or get error the twin reports the queried IV in DW0 with the current CD value if the IV is valid, and IV alone if it is not (labelled twin-defined; a real error completion DW0 is not something host code may rely on), which makes the no-residue property of section 7 directly checkable.
+
+### 3. Per-vector independence under one controller-wide setting
+
+| Vector | CD | Behaviour under THR=3, TIME=5 |
+| --- | --- | --- |
+| 0 | 1 | Interrupts on the first completion; coalescing settings do not apply |
+| 1 | 0 | Signals at 4 entries or 500 us, whichever comes first |
+| 2 | 1 | Interrupts immediately while vector 3 is still coalescing |
+| 3 | 0 | Two entries stay quiet, then fire by time at 500 us |
+
+The partner settings are controller-wide, so independence has to come from CD, and the clean program proves it under THR=3 (four entries) and TIME=5 (500 us) from the partner feature. Vector 2 with CD set interrupts on its first completion while vector 3, holding two entries with CD clear, coalesces quietly and fires by time five ticks later, with vector 2's interrupt still latched beside it; earlier, vector 0 and vector 1 both hold two coalescing entries until CD is set on vector 0 alone, which interrupts vector 0 at once and leaves vector 1 to finish its own time race. Each vector keeps its own pending count, timer age, CD bit, and latched interrupt, and reading the configuration back is per vector too: Get Features SEL=0 for vectors 1, 2, and 3 returns CD values 1, 0, and 1 from the same mask, so a host can audit exactly which vectors are exempt. Once an interrupt latches it stays latched while more completions accumulate, with no second interrupt counted, until the host drains the vector: the twin `ACK` op models the host consuming the pending entries, clearing pending, age, and the latched interrupt so the next batch starts from a clean slate, and acknowledging an idle vector is a successful no-op.
+
+### 4. Setting CD mid-pending interrupts now; clearing CD re-coalesces
+
+The interesting transitions happen while entries are already pending and un-notified. Setting CD on such a vector removes the only reason its interrupt was being delayed, so the twin re-evaluates pending vectors immediately on a successful set, labelled as a twin rule where the specification states the steady-state shall but not the transition timing: vector 0 holding two entries under THR=3 and TIME=5 interrupts in the same op that sets its CD, and the same walk repeats later on vector 1 after a save and restore cycle, so the behaviour is proved against restored state and not only fresh state. Clearing CD is the mirror transition and is proved just as directly: vector 0, drained after its CD interrupt, has CD cleared and then coalesces again — two entries and four ticks (400 us) produce no interrupt, and two more entries fire by threshold at four — so clearing CD genuinely re-arms aggregation for that vector rather than leaving it in interrupt-per-completion mode until some other event. The partner op re-evaluates by the same rule, so changing THR or TIME under pending entries, or disabling coalescing by zeroing either partner field, also interrupts a CD-clear vector at once instead of stranding its entries, while a CD-set vector was never waiting in the first place.
+
+### 5. What CD does not change: Admin and error completions
+
+| Status | SCT | Meaning for Set Features Interrupt Vector Configuration |
+| --- | --- | --- |
+| 00h | 0 | Successful completion; Get Features DW0 carries IV and CD |
+| 0Dh | 1 | Feature Identifier Not Saveable — SV=1 on a preset where the feature is not saveable |
+| 01h | 0 | Invalid Command Opcode — opcode is not 09h for Set, 0Ah for Get |
+| 02h | 0 | Invalid Field in Command — reserved bits, wrong FID in this checker, SEL above 3, unconfigured IV in the twin |
+
+CD governs whether the coalescing settings apply to an I/O vector; it does not create a second, stronger coalescing that could delay the completions that are never coalesced. Interrupt coalescing applies only to I/O queues, so Admin completions — including the Set Features command's own completion — interrupt immediately regardless of THR, TIME, and every CD bit, and it is recommended that error completions are not coalesced either, since an error is exactly the completion the host most needs to see promptly. The twin implements both bypasses deterministically and labels them: an Admin completion interrupts at once with the partner settings in force and a mixed CD mask, and an error-flagged completion on a CD-clear vector already holding coalescing entries interrupts at once, setting a sticky error-seen flag in the unit until CONFIG or RESET. The feature is valid across interrupt mechanisms — pin-based, MSI, multiple MSI, and MSI-X — but there is no requirement to persist the settings if the interrupt mode changes, so the host is recommended to re-issue both the partner coalescing settings and the per-vector CD configuration after a mode change rather than assume either survived it.
+
+### 6. Partner FID 08h: the settings CD exempts a vector from
+
+Interrupt Coalescing (FID 08h, topic #503) is the partner feature, modelled here as the op that gives CD something to exempt a vector from. Its CDW11 carries THR in bits 07:00, the 0-based desired minimum number of Completion Queue entries to aggregate per interrupt vector before signaling (field 0 means 1 entry, field 3 means 4, field 255 means 256), and TIME in bits 15:08, the recommended maximum delay in 100 us increments (field 5 means 500 us, field 255 means 25.5 ms, field 0 means no delay), with bits 31:16 reserved and both fields resetting to 0. The controller should signal when either the threshold or the time condition is met, but if either THR or TIME is 0 coalescing is implicitly disabled and an interrupt may be generated per completion — THR=0 with TIME=5 is not a pure delay line and THR=9 with TIME=0 is not a pure batcher. That disable rule interacts with CD in a way worth stating plainly: with either partner field at zero, every vector already interrupts immediately, so CD has no observable effect until both fields are nonzero, and a test that sets CD while coalescing is globally disabled proves nothing about CD. In the twin the partner op requires SV=0 (labelled twin-reserved, since this topic does not assert the partner feature's saveability), and every CD walk in the clean program runs with THR and TIME both nonzero for exactly this reason.
+
+### 7. Saveable is a controller property here; SV saves the whole mask
+
+This topic does not assert that Interrupt Vector Configuration is saveable on every controller: saveable is defined per twin preset (modes 1 and 3 saveable, with vectors 0 to 3 and 0 to 7; mode 2 not saveable, with vectors 0 to 1; default, current, and saved CD masks all zero and THR and TIME zero in every preset), and the Get Features SEL=3 supported-capabilities DW0 reflects the preset — bit 2 changeable set, bit 1 namespace-specific clear in this twin, bit 0 saveable mirroring the preset, so DW0 is 5 in mode 1 and 4 in mode 2. Where the feature is saveable, SV=1 on any single-vector set saves the whole CD mask as it stands after that set, not just the named vector: the clean program sets CD on vectors 1 and 3, then sets CD on vector 0 with SV=1, and the saved mask is 1011 binary — vectors 0, 1, and 3 — which Get Features SEL=2 confirms per vector (CD 1 for vector 0, CD 0 for vector 2), while SEL=1 default still returns CD 0. An unsaved overwrite (clearing vector 1, setting vector 2) changes the current mask without touching the saved one, and reset then restores the saved mask, clears pending, interrupts, and ages, and returns THR and TIME to zero (the reset behaviour is labelled twin-defined), after which vector 1 interrupts immediately as a restored CD vector and vector 2 coalesces as a restored CD-clear vector. Mode 3 saves the all-CD mask the same way, setting vectors 0 to 7 with SV=1 on the last set. Where the feature is not saveable, SV=1 aborts **Feature Identifier Not Saveable (0Dh, SCT 1, Command Specific)** and changes nothing; in mode 2 unsaved CD values work until reset returns the mask to the zero default. That no-residue property holds for every failed set, and when several fields are wrong at once the twin defines the validation order, labels it, and proves it with paired faults: opcode first (01h SCT 0), then reserved bits (02h SCT 0), then FID (02h SCT 0), then IV validity (02h SCT 0), then SV-saveable (0Dh SCT 1) — so an unconfigured IV with SV=1 on a non-saveable preset aborts 02h, not 0Dh. Single-fault tests cannot distinguish any two orders, so the paired faults are the proof.
+
+### 8. A shall for the host, a shall for CD, and twin verdicts between them
+
+This feature mixes specification strengths, and the topic keeps them separate. The CD semantics are a controller shall: with CD at 1 the coalescing settings shall not apply for that vector. The valid-IV requirement is a host shall: configure the vector with a valid I/O Completion Queue before issuing. Neither sentence, by itself, pins what a checker should report when the host breaks its shall, when CD changes under pending entries, or how exactly the partner threshold and time races resolve, because the partner wording is desired, recommended, and should rather than a hard latency guarantee. What a verification twin can do is pin one deterministic policy inside those words and label every choice: an unconfigured IV aborts 02h SCT 0, a valid IV is required even for SEL=3, Get carries the queried IV in CDW11 with bits 31:16 reserved, coalescing is enabled for a vector iff THR and TIME are both nonzero and CD is clear, threshold fires at THR+1 pending entries, time fires at age reaching TIME ticks from the first un-notified completion, Admin, error, disabled, and CD vectors interrupt immediately, interrupts latch until the host drains, and settings changes re-evaluate pending vectors at once. The parts that are specification — the field layouts, the CD shall, the host shall, the partner field meanings and either-zero disabling, I/O-only scope, and the status codes — are proved as specification; the verdicts and scheduling exactness between them are proved as the twin's labelled policy.
+
+### 9. The twin and the DUT
+
+The Python twin (`nvme_vector_model.py`) and the SystemVerilog DUT (`tb_dut_nvme_vector.sv`, synthesizable subset, span 3 cycles, registered one-cycle `done_o` pulse) implement the same contract: three presets (mode 1 saveable, vectors 0 to 3; mode 2 not saveable, vectors 0 to 1; mode 3 saveable, vectors 0 to 7; all CD masks and THR and TIME zero), nine ops, the validation order above, counters (sets, saved sets, not-saveable, invalid fields, immediate interrupts, threshold interrupts, time interrupts, completions), and a 64-byte summary with mode, vector count, saveable, supported byte, interrupt and CD masks, current, saved, and default CD masks, THR, TIME, the per-vector table (pending, age, CD, interrupt, exists), and the opcode and FID trailer 09h, 0Ah, 09h, 08h. DW0 has two labelled shapes: primary and get ops return IV with CD at bit 16 (SEL=3 returns the supported DW0, and errors return the queried IV with current CD if valid), while other ops return the twin packing of CD mask, saved CD mask, THR, and TIME, so the whole mask state is machine-checkable every op beside the unit flags byte: any CD set, saveable, saved mask differs from current, any interrupt latched, any pending, global coalescing enabled, error-immediate seen, and Admin pending. The independent checker (`nvme_vector_checker.py`) parses every unit and summary without reusing the twin encoder and asserts DW0 reserved bits, IV echo, and CD against the selected mask, the other-op DW0 packing, flag discipline, that a pending un-notified vector is always CD-clear, below threshold, below TIME, and globally enabled, error shape per op, Get select values, whole-mask saving, reset restoration, and summary invariants (vector count per mode, default mask zero, vector table agreement). The formal wrapper (`tb_formal_nvme_vector.sv`) asserts at `done_o`: span, unit length, both DW0 shapes, flag discipline, no interrupt or CD bit on a nonexistent vector, pending-while-disabled implies an interrupt, successful-set, get, and partner-op shape, supported-capabilities encoding, ACK draining, and the reset postcondition.
+
+### 10. Worked example: independence, mid-pending CD, save the mask, restore, eight vectors
+
+The clean program (87 ops) walks per-vector control end to end: Get current and supported for vector 0 and current for the last valid vector 3 at the zero CD mask, partner THR=3 and TIME=5, two coalescing entries on each of vectors 0 and 1, then CD set on vector 0 mid-pending for an immediate interrupt while vector 1 finishes its time race. Clearing CD re-coalesces vector 0 to a threshold interrupt; CD on vector 2 interrupts immediately while vector 3 coalesces to a time interrupt. A mask is built on vectors 1 and 3, read back per vector, and saved whole by an SV=1 set on vector 0; saved and default selects are read per vector, an unsaved overwrite diverges, and reset restores the saved mask with THR and TIME zeroed, after which the restored CD vector interrupts immediately and the restored CD-clear vector coalesces under re-issued partner settings. Clearing and re-setting CD mid-pending repeats the transition, Admin and error completions bypass, the IV boundary toggles the last valid vector and rejects the first invalid one for Set and Get, mode 2 shows the 0Dh not-saveable refusal, working unsaved CD values, and reset losing them to the zero default, and mode 3 sets CD on all eight vectors, saves the all-CD mask with SV=1 on the last set, and interrupts immediately on vector 7 under partner settings. Stress (52 ops, seed 504) randomises all op kinds; faults (43 ops) is the error matrix, including paired faults, IV 255 and 65535, SEL above 3, get and partner reserved faults, and stimulus faults.
+
+### 11. Verification results — and what is not claimed
+
+- Python twin: clean 87 / stress 52 (seed 504) / faults 43 = 182 ops, 546 cycles at span 3.
+- Independent checker: 182 checks, 182 units parsed, 27/27 mutations caught, 0 violations.
+- Verilator 5.020 lint clean (`-Wall`) on the DUT and on the formal wrapper.
+- Verilator simulation replay of all 182 ops against the DUT: 0 mismatches (err, code, SCT, unit bytes, counts, mode compared at `done_o`).
+- The SBY proof (`tb_nvme_vector.sby`, mode prove, depth 48, two assumes, tracked-op asserts, 16 covers) is staged only: sby/yosys are not installed in this environment, so no proof verdict is claimed anywhere in this topic. The formal wrapper is lint-clean and its assertions are the ones the simulation replay exercises indirectly through the twin; a real proof run remains future work wherever the tools exist.
+- The unconfigured-IV and SEL=3 IV verdicts, Get CDW11 shape, whole-mask saving, per-preset saveable, the partner-op SV verdict, the deterministic coalescing policy, mid-pending re-evaluation, and the reset behaviour are labelled twin rules, not specification claims; the specification shalls are the CD semantics and the host's valid-IV obligation, and the partner wording is desired, recommended, and should.
+
+### 12. Pitfalls
+
+- **Configuring a vector no queue uses.** The host shall configure the specified IV with a valid I/O Completion Queue before issuing; an IV with no configured vector is a host bug, and this twin aborts it 02h SCT 0 rather than silently recording CD for a phantom vector.
+- **Testing CD while coalescing is globally disabled.** If either partner THR or TIME is 0, every vector interrupts per completion and CD has no observable effect. Both fields must be nonzero before a CD test proves anything.
+- **Expecting one set to configure the mask.** One command names one IV and changes one CD bit; every other vector keeps its value. Building an eight-vector mask takes eight commands.
+- **Assuming SV saves only the named vector.** In this twin SV=1 saves the whole CD mask as it stands after the set, so an SV set issued while other vectors carry unsaved CD values persists those too. Audit the mask before saving it.
+- **Forgetting the mid-pending transition.** Setting CD on a vector holding un-notified entries removes the reason for delay; a checker must pin whether that interrupts at once, as this twin does, rather than stranding the entries until threshold or time.
+- **Expecting Admin or error completions to batch.** Coalescing applies only to I/O queues and error completions are recommended not coalesced; no CD value changes that.
+- **Assuming settings survive an interrupt-mode change.** There is no persistence requirement across pin-based, MSI, multiple MSI, or MSI-X mode changes; re-issue the partner settings and the per-vector CD configuration after changing mode.
+- **Assuming saveable.** Discover it through Get Features SEL=3 bit 0. SV=1 where the feature is not saveable aborts 0Dh SCT 1 and changes nothing; where it is saveable, unsaved CD changes are lost at reset in favour of the saved mask.
+- **Truncating IV.** IV is 16 bits; IV 255 and IV 65535 are unconfigured here, not aliases for a low vector. A checker that masks IV to the vector-count width would configure the wrong vector.
+- **Single-fault-only error testing.** Without paired faults, any validation order passes, including IV-before-SV versus SV-before-IV, which decide between 02h and 0Dh. Pin the order your implementation chose.
+
+### Summary
+
+Set Features Interrupt Vector Configuration (Admin opcode 09h, FID 09h; CDW11 IV bits 15:00 naming the interrupt vector, CD bit 16 Coalescing Disable so that CD at 1 means the Interrupt Coalescing settings shall not apply for that vector and CD at 0 means they apply, reserved bits 31:17, one vector configured per command, and the host shall configure the specified IV with a valid I/O Completion Queue before issuing) is the per-vector escape hatch from partner FID 08h Interrupt Coalescing (THR bits 07:00, the 0-based desired minimum Completion Queue entries to aggregate per vector, TIME bits 15:08, the recommended maximum delay in 100 us increments, either field at zero implicitly disabling coalescing, I/O queues only with Admin completions never coalesced and error completions recommended not coalesced, valid for pin-based, MSI, multiple MSI, and MSI-X with no persistence requirement across interrupt-mode changes): a CD-set vector interrupts per completion while CD-clear vectors keep coalescing under the controller-wide settings, setting CD under pending entries interrupts at once and clearing it re-coalesces the same vector in this twin, saveable is discovered per controller through Get Features SEL=3 with SV=1 saving the whole CD mask where saveable and aborting Feature Identifier Not Saveable 0Dh SCT 1 where it is not, and under this topic's labelled twin rules — the unconfigured-IV 02h verdict for the host shall, a valid IV required even for SEL=3, whole-mask saving, per-preset saveable, a deterministic threshold and time policy inside the partner's desired, recommended, and should wording, latched interrupts drained by host ACK, immediate re-evaluation on settings changes, and reset-to-saved-mask behaviour — the behaviour is pinned and proved with a Python twin over 182 ops, an independent checker with 27 mutation teeth, an original SystemVerilog DUT that is Verilator-lint-clean and simulation-replayed at 182 ops with 0 mismatches, and a formal wrapper staged for SBY at depth 48 with the proof verdict honestly not claimed because sby/yosys are absent from this environment.
+
+### Code
+
+```systemverilog
+<!-- NVME-VECTOR-VERBATIM:tb_formal_nvme_vector.sv -->
+```
+
+```systemverilog
+<!-- NVME-VECTOR-VERBATIM:tb_nvme_vector.sby -->
+```
+
+```sh
+<!-- NVME-VECTOR-VERBATIM:run_sby_nvme_vector.sh -->
+```
+
+```python
+<!-- NVME-VECTOR-VERBATIM:nvme_vector_model.py -->
+```
+
+```python
+<!-- NVME-VECTOR-VERBATIM:formal_nvme_set_features_interrupt_vector_configuration_verification_model.py -->
+```
+
+```python
+<!-- NVME-VECTOR-VERBATIM:nvme_vector_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-VECTOR-VERBATIM:tb_dut_nvme_vector.sv -->
+```
+
+```systemverilog
+<!-- NVME-VECTOR-VERBATIM:tb_sim_nvme_vector.sv -->
+```
+
+### Sources
+
+- NVM Express Base Specification, Set Features (Admin opcode 09h) and Get Features (Admin opcode 0Ah) — CDW10 bits 07:00 Feature Identifier, Set Features bit 31 Save (SV), Get Features bits 10:08 Select (SEL: 0 current, 1 default, 2 saved, 3 supported capabilities: DW0 bit 0 saveable, bit 1 namespace-specific, bit 2 changeable); SV=1 on a feature that is not saveable aborts Feature Identifier Not Saveable.
+- NVM Express Interrupt Vector Configuration feature (FID 09h) — CDW11 IV bits 15:00 specifies the interrupt vector, CD bit 16 Coalescing Disable (1 = the Interrupt Coalescing settings shall not apply for that vector, 0 = they apply), bits 31:17 reserved; the host shall configure the specified IV with a valid I/O Completion Queue before issuing.
+- NVM Express Interrupt Coalescing feature (FID 08h, partner, topic #503) — CDW11 THR bits 07:00 Aggregation Threshold, the 0-based desired minimum number of Completion Queue entries to aggregate per interrupt vector before signaling (0 = 1 entry, 255 = 256), TIME bits 15:08 Aggregation Time, the recommended maximum delay in 100 us increments (255 = 25.5 ms, 0 = no delay), bits 31:16 reserved, reset value 0 for both fields; the controller should signal when either condition is met; if either THR or TIME is 0 coalescing is implicitly disabled; applies only to I/O queues, Admin completions are not coalesced; recommended that error completions are not coalesced; valid for pin-based, MSI, multiple MSI, and MSI-X, with no requirement to persist settings across an interrupt-mode change.
+- Status definitions — Generic SCT 0 Invalid Command Opcode 01h and Invalid Field in Command 02h; Feature Identifier Not Saveable 0Dh SCT 1.
+- Twin-defined rules, labelled as such in the topic — opcode packing into `cdw14`, the three preset configurations (saveable, vector counts, zero CD masks), the unconfigured-IV 02h verdict for the host shall, a valid IV required even for SEL=3, Get CDW11 carrying the queried IV with bits 31:16 reserved and DW0 returning IV with CD at bit 16, whole-mask saving on SV=1, the partner-op SV-must-be-zero verdict, the deterministic coalescing policy (enabled iff THR and TIME nonzero and CD clear, timer from first un-notified completion, per-vector TIME, latched interrupt until ACK, immediate re-evaluation on settings change), reset behaviour, DW0 shapes on primary, get, error, and other ops, the validation order (opcode, reserved, FID, IV, SV-saveable), and the twin unit flag encoding.
+- Neighbouring mechanisms — Set Features Interrupt Coalescing (topic #503) as the partner feature whose controller-wide settings CD exempts a vector from, and Set Features Arbitration (topic #502) earlier in the series.
+- Verification evidence from this run — Python twin clean 87 / stress 52 (seed 504) / faults 43 = 182 ops; independent checker 182 checks, 27/27 mutations caught; Verilator 5.020 lint clean (`-Wall`) on DUT and formal wrapper; Verilator simulation replay 182 ops, 0 mismatches; SBY depth 48 staged only (sby/yosys not installed, no proof verdict claimed).
+## Formal NVMe Set Features Write Atomicity Normal verification — proving the Set Features command (Admin opcode 09h) with Feature ID 0Ah, the Disable Normal (DN) bit, and the testbench for proving atomic-write behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Write Atomicity Normal verification · Date: 2026-12-10*
+
+### What it is / when you reach for it
+
+Formal NVMe Set Features Write Atomicity Normal verification (topic #505) proves the one-bit switch that decides which atomic-write guarantee a host may rely on during normal operation. It follows Interrupt Vector Configuration (topic #504, FID 09h) in Feature ID order; this topic is Set Features with Feature ID 0Ah, Write Atomicity Normal, whose Disable Normal (DN) bit tells the controller whether it must honor the normal-operation atomic write unit or only the power-fail one. Reach for it whenever a database, filesystem, or log-structured store sizes its atomic records against what Identify reports, because the failure mode is silent: set DN and a write that was guaranteed atomic against concurrent reads and writes may interleave with another command, yet every command still completes successfully, so nothing in the completion stream announces that the guarantee was given away. The DUT is `nvme_atomic`, an original checker written for the wiki — no copied IP — holding the current, saved, and default DN values, the controller and namespace atomic parameters, and the last write outcome, and answering eight op kinds: `SET_WRITE_ATOMIC` (the command under test), `CONFIG` (test-only preset load), `GET_WRITE_ATOMIC` (Get Features, opcode 0Ah), `WRITE_NORMAL` (twin stimulus for a normal-operation write, with an overlap flag), `SUMMARY` (a 64-byte twin state block), `RESET`, `WRITE_POWERFAIL` (twin stimulus for a write interrupted by power fail or error), and `COMPARE_WRITE` (twin stimulus for a fused Compare and Write).
+
+### 1. Command shape: Set Features, FID 0Ah, one bit of payload
+
+| Field | Bits | Meaning |
+| --- | --- | --- |
+| CDW0 | 07:00 | Opcode 09h (Admin command set) |
+| CDW10 | 07:00 | Feature Identifier (FID) 0Ah, Write Atomicity Normal |
+| CDW10 | 30:08 | Reserved in this checker |
+| CDW10 | 31 | Save (SV) |
+| CDW11 | 00 | DN, Disable Normal |
+| CDW11 | 31:01 | Reserved |
+| Completion DW0 | 00 | Get Features returns DN in bit 0 in this twin |
+
+Set Features is an Admin command, submitted on the Admin Submission Queue with its completion on the Admin Completion Queue. The entire payload is one bit: DN at CDW11 bit 0, with bits 31:01 reserved, so a field packer that widens DN into a byte or shifts it by one position produces either a reserved-bit fault or the opposite setting. In the twin the opcode is packed into `cdw14` (a labelled twin encoding — in a real command the opcode is CDW0 bits 07:00), CDW10 and CDW11 keep their real layouts, and Get Features returns the selected DN value in completion DW0 bit 0 with every other bit zero; the supported-capabilities select returns the usual DW0 with bit 0 saveable, bit 1 namespace-specific, and bit 2 changeable. A wrong opcode aborts Invalid Command Opcode (01h, SCT 0); 0Ah here is not a near-miss, it is Get Features, and the fault program uses it as the wrong-opcode case for Set and 09h as the wrong-opcode case for Get. Reserved bits abort Invalid Field in Command (02h, SCT 0) — including CDW11 bits 31:01 immediately above DN — and so does an FID other than 0Ah in this checker: 09h (Interrupt Vector Configuration, the previous topic) and 0Bh (Asynchronous Event Configuration, the next feature) are real features, simply not this one, and the twin labels that scope decision rather than claiming the controller would reject its neighbours.
+
+### 2. DN cleared honors AWUN/NAWUN; DN set honors only AWUPF/NAWUPF
+
+DN is a single bit with two shalls behind it. When DN is cleared to 0, the atomic write unit for normal operation shall be honored by the controller: a write no larger than that unit is atomic with respect to other read and write commands, so a concurrent reader or writer cannot observe or produce a mix of old and new data across the write's logical blocks. When DN is set to 1, the host specifies that the atomic write unit for normal operation is not required, the controller is not required to honor AWUN and NAWUN, and it shall only honor the atomic write unit for power fail operations. The twin turns that pair of shalls into one observable number, labelled as its reading: the guaranteed normal-operation size is the effective normal unit while DN is 0 and drops to the effective power-fail unit while DN is 1, because a write small enough to survive a power failure atomically is the only size whose atomicity is still promised once the normal unit is waived. Everything above the applicable unit is not promised to be torn or mixed — it is simply not guaranteed, and section 8 keeps that distinction explicit, because a checker that asserts a large write must tear is as wrong as one that asserts it must not.
+
+### 3. The units: AWUN, AWUPF, and their namespace counterparts
+
+| Parameter | Where reported | Meaning |
+| --- | --- | --- |
+| AWUN | Identify Controller | Atomic Write Unit Normal: size guaranteed atomic during normal operation, 0-based logical blocks |
+| AWUPF | Identify Controller | Atomic Write Unit Power Fail: size guaranteed atomic during power fail or error, 0-based logical blocks, shall be less than or equal to AWUN |
+| NAWUN | Identify Namespace | Namespace Atomic Write Unit Normal, used instead of AWUN when defined for the namespace |
+| NAWUPF | Identify Namespace | Namespace Atomic Write Unit Power Fail, used instead of AWUPF when defined for the namespace |
+| ACWU / NACWU | Identify Controller / Namespace | Atomic Compare and Write Unit for a fused Compare and Write, and its namespace counterpart |
+
+All of these fields are 0-based counts of logical blocks: a raw value of 0 means one logical block, 7 means eight, 15 means sixteen, and 31 means thirty-two, so every boundary in this topic is walked at the raw value plus one and at one block above it. The namespace fields apply only when the namespace reports them defined (the NSABP indication in Identify Namespace); where a namespace field is defined, a raw value of 0 in it means the namespace size is the same as the corresponding controller field, which is a different meaning of zero from the controller fields' one-block encoding and an easy place for a host or a checker to go wrong. AWUN governs inter-command atomicity during normal operation and has no applicability to write errors caused by power failure; AWUPF governs the interrupted write, where a qualifying write leaves either the whole old contents or the whole new contents rather than a torn mix. Namespace atomic boundary fields (NABSN, NABSPF, and the offset NABO) further qualify where atomic units must align; the twin presets model no boundary (a labelled scope limit), so its guarantees are size-only and a real host must also respect any reported boundary.
+
+### 4. Three presets: namespace override, controller only, inherit on zero
+
+| Mode | Saveable | NSABP | AWUN/AWUPF raw | NAWUN/NAWUPF raw | Effective normal / power-fail blocks |
+| --- | --- | --- | --- | --- | --- |
+| 1 | yes | 1 | 7 / 3 | 15 / 7 | 16 / 8 |
+| 2 | no | 0 | 0 / 0 | reserved | 1 / 1 |
+| 3 | yes | 1 | 31 / 15 | 0 / 0 (inherit) | 32 / 16 |
+
+Mode 1 is the namespace-override case: the namespace promises more than the controller floor, so the effective normal unit is 16 blocks and the effective power-fail unit is 8, not the controller's 8 and 4. Mode 2 is the minimum controller: no namespace fields, both raw values 0, so exactly one logical block is guaranteed atomic in either regime — the floor every implementation provides. Mode 3 is the inherit case: the namespace fields are defined but zero, so the effective units fall back to the controller's 32 and 16 blocks rather than collapsing to one block. Default, current, and saved DN are 0 in every preset (a labelled twin preset choice), and the compare units follow the same pattern: ACWU/NACWU raw 3/7 in mode 1 for an effective 8 blocks, 0 in mode 2 for 1 block, and 15/0-inherit in mode 3 for 16 blocks. Walking all three presets matters because each one exercises a different branch of the effective-unit computation, and a checker that only ever saw mode 1 could hard-code the namespace values and still pass.
+
+### 5. Boundaries walked exactly, in both DN states
+
+| Write size (mode 1) | DN=0 normal | DN=1 normal | Power-fail interrupted |
+| --- | --- | --- | --- |
+| 8 blocks | normal-atomic | power-fail-atomic | power-fail-atomic |
+| 9 blocks | normal-atomic | no guarantee (mix possible if overlapping) | torn possible |
+| 16 blocks | normal-atomic | no guarantee | torn possible |
+| 17 blocks | no guarantee | no guarantee | torn possible |
+
+The clean program walks the mode 1 boundaries one block at a time. With DN cleared, a 16-block write is the largest normal-atomic write and 17 blocks is the first size with no guarantee, while an interrupted 8-block write is power-fail-atomic and 9 blocks may tear. Setting DN then moves the normal boundary without moving the power-fail one: the same 16-block and 9-block writes lose their normal guarantee (an overlapping 16-block write is classified mix-possible), an 8-block write is still power-fail-atomic, and clearing DN restores the 16-block normal guarantee for the identical write, which is the proof that DN — and nothing else — moved the boundary. Mode 2 repeats the walk at the one-block floor, where DN makes no observable difference because the normal and power-fail units coincide, and mode 3 repeats it at the inherited 32/16 boundaries. A write of size 0 is not a boundary case but a fault: the twin stimulus aborts it Invalid Field (02h, SCT 0), labelled as a twin stimulus rule, since a real Write command encodes its length 0-based and a zero-block write cannot be submitted.
+
+### 6. What DN does not change: power-fail atomicity and Compare and Write
+
+| Status | SCT | Meaning for Set Features Write Atomicity Normal |
+| --- | --- | --- |
+| 00h | 0 | Successful completion; Get Features DW0 carries DN |
+| 0Dh | 1 | Feature Identifier Not Saveable — SV=1 on a preset where the feature is not saveable |
+| 01h | 0 | Invalid Command Opcode — opcode is not 09h for Set, 0Ah for Get |
+| 02h | 0 | Invalid Field in Command — reserved bits, wrong FID in this checker, SEL above 3, twin stimulus faults |
+
+DN waives only the normal-operation unit. The power-fail unit is honored in both DN states — that is the whole point of the shall-only-honor wording — so an interrupted write at or below the effective AWUPF/NAWUPF size is power-fail-atomic whether DN is 0 or 1, and the clean program proves the same 8-block interrupted write before and after setting DN. The fused Compare and Write unit is likewise untouched: ACWU/NACWU define the size guaranteed atomic for a Compare and Write operation, DN says nothing about it, and the twin proves an 8-block compare-write atomic and a 9-block one unguaranteed in mode 1 with DN set, at the same boundary as with DN cleared. A host that sets DN to gain performance therefore keeps exactly two promises — power-fail atomicity up to the power-fail unit, and compare-write atomicity up to the compare unit — and a checker must not let either promise silently expand back to the normal unit or shrink with it.
+
+### 7. Saveable is a controller property here; SV saves DN
+
+This topic does not assert that Write Atomicity Normal is saveable on every controller: saveable is defined per twin preset (modes 1 and 3 saveable, mode 2 not), and the Get Features SEL=3 supported-capabilities DW0 reflects the preset — bit 2 changeable set, bit 1 namespace-specific clear in this twin, bit 0 saveable mirroring the preset, so DW0 is 5 in mode 1 and 4 in mode 2. Where the feature is saveable, SV=1 saves the DN value being set: the clean program sets DN=1 with SV=1, confirms it through Get Features SEL=2 (saved) while SEL=1 (default) still returns 0, then clears DN unsaved so current and saved diverge, and reset restores the saved DN=1 — after which the 16-block write is again unguaranteed until DN is cleared, proving the restored value is live and not merely readable. Where the feature is not saveable, SV=1 aborts **Feature Identifier Not Saveable (0Dh, SCT 1, Command Specific)** and changes nothing; in mode 2 an unsaved DN=1 works until reset returns DN to the zero default. That no-residue property holds for every failed set, and when several fields are wrong at once the twin defines the validation order, labels it, and proves it with paired faults: opcode first (01h SCT 0), then reserved bits (02h SCT 0), then FID (02h SCT 0), then SV-saveable (0Dh SCT 1) — so a wrong FID with SV=1 on a non-saveable preset aborts 02h, not 0Dh. Single-fault tests cannot distinguish any two orders, so the paired faults are the proof.
+
+### 8. Guaranteed, not guaranteed, and the twin verdicts between them
+
+Atomicity wording is guarantee wording, and this topic keeps the three outcomes separate. At or below the applicable unit, atomicity is a shall: the write is atomic with respect to other commands in normal operation, or leaves whole-old or whole-new contents across a power failure. Above the unit there is no guarantee either way — the controller may still execute the write atomically, and a conforming checker must not fail it for doing so. What a verification twin can do is classify each write deterministically and label the classification: `NORMAL_ATOMIC` when DN is clear and the size fits the effective normal unit, `POWERFAIL_ATOMIC` when the size fits the effective power-fail unit, `NO_GUARANTEE` above the applicable unit, with `MIX_POSSIBLE` and `TORN_POSSIBLE` naming the specific hazard when an overlapping normal write or an interrupted power-fail write exceeds its unit, and `COMPARE_ATOMIC` / `COMPARE_NO_GUARANTEE` for the fused operation. The parts that are specification — the field layouts, the two DN shalls, the 0-based logical-block units, AWUPF not exceeding AWUN, namespace override and inherit-on-zero, and the status codes — are proved as specification; the outcome classification, the guaranteed-size drop to the power-fail unit under DN=1, the per-preset saveable and default values, the size-only guarantee with no atomic boundary modelled, and the reset behaviour are proved as the twin's labelled policy.
+
+### 9. The twin and the DUT
+
+The Python twin (`nvme_atomic_model.py`) and the SystemVerilog DUT (`tb_dut_nvme_atomic.sv`, synthesizable subset, span 3 cycles, registered one-cycle `done_o` pulse) implement the same contract: three presets as above, eight ops, the validation order above, counters (sets, saved sets, not-saveable, invalid fields, normal-atomic, power-fail-atomic, no-guarantee, compare-atomic), and a 64-byte summary with mode, saveable, NSABP, supported byte, current, saved, and default DN, last outcome, the counters, all six raw atomic parameters, the effective normal, power-fail, compare, and guaranteed-normal block counts, flags, and the opcode and FID trailer 09h, 0Ah, 0Ah. DW0 has two labelled shapes: primary and get ops return DN in bit 0 (SEL=3 returns the supported DW0, and errors return the current DN), while other ops return the twin packing of current, saved, and default DN with the mode, so the whole DN state is machine-checkable every op beside the unit bytes for last outcome, guaranteed-normal blocks, and effective power-fail blocks, and a flags byte: DN set, saveable, saved differs from current, NSABP, last outcome unguaranteed, last outcome power-fail-atomic, last outcome normal-atomic, and last outcome compare-atomic. The independent checker (`nvme_atomic_checker.py`) parses every unit and summary without reusing the twin encoder and asserts DW0 reserved bits and DN against the selected value, the other-op DW0 packing, flag discipline, the effective-unit computation per preset, that the guaranteed size equals the power-fail unit exactly when DN is set, outcome and counter agreement, Get select values, saving, reset restoration, and summary invariants (raw parameters per mode, AWUPF not above AWUN, trailer). The formal wrapper (`tb_formal_nvme_atomic.sv`) asserts at `done_o`: span, unit length, both DW0 shapes, flag discipline, guaranteed size never above the effective normal unit, DN set implies guaranteed equals power-fail, compare size independent of DN, successful-set and get shape, supported-capabilities encoding, and the reset postcondition.
+
+### 10. Worked example: override boundaries, DN drop, save and restore, inherit
+
+The clean program (82 ops) walks the feature end to end: Get current and supported at DN=0 in mode 1, the 16/17-block normal boundary and 8/9-block power-fail boundary under the namespace override, compare-write at 8 and 9 blocks, then DN set so the 16-block write loses its guarantee, an overlapping 16-block write is mix-possible, 8 blocks stays power-fail-atomic, and compare-write is unchanged. DN is saved with SV=1, read back through the saved and default selects, cleared unsaved, and restored by reset to the saved DN=1, where the boundary drop is proved again against restored state before DN is cleared for good. Mode 2 shows the one-block floor, the 0Dh not-saveable refusal, a working unsaved DN=1 with no observable boundary change, and reset losing it to the zero default. Mode 3 proves inherit-on-zero at the 32/33-block normal, 16/17-block power-fail, and 16/17-block compare boundaries. Stress (52 ops, seed 505) randomises all op kinds; faults (44 ops) is the error matrix, including paired faults, reserved bits in each dword, FID 09h and 0Bh, SEL above 3, and stimulus faults.
+
+### 11. Verification results — and what is not claimed
+
+- Python twin: clean 82 / stress 52 (seed 505) / faults 44 = 178 ops, 534 cycles at span 3.
+- Independent checker: 178 checks, 178 units parsed, 34/34 mutations caught, 0 violations.
+- Verilator 5.020 lint clean (`-Wall`) on the DUT and on the formal wrapper.
+- Verilator simulation replay of all 178 ops against the DUT: 0 mismatches (err, code, SCT, unit bytes, counts, mode compared at `done_o`).
+- The SBY proof (`tb_nvme_atomic.sby`, mode prove, depth 48, two assumes, tracked-op asserts, 17 covers) is staged only: sby/yosys are not installed in this environment, so no proof verdict is claimed anywhere in this topic. The formal wrapper is lint-clean and its assertions are the ones the simulation replay exercises indirectly through the twin; a real proof run remains future work wherever the tools exist.
+- The guaranteed-size drop under DN=1, outcome classification, per-preset saveable and default DN, size-only guarantees with no atomic boundary modelled, twin stimulus faults, and the reset behaviour are labelled twin rules, not specification claims; the specification shalls are that DN cleared honors the normal unit, DN set honors only the power-fail unit, and AWUPF does not exceed AWUN.
+
+### 12. Pitfalls
+
+- **Reading the raw fields as block counts.** AWUN, AWUPF, and their namespace counterparts are 0-based logical blocks: raw 7 is an 8-block guarantee. A host that sizes records to the raw value wastes a block; a checker that does so walks the wrong boundary.
+- **Treating namespace zero as one block.** Where NAWUN/NAWUPF are defined, raw 0 means inherit the controller value, not a one-block unit. The same zero means one block in the controller fields.
+- **Ignoring the namespace override.** When the namespace defines its own units, those — not AWUN/AWUPF — are the guarantees for that namespace, in either direction.
+- **Expecting DN to disable power-fail atomicity.** DN waives only the normal unit; the power-fail unit shall still be honored. Crash-consistency sizing against AWUPF/NAWUPF survives setting DN.
+- **Expecting DN to move Compare and Write.** ACWU/NACWU are a separate unit for the fused operation and do not change with DN.
+- **Asserting that oversize writes must tear or mix.** Above the unit there is no guarantee, not a guarantee of failure. A checker may classify the hazard; it must not require it.
+- **Forgetting atomic boundaries.** Size is not the whole contract where a namespace reports boundary fields; alignment to the reported boundary is also required, and this twin's size-only model does not prove it.
+- **Assuming saveable, or assuming DN persists.** Discover saveable through Get Features SEL=3 bit 0. SV=1 where the feature is not saveable aborts 0Dh SCT 1 and changes nothing; where it is saveable, an unsaved DN change is lost at reset in favour of the saved value — which can silently re-disable the normal guarantee after a reboot if DN=1 was saved.
+- **Widening DN.** DN is bit 0 with bits 31:01 reserved. Packing it as a byte at the wrong offset either faults on reserved bits or, worse, leaves DN clear while the host believes it set.
+- **Single-fault-only error testing.** Without paired faults, any validation order passes, including FID-before-SV versus SV-before-FID, which decide between 02h and 0Dh. Pin the order your implementation chose.
+
+### Summary
+
+Set Features Write Atomicity Normal (Admin opcode 09h, FID 0Ah; CDW11 bit 0 DN, Disable Normal, reserved bits 31:01) is the switch between the two atomic-write guarantees: with DN cleared the controller shall honor the normal-operation unit (AWUN, or NAWUN where the namespace defines it, both 0-based logical blocks with namespace raw 0 inheriting the controller value), so writes up to that size are atomic with respect to other read and write commands, and with DN set the controller is not required to honor AWUN/NAWUN and shall only honor the power-fail unit (AWUPF/NAWUPF, shall not exceed AWUN), so only writes up to the smaller power-fail size keep an atomicity promise while Compare and Write keeps its separate ACWU/NACWU unit untouched in both states: above the applicable unit there is no guarantee rather than a guaranteed tear or mix, saveable is discovered per controller through Get Features SEL=3 with SV=1 saving DN where saveable and aborting Feature Identifier Not Saveable 0Dh SCT 1 where it is not, and under this topic's labelled twin rules — the guaranteed normal size dropping to the power-fail unit under DN=1, deterministic outcome classification, per-preset saveable and defaults, size-only guarantees with no atomic boundary modelled, and reset-to-saved behaviour — the behaviour is pinned and proved with a Python twin over 178 ops, an independent checker with 34 mutation teeth, an original SystemVerilog DUT that is Verilator-lint-clean and simulation-replayed at 178 ops with 0 mismatches, and a formal wrapper staged for SBY at depth 48 with the proof verdict honestly not claimed because sby/yosys are absent from this environment.
+
+### Code
+
+```systemverilog
+<!-- NVME-ATOMIC-VERBATIM:tb_formal_nvme_atomic.sv -->
+```
+
+```systemverilog
+<!-- NVME-ATOMIC-VERBATIM:tb_nvme_atomic.sby -->
+```
+
+```sh
+<!-- NVME-ATOMIC-VERBATIM:run_sby_nvme_atomic.sh -->
+```
+
+```python
+<!-- NVME-ATOMIC-VERBATIM:nvme_atomic_model.py -->
+```
+
+```python
+<!-- NVME-ATOMIC-VERBATIM:formal_nvme_set_features_write_atomicity_normal_verification_model.py -->
+```
+
+```python
+<!-- NVME-ATOMIC-VERBATIM:nvme_atomic_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-ATOMIC-VERBATIM:tb_dut_nvme_atomic.sv -->
+```
+
+```systemverilog
+<!-- NVME-ATOMIC-VERBATIM:tb_sim_nvme_atomic.sv -->
+```
+
+## Formal NVMe Set Features Asynchronous Event Configuration verification — proving the Set Features command (Admin opcode 09h) with Feature ID 0Bh, the SMART/Health, Notice, and telemetry event masks, and the testbench for proving asynchronous event reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Asynchronous Event Configuration verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+Formal NVMe Set Features Asynchronous Event Configuration verification (topic #506) proves the subscription mask that decides which asynchronous events a controller may report to the host. It follows Write Atomicity Normal (topic #505, FID 0Ah) in Feature ID order; this topic is Set Features with Feature ID 0Bh, Asynchronous Event Configuration, whose CDW11 mask enables SMART / Health critical-warning events in its low byte and Notice events — namespace attribute, firmware activation, telemetry log, ANA, predictable-latency, LBA status, endurance-group, zone descriptor and discovery log changes — in the bits above it. Reach for it whenever a driver, firmware stack, or monitoring agent keeps Asynchronous Event Requests outstanding (the AER command itself is an earlier topic in this wiki) and something is silently never reported, because silence is this feature's failure mode: an event whose enable bit is clear produces no completion, no error, and no log entry, so "the drive never told us" is usually a mask bug, not a lost interrupt. The DUT is `nvme_aecfg`, an original checker written for the wiki — no copied IP — holding the current, saved, and default masks, the OAES support mask, the supported SMART-warning byte, the latched pending warnings, and the last event outcome, and answering eight op kinds: `SET_AECFG` (the command under test), `CONFIG` (test-only preset load), `GET_AECFG` (Get Features, opcode 0Ah), `EVENT_SMART` (twin stimulus: a Critical Warning byte), `EVENT_NOTICE` (twin stimulus: one notice bit), `SUMMARY` (a 64-byte twin state block), `RESET`, and `CLEAR_SMART_LOG` (twin stimulus for reading the SMART / Health log, LID 02h).
+
+### 1. Command shape: Set Features, FID 0Bh, a 32-bit subscription mask
+
+| Field | Bits | Meaning |
+| --- | --- | --- |
+| CDW0 | 07:00 | Opcode 09h (Admin command set) |
+| CDW10 | 07:00 | Feature Identifier (FID) 0Bh, Asynchronous Event Configuration |
+| CDW10 | 30:08 | Reserved in this checker |
+| CDW10 | 31 | Save (SV) |
+| CDW11 | 07:00 | SMART / Health Critical Warnings (SHCW) enable byte |
+| CDW11 | 31:08 | Notice enable bits, at OAES bit positions |
+| Completion DW0 | 31:00 | Get Features returns the selected mask; this twin's Set also returns the new mask |
+
+Set Features is an Admin command, submitted on the Admin Submission Queue with its completion on the Admin Completion Queue. The payload is one dword with two different halves: a byte that mirrors a log-page field, and a sparse set of notice bits whose positions are inherited from a capability field in Identify Controller. In the twin the opcode is packed into `cdw14` (a labelled twin encoding — in a real command the opcode is CDW0 bits 07:00), CDW10 and CDW11 keep their real layouts, and Get Features returns the selected mask in completion DW0; the supported-capabilities select returns the usual DW0 with bit 0 saveable, bit 1 namespace-specific, and bit 2 changeable. A wrong opcode aborts Invalid Command Opcode (01h, SCT 0); 0Ah here is not a near-miss, it is Get Features, and the fault program uses it as the wrong-opcode case for Set and 09h as the wrong-opcode case for Get. Reserved fields abort Invalid Field in Command (02h, SCT 0), and so does an FID other than 0Bh in this checker: 0Ah (Write Atomicity Normal, the previous topic) and 0Ch (Autonomous Power State Transition, the next feature) are real features, simply not this one, and the twin labels that scope decision rather than claiming the controller would reject its neighbours.
+
+### 2. The low byte: SMART / Health Critical Warnings, mirroring the log
+
+| CDW11 bit | Critical warning it subscribes to |
+| --- | --- |
+| 0 | Available spare below threshold |
+| 1 | Temperature above or below threshold |
+| 2 | NVM subsystem reliability degraded |
+| 3 | Media placed in read-only mode |
+| 4 | Volatile memory backup device failed |
+| 5 | Persistent memory region read-only or unreliable |
+| 7:06 | Reserved in this twin |
+
+The SHCW byte determines whether an asynchronous event notification is sent for the corresponding Critical Warning bit in the SMART / Health Information log: set the enable bit and the controller reports when that warning bit sets in the log; clear it and the same warning is recorded in the log but never pushed to the host. The byte-for-byte mirror is the point — host code can take the log's Critical Warning byte, AND it with the mask it configured, and know exactly which warnings it asked to hear about — and it is also the trap, because the two reserved top bits of the log byte are reserved in the mask too, so copying a raw log byte into CDW11 without masking can fault. When a subscribed warning fires, the event is a SMART / Health Status event (AER type 1h) pointing at the SMART / Health log (LID 02h), and reading that log is what clears it; the twin models the latch explicitly as `pending_smart`, set by `EVENT_SMART` and cleared only by `CLEAR_SMART_LOG`. Masking a warning off after it has latched stops new reports but does not clear the latch — the independent checker originally asserted pending must be a subset of the current mask, the trace refuted it, and the corrected invariant (pending is a subset of the supported SHCW bits, cleared by the log read) is the one this topic teaches.
+
+### 3. The notice bits: same positions as OAES, doubly gated
+
+| CDW11 / OAES bit | Notice event |
+| --- | --- |
+| 8 | Attached Namespace Attribute Changed |
+| 9 | Firmware Activation Starting |
+| 10 | Telemetry Log Changed |
+| 11 | Asymmetric Namespace Access Change |
+| 12 | Predictable Latency Event Aggregate Log Change |
+| 13 | LBA Status Information Alert |
+| 14 | Endurance Group Event Aggregate Log Page Change |
+| 27 | Zone Descriptor Changed |
+| 31 | Discovery Log Page Change |
+
+Optional notices are doubly gated, as the AER topic established: Identify Controller OAES (Optional Asynchronous Events Supported) advertises which optional events the controller supports, and this feature's CDW11 bits at the same positions control which of them the host wants reported. A notice is reported only when both bits are set — support without subscription is silence, and subscription without support is, in this twin's labelled rule, an Invalid Field in Command (02h) that changes nothing, which is the behaviour a host must be ready for in the field. The asymmetry between the halves matters: OAES bits 07:00 are reserved, so the SHCW byte has no capability bit to probe. There is no Identify field that says "temperature-warning events are supported"; the subscription itself is the probe, and a controller that cannot honour an SHCW subscription can only say so by rejecting the Set Features command. Host code that bundles SHCW bits and notice bits into one mask therefore needs a fallback: if the combined subscription is rejected with Invalid Field, retry with the notice-only mask so the namespace and firmware events are not lost with the SMART subscription, then confirm what actually stuck with a Get Features read-back. The twin's minimal preset walks exactly that path (section 10).
+
+### 4. Three presets: baseline, minimal, rich
+
+| Preset | OAES | SHCW supported | Saveable | Default mask |
+| --- | --- | --- | --- | --- |
+| 1 baseline | bits 8, 9, 11 (`0000_0B00h`) | bits 0–4 (`1Fh`) | yes | `0000_0303h` (spare, temperature, namespace, firmware) |
+| 2 minimal | none | bits 0, 1 (`03h`) | no | `0000_0000h` |
+| 3 rich | bits 8–14, 27, 31 (`8800_7F00h`) | bits 0–5 (`3Fh`) | yes | `0000_0B3Fh` (all warnings, namespace, firmware, ANA) |
+
+The presets are labelled twin configurations, not claims about any real controller: they exist so every gating combination is reachable — a notice supported but not enabled (ANA in baseline before the host subscribes), a notice enabled in the mask the host wants but not supported (telemetry and discovery in baseline), an SHCW bit supported but masked (reliability-degraded in baseline), an SHCW bit not supported at all (the PMR bit in baseline, everything above temperature in minimal), and a feature that is not saveable (minimal). `CONFIG` loads a preset with current = saved = default, pending cleared, counters cleared; `CONFIG` mode 0 aborts 02h. The known-bit mask of the twin is bits {0–5, 8–14, 27, 31} (`8800_7F3Fh`, fifteen bits); any other CDW11 bit — the SHCW reserved bits 6 and 7, or notice positions this twin does not define such as 15 and 30 — is treated as reserved and aborts 02h, labelled as a twin scope decision because later specification revisions define further notice bits and a real controller may accept them.
+
+### 5. Reporting: enabled and supported, or silence
+
+The twin turns the gating rules into two stimulus ops with one outcome each. `EVENT_SMART` presents a Critical Warning byte; the reported set is the bitwise AND of that byte with the current mask's low byte, reported bits latch into `pending_smart`, the completion DW0 carries the reported byte, and the outcome is 1 when anything reported and 0 when a non-zero warning was gated off entirely (counted as dropped). `EVENT_NOTICE` presents one bit number; it reports — DW0 carrying that single bit, outcome 1 — only when the bit is set in the current mask and supported (OAES for notice bits, the supported SHCW byte for bits below 8), and otherwise drops with DW0 zero and outcome 0. Two consequences are worth stating plainly. First, a dropped event is not an error: the stimulus completes successfully, because in the real system nothing completes at all — the host simply never learns the condition occurred until it polls the log. Second, persistent conditions re-report: a temperature warning that stays set will fire again on the next outstanding AER after the log read clears the latch, which is why the specification guidance is to mask the event (clear its enable bit through this feature) or move the threshold before re-arming an AER, rather than draining completions in a tight loop. The mask is the flow-control knob, and this feature is where it lives.
+
+### 6. Saveable is a controller property here; SV saves the mask
+
+Whether the mask survives a reset is discovered per controller through Get Features SEL=3 bit 0, exactly as with the neighbouring features. With SV set on a saveable controller, the new mask becomes both current and saved, and `RESET` in the twin restores current from saved; with SV set where the feature is not saveable, the command aborts Feature Identifier Not Saveable (0Dh, SCT 1) and changes nothing; where it is not saveable, reset restores the default mask, so a subscription made only in the current value is lost across the reset and the host must re-subscribe during initialisation — which is what real drivers do, rebuilding the mask from OAES on every probe rather than trusting persistence. The fault program pins the validation order around SV: an unsupported enable and a reserved bit each abort 02h even when SV is also set on the non-saveable preset, so SV/saveable is checked last, after opcode, reserved fields, FID, known-bit mask, and supported enables. A host that sees 0Dh therefore knows the mask itself was acceptable and only the save was refused, and can retry the identical mask with SV clear.
+
+### 7. Get Features: current, default, saved, supported
+
+SEL 0, 1, and 2 return the current, default, and saved masks in DW0; SEL 3 returns the supported-capabilities dword (bit 0 saveable, bit 1 namespace-specific — clear here, this is a controller feature — bit 2 changeable). SEL values above 3 abort 02h in this twin, as do a non-zero CDW11 and reserved CDW10 bits 31:11. The read-back is not ceremony: after the notice-only fallback retry, after a reset, and after any mask change made by another host or a management controller, SEL 0 is the only way to know which subscriptions are actually in force, and the worked example uses it after every restore. Error completions in the twin return the unchanged current mask in DW0 (a labelled twin shape), which makes "the failed Set changed nothing" directly assertable in the trace instead of inferred from a follow-up Get.
+
+### 8. What the mask does not do
+
+Three non-goals keep the checker honest. The mask does not create events: enabling the telemetry notice bit does not generate a telemetry log, and enabling a warning bit does not set the warning — it only subscribes. The mask does not gate the always-reported classes: error events (invalid doorbell writes and their kin) are not controlled by this feature, and the AER topic modelled them as always reported. And the mask is not the AER limit: how many Asynchronous Event Requests may be outstanding is AERL in Identify Controller, a separate knob with its own status code, proved in the AER topic. A checker that conflates subscription, support, and outstanding-request limits will pass masks that a real controller rejects and reject sequences a real host depends on; this topic keeps the three apart and proves only the subscription.
+
+### 9. The twin and the DUT
+
+The Python twin (`nvme_aecfg_model.py`) and the SystemVerilog DUT (`nvme_aecfg` in `tb_dut_nvme_aecfg.sv`, synthesizable subset) implement the same eight ops with span 3 cycles and a registered one-cycle `done_o` pulse. The 8-byte unit carries DW0, outcome, flags (bit 0 reported, bit 1 pending non-zero, bit 2 saveable), `pending_smart`, and mode; `outstanding_o` is the population count of the current mask, `pending_o` is `pending_smart`, and `active_o` is the last outcome. The 64-byte summary carries mode, saveable, pending, outcome, current, saved, default, OAES, the supported SHCW byte, the known-bit mask, eight counters (set-ok, saved, SV-reject, invalid, get-ok, SMART-reported, notice-reported, dropped), and the 09h/0Bh stamp with zero padding. The independent checker (`nvme_aecfg_checker.py`) parses the trace units from their byte shapes rather than twin internals and asserts the host-visible invariants: every stored mask contains only known, supported bits; pending warnings are supported SHCW bits; status codes come only from {01h, 02h, 0Dh} with the right SCT; a successful Set returns the mask written; each Get select returns its own value; event DW0s are subsets of the stimulus; summary fields, counters, stamp, and padding are exact. It then proves its teeth by flipping one byte at a time across every unit and summary and requiring the invariant check to catch the mutation.
+
+### 10. Worked example: subscribe, gate, fall back, save and restore
+
+Baseline preset: OAES `0000_0B00h`, SHCW supported `1Fh`, default and current `0000_0303h` — spare and temperature warnings plus namespace-attribute and firmware-activation notices. A temperature warning (Critical Warning byte `02h`) reports with DW0 `02h` and latches pending `02h`; a reliability-degraded warning (`04h`) is supported but not enabled, so it drops silently with outcome 0; reading the SMART log (LID 02h) clears the latch. A namespace-attribute notice (bit 8) reports; an ANA notice (bit 11) is supported by OAES but not yet enabled and drops. The host then sets `0000_0B03h` with SV — adding ANA — the ANA notice now reports with DW0 `0000_0800h`, masking everything off with a zero mask makes a spare-plus-temperature warning byte (`03h`) silent, and reset restores the saved `0000_0B03h`, confirmed by a SEL 0 read-back. On the minimal preset (no OAES, SHCW `03h`, not saveable, default zero) the bundled subscription `0000_0103h` is rejected 02h because the namespace bit has no OAES support; the notice-free retry `0000_0003h` succeeds, both warnings report together, an SV save attempt aborts 0Dh SCT 1, and reset falls back to the default zero mask. On the rich preset the host enables every known bit at once, `8800_7F3Fh` (fifteen subscriptions, population count 15), walks notice bits 0, 5, 8, 10, 14, 27, and 31 — telemetry, endurance-group, zone-descriptor, and discovery included — fires all six warnings (`3Fh`) in one byte, narrows to temperature-plus-discovery `8000_0002h`, and reset restores the saved all-known mask. The stress program then mixes 64 seeded (seed 506) random mask writes, selects, warning bytes, notice bits, log reads, and resets on the rich preset, and the fault program walks wrong opcodes, neighbour FIDs 0Ah and 0Ch, reserved SHCW bits 6 and 7, unknown notice bits 15 and 30, unsupported telemetry/discovery/PMR enables, reserved CDW10 and cdw14 fields, SEL 4 and 7, a non-zero Get CDW11, `CONFIG` mode 0, an over-wide warning byte, reserved and out-of-range notice bit numbers, a wrong clearing LID, an unknown op, and the paired faults that pin the validation order.
+
+### 11. Verification results — and what is not claimed
+
+The Python twin runs clean 51, stress 66 (seed 506), and faults 33, for 150 ops and 450 cycles at span 3. The independent checker validates all 150 trace units with 0 invariant violations and catches 1455 of 1480 single-byte mutations (the survivors are flips that land on another legal value of a field the invariants deliberately do not pin, such as an outcome byte moving between legal codes on an op whose DW0 shape is unchanged). The DUT and the formal wrapper are lint-clean under Verilator 5.020 with `-Wall`, and the simulation replay under Icarus Verilog 12.0 compares error, code, SCT, unit length, population count, pending, outcome, mode, and the full unit bytes for all 150 ops with 0 mismatches. The formal wrapper (`tb_formal_nvme_aecfg.sv`) carries two assumes (reset first, `op_start` only when idle), flat implication-style assertions at `done_o` — status-code and SCT shapes, a successful Set returning exactly the known-bit mask written under FID 0Bh and opcode 09h, SEL 3 returning only capability bits, event DW0s subset of the stimulus, the summary stamp and zero padding — and covers for a successful Set, the 0Dh verdict, a reported SMART event, a dropped notice, and a log clear; the SBY file stages a depth-48 proof (16 ops at span 3). SBY and Yosys are not installed in this environment, so the proof is staged only and no proof verdict is claimed anywhere in this topic; the run script says so and exits non-zero rather than pretending.
+
+### 12. Pitfalls
+
+- **Treating silence as a lost interrupt.** A clear enable bit, a clear OAES bit, and a masked persistent condition all present identically: nothing arrives. Read back SEL 0 and compare against OAES before debugging the completion path.
+- **Probing SHCW support through OAES.** OAES bits 07:00 are reserved; there is no capability bit for the warning byte. The subscription is the probe, and the notice-only retry after an Invalid Field rejection is the fallback that keeps namespace and firmware events alive.
+- **Copying the log byte into CDW11.** Critical Warning bits 7:06 are reserved in both places; an unmasked copy can fault the whole subscription, notices included.
+- **Bundling without a fallback.** One unsupported bit rejects the entire mask and changes nothing. Hosts that set SHCW and notice bits in a single write must be ready to retry reduced, then verify with Get Features.
+- **Expecting mask-off to clear a latch.** Clearing an enable bit stops new reports; a warning already latched clears when the SMART / Health log is read. Re-arming an AER against a still-set persistent condition without masking or moving the threshold is a completion tight loop.
+- **Trusting persistence.** Where the feature is not saveable, SV aborts 0Dh and reset restores the default. Rebuild and re-apply the mask during initialisation; use SEL 3 to learn saveable, never assume it.
+- **Shifting the notice bits.** Notice enables sit at OAES positions (namespace is bit 8, discovery is bit 31), not packed above the SHCW byte. A packed encoding subscribes to the wrong events or faults on unknown bits — and bit 31 makes the mask look negative in signed host code, which is a printing bug, not a device bug.
+- **Single-fault-only error testing.** Without paired faults, any validation order passes, including unsupported-enable versus SV, which decide between 02h and 0Dh. Pin the order your implementation chose.
+
+### Summary
+
+Set Features Asynchronous Event Configuration (Admin opcode 09h, FID 0Bh) is the host's subscription mask for asynchronous events: CDW11 bits 07:00 are the SMART / Health Critical Warnings enable byte mirroring the log's Critical Warning byte (spare, temperature, reliability degraded, read-only, volatile-memory backup, PMR read-only, with bits 7:06 reserved), the notice enable bits sit at the Identify Controller OAES positions (8 namespace attribute, 9 firmware activation, 10 telemetry log, 11 ANA change, 12 predictable-latency, 13 LBA status, 14 endurance-group, 27 zone descriptor, 31 discovery log), a notice reports only when both the OAES support bit and the enable bit are set while the SHCW byte has no OAES capability bit at all — so the subscription itself is the probe and a notice-only retry after an Invalid Field in Command (02h) rejection is the host fallback — latched warnings clear on the SMART / Health log read rather than on mask-off, persistent conditions re-report until masked or re-thresholded, saveable is discovered through Get Features SEL=3 with SV saving the mask where saveable and aborting Feature Identifier Not Saveable 0Dh SCT 1 where it is not, and under this topic's labelled twin rules — a fifteen-bit known mask, unsupported enables rejecting the whole write, three presets, and a pinned validation order — the behaviour is proved with a Python twin over 150 ops, an independent checker catching 1455 of 1480 byte mutations, an original SystemVerilog DUT that is Verilator-lint-clean and Icarus-replayed at 150 ops with 0 mismatches, and a formal wrapper staged for SBY at depth 48 with the proof verdict honestly not claimed because sby/yosys are absent from this environment.
+
+### Sources
+
+- NVM Express Base Specification, Set Features / Get Features commands (Admin opcodes 09h / 0Ah), Asynchronous Event Configuration feature (FID 0Bh) CDW11 layout, Identify Controller OAES, SMART / Health Information log Critical Warning byte, Asynchronous Event Request event types and clearing log pages.
+- libnvme `nvme_features_async_event_config_flags` enumeration (SHCW and notice flag names and order).
+- Linux NVMe host discussion of SMART / Health AEN subscription (November 2026): SHCW bits have no OAES capability field, an Invalid Field rejection falls back to the notice-only mask, and the SMART log read clears the latched event before the AER is re-armed.
+
+### Code
+
+```systemverilog
+<!-- NVME-AECFG-VERBATIM:tb_formal_nvme_aecfg.sv -->
+```
+
+```systemverilog
+<!-- NVME-AECFG-VERBATIM:tb_nvme_aecfg.sby -->
+```
+
+```sh
+<!-- NVME-AECFG-VERBATIM:run_sby_nvme_aecfg.sh -->
+```
+
+```python
+<!-- NVME-AECFG-VERBATIM:nvme_aecfg_model.py -->
+```
+
+```python
+<!-- NVME-AECFG-VERBATIM:formal_nvme_set_features_asynchronous_event_configuration_verification_model.py -->
+```
+
+```python
+<!-- NVME-AECFG-VERBATIM:nvme_aecfg_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-AECFG-VERBATIM:tb_dut_nvme_aecfg.sv -->
+```
+
+```systemverilog
+<!-- NVME-AECFG-VERBATIM:tb_sim_nvme_aecfg.sv -->
+```
+
+## Formal NVMe Set Features Autonomous Power State Transition verification — proving the Set Features command (Admin opcode 09h) with Feature ID 0Ch, the Autonomous Power State Transition Enable (APSTE) bit and the transition table, and the testbench for proving autonomous power-state transitions with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Autonomous Power State Transition verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+Formal NVMe Set Features Autonomous Power State Transition verification (topic #507) proves the feature that lets a controller drop itself into a deeper, non-operational power state after it has been idle long enough, without the host issuing a command at the moment of the transition. It follows Asynchronous Event Configuration (topic #506, FID 0Bh) in Feature ID order; this topic is Set Features with Feature ID 0Ch, Autonomous Power State Transition (APST): one enable bit, APSTE, plus a table that says, for each power state, how long the controller must sit continuously idle (ITPT, in milliseconds) before it autonomously moves to a named deeper state (ITPS). Reach for it whenever a drive's idle power is wrong in either direction — never sleeping, so idle power stays high, or sleeping too eagerly, so the first command after a pause pays a long exit latency — because both failures live in this table: a clear APSTE, an ITPT of zero, a target state that is operational rather than non-operational, or an ITPT so short that ordinary think-time between commands triggers a transition the workload then has to wake from. The DUT is `nvme_apst`, an original checker written for the wiki — no copied IP — holding the current, saved, default, and staged transition tables, the three APSTE values, the current power state, and the last idle/wake outcome, and answering eight op kinds: `SET_APST` (the command under test, committing the staged table with a new APSTE), `CONFIG` (test-only preset load), `GET_APST` (Get Features, opcode 0Ah), `SET_ENTRY` (twin staging op for one table entry), `IDLE` (twin stimulus: a continuous idle interval in milliseconds), `SUMMARY` (a 64-byte twin state block), `RESET`, and `WAKE` (twin stimulus: activity arriving while non-operational).
+
+### 1. Command shape: Set Features, FID 0Ch, one enable bit plus a data structure
+
+| Field | Bits | Meaning |
+| --- | --- | --- |
+| CDW0 | 07:00 | Opcode 09h (Admin command set) |
+| CDW10 | 07:00 | Feature Identifier (FID) 0Ch, Autonomous Power State Transition |
+| CDW10 | 30:08 | Reserved in this checker |
+| CDW10 | 31 | Save (SV) |
+| CDW11 | 00 | Autonomous Power State Transition Enable (APSTE) |
+| CDW11 | 31:01 | Reserved |
+| Data structure | 256 bytes | 32 transition entries, one per power state (section 2) |
+| Completion DW0 | 00 | Get Features returns APSTE in bit 0, with the table as data |
+
+Set Features is an Admin command, submitted on the Admin Submission Queue with its completion on the Admin Completion Queue. APST is one of the features whose value is too large for a dword: CDW11 carries only the APSTE bit, and the transition table travels as a 256-byte data structure with the command. In the twin the opcode is packed into `cdw14` (a labelled twin encoding — in a real command the opcode is CDW0 bits 07:00), CDW10 and CDW11 keep their real layouts, and the table is staged one entry at a time through the twin `SET_ENTRY` op and committed whole by `SET_APST`, so a half-written table is never the current table. Get Features returns the selected APSTE in completion DW0 bit 0 plus the table; the supported-capabilities select returns the usual DW0 with bit 0 saveable, bit 1 namespace-specific (clear here, this is a controller feature), and bit 2 changeable. A wrong opcode aborts Invalid Command Opcode (01h, SCT 0); 0Ah here is not a near-miss, it is Get Features, and the fault program uses it as the wrong-opcode case for Set and 09h as the wrong-opcode case for Get. Reserved fields abort Invalid Field in Command (02h, SCT 0), and so does an FID other than 0Ch in this checker: 0Bh (Asynchronous Event Configuration, the previous topic) and 0Dh are simply not this feature, and the twin labels that scope decision rather than claiming the controller would reject its neighbours. CDW11 bits 31:01 are reserved, so the only legal CDW11 values are 0 and 1 — a host that packs a timeout or a state number into CDW11 has confused APST with the Power Management feature (section 7) and faults.
+
+### 2. The transition table: 32 entries, ITPT and ITPS per power state
+
+| Entry bits | Field | Meaning |
+| --- | --- | --- |
+| 07:03 | ITPS | Idle Transition Power State: the state entered after the idle interval |
+| 02:00 | Reserved | Must be zero in this twin |
+| 31:08 | ITPT | Idle Time Prior to Transition: continuous idle milliseconds before transitioning, 24-bit |
+| 63:32 | Reserved | Upper dword of each 64-bit entry |
+
+The data structure holds one 64-bit entry per power state, 32 entries for the 32 architected states PS0 through PS31, and the entry indexed by the current state is the rule for leaving that state. ITPT is a duration of continuous idleness, not a deadline and not a total: any activity restarts the idle interval, and the transition fires only when the controller has been idle longer than ITPT. ITPT of zero disables the autonomous transition for that state — the state is a resting place the controller leaves only when the host acts — and ITPS names the destination, which is a non-operational power state: autonomous transitions go to states where the controller does not process commands, because the whole point is to trade wake-up latency for idle power. The twin models the first eight states only (a labelled scope rule: presets have NPSS at most 7, so PS0 to PS7), its table unit is 64 bytes (8 entries of 64 bits, high dword zero) instead of the real 256 bytes, and it pins three entry rules a host table must satisfy anyway: a disabled entry (ITPT zero) carries ITPS zero, an enabled entry's ITPS is within NPSS and non-operational, and ITPS is strictly deeper than the entry's own index, which also forbids a self-transition. Entry encoding is worth one worked number: 100 ms to PS3 is ITPT 100 at bits 31:08 and ITPS 3 at bits 07:03, the low dword `0000_6418h`; 2000 ms to PS4 is `0007_D020h`. A checker that shifts ITPS to bits 04:00 or ITPT to bits 31:16 will accept tables a real controller reads completely differently, which is why the fault program includes the reserved-bit and target-state cases individually.
+
+### 3. Power states: APSTA, NPSS, and the Power State Descriptors
+
+Whether APST exists at all is advertised in Identify Controller: APSTA (byte 265, bit 0) indicates the controller supports autonomous power state transitions, and a host must not program the feature where APSTA is clear. NPSS (Number of Power States Support) says how many states the controller implements beyond PS0, so valid state numbers run PS0 through PS(NPSS), and the Power State Descriptors describe each one: whether it is operational or non-operational (the NOPS indication), its entry latency ENLAT and exit latency EXLAT, and its power. The operational/non-operational line is the load-bearing distinction for APST: operational states still process commands (at reduced performance or power), non-operational states do not, and an autonomous transition targets a non-operational state, so the descriptor set — not the state number alone — decides which ITPS values are legal destinations. ENLAT and EXLAT are the price list: entering a deep state costs ENLAT, the first command afterwards waits EXLAT, and a table that ignores them optimises idle watts by spending foreground latency. The twin's three presets are labelled configurations, not claims about any real controller, chosen so every combination is reachable: preset 1 baseline has NPSS 4 with non-operational states PS3 and PS4, is saveable, defaults APSTE to 1, and enables PS0, PS1, and PS2 at 100 ms to PS3 plus PS3 at 2000 ms to PS4, with PS4 disabled (four enabled entries); preset 2 minimal has NPSS 2 with only PS2 non-operational, is not saveable, defaults APSTE to 0, and has an all-zero table; preset 3 rich has NPSS 7 with PS4 through PS7 non-operational, is saveable, defaults APSTE to 1, and chains PS0 to PS3 at 50 ms to PS4, PS4 at 500 ms to PS5, PS5 at 2000 ms to PS6, and PS6 at 10000 ms to PS7, with PS7 disabled (seven enabled entries). `CONFIG` loads a preset with current, saved, default, and staged all equal, current state PS0, counters cleared; `CONFIG` mode 0 aborts 02h.
+
+### 4. How the host programs it: latency tolerance bounds the table
+
+The host policy that fills this table in practice, as the Linux NVMe host does it, is a latency-budget calculation, not a fixed table. The host knows the platform's latency tolerance — how much added wake-up delay is acceptable, from power-management quality-of-service constraints — and for each operational state it chooses a non-operational target whose entry plus exit latency (ENLAT + EXLAT from the descriptors) fits inside that tolerance, then picks an ITPT heuristic: long enough that brief pauses between commands do not trigger a transition whose wake-up the next command pays for, short enough that genuinely idle periods reach the deep state and save power. Deeper states get longer ITPT values, because their EXLAT is larger and the idle period must be more certainly real before spending it; that is exactly the shape of the rich preset's 50, 500, 2000, 10000 ms ladder, and of the baseline's 100 ms hop to PS3 followed by a 2000 ms hop to PS4. Where no non-operational state fits the latency tolerance, or the platform asks for no autonomous transitions, the host disables the feature by clearing APSTE (CDW11 zero) rather than zeroing every entry, because APSTE is the single switch and the table can stay programmed for when tolerance loosens. Two consequences matter for verification. First, the table is host policy, so a checker must validate its shape (targets non-operational, within NPSS, reserved bits zero) and never its wisdom — a 10 ms ITPT to the deepest state is legal even when it is a bad idea. Second, the table is reprogrammed when tolerance changes, so Set Features APST is not a probe-time-only command; current, saved, and default values genuinely diverge in the field, which is what section 6 proves.
+
+### 5. Idle and wake semantics: strictly longer than ITPT, activity restarts the clock
+
+The transition rule has three conditions and the twin's `IDLE` stimulus states them exactly: APSTE is set, the current state's entry is enabled (ITPT non-zero), and the continuous idle interval strictly exceeds ITPT. The boundary is the point most implementations and most testbenches get wrong: idle exactly equal to ITPT does not transition, ITPT plus one millisecond does, and the clean program checks both sides of the boundary at 100 and 101 ms, at 2000 and 2001 ms, and at 50 and 51 ms. Because the destination state has its own entry, transitions chain: PS0 idles past 100 ms into PS3, then a further continuous 2001 ms in PS3 carries it to PS4, and the rich preset walks the full PS0 to PS4 to PS5 to PS6 to PS7 ladder, where the disabled PS7 entry (ITPT zero) is the floor — no idle interval, however long, moves the controller further. With APSTE clear the same idle intervals do nothing at all, which is the disable path of section 4, and an idle interval in an operational state whose entry is disabled likewise stays put. Activity is the inverse: a command arriving while the controller is non-operational wakes it, paying that state's EXLAT before the command completes; the twin models wake as a return to PS0 with outcome 2 (a labelled twin rule for the destination state), a wake stimulus in an operational state is a no-op with outcome 0, and after waking, the idle clock restarts from zero, so the next transition needs a fresh full ITPT of continuous idleness. The outcome encoding is 0 stayed or no-op, 1 transitioned, 2 woke, and `IDLE`/`WAKE` return the resulting power state in DW0 so the trace asserts the destination, not just that something happened.
+
+### 6. Get Features, saveable, and what survives a reset
+
+SEL 0, 1, and 2 return the current, default, and saved APSTE in DW0 bit 0 with the corresponding table as data; SEL 3 returns the supported-capabilities dword (bit 0 saveable, bit 1 namespace-specific clear, bit 2 changeable). SEL values above 3 abort 02h in this twin, as do a non-zero CDW11 and reserved CDW10 bits 31:11. Whether the APSTE-plus-table survives a reset is discovered per controller through SEL 3 bit 0: with SV set on a saveable controller, the committed table and APSTE become both current and saved, and `RESET` in the twin restores current from saved, restages the staged table from the restored current, and returns to PS0; with SV set where the feature is not saveable, the command aborts Feature Identifier Not Saveable (0Dh, SCT 1) and changes nothing, staged table included, so the host can retry the identical commit with SV clear; where it is not saveable, reset restores the default table and APSTE, so a table programmed only in the current value is lost across the reset and the host reprograms it during initialisation, which is what real drivers do when latency tolerance is re-evaluated at probe. The staged-table discipline is what makes the save semantics testable: `SET_ENTRY` changes only the staged copy, a Get SEL 0 after staging still returns the old current table, `SET_APST` commits staged table and APSTE atomically, and only then do idle transitions follow the new entries. The fault program pins the validation order around SV: a reserved CDW11 bit and a wrong FID each abort 02h even when SV is also set on the non-saveable preset, so SV/saveable is checked last, after opcode, reserved fields, and FID; a host that sees 0Dh therefore knows the commit itself was acceptable and only the save was refused. Error completions in the twin return the unchanged current APSTE in DW0 with an 8-byte unit (a labelled twin shape), which makes a failed Set changed nothing directly assertable instead of inferred from a follow-up Get.
+
+### 7. What APST does not do
+
+Three neighbouring mechanisms are easy to confuse with APST and the checker keeps them apart. APST is not the Power Management feature (FID 02h): that feature is the host explicitly requesting a specific power state now, operational or not, while APST is the host programming rules under which the controller later moves itself; a driver that wants the drive asleep immediately uses FID 02h, and a driver that wants it to fall asleep when idle uses APST, and neither substitutes for the other. APST is not PCIe ASPM: ASPM governs the PCIe link's low-power states, a different layer with its own latencies, and a controller can be in a deep APST state with the link up or link-down with the controller operational; conflating the two produces latency budgets that double-count or miss EXLAT entirely. And APST is not host runtime power management: runtime PM is the host deciding a device is idle and suspending it from the host side, while APST is the device deciding for itself under host-programmed rules, which is precisely why it works when the host itself is asleep and issuing nothing. A checker that conflates explicit state requests, link states, host suspension, and autonomous transitions will pass tables a real controller rejects and reject sequences a real host depends on; this topic proves only the autonomous rule.
+
+### 8. The twin and the DUT
+
+The Python twin (`nvme_apst_model.py`) and the SystemVerilog DUT (`nvme_apst` in `tb_dut_nvme_apst.sv`, synthesizable subset) implement the same eight ops with span 3 cycles and a registered one-cycle `done_o` pulse. A successful `SET_APST` and `GET_APST` SEL 0 to 2 return the 64-byte table unit (8 entries of 64 bits, high dword zero) with APSTE in the separate `dw0_o` register, because the unit carries the table rather than DW0; GET SEL 3 and the other ops except `SUMMARY` return an 8-byte unit of DW0, outcome, flags (bit 0 current APSTE, bit 1 current state non-operational, bit 2 saveable), current power state, and mode. The 64-byte summary carries mode, saveable, current state, outcome, current/saved/default APSTE, NPSS, the non-operational mask, enabled counts of the current and staged tables, a reserved zero byte, eight counters (set-ok, saved, SV-reject, invalid, get-ok, entry-ok, transitions, wakes), the 09h/0Ch stamp, two zero bytes, and the eight current-table entry low dwords. `outstanding_o` is the enabled-entry count of the current table, `pending_o` is the current power state, and `active_o` is the last outcome. The independent checker (`nvme_apst_checker.py`) parses the trace units from their byte shapes plus the op inputs rather than twin internals and asserts the host-visible invariants: every stored and staged entry is legal (reserved bits zero, disabled entries carry ITPS zero, enabled targets within NPSS, non-operational, and deeper than their index, entries past NPSS zero); status codes come only from 01h, 02h, and 0Dh with the right SCT; a successful Set returns the APSTE written with the committed table, each Get select returns its own APSTE and table, a staged entry reads back in DW0 and sits in the staged table, idle and wake DW0s equal the resulting state with transitions landing non-operational and wakes landing in PS0, and summary fields, counters, stamp, zero bytes, and table are exact. It then proves its teeth by flipping one byte at a time across every unit and summary and requiring the invariant check to catch the mutation.
+
+### 9. Worked example: boundary, chain, wake, stage, save, restore
+
+Baseline preset: NPSS 4, non-operational PS3 and PS4, saveable, APSTE 1, entries 100 ms to PS3 for PS0 to PS2 (`0000_6418h`), 2000 ms to PS4 for PS3 (`0007_D020h`), PS4 disabled, four enabled entries. An idle interval of exactly 100 ms stays in PS0 with outcome 0; 101 ms transitions to PS3 with outcome 1; exactly 2000 ms in PS3 stays; 2001 ms chains to PS4; 99999 ms in PS4 goes nowhere because its entry is disabled. Wake returns to PS0 with outcome 2, and a second wake in PS0 is a no-op. Clearing APSTE makes a 100000 ms idle interval a no-op; setting APSTE again restores the 101 ms transition to PS3. Then the staged-table path: staging PS0 as 10 ms to PS4 (`0000_0A20h`) leaves a Get SEL 0 returning the old 100 ms entry, committing with SV makes 10 ms stay and 11 ms jump straight to PS4, staging PS0 as 5 ms to PS3 (`0000_0518h`) and committing with APSTE clear and no save shows up in Get SEL 0, and reset restores the saved APSTE 1 with the 10 ms to PS4 entry, confirmed by Get SEL 0 and SEL 2 agreeing. On the minimal preset (NPSS 2, only PS2 non-operational, not saveable, APSTE 0, zero table) staging PS0 as 100 ms to PS2 (`0000_6410h`) and committing with SV aborts 0Dh SCT 1 and changes nothing; the same commit with SV clear succeeds, 101 ms idle reaches PS2, wake returns to PS0, and reset falls back to the default APSTE 0 and zero table, after which 1000 ms idle does nothing. On the rich preset the ladder runs 50 ms stay, 51 ms to PS4, 500 ms stay, 501 ms to PS5, 2001 ms to PS6, 10001 ms to PS7, 99999 ms nowhere, wake to PS0, with seven enabled entries throughout. The stress program then mixes 64 seeded (seed 507) random entry stagings, commits, selects, idle intervals, wakes, and resets on the rich preset, ending with counters set-ok 14, saved 5, get-ok 8, entry-ok 11, transitions 7, wakes 3; the fault program walks wrong opcodes, neighbour FIDs 0Bh and 0Dh, reserved CDW10, CDW11, and cdw14 fields, SEL 4 and 7, a non-zero Get CDW11, `CONFIG` mode 0, an entry index past NPSS, entry reserved bits, staging reserved fields, a disabled entry carrying ITPS, an ITPS past NPSS, an operational ITPS, self-transition entries at PS3 and PS4, malformed idle and wake stimuli, an unknown op, and the paired faults that pin the validation order.
+
+### 10. Verification results — and what is not claimed
+
+The Python twin runs clean 58, stress 66 (seed 507), and faults 37, for 161 ops and 483 cycles at span 3; the clean program's single error is the minimal preset's 0Dh save rejection, the stress program has no errors, and the fault program's 33 errors split 3 Invalid Command Opcode (01h), 29 Invalid Field in Command (02h), and 1 Feature Identifier Not Saveable (0Dh, SCT 1). The independent checker validates all 161 trace units with 0 invariant violations and catches 3696 of 3696 single-byte mutations. The DUT and the formal wrapper are lint-clean under Verilator 5.020 with `-Wall`, and the simulation replay under Icarus Verilog 12.0 compares error, code, SCT, unit length, enabled count, current state, outcome, mode, DW0, and the full unit bytes for all 161 ops with 0 mismatches. The formal wrapper (`tb_formal_nvme_apst.sv`) carries two assumes (reset first, `op_start` only when idle), flat implication-style assertions at `done_o` — unit-length shapes per op, status-code and SCT shapes, a successful Set committing exactly the APSTE written under FID 0Ch and opcode 09h with zero high dwords in the table unit, SEL 3 returning only capability bits, a staged entry reading back in DW0, idle/wake DW0 equal to the resulting state with transitions landing deeper than PS0 and wakes landing in PS0, the summary stamp and zero bytes — and covers for a successful Set, the 0Dh verdict, an idle transition, a wake, a staged entry, and a SEL 3 read; the SBY file stages a depth-48 proof (16 ops at span 3). SBY and Yosys are not installed in this environment, so the proof is staged only and no proof verdict is claimed anywhere in this topic; the run script says so and exits non-zero rather than pretending.
+
+### 11. Pitfalls
+
+- **Treating ITPT as a deadline or a total.** ITPT is continuous idleness: activity restarts the interval. A table tuned against cumulative idle will transition far later in the field than on the bench, or never.
+- **Getting the boundary wrong.** Idle exactly equal to ITPT does not transition; strictly longer does. Test both sides of every ITPT value, as the clean program does at 100/101, 2000/2001, and 50/51 ms.
+- **Targeting an operational state.** Autonomous transitions go to non-operational states; which states those are comes from the Power State Descriptors (NOPS), not from the state number. An ITPS that is operational, past NPSS, or not deeper than its own entry is a malformed table.
+- **Shifting the entry fields.** ITPS is bits 07:03 and ITPT is bits 31:08 of the low dword, with bits 02:00 and the whole high dword reserved. 100 ms to PS3 is `0000_6418h`, not a packed timeout-state pair in CDW11, whose only legal values are 0 and 1.
+- **Programming without APSTA.** APSTA (Identify Controller byte 265 bit 0) advertises APST support. Where it is clear there is no table to program, whatever NPSS says.
+- **Ignoring ENLAT and EXLAT.** A deep target with a short ITPT spends exit latency on ordinary pauses. Bound ENLAT plus EXLAT by the platform latency tolerance and lengthen ITPT for deeper states, as the host policy in section 4 does.
+- **Disabling by zeroing the table.** APSTE is the switch: clear it to disable, keep the table for when tolerance loosens. Zeroing entries destroys the policy and, with SV, the saved copy too.
+- **Trusting persistence.** Where the feature is not saveable, SV aborts 0Dh and reset restores the default table and APSTE. Learn saveable from Get Features SEL 3, reprogram at initialisation, and read back SEL 0 to confirm what is actually in force — remembering the staged table is never what Get returns.
+- **Confusing APST with its neighbours.** FID 02h Power Management is an explicit state request now, ASPM is the PCIe link, runtime PM is host-side suspension. APST is the device moving itself under host-programmed idle rules.
+- **Single-fault-only error testing.** Without paired faults, any validation order passes, including reserved-field versus SV, which decide between 02h and 0Dh. Pin the order your implementation chose.
+
+### Summary
+
+Set Features Autonomous Power State Transition (Admin opcode 09h, FID 0Ch) is the host programming the rules under which the controller puts itself to sleep: CDW11 bit 0 is APSTE with the rest reserved, the 256-byte data structure holds 32 entries whose low dword carries ITPS at bits 07:03 and ITPT (continuous idle milliseconds, 24-bit) at bits 31:08 with bits 02:00 and the high dword reserved, ITPT zero disables that state's transition, support is advertised by APSTA with NPSS and the Power State Descriptors (non-operational NOPS, ENLAT, EXLAT) defining the legal targets and their price, the host chooses non-operational targets whose entry plus exit latency fits the platform latency tolerance with ITPT lengthening for deeper states and disables through APSTE rather than by zeroing the table, the transition fires only when continuous idleness strictly exceeds ITPT and chains through each destination's own entry until a disabled entry floors it, activity wakes the controller at EXLAT cost, Get Features SEL 0/1/2 return current/default/saved APSTE and table while SEL 3 reports saveable with SV saving where saveable and aborting Feature Identifier Not Saveable 0Dh SCT 1 where it is not, APST is distinct from the FID 02h explicit Power Management request, PCIe ASPM, and host runtime PM, and under this topic's labelled twin rules — eight modelled states, a staged table committed atomically by Set, three presets, entry legality rules, and a pinned validation order — the behaviour is proved with a Python twin over 161 ops, an independent checker catching 3696 of 3696 byte mutations, an original SystemVerilog DUT that is Verilator-lint-clean and Icarus-replayed at 161 ops with 0 mismatches, and a formal wrapper staged for SBY at depth 48 with the proof verdict honestly not claimed because sby/yosys are absent from this environment.
+
+### Sources
+
+- NVM Express Base Specification, Set Features / Get Features commands (Admin opcodes 09h / 0Ah), Autonomous Power State Transition feature (FID 0Ch) CDW11 APSTE and 256-byte transition table (ITPS bits 07:03, ITPT bits 31:08), Identify Controller APSTA and NPSS, Power State Descriptors (NOPS, ENLAT, EXLAT), Power Management feature (FID 02h).
+- Linux NVMe host APST programming: non-operational targets chosen so entry plus exit latency fits the platform latency tolerance, ITPT heuristics lengthening for deeper states, and disabling through APSTE.
+
+### Code
+
+```systemverilog
+<!-- NVME-APST-VERBATIM:tb_formal_nvme_apst.sv -->
+```
+
+```systemverilog
+<!-- NVME-APST-VERBATIM:tb_nvme_apst.sby -->
+```
+
+```sh
+<!-- NVME-APST-VERBATIM:run_sby_nvme_apst.sh -->
+```
+
+```python
+<!-- NVME-APST-VERBATIM:nvme_apst_model.py -->
+```
+
+```python
+<!-- NVME-APST-VERBATIM:formal_nvme_set_features_autonomous_power_state_transition_verification_model.py -->
+```
+
+```python
+<!-- NVME-APST-VERBATIM:nvme_apst_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-APST-VERBATIM:tb_dut_nvme_apst.sv -->
+```
+
+```systemverilog
+<!-- NVME-APST-VERBATIM:tb_sim_nvme_apst.sv -->
+```
+
+## Formal NVMe Set Features Host Memory Buffer verification — proving the Set Features command (Admin opcode 09h) with Feature ID 0Dh, the Enable Host Memory (EHM) bit, Memory Return (MR) and the descriptor list, and the testbench for proving host memory is lent safely with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Host Memory Buffer verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+The Host Memory Buffer (HMB) feature is the one NVMe feature where the host lends the controller a piece of its own DRAM: the host allocates memory, describes it as a list of descriptors, and hands it over with Set Features (Admin opcode `09h`, Feature ID `0Dh`); the controller — typically a DRAM-less SSD keeping its flash-translation-layer tables there — then uses that memory exclusively until the host takes it back. Reach for this topic when you must prove the lending handshake itself: that ownership transfers exactly once on enable and exactly once on disable, that a malformed descriptor list can never be latched, and that Memory Return hands back the identical buffer after a reset or Runtime D3 exit. This is the formal companion to the earlier Host Memory Buffer verification topic: that one owns the feature survey, this one owns the proof — a Python twin, an independent checker, an original SystemVerilog DUT replayed against the twin, and a SymbiYosys (SBY) wrapper whose assertions state the ownership contract. What it is not: it does not check what the controller stores in the buffer (use of the host memory resources is vendor-specific), it is not the Controller Memory Buffer (the opposite direction, where the controller exposes its own memory), and it is not a fabrics feature — HMB is a PCIe-transport feature, so an NVMe over Fabrics testbench must not expect it.
+
+### 1. Command shape: Set Features, FID 0Dh, two bits plus an attributes buffer
+
+Set Features carries the Feature Identifier in `CDW10` bits 7:0 (`0Dh` here) and the Save bit in `CDW10` bit 31. For HMB, `CDW11` carries exactly two control bits: bit 0 is Enable Host Memory (`EHM`) and bit 1 is Memory Return (`MR`); bits 31:2 are reserved. That leaves three legal `CDW11` values — `00000000h` disables, `00000001h` enables with undefined contents, `00000003h` enables returning the previous buffer — and one combination that must be rejected, `00000002h` (`MR` set, `EHM` clear: return memory you are not being given). The allocation itself travels in a 4 KiB data buffer, the Host Memory Buffer Attributes structure: `HSIZE` (bytes 3:0, total size in 4 KiB units), `HMDLAL` (bytes 7:4, descriptor-list address low dword), `HMDLAU` (bytes 11:8, high dword), `HMDLEC` (bytes 15:12, descriptor-list entry count), and bytes 16–4095 reserved. This data-buffer form is the NVMe 1.3-and-later form; NVMe 1.2 carried the same four values in `CDW12`–`CDW15`, so a decoder must check the controller revision before deciding where the attributes live. Get Features (Admin opcode `0Ah`, FID `0Dh`) mirrors it: `CDW0` returns the `EHM`/`MR` bits and the data buffer returns the current attributes, which is how a testbench proves an enable actually latched instead of trusting the completion status alone.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `EHM` | `CDW11` bit 0 | 1 = controller may use the buffer |
+| `MR` | `CDW11` bit 1 | 1 = host returns the previously allocated buffer |
+| Reserved | `CDW11` bits 31:2 | must be zero |
+| `HSIZE` | attributes bytes 3:0 | total buffer size, 4 KiB units |
+| `HMDLAL` / `HMDLAU` | attributes bytes 7:4 / 11:8 | descriptor-list address, low / high |
+| `HMDLEC` | attributes bytes 15:12 | descriptor-list entry count |
+
+### 2. Discovery: HMPRE, HMMIN, HMMINDS, HMMAXD
+
+Identify Controller advertises the request before the host allocates anything: `HMPRE` (bytes 280:283) is the preferred size and `HMMIN` (bytes 284:287) the minimum size, both in 4 KiB units; `HMMINDS` (bytes 308:311) is the minimum usable descriptor-entry size, also in 4 KiB units; `HMMAXD` (bytes 312:313) is the maximum number of usable descriptor entries — a count, not a size, and multiplying it by 4096 is a classic testbench bug. All four are requests, not demands: the host may provide anything from `HMMIN` up to `HMPRE`, or nothing at all, and the controller shall function properly without host memory resources. The worked controller in this topic pins `HMPRE` `1000h` (16 MiB preferred), `HMMIN` `0400h` (4 MiB minimum), `HMMINDS` `0400h` (4 MiB minimum entry), `HMMAXD` 4, and a 4 KiB memory page size (`CC.MPS` 0). The worked allocation — four descriptors of 4 MiB, 16 MiB total — sits on all four limits at once, so any off-by-one in a bounds check breaks it.
+
+### 3. The descriptor list: 16-byte entries, scattered ranges
+
+Each descriptor is 16 bytes: `BADD` (bytes 7:0, little-endian host address, aligned to the memory page size — low 12 bits zero at 4 KiB), `BSIZE` (bytes 11:8, size in memory-page-size units), and Reserved (bytes 15:12, must be zero). The ranges need not be contiguous and need not be equal-sized; the whole point of the list is to let the host hand over scattered pages. Three identities must hold for a legal allocation: `HSIZE` equals the sum of the `BSIZE` values (with `MPS` 4 KiB the units coincide; at larger page sizes `BSIZE` scales with `MPS` while `HSIZE` stays in 4 KiB units, and confusing the two is the standard unit bug), every `BSIZE` is at least `HMMINDS`, and the entry count is at most `HMMAXD` with the total at least `HMMIN`. The descriptor list itself is a host buffer the controller reads, so it must be DMA-coherent and, once enabled, the host must not modify it — it is part of what is lent.
+
+### 4. The ownership handshake: enable once, disable once
+
+Enable is a handshake, not a flag. After a successful completion of a Set Features that enables the buffer, the host shall not write to the associated host memory region, the buffer size, or the descriptor list until the buffer has been disabled; the controller may begin using the buffer as soon as the command completes, so the descriptor list and every range must be fully written and visible before the doorbell rings. Disable is the mirror: after a successful completion of a Set Features that disables the buffer, the controller shall not access any data in the buffer until it is enabled again, and it should retrieve anything it needs before posting the completion — because the host is entitled to free or reuse the memory the instant that completion lands. Those two sentences are the entire safety contract, and they are exactly what the formal wrapper asserts: a successful host write implies the buffer was disabled, a successful controller access implies it was enabled, and a successful disable or reset leaves it disabled. In simulation the same contract is checked with guard pages: fill the pages around each described range with a sentinel, enable, run I/O, disable, and verify the guards — a controller write outside its descriptors is caught even though the contents inside are vendor-specific and unchecked.
+
+### 5. Memory Return: the same buffer back after reset or Runtime D3
+
+`MR` covers the case where the controller loses the buffer involuntarily — a controller reset or a Runtime D3 exit — while the host still holds the allocation. When `MR` is set on the re-enable, the host returns the previously allocated memory: a returned buffer has the exact same size, descriptor-list address, descriptor-list contents, and buffer contents as was last seen by the controller before `EHM` was cleared. When `MR` is clear, the host is allocating fresh resources with undefined contents, and the controller must not assume anything survived. The testbench consequence is sharp: an `MR` enable whose attributes differ in any field from the previous allocation — different `HSIZE`, different list address, one descriptor moved — is not a return at all, and the twin in this topic rejects it rather than letting the controller resume with tables pointing at memory that is no longer the same. Contents are abstracted in the twin to a token: a fresh enable replaces the token, an `MR` enable preserves it, and the checker and DUT must agree on the token after every op.
+
+### 6. Get Features, saveable, and what survives a reset
+
+Get Features `SEL` 0 returns the current `EHM`/`MR` in `CDW0` plus the current attributes; `SEL` 1 returns the default (disabled, zeroed attributes) and `SEL` 2 the saved value. HMB is not a saveable feature in this topic's labelled twin rules: `SEL` 3 reports not-saveable and a Set with the Save bit aborts with Feature Identifier Not Saveable (`SCT` 1, `SC` `0Dh`) — persisting a host-memory allocation across a power cycle would be meaningless, since the host addresses it names may not exist after reboot. What does survive a controller reset is the host-side allocation itself, which is precisely what `MR` then returns; the controller-side enable does not survive, so after any reset the buffer is disabled until the host re-enables it. A rejected Set — Invalid Field in Command (`SCT` 0, `SC` `02h`) for a malformed allocation — must leave the previous state untouched: a failed enable does not half-latch a descriptor list, and the twin's fault program checks state after every rejection.
+
+### 7. What HMB does not do
+
+HMB does not make the buffer coherent host memory the CPU may peek at while enabled, does not guarantee any particular controller use or performance, and does not oblige the host to provide anything — a controller that only works with `HMPRE` fully allocated is non-compliant, not merely slow. It is distinct from the Controller Memory Buffer and Persistent Memory Region (controller memory exposed to the host, the opposite direction), from PRP/SGL data transfers (per-command buffers the host owns throughout), and from PCIe BAR memory. Keeping those surfaces separate is what makes the ownership assertions above the whole story for this feature.
+
+### 8. The twin and the DUT
+
+The Python twin (`nvme_hmb_model.py`) implements the feature over five ops — set, get, reset, host-write attempt, controller-access attempt — with the worked controller's limits and a pinned validation order: reserved `CDW11` bits first, then Save-not-saveable, then `MR`-without-`EHM`, then disable, then enable-while-enabled, then allocation legality (reserved attributes, list-address alignment, count bounds, `HSIZE` minimum and sum identity, per-descriptor alignment/reserved/minimum, overlap), then `MR` identity against the snapshot. The order, the overlap rejection, enable-while-enabled rejection, disable-while-disabled as a successful no-op, not-saveable handling, and the contents token are labelled twin rules: they pin behaviour the proof needs without claiming the specification mandates that exact order. The independent checker (`nvme_hmb_checker.py`) re-derives every trace record with separately written logic and runs a digit-mutation sweep over the canonical record serialization. The SystemVerilog DUT (`tb_dut_nvme_hmb.sv`, synthesizable subset) implements the same state machine — current allocation plus `MR` snapshot registers, combinational legality and identity checks — and the simulation testbench replays the twin's clean, fault, and stress programs against it, comparing status, ownership, token, and Get Features outputs after every op. The formal wrapper (`tb_formal_nvme_hmb.sv`) leaves inputs unconstrained except reset-first and asserts the ownership contract and the enabled-implies-legal-sized-allocation invariant, with covers for the `MR`-enabled state and both error statuses.
+
+### 9. Worked example: enable, lockout, return, reject
+
+The clean program walks the lifecycle: Get Features before anything (disabled, default and saved zero, not saveable), a host write allowed and a controller access refused while disabled, enable of the four-descriptor 16 MiB allocation (`CDW11` `00000001h`, `HSIZE` `1000h`, list at `F0000000h`, count 4), Get Features confirming `CDW0` 1 with the same attributes, host write now refused, controller accesses at the first and second descriptor bases allowed and at the guard page below and just past the end refused, a second enable refused while enabled, disable, host write allowed again, a redundant disable succeeding as a no-op, `MR` re-enable (`CDW11` `00000003h`) with the token preserved, reset, and `MR` return again after the reset with the same token, then a fresh single-descriptor 4 MiB enable with a new token. The fault program then attacks every validation rule in order — `MR` without `EHM`, Save set, reserved `CDW11` bits, reserved attributes, unaligned and zero list address, zero and five descriptors, an `HSIZE` that lies about the sum, a total below `HMMIN`, a descriptor below `HMMINDS`, unaligned and zero `BADD`, nonzero descriptor reserved, overlapping descriptors, bad Get `SEL`, `MR` with no snapshot, and `MR` with a changed allocation or moved list — each rejected with state unchanged, ending with the exact snapshot accepted. The stress program (seed 508) mixes legal and illegal sets, gets, resets, and access attempts so the DUT and twin must stay in lockstep through states no directed program enumerates.
+
+### 10. Verification results — and what is not claimed
+
+The twin runs clean 31 / faults 23 / stress 73 (seed 508) = 127 ops with the encoding goldens asserted (descriptor 0 packs to `0000000001000000 00040000 00000000` little-endian, the attributes head to `00100000 000000f0 00000000 04000000`, the attributes buffer exactly 4096 bytes). The independent checker re-derives all 127 records with 0 violations; its digit-mutation sweep catches 2054 of 5378 single-digit mutations, and the uncaught remainder is the honest part of the result — most are descriptor-address digits in commands whose outcome does not depend on that digit (a disable's attributes, an address that stays aligned and legal), which no output-checking checker can catch, so the sweep is reported as measured rather than rounded up. The DUT is Verilator 5.020 lint-clean under `-Wall`, as is the formal wrapper linted with `FORMAL` defined, and Icarus Verilog 12.0 replays all 127 ops against the DUT with 0 mismatches. SymbiYosys and Yosys are not installed in this environment, so the depth-40 SBY proof is staged only and no proof verdict is claimed anywhere in this topic; `run_sby_nvme_hmb.sh` says so and exits nonzero rather than pretending. What is proved here is twin/checker/DUT agreement over the directed, fault, and stress programs; what is not claimed is an unbounded formal proof or any statement about what a real controller stores in the buffer.
+
+### 11. Pitfalls
+
+- **Treating `HMPRE` as a requirement.** The host may give `HMMIN`, or nothing; a testbench that fails a controller for accepting less than preferred has confused a request with a demand.
+- **Unit confusion.** `HMPRE`/`HMMIN`/`HMMINDS`/`HSIZE` are 4 KiB units, `BSIZE` is memory-page units, `HMMAXD` is a count. At `MPS` above 4 KiB the `HSIZE`-equals-sum-of-`BSIZE` identity needs the page-size factor.
+- **Touching the buffer while enabled.** Host writes to the ranges, the size, or the descriptor list after a successful enable race the controller; the list must be complete and DMA-visible before the doorbell.
+- **Freeing on disable submission instead of completion.** Ownership returns at the completion; the controller retrieves what it needs before posting it, and the host must wait for it.
+- **`MR` with a changed allocation.** Same size, same list address, same list contents, same buffer contents — anything else is a fresh allocation and must be sent with `MR` clear.
+- **Decoding attributes from `CDW12`–`CDW15` on a modern controller.** That is the NVMe 1.2 form; 1.3 and later use the 4 KiB attributes buffer.
+- **Expecting HMB over fabrics.** It is a PCIe-transport feature; absence on an NVMe-oF controller is correct behaviour.
+
+### Summary
+
+Formal NVMe Set Features Host Memory Buffer verification (Admin opcode `09h`, FID `0Dh`) is proving the lending handshake: `CDW11` bit 0 `EHM` and bit 1 `MR` with the rest reserved, the 4 KiB attributes buffer (`HSIZE`, `HMDLAL`, `HMDLAU`, `HMDLEC`) describing a 16-byte-entry descriptor list (`BADD`, `BSIZE`, Reserved) bounded by `HMPRE`/`HMMIN`/`HMMINDS`/`HMMAXD`, ownership transferring exactly once on enable (host locked out) and once on disable (controller locked out, retrieving what it needs before completing), Memory Return handing back the identical size, list address, list contents, and buffer contents after a reset or Runtime D3 exit while a fresh enable gets undefined contents, Get Features `SEL` 0/1/2 returning current/default/saved with the feature not saveable, and every malformed allocation rejected with state unchanged — proved here under labelled twin rules (worked limits, pinned validation order, overlap and enable-while-enabled rejection, contents token) by a Python twin, an independent checker, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting the ownership contract, with the proof verdict honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification, Set Features / Get Features commands (Admin opcodes `09h` / `0Ah`), Host Memory Buffer feature (FID `0Dh`): `CDW11` `EHM` bit 0 and `MR` bit 1, Host Memory Buffer Attributes structure (`HSIZE`, `HMDLAL`, `HMDLAU`, `HMDLEC`), Host Memory Descriptor List entries (`BADD`, `BSIZE`, Reserved), Identify Controller `HMPRE`, `HMMIN`, `HMMINDS`, `HMMAXD`, and the enable/disable ownership and Memory Return rules.
+- Microsoft NVMe driver headers documentation for `NVME_CDW11_FEATURE_HOST_MEMORY_BUFFER` and `NVME_HOST_MEMORY_BUFFER_DESCRIPTOR_ENTRY` (field layout cross-check).
+- libnvme `nvme_host_mem_buf_attrs` structure documentation (attributes layout cross-check).
+
+### Code
+
+```systemverilog
+<!-- NVME-HMB-VERBATIM:tb_formal_nvme_hmb.sv -->
+```
+
+```systemverilog
+<!-- NVME-HMB-VERBATIM:tb_nvme_hmb.sby -->
+```
+
+```sh
+<!-- NVME-HMB-VERBATIM:run_sby_nvme_hmb.sh -->
+```
+
+```python
+<!-- NVME-HMB-VERBATIM:nvme_hmb_model.py -->
+```
+
+```python
+<!-- NVME-HMB-VERBATIM:formal_nvme_set_features_host_memory_buffer_verification_model.py -->
+```
+
+```python
+<!-- NVME-HMB-VERBATIM:nvme_hmb_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-HMB-VERBATIM:tb_dut_nvme_hmb.sv -->
+```
+
+```systemverilog
+<!-- NVME-HMB-VERBATIM:tb_sim_nvme_hmb.sv -->
+```
+
+## Formal NVMe Set Features Timestamp verification — proving the Set Features command (Admin opcode 09h) with Feature ID 0Eh, the 48-bit Timestamp value and Timestamp Origin (TO) / Timestamp Change (TCH) reporting, and the testbench for proving controller time with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Timestamp verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+The Timestamp feature is how a host gives an NVMe controller a wall clock: Set Features (Admin opcode `09h`, Feature ID `0Eh`) writes a 48-bit count of milliseconds since midnight, January 1, 1970 UTC, and from then on the controller advances that value as time passes, so its internal logs — telemetry, persistent events, error entries — can be aligned with host time. Reach for this topic when you must prove controller time itself: that a Set lands exactly the value the host sent, that Get Features reports set-value-plus-elapsed rather than the stale set value, that the Timestamp Origin (TO) field honestly says whether the clock was ever host-set, that the Synch bit confesses when counting stopped, and that every successful Set is reported as a Timestamp Change (TCH) event. This is the formal companion to the earlier NVMe protocol topics: they survey the feature, this one owns the proof — a Python twin, an independent checker, an original SystemVerilog DUT replayed against the twin, and a SymbiYosys (SBY) wrapper whose assertions state the clock contract. What it is not: it is not a real-time-clock accuracy claim (oscillator drift is vendor-specific), it does not check any log page's own timestamp fields beyond the change-event count, and it is not the Keep Alive Timer — that is the next feature in FID order (`0Fh`) and measures host liveness, not wall time.
+
+### 1. Command shape: Set Features, FID 0Eh, a 48-bit value split across CDW11/CDW12
+
+Set Features carries the Feature Identifier in `CDW10` bits 7:0 (`0Eh` here) and the Save bit (`SV`) in `CDW10` bit 31. The Timestamp value itself is 48 bits: `CDW11` carries value bits 31:0 and `CDW12` bits 15:0 carry value bits 47:32, with `CDW12` bits 31:16 reserved. Support is discovered, not assumed: a controller indicates Timestamp support through the Optional NVM Command Support (`ONCS`) field in Identify Controller, and a testbench that sets the clock on a controller without that bit is testing its own bug. The worked value in this topic is 1,700,000,000,000 ms, which splits as `CDW11` = `CFE56800h` and `CDW12` = `0000018Bh` — note the high half is only 16 bits, so a host that packs a full 64-bit epoch into `CDW11`/`CDW12` without masking writes reserved bits, and the twin rejects that with Invalid Field in Command (`SCT` 0, `SC` `02h`) and leaves the clock untouched. 48 bits of milliseconds is about 8,900 years, so the field does not overflow on any human timescale; the twin still exercises the wrap at `2^48 - 1` because a counter that wraps wrongly at its boundary is exactly the kind of bug formal and directed tests exist to catch.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | `CDW10` bits 7:0 | `0Eh` = Timestamp |
+| `SV` | `CDW10` bit 31 | save the value across power states |
+| Timestamp[31:0] | `CDW11` | low half of the millisecond count |
+| Timestamp[47:32] | `CDW12` bits 15:0 | high half of the millisecond count |
+| Reserved | `CDW12` bits 31:16 | must be zero |
+
+### 2. The clock runs: Get Features reports set value plus elapsed
+
+The feature is a clock, not a register. After the current value is set, the controller updates that value as time passes, and a Get Features command (Admin opcode `0Ah`, FID `0Eh`) that requests the current value reports the timestamp at the time the command is processed — the value set plus the elapsed time since it was set. That one sentence kills the most common testbench bug for this feature: reading back immediately and asserting equality with the set value, which passes only by luck on a fast bus and fails on a slow one. The correct check is a window: read-back is at least the set value and at most the set value plus the host-measured elapsed time plus a stated tolerance. In the twin, elapsed time is explicit — a `tick` op advances the clock by a stated number of milliseconds — so the window collapses to an exact equality the checker and DUT must both meet, while the article-level rule for real hardware stays the window. Get Features returns a 16-byte data structure: bytes 5:0 hold the 48-bit Timestamp little-endian, bytes 13:6 are reserved, byte 14 is Synch (bit 0), and byte 15 is Timestamp Origin (bits 2:0). For the worked value with Origin `001b` and Synch 0, that structure packs to `0068e5cf8b01` followed by eight reserved zero bytes, then `00`, then `01`.
+
+### 3. Timestamp Origin: who set this clock?
+
+Origin answers the question every log reader asks first: is this timestamp host time or controller fiction? In the twin's labelled encoding, `000b` means the clock was never host-set (or was cleared), and `001b` means the host set it via Set Features. Two reset rules give the field its meaning. If the controller maintains the timestamp value across a Controller Level Reset, it shall also preserve the Origin field across that reset — a clock that survives a reset but forgets it was host-set is lying by omission. And the datacenter profile tightens this further: the Origin is cleared to `000b` only on a main power cycle or an NVM Subsystem Reset, never on an auxiliary-power cycle alone, because the whole point is aligning internal logs across the resets a fleet actually performs. The twin models a controller reset as maintaining value and Origin, and a subsystem reset as restoring the saved value with Origin `001b` if one exists, else clearing to zero and `000b`; both are labelled twin rules pinning behaviour the proof needs, consistent with those requirements without claiming every controller chooses the same restore policy — saving across a subsystem reset is explicitly optional in the datacenter profile.
+
+### 4. Synch: the confession bit
+
+Accuracy after initialization depends on vendor-specific factors, such as whether the controller keeps counting or stops during intervals like non-operational power states. The specification does not forbid stopping; it forbids stopping silently. If the controller stops counting during such an interval, the Synch bit in the Get Features data structure shall be set to `1`. So Synch is a confession, not an error: Synch 1 means "this clock may have lost time while asleep, re-set me before trusting log alignment," and a host that sees it should issue a fresh Set. The datacenter profile goes further and requires devices never to set Synch to `1b` at all, which means those devices must keep counting through every power state they enter — a stronger promise, and a testbench must know which profile it is grading before it asserts either way. In the twin, a `pause` op enters the stopped state, a `tick` while paused does not advance the clock and sets Synch, and Synch stays set across resume until the next successful Set while counting clears it; that stickiness is a labelled twin rule, chosen so a host cannot miss the confession by reading after the controller woke up.
+
+### 5. Saveable values and time moving backwards
+
+If the feature supports a saveable value and the host sets one with `SV`, the value restored after a subsequent power-on or reset is the value that was saved — as a result, the timestamp may appear to move backwards in time. That is specified behaviour, not a bug: the saved value is a snapshot, not a running clock, and nothing advances it while power is off. The testbench consequence is that monotonicity assertions must be scoped: within one power cycle and without an intervening Set, time never goes backwards (except across the 48-bit wrap); across a subsystem reset with a saved value, it legitimately can, and the Origin and a fresh host Set are how alignment is re-established. Get Features `SEL` selects which value is reported: `SEL` 0 current, `SEL` 1 default, `SEL` 2 saved, `SEL` 3 supported capabilities. The twin's controller is saveable, so `SEL` 3 reports `CDW0` = 5 (saveable plus changeable, not namespace-specific), `SEL` 1 reports the zero default with Origin `000b`, and `SEL` 2 reports the saved snapshot; a `SEL` above 3 aborts with Invalid Field in Command and changes nothing.
+
+### 6. Timestamp Change reporting
+
+Every successful Set is also a reporting event: the Persistent Event Log defines a Timestamp Change event (event type `03h`), so a drive's history records when its clock was re-based and log readers can stitch segments from before and after. The twin abstracts that log to a counter — `tch_count` increments by exactly one per successful Set and never on a rejected one — and the formal wrapper asserts the increment, because "the clock changed but no event was recorded" and "an event was recorded but the clock did not change" are both alignment bugs. A rejected Set (reserved `CDW12` bits set) must therefore leave value, Origin, Synch, saved snapshot, and change count all untouched; the fault program checks the full state after every rejection, not just the status code.
+
+### 7. What Timestamp does not do
+
+Timestamp does not discipline the controller's oscillator, does not guarantee any accuracy bound, and does not make timestamps in different controllers comparable unless the same host set them from the same clock. It is distinct from the Power On Hours and other SMART counters (elapsed-time accounting, not wall time), from the Keep Alive Timer (host liveness), and from any transport-level time synchronization. Keeping those surfaces separate is what makes the assertions above — exact Set landing, elapsed-time read-back, honest Origin, confessed Synch, counted changes — the whole story for this feature.
+
+### 8. The twin and the DUT
+
+The Python twin (`nvme_timestamp_model.py`) implements the feature over seven ops — set, get, tick, pause, resume, controller reset, subsystem reset — with the labelled rules stated in its header: saveable, Origin `000b`/`001b`, controller reset maintains, subsystem reset restores saved or clears, Synch sticky until a counting Set, reserved-bit and bad-`SEL` rejection with state unchanged. The independent checker (`nvme_timestamp_checker.py`) re-derives every trace record with separately written logic and runs a digit-mutation sweep over the canonical record serialization. The SystemVerilog DUT (`tb_dut_nvme_timestamp.sv`, synthesizable subset) implements the same state machine — current and saved 48-bit values, Origin, Synch, counting, and change-count registers — and the simulation testbench replays the twin's clean, fault, and stress programs against it, comparing status and every state output after every op. The formal wrapper (`tb_formal_nvme_timestamp.sv`) leaves inputs unconstrained except reset-first and asserts the clock contract: Origin encoding is closed, a successful Set lands exactly and bumps the change count, a rejected Set changes nothing, a counting tick advances exactly (modulo the 48-bit wrap), a paused tick sets Synch without advancing, and a subsystem reset restores the saved value or zero, with covers for the host-set, Synch-raised, saved-restore, and rejected-Set states.
+
+### 9. Worked example: set, elapse, sleep, restore, wrap
+
+The clean program walks the lifecycle: Get Features before anything (current, default, and saved all zero with Origin `000b`; supported capabilities `CDW0` 5), Set to 1,700,000,000,000 (Origin becomes `001b`, change count 1), read-back exact, tick 1,500 ms and read-back at set-plus-elapsed, a saved Set 60,000 ms later (change count 2), tick 5,000, a controller reset that maintains value and Origin, pause and a 10,000 ms tick that does not advance but raises Synch, resume and a 250 ms tick with Synch still confessed, a fresh Set that clears Synch (change count 3), a subsystem reset that restores the saved snapshot — time visibly moves backwards to the saved value, as specified — then a Set to `2^48 - 1`, a 2 ms tick wrapping the clock to 1, and a final Set to zero with Origin still `001b`, proving Origin tracks who set the clock, not whether the value is nonzero. The fault program attacks the validation surface: Get `SEL` 4 and 255, Sets with reserved `CDW12` bits (including one with `SV` set, which must not save), a Set while paused (lands, but Synch stays confessed), and a subsystem reset restoring the last good saved value — each rejection checked for full state preservation. The stress program (seed 509) mixes legal and illegal sets, gets, ticks, pauses, resumes, and both resets so the DUT and twin must stay in lockstep through states no directed program enumerates.
+
+### 10. Verification results — and what is not claimed
+
+The twin runs clean 30 / faults 19 / stress 80 (seed 509) = 129 ops with the encoding goldens asserted (the worked value splits to `CDW11` `CFE56800h` / `CDW12` `0000018Bh` and packs to the 16-byte structure `0068e5cf8b0100000000000000000001`; the all-ones value with Synch and Origin set packs to `ffffffffffff00000000000000000101`). The independent checker re-derives all 129 records with 0 violations; its digit-mutation sweep catches 5166 of 6235 single-digit mutations, and the uncaught remainder is the honest part of the result — most are digits the outcome genuinely does not depend on (a delta digit on a paused tick, an input digit on an op that ignores it), which no output-checking checker can catch, so the sweep is reported as measured rather than rounded up. Verilator, Icarus Verilog, SymbiYosys, and Yosys are not installed in this environment in this run (the package manager was locked by a system replay), so the DUT lint and the simulation replay are staged only and no lint, replay, or proof verdict is claimed for them; the staged testbench replays the same 129 ops the twin and checker agree on. SymbiYosys and Yosys are not installed in this environment, so the depth-40 SBY proof is staged only and no proof verdict is claimed anywhere in this topic; `run_sby_nvme_timestamp.sh` says so and exits nonzero rather than pretending. What is proved here is twin/checker/DUT agreement over the directed, fault, and stress programs; what is not claimed is an unbounded formal proof or any statement about a real controller's oscillator accuracy.
+
+### 11. Pitfalls
+
+- **Asserting read-back equals the set value.** The clock runs between Set and Get; check a window (set value to set value plus host-measured elapsed plus tolerance), never bare equality on real hardware.
+- **Packing a 64-bit epoch without masking.** The value is 48 bits; unmasked high bits land in reserved `CDW12` bits 31:16 and the Set is rejected — or worse, silently truncated by a lenient controller.
+- **Trusting Origin `000b` timestamps.** A never-set clock still returns a number; Origin is how you know it is not host time, and log alignment built on it is fiction.
+- **Ignoring Synch.** Synch 1 means counting stopped somewhere; re-Set the clock before aligning logs, and know whether your profile (e.g. datacenter) forbids Synch 1 outright.
+- **Monotonicity assertions across resets.** A restored saved value may move time backwards by design; scope monotonicity to one power cycle without an intervening Set.
+- **Setting the clock without checking `ONCS`.** Timestamp support is optional and advertised in Identify Controller; absence is correct behaviour, not a failure.
+- **Forgetting the change event.** A Set that moves the clock without a Timestamp Change record breaks log stitching; count events against successful Sets, not attempted ones.
+
+### Summary
+
+Formal NVMe Set Features Timestamp verification (Admin opcode `09h`, FID `0Eh`) is proving controller time: the 48-bit millisecond-since-epoch value split across `CDW11` and `CDW12` bits 15:0 with the rest reserved, support discovered via `ONCS`, the clock advancing after a Set so Get Features reports set-value-plus-elapsed in the 16-byte structure (Timestamp, reserved, Synch, Origin), Timestamp Origin honestly distinguishing never-set `000b` from host-set `001b` and surviving the resets the value survives, Synch confessing any interval where counting stopped, saved values restoring after power-on even though time then moves backwards, and every successful Set counted as a Timestamp Change event while rejected Sets change nothing — proved here under labelled twin rules (saveable, Origin encoding, reset restore policy, sticky Synch) by a Python twin, an independent checker, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting the clock contract, with lint, replay, and proof verdicts honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification, Set Features / Get Features commands (Admin opcodes `09h` / `0Ah`), Timestamp feature (FID `0Eh`): 48-bit millisecond value, `ONCS` support indication, elapsed-time read-back, Synch and Timestamp Origin fields, saved-value restore behaviour; Persistent Event Log Timestamp Change event type `03h`.
+- NVM Express 1.4 changes document, Timestamp Enhancements: controller updates the value as time passes, Get Features reports set value plus elapsed, Synch shall be set if counting stops, Origin preserved across resets that maintain the value, saved restore may move time backwards.
+- OCP Datacenter NVMe SSD Specification, optional feature requirements: Timestamp supported to align internal logs, Origin cleared to `000b` only on main power cycle or NVM Subsystem Reset, Synch never set to `1b` in that profile.
+- nvme-cli `nvme-feat-timestamp` manual: timestamp value is milliseconds since midnight, January 1, 1970 (POSIX epoch), `SEL` values 0–3, Save persists through power states and resets.
+
+### Code
+
+```systemverilog
+<!-- NVME-TIMESTAMP-VERBATIM:tb_formal_nvme_timestamp.sv -->
+```
+
+```systemverilog
+<!-- NVME-TIMESTAMP-VERBATIM:tb_nvme_timestamp.sby -->
+```
+
+```sh
+<!-- NVME-TIMESTAMP-VERBATIM:run_sby_nvme_timestamp.sh -->
+```
+
+```python
+<!-- NVME-TIMESTAMP-VERBATIM:nvme_timestamp_model.py -->
+```
+
+```python
+<!-- NVME-TIMESTAMP-VERBATIM:formal_nvme_set_features_timestamp_verification_model.py -->
+```
+
+```python
+<!-- NVME-TIMESTAMP-VERBATIM:nvme_timestamp_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-TIMESTAMP-VERBATIM:tb_dut_nvme_timestamp.sv -->
+```
+
+```systemverilog
+<!-- NVME-TIMESTAMP-VERBATIM:tb_sim_nvme_timestamp.sv -->
+```
+
+## Formal NVMe Set Features Keep Alive Timer verification — proving the Set Features command (Admin opcode 09h) with Feature ID 0Fh, the Keep Alive Timeout (KATO) value and Keep Alive command expiry, and the testbench for proving controller liveness with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Keep Alive Timer verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+The Keep Alive Timer is the NVMe liveness watchdog: Set Features (Admin opcode `09h`, Feature ID `0Fh`) programs a Keep Alive Timeout (KATO) in milliseconds, the host promises to send a Keep Alive command (Admin opcode `18h`) at least that often, and if the host goes silent for a whole KATO interval the controller concludes the host is gone and tears the association down. Reach for this topic when you must prove controller liveness itself: that a Set lands the timeout the host asked for (rounded the way the controller's granularity dictates, not silently truncated), that Keep Alive commands and — where supported — ordinary traffic actually re-arm the timer, that expiry happens at the boundary and not before, that a disabled timer never expires and rejects Keep Alive honestly, and that a hostile or buggy KATO near the top of the 32-bit range cannot wrap around into a disabled timer. This is the formal companion to the earlier NVMe protocol topics: they survey the feature, this one owns the proof — a Python twin, an independent checker, an original SystemVerilog DUT replayed against the twin, and a SymbiYosys (SBY) wrapper whose assertions state the liveness contract. What it is not: it is not a per-command completion deadline (KATO detects loss of communication, it does not promise any single write finished), it is not the Timestamp feature (`0Eh`, wall-clock time, the previous topic), and it does not model transport-specific teardown — what a fabric does after expiry is the transport's business, expiry itself is this topic's.
+
+### 1. Command shape: Set Features, FID 0Fh, KATO in CDW11
+
+Set Features carries the Feature Identifier in `CDW10` bits 7:0 (`0Fh` here) and the Save bit (`SV`) in `CDW10` bit 31. The whole feature value is one dword: `CDW11` is the Keep Alive Timeout in milliseconds, and a value of 0 disables the keep-alive functionality. Get Features (Admin opcode `0Ah`, FID `0Fh`) reports the value back in completion dword 0. Support and granularity are discovered, not assumed: the Keep Alive Support (`KAS`) field in Identify Controller gives the granularity of KATO in units of 100 milliseconds, and `KAS` of 0 means the controller does not support keep alive at all — the common case on a local PCIe SSD, where there is no fabric association to protect, and the reason a testbench must read `KAS` before it programs anything. The twin's controller reports `KAS` = 10, a 1-second granularity like the Linux NVMe target, so its effective timeout is the requested KATO rounded up to a whole second: a Set of 10,500 ms lands an effective 11,000 ms, and Get Features reports 11,000 — the value the timer actually enforces, which is the only honest read-back. Rounding is up, never down: rounding down would expire the association earlier than the host was told, and a host sending Keep Alives on the schedule it negotiated would be torn down for obeying.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | `CDW10` bits 7:0 | `0Fh` = Keep Alive Timer |
+| `SV` | `CDW10` bit 31 | save the value across power states |
+| `KATO` | `CDW11` | timeout in milliseconds, 0 disables |
+| `KAS` | Identify Controller | granularity in 100 ms units, 0 = unsupported |
+| Keep Alive | Admin opcode `18h` | the host's liveness command |
+
+### 2. The host's side of the contract: send at half of KATO
+
+KATO is a deadline, not a period. The specification's guidance — quoted in the Linux host driver, which implements it — is that the host should send Keep Alive commands at half of the Keep Alive Timeout, accounting for transport round-trip times. That factor of two is the margin that absorbs a delayed work queue, a congested fabric, and one lost or slow completion without the association dying. A testbench that sends Keep Alive at exactly KATO intervals is testing a race it will sometimes lose on real hardware; the twin makes the boundary exact instead — elapsed time is an explicit `tick` op, expiry fires when elapsed reaches the effective KATO — so the directed program can walk right up to the edge (9,999 ms of silence against a 10,000 ms timeout: alive; 1 ms more after re-arming to an 11,000 ms timeout: expired) while the article-level rule for real hosts stays at half of KATO. The same margin logic is why the granularity rounding direction matters: the host computes its half-KATO cadence from the effective value Get Features reports, so a controller that rounded down and reported the requested value would be lying about the deadline twice over.
+
+### 3. What re-arms the timer: Keep Alive, and traffic if TBKAS
+
+In the base model only the Keep Alive command proves liveness: each one resets the controller's elapsed counter to zero. Traffic Based Keep Alive relaxes that — a controller advertising it in the Controller Attributes (`CTRATT` bit 6) may treat ordinary command activity as proof of life, so a busy host need not send dedicated Keep Alives at all. The Linux host driver uses exactly this: when traffic-based support is present and completions have been seen, it skips the Keep Alive and reschedules, running its check at twice the normal frequency because one completion can postpone the next Keep Alive by up to twice the check interval. The twin's controller supports traffic-based keep alive, so its `traffic` op resets elapsed exactly like a Keep Alive op, and the formal wrapper asserts both paths — but a testbench grading a controller without `CTRATT` bit 6 must assert the opposite, that I/O traffic does not re-arm the timer, because that distinction is the entire feature. Either way, activity after expiry does not revive the association: once the timer has expired, a late Keep Alive fails with Keep Alive Timer Expired (`SCT` 0, `SC` `18h`) in the twin, and recovery is a fresh Set Features or a reset and reconnect, not an apology.
+
+### 4. Expiry, disable, and the two status codes
+
+Three states, three behaviours, and the testbench must keep them apart. Enabled and alive: Keep Alive succeeds and re-arms. Enabled and expired: the association is being torn down; Keep Alive and traffic both report Keep Alive Timer Expired (`SC` `18h`) and the expiry is sticky — the twin counts expiries, caps elapsed at the effective KATO, and lets only a successful Set or a reset clear the flag. Disabled (`KATO` = 0): the timer never expires no matter how long the silence, and a Keep Alive command is itself an error, Keep Alive Timeout Invalid (`SCT` 0, `SC` `19h`), because there is no timer for it to feed. Confusing disabled with expired is the classic bug in both directions — a host that disables keep alive and then panics at `19h` on its stray Keep Alive, or a controller that reports expiry for a timer that was never armed. The clean program exercises the full cycle: program 10,000 ms, survive 9,999 ms of silence twice with a Keep Alive and a traffic re-arm between, save a 10,500 ms request that lands as 11,000 ms, expire exactly at 11,000 ms, watch late Keep Alive and traffic both fail with `18h`, reset back to the saved 11,000 ms, then disable with 0 and sit silent for 100,000 ms with no expiry.
+
+### 5. The overflow edge: KATO near 2^32
+
+`CDW11` is 32 bits of milliseconds — about 49.7 days — and the round-up to granularity is where that range bites. A controller (or target) that converts KATO to its granularity units in 32-bit arithmetic wraps: the Linux NVMe target did exactly this, converting with a 32-bit round-up division to seconds, so any KATO above 4,294,966,296 ms wrapped to 0 seconds — a Set Features with KATO `FFFFFFFFh` succeeded, silently disabled the timer, Get Features returned 0, and Keep Alive then failed with Keep Alive Timeout Invalid. The fix validates before touching the running timer and returns Keep Alive Timeout Invalid for values whose rounded form does not fit, leaving the current timeout unchanged on failure. The twin adopts that discipline as a labelled rule: with 1,000 ms granularity the largest effective value that fits in 32 bits is 4,294,967,000 ms, a request of exactly that succeeds, and anything whose round-up would pass it — 4,294,967,001 ms, `FFFFFFFFh` — is rejected with `SC` `19h` and the running timer, saved value, elapsed counter, and expiry flag all untouched. The DUT computes the round-up in 64 bits so the overflow is visible rather than wrapped, and the formal wrapper asserts the rejection leaves state intact, because "validate before stopping the current timer" is the half of the fix that a naive implementation gets wrong.
+
+### 6. Saveable values, SEL, and resets
+
+Get Features `SEL` selects which value is reported: `SEL` 0 current, `SEL` 1 default, `SEL` 2 saved, `SEL` 3 supported capabilities. The twin's controller is saveable, so `SEL` 3 reports `CDW0` = 5 (saveable plus changeable, not namespace-specific), the default is 0 (disabled until the host or the fabric connect sequence programs a timeout), and `SEL` 2 reports the saved effective value. A `SEL` above 3 aborts with Invalid Field in Command (`SCT` 0, `SC` `02h`) and changes nothing. Controller and subsystem resets in the twin restore the saved value (or the zero default), clear elapsed, and clear expiry — a reset controller that remembered it had expired but forgot its timeout would be unrecoverable, and one that restored the timeout but kept a stale elapsed counter would expire immediately. On a fabric, the connect sequence typically programs KATO before the association is live, so the reset-restore path and the Set Features path must agree on the effective, rounded value; the fault program checks that agreement by expiring, resetting to the saved 10,000 ms, and reading it back.
+
+### 7. What Keep Alive does not do
+
+Keep Alive does not guarantee any command completed, does not make a write durable, and does not bound how long the controller needs to quiesce outstanding commands after communication loss — newer specifications separate that into a Command Quiesce Time, and conflating detection with quiescence is how uncertain writes get mishandled. It is distinct from host-side connection-loss timeouts and reconnect budgets (host policy, in seconds in tools like nvme-cli's connect options, where KATO itself is protocol milliseconds — the unit mismatch between the two is a perennial source of 1000x bugs), from the Timestamp feature (wall time), and from transport-level keepalives in RDMA or TCP, which the NVMe layer deliberately does not rely on. Keeping those surfaces separate is what makes the assertions above — rounded-up effective value, half-KATO host cadence, traffic re-arm only under `CTRATT` bit 6, sticky expiry at the boundary, honest disable, overflow rejection without disturbing the running timer — the whole story for this feature.
+
+### 8. The twin and the DUT
+
+The Python twin (`nvme_kato_model.py`) implements the feature over seven ops — set, get, keepalive, traffic, tick, controller reset, subsystem reset — with the labelled rules stated in its header: `KAS` granularity 1,000 ms with round-up, traffic-based keep alive supported, expiry at elapsed reaching KATO and sticky until Set or reset, overflow rejection with `SC` `19h`, saveable with `SEL` 3 reporting 5. The independent checker (`nvme_kato_checker.py`) re-derives every trace record with separately written logic and runs a digit-mutation sweep over the canonical record serialization. The SystemVerilog DUT (`tb_dut_nvme_kato.sv`, synthesizable subset) implements the same state machine — current and saved effective KATO, elapsed, expiry, and Keep Alive / expiry / traffic counters, with the round-up computed in 64 bits — and the simulation testbench replays the twin's clean, fault, and stress programs against it, comparing status and every state output after every op. The formal wrapper (`tb_formal_nvme_kato.sv`) leaves inputs unconstrained except reset-first and asserts the liveness contract: the effective KATO is always a whole granularity multiple, elapsed never exceeds it, expiry implies a nonzero timer at its cap, a successful Set rounds up and re-arms, an overflow Set is rejected with state intact, Keep Alive and traffic reset elapsed only while alive (and fail with `19h` when disabled, `18h` when expired), and resets restore the saved value, with covers for the expired, invalid, and alive states.
+
+### 9. Worked example: arm, survive, expire, overflow, restore
+
+The clean program walks the lifecycle: Get Features before anything (current, default, and saved all 0; supported capabilities `CDW0` 5), Set 10,000 ms, tick 4,000 ms and Keep Alive, tick 9,999 ms and let traffic re-arm, tick 9,999 ms and Keep Alive, a saved Set of 10,500 ms that lands and reads back as 11,000 ms, tick 10,999 ms still alive, 1 ms more and the timer expires, late Keep Alive and traffic both failing with `18h`, a controller reset restoring the saved 11,000 ms, disable with 0, 100,000 ms of silence with no expiry, and a subsystem reset restoring the saved value again. The fault program attacks the validation surface: Get `SEL` 4 and 255, Keep Alive while disabled (`19h`), overflow Sets at `FFFFFFFFh` and 4,294,967,001 ms (both `19h`, running and saved timers untouched), the exact maximum 4,294,967,000 ms succeeding, a 1 ms request rounding up to 1,000 ms and expiring exactly there, a Set reviving an expired timer, and a subsystem reset restoring the last good saved value. The stress program (seed 510) mixes legal and overflow sets, gets, Keep Alives, traffic, ticks, and both resets so the DUT and twin must stay in lockstep through states no directed program enumerates.
+
+### 10. Verification results — and what is not claimed
+
+The twin runs clean 30 / faults 20 / stress 80 (seed 510) = 130 ops with the rounding goldens asserted (granularity 1,000 ms; effective(10,500) = 11,000; effective(1) = 1,000; the largest fitting effective value 4,294,967,000, with 4,294,967,001 and `FFFFFFFFh` both rounding past it). The independent checker re-derives all 130 records with 0 violations; its digit-mutation sweep catches 2557 of 3066 single-digit mutations, and the uncaught remainder is the honest part of the result — most are digits the outcome genuinely does not depend on (a delta digit on a tick while disabled, an input digit on an op that ignores it), which no output-checking checker can catch, so the sweep is reported as measured rather than rounded up. Verilator, Icarus Verilog, SymbiYosys, and Yosys are not installed in this environment in this run, so the DUT lint and the simulation replay are staged only and no lint, replay, or proof verdict is claimed for them; the staged testbench replays the same 130 ops the twin and checker agree on. SymbiYosys and Yosys are not installed in this environment, so the depth-40 SBY proof is staged only and no proof verdict is claimed anywhere in this topic; `run_sby_nvme_kato.sh` says so and exits nonzero rather than pretending. What is proved here is twin/checker agreement over the directed, fault, and stress programs; what is not claimed is an unbounded formal proof or any statement about a real controller's timer accuracy.
+
+### 11. Pitfalls
+
+- **Sending Keep Alive at the full KATO.** The deadline is not the period; send at half of KATO so one slow round trip does not kill the association.
+- **Reading back the requested value.** With granularity rounding, Get Features reports the effective timeout; compute the host cadence from that, not from what was asked.
+- **Assuming traffic re-arms.** Only under Traffic Based Keep Alive (`CTRATT` bit 6); without it, a busy I/O host that never sends Keep Alive still expires.
+- **Confusing disabled with expired.** `KATO` 0 never expires and Keep Alive fails with `19h`; expiry fails with `18h` and is sticky until Set or reset.
+- **32-bit round-up overflow.** A KATO near `FFFFFFFFh` must be rejected with `19h` before the running timer is touched, never wrapped into a disabled timer.
+- **Unit mismatches.** KATO is protocol milliseconds; host connect options and connection-loss budgets are often seconds — a 1000x error either way is a dead or immortal association.
+- **Programming without checking `KAS`.** `KAS` 0 means keep alive is unsupported; absence is correct behaviour on a local controller, not a failure.
+
+### Summary
+
+Formal NVMe Set Features Keep Alive Timer verification (Admin opcode `09h`, FID `0Fh`) is proving controller liveness: the millisecond KATO in `CDW11` with 0 disabling the timer, support and granularity discovered via `KAS` in 100 ms units with the effective value rounded up and honestly read back, the host sending Keep Alive (opcode `18h`) at half of KATO, traffic re-arming the timer only under Traffic Based Keep Alive (`CTRATT` bit 6), expiry firing exactly when elapsed reaches the effective KATO and sticking — late Keep Alive and traffic failing with `SC` `18h`, Keep Alive against a disabled timer failing with `SC` `19h` — overflow KATO values near 2^32 rejected with `19h` before the running timer is disturbed, and saved values restoring across resets with elapsed and expiry cleared — proved here under labelled twin rules (1,000 ms granularity, traffic-based support, expiry at the boundary, saveable) by a Python twin, an independent checker, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting the liveness contract, with lint, replay, and proof verdicts honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification, Set Features / Get Features commands (Admin opcodes `09h` / `0Ah`), Keep Alive Timer feature (FID `0Fh`): KATO in `CDW11` milliseconds, 0 disables; Keep Alive command (Admin opcode `18h`); Identify Controller `KAS` granularity in 100 ms units and `CTRATT` Traffic Based Keep Alive bit; status codes Keep Alive Timer Expired and Keep Alive Timeout Invalid in the generic command status set.
+- nvme-cli `nvme-feat-keep-alive-timer` manual: KATO specifies the interval in milliseconds between Keep Alive Commands, 0 disables, `SEL` values 0–3, Save persists through power states and resets.
+- Linux host driver keep-alive implementation: host sends at half of KATO accounting for round-trip times (NVMe 1.4 section 7.12.1 guidance); traffic-based mode skips Keep Alive when completions have been seen and checks at twice the frequency.
+- Linux NVMe target KATO overflow fix (CVE-2026-99675): 32-bit round-up conversion wrapped KATO above 4,294,966,296 ms to 0 and silently disabled the timer; the fix validates in 64 bits, returns Keep Alive Timeout Invalid, and leaves the current timer unchanged on a failed Set.
+
+### Code
+
+```systemverilog
+<!-- NVME-KATO-VERBATIM:tb_formal_nvme_kato.sv -->
+```
+
+```systemverilog
+<!-- NVME-KATO-VERBATIM:tb_nvme_kato.sby -->
+```
+
+```sh
+<!-- NVME-KATO-VERBATIM:run_sby_nvme_kato.sh -->
+```
+
+```python
+<!-- NVME-KATO-VERBATIM:nvme_kato_model.py -->
+```
+
+```python
+<!-- NVME-KATO-VERBATIM:formal_nvme_set_features_keep_alive_timer_verification_model.py -->
+```
+
+```python
+<!-- NVME-KATO-VERBATIM:nvme_kato_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-KATO-VERBATIM:tb_dut_nvme_kato.sv -->
+```
+
+```systemverilog
+<!-- NVME-KATO-VERBATIM:tb_sim_nvme_kato.sv -->
+```
+
+## Formal NVMe Set Features Host Controlled Thermal Management verification — proving the Set Features command (Admin opcode 09h) with Feature ID 10h, the Thermal Management Temperature 1/2 (TMT1/TMT2) thresholds and HCTMA support, and the testbench for proving host-controlled thermal management with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Host Controlled Thermal Management verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+Host Controlled Thermal Management (HCTM) is where the host, not just the drive firmware, decides when an NVMe controller starts protecting itself from heat: Set Features (Admin opcode `09h`, Feature ID `10h`) programs two Thermal Management Temperature thresholds, TMT1 and TMT2, in Kelvin, and as the composite temperature rises above each one the controller takes progressively stronger thermal action — at TMT1, lower-power or vendor-specific actions while trying to minimize the performance impact; at TMT2, actions regardless of performance impact. Reach for this topic when you must prove that negotiation itself: that support was discovered before anything was programmed, that both thresholds land exactly as packed, that values outside the controller's advertised bounds or in the wrong order are rejected without disturbing the running pair, that each stage engages at its boundary and not before, and that the SMART transition counters tell the truth about how often and how long the drive throttled. This is the formal companion to the earlier NVMe protocol topics: they survey the feature, this one owns the proof — a Python twin, an independent checker, an original SystemVerilog DUT replayed against the twin, and a SymbiYosys (SBY) wrapper whose assertions state the thermal contract. What it is not: it is not the Temperature Threshold feature (`04h`, over/under-temperature warnings per sensor), it is not device-controlled thermal management (the firmware's own internal trip points, which keep working whether or not the host programs anything), and it does not promise any particular throttling curve — the host picks when mitigation starts, the vendor picks how.
+
+### 1. Command shape: Set Features, FID 10h, TMT1/TMT2 in CDW11
+
+Set Features carries the Feature Identifier in `CDW10` bits 7:0 (`10h` here) and the Save bit (`SV`) in `CDW10` bit 31. The whole feature value is one dword: `CDW11` bits 15:0 are Thermal Management Temperature 1 (TMT1) and bits 31:16 are Thermal Management Temperature 2 (TMT2), both in Kelvin — so a TMT1 of 349 K (76 °C) and a TMT2 of 355 K (82 °C) pack as `0163015Dh`, TMT2 in the high half. Get Features (Admin opcode `0Ah`, FID `10h`) reports the same packed dword back in completion dword 0. The half-dword order is the classic transcription bug — vendor application notes have printed the two halves swapped — so the twin asserts the packing as a golden (`pack(349, 355) == 0163015Dh`) and every Get read-back in the programs compares the full dword, never the halves separately. Support is discovered, not assumed: the Host Controlled Thermal Management Attributes (`HCTMA`) field in Identify Controller reports support in bit 0, and the same Identify data advertises the bounds the host must stay inside — Minimum Thermal Management Temperature (`MNTMT`) and Maximum Thermal Management Temperature (`MXTMT`), also in Kelvin. A controller with `HCTMA` clear, or zero bounds, does not offer the feature, and a testbench that programs thresholds anyway is grading a command the controller never claimed to accept.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | `CDW10` bits 7:0 | `10h` = Host Controlled Thermal Management |
+| `SV` | `CDW10` bit 31 | save the pair across power states |
+| `TMT1` | `CDW11` bits 15:0 | first threshold, Kelvin, 0 disables the stage |
+| `TMT2` | `CDW11` bits 31:16 | second threshold, Kelvin, 0 disables the stage |
+| `HCTMA` | Identify Controller | bit 0: HCTM supported |
+| `MNTMT` / `MXTMT` | Identify Controller | advertised bounds for nonzero thresholds |
+
+### 2. The bounds contract: MNTMT to MXTMT, and TMT1 below TMT2
+
+The twin's controller advertises `MNTMT` = 303 K (30 °C) and `MXTMT` = 373 K (100 °C) — the shape of a real part's window, wide enough to be useful, narrow enough to refuse nonsense. A nonzero threshold outside that window is rejected with Invalid Field in Command (`SCT` 0, `SC` `02h`), and so is an inverted or equal pair: when both stages are enabled, TMT1 must sit strictly below TMT2, because a first stage that engages at or after the second stage is not a stage at all. The load-bearing half of every rejection is that the running pair is untouched — thresholds, saved pair, level, and counters all survive a failed Set exactly as they were, including a failed Set issued while the drive is already hot and throttling. The fault program attacks exactly that surface: 302 K and 374 K (one Kelvin past each bound), 1 K and 65535 K (the ends of the 16-bit field, the Celsius-thinking host and the swapped-halves host), an inverted 355/349 pair, an equal 350/350 pair with `SV` set (the saved pair must not move either), and single-stage Sets that are out of bounds on the enabled half — after all of them, Get Features still reports the original 349/355 pair. The exact bounds themselves are legal: the clean program programs 303/373 and reads it back, because an off-by-one that rejects the advertised maximum is as much a bug as one that accepts past it.
+
+### 3. Two stages, one composite temperature, and the boundary
+
+Both thresholds compare against the same Composite Temperature the SMART / Health log reports, in Kelvin. Stage 1 is the gentle stage: above TMT1 the controller transitions to lower-power active states or performs vendor-specific actions while minimizing the performance impact. Stage 2 is the serious stage: above TMT2 it acts regardless of performance impact. The twin pins the boundary as strictly above — a composite temperature exactly equal to TMT1 has not risen above it and does not engage stage 1 — and the clean program walks the edge deliberately: 349 K against a 349 K TMT1 stays at level 0, 350 K enters stage 1, 354 K holds it, 356 K (above the 355 K TMT2) enters stage 2, then cooling back through 352 K returns to stage 1 and 340 K to level 0. A jump straight from cool to 358 K enters stage 2 in one sample, and the twin counts that as entering both stages, since the drive passed through stage 1's territory on the way. Real controllers add hysteresis and sensor filtering around these edges — the exact recovery temperature is vendor territory — so a testbench grading real hardware asserts engagement above the threshold and eventual release well below it, while the twin's exact boundary is what makes the formal assertions decidable. Either way, programming thresholds is not the same as observing them: a host that sets TMT1/TMT2 and never watches composite temperature or the transition counters has configured a policy it cannot prove ever ran.
+
+### 4. Disabling a stage, and what zero means
+
+A threshold of 0 disables that stage. The twin exercises the single-stage shapes both ways in spirit: Set 0/355 leaves only the hard stage armed — 354 K does nothing, 356 K engages stage 2 directly — and the default pair 0/0 leaves HCTM entirely unprogrammed, with the firmware's device-controlled management still protecting the drive. Zero is also why the bounds check must exempt it: 0 K is far below any `MNTMT`, so a validator that range-checks both halves unconditionally rejects the disable encoding, and a host trying to turn a stage off gets Invalid Field for its trouble. The converse bug is treating a small nonzero value as disabled: 1 K is not a disable, it is an out-of-bounds threshold and the twin rejects it. Keeping those three cases apart — zero disables, in-bounds arms, anything else rejects untouched — is most of the validation logic, and the formal wrapper asserts it as an invariant: whatever pair the DUT holds, it is always a legal pair.
+
+### 5. The SMART counters: transitions and time in stage
+
+HCTM is one of the few thermal mechanisms that leaves evidence. The SMART / Health Information log carries four lifetime counters: Thermal Management Temperature 1/2 Transition Count (how many times the controller entered each stage because composite temperature rose above that threshold) and Thermal Management Temperature 1/2 Total Time (seconds spent in each stage). They persist across reboots, and on a controller without HCTM they sit at zero forever — which is indistinguishable from never throttled unless the testbench checked `HCTMA` first. The twin models the counters directly: entering stage 1 or stage 2 increments that stage's transition count (re-entering after cooling counts again; sliding from stage 2 down to stage 1 does not), and each temperature sample first accrues its dwell seconds to the level held during the dwell — time1 at level 1 only, time2 at level 2 — before the new sample moves the level. That ordering is the honest one: time is charged to the state the drive was actually in while the clock ran, not the state it is about to enter. These counters are how a platform team proves a thermal policy worked in the field — a drive whose TMT2 count climbs daily is telling you the chassis cooling, not the SSD, needs attention — and a testbench that checks thresholds but never the counters has proved configuration, not behaviour.
+
+### 6. Saveable values, SEL, and resets
+
+Get Features `SEL` selects which value is reported: `SEL` 0 current, `SEL` 1 default, `SEL` 2 saved, `SEL` 3 supported capabilities. The twin's controller is saveable, so `SEL` 3 reports `CDW0` = 5 (saveable plus changeable, not namespace-specific), the default is 0/0 (both stages disabled until the host programs them), and `SEL` 2 reports the saved packed pair. A `SEL` above 3 aborts with Invalid Field in Command (`SC` `02h`) and changes nothing. Controller and subsystem resets in the twin restore the saved pair (or the 0/0 default), re-evaluate the level against the current composite temperature — a reset while hot must come back throttling, not briefly unprotected — and leave the lifetime transition and time counters running, because SMART counters that reset with the controller would erase exactly the field evidence they exist to keep. The clean program checks the agreement end to end: save 349/355, wander through single-stage and exact-bounds pairs, reset, and read back the saved pair both times. A platform that programs HCTM at every boot and also saves it is belt-and-braces; a platform that only saves it must prove the reset-restore path, which is the path this topic's programs own.
+
+### 7. What HCTM does not do
+
+HCTM does not replace the warning and critical composite temperature thresholds (`WCTEMP` / `CCTEMP` in Identify Controller) or the Critical Warning temperature bit — those are the drive's last-resort alarms, and TMT1/TMT2 are meant to engage well before them, which is why sensible host values sit below `WCTEMP` even when `MXTMT` allows higher. It does not define the mitigation: clock throttling, power-state drops, and link-rate reductions are all vendor choices, so two drives at the same TMT2 can lose very different amounts of performance. It is distinct from the Temperature Threshold feature (per-sensor over/under warnings that raise asynchronous events), from Autonomous Power State Transition (idle-time power states, an earlier topic in this series), and from host-side thermal daemons that poll SMART and throttle workloads themselves — HCTM moves the trip points into the controller so the response does not wait for a polling interval. Keeping those surfaces separate is what makes the assertions above — discovered support, packed Kelvin pair, bounds and ordering validation with untouched state on failure, strict-above stage entry, honest zero-disable, counters that charge time to the state held — the whole story for this feature.
+
+### 8. The twin and the DUT
+
+The Python twin (`nvme_hctm_model.py`) implements the feature over five ops — set, get, temp sample, controller reset, subsystem reset — with the labelled rules stated in its header: `HCTMA` supported with `MNTMT` 303 K and `MXTMT` 373 K, zero disables a stage, TMT1 strictly below TMT2 when both are enabled, level entry when composite temperature rises strictly above a threshold, SMART-style transition counts and dwell-charged stage times, saveable with `SEL` 3 reporting 5. The independent checker (`nvme_hctm_checker.py`) re-derives every trace record with separately written logic and runs a digit-mutation sweep over the canonical record serialization. The SystemVerilog DUT (`tb_dut_nvme_hctm.sv`, synthesizable subset) implements the same state machine — current and saved threshold pairs, composite temperature, level, and the four counters, with one shared next-level path for set, temp, and resets so transition counting cannot diverge between them — and the simulation testbench replays the twin's clean, fault, and stress programs against it, comparing status and every state output after every op. The formal wrapper (`tb_formal_nvme_hctm.sv`) leaves inputs unconstrained except reset-first and asserts the thermal contract: the held pair is always legal, the level always matches composite temperature against the thresholds, a good Set lands the pair and the saved pair under `SV`, a bad Set is rejected with `SC` `02h` and changes nothing, resets restore the saved pair, and `SEL` handling is exact, with covers for both stages and the rejection path.
+
+### 9. Worked example: arm, heat, cool, reject, restore
+
+The clean program walks the lifecycle: Get Features before anything (current, default, and saved all 0; supported capabilities `CDW0` 5), a saved Set of 349/355 K read back as `0163015Dh`, a sample exactly at TMT1 that does not engage, entry into stage 1 at 350 K, dwell time charged to stage 1, entry into stage 2 at 356 K, dwell charged to stage 2, cooling back through stage 1 to level 0, a one-sample jump to stage 2, a single-stage 0/355 pair that ignores 354 K and engages at 356 K, a controller reset restoring the saved pair, the exact-bounds 303/373 pair, a 374 K sample engaging stage 2 against it, and a subsystem reset restoring 349/355 again. The fault program attacks the validation surface: Get `SEL` 4 and 255, Sets one Kelvin past each bound, inverted and equal pairs, the 1 K and 65535 K field extremes, out-of-bounds single-stage Sets, a rejected Set issued while already in stage 2, and a subsystem reset proving the saved pair survived every rejection. The stress program (seed 511) mixes legal, boundary, and illegal pairs with temperature samples across the whole range and both resets, so the DUT and twin must stay in lockstep through states no directed program enumerates.
+
+### 10. Verification results — and what is not claimed
+
+The twin runs clean 31 / faults 22 / stress 80 (seed 511) = 133 ops with the encoding and bounds goldens asserted (pack(349, 355) = `0163015Dh`; 303/373 legal, 302 and 374 rejected; equal pair rejected; zero-disable pairs legal; level at equality is 0, one Kelvin above each threshold engages its stage). The independent checker re-derives all 133 records with 0 violations; its digit-mutation sweep catches 4652 of 5620 single-digit mutations, and the uncaught remainder is the honest part of the result — most are digits the outcome genuinely does not depend on (a dwell digit on a sample at level 0, an input digit on an op that ignores it), which no output-checking checker can catch, so the sweep is reported as measured rather than rounded up. Verilator lint is clean on the DUT and on the formal wrapper, and the Icarus Verilog simulation replay of all 133 ops against the DUT reports 0 mismatches. SymbiYosys and Yosys are not installed in this environment, so the depth-40 SBY proof is staged only and no proof verdict is claimed anywhere in this topic; `run_sby_nvme_hctm.sh` says so and exits nonzero rather than pretending. What is proved here is twin/checker agreement plus DUT replay over the directed, fault, and stress programs; what is not claimed is an unbounded formal proof or any statement about a real controller's sensor accuracy, hysteresis, or throttling curve.
+
+### 11. Pitfalls
+
+- **Programming without checking `HCTMA` and the bounds.** Support and the `MNTMT`/`MXTMT` window come from Identify Controller; zero bounds or a clear `HCTMA` bit mean the feature is absent, not broken.
+- **Swapping the CDW11 halves.** TMT1 is bits 15:0 and TMT2 is bits 31:16; vendor notes have printed them reversed, and the packed dword `0163015Dh` for 349/355 K is the check.
+- **Thinking in Celsius.** Thresholds, bounds, and composite temperature are Kelvin; a Celsius value like 76 is an out-of-bounds threshold, not a cool drive.
+- **Range-checking zero.** A zero threshold disables its stage and must bypass the bounds check; a small nonzero value is not a disable and must not.
+- **Inverted or equal pairs.** With both stages enabled TMT1 must sit strictly below TMT2, and a rejected Set must leave the running and saved pairs untouched.
+- **Reading zero counters as never throttled.** Without HCTM support the SMART transition counters stay zero while the firmware throttles internally; check `HCTMA` before interpreting them.
+- **Setting thresholds above the warning temperature.** `MXTMT` may allow it, but TMT stages that engage after `WCTEMP` have surrendered the early, gentle mitigation HCTM exists for.
+
+### Summary
+
+Formal NVMe Set Features Host Controlled Thermal Management verification (Admin opcode `09h`, FID `10h`) is proving the host-programmed thermal trip points: support and bounds discovered via `HCTMA`, `MNTMT`, and `MXTMT` in Identify Controller, TMT1 in `CDW11` bits 15:0 and TMT2 in bits 31:16, both Kelvin with zero disabling a stage, nonzero thresholds validated inside the advertised window with TMT1 strictly below TMT2 and every rejection (`SC` `02h`) leaving the running and saved pairs untouched, stage 1 engaging gently and stage 2 regardless of performance as composite temperature rises strictly above each threshold, SMART transition counts and stage times charging evidence to the state actually held, and saved pairs restoring across resets with counters running — proved here under labelled twin rules (303–373 K window, strict-above entry, saveable) by a Python twin, an independent checker, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting the thermal contract, with the proof verdict honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification, Set Features / Get Features commands (Admin opcodes `09h` / `0Ah`), Host Controlled Thermal Management feature (FID `10h`): TMT1 in `CDW11` bits 15:0 and TMT2 in bits 31:16, Kelvin; Identify Controller `HCTMA`, `MNTMT`, `MXTMT`, `WCTEMP`, and `CCTEMP`; SMART / Health Information log Thermal Management Temperature 1/2 Transition Count and Total Time fields.
+- nvme-cli `nvme-feat-hctm` manual: get and set the host controlled thermal management feature, TMT1/TMT2 in Kelvin, `SEL` values 0–3, Save persists through power states and resets; example set of TMT1 320 K and TMT2 330 K with saving.
+- Swissbit application note AN4105en, Host Controlled Thermal Management (HCTM) for NVMe SSDs: host sets thresholds within device-advertised `MNTMT`/`MXTMT` bounds while the device defines the response; example controller reporting `hctma` 1, `mntmt` 303, `mxtmt` 373.
+- Netdata guide to NVMe thermal management transitions: TMT1 as lighter throttling and TMT2 as aggressive throttling, the four SMART transition/time counters as cumulative lifetime values, and zero counters on unsupported drives carrying no information.
+
+### Code
+
+```systemverilog
+<!-- NVME-HCTM-VERBATIM:tb_formal_nvme_hctm.sv -->
+```
+
+```systemverilog
+<!-- NVME-HCTM-VERBATIM:tb_nvme_hctm.sby -->
+```
+
+```sh
+<!-- NVME-HCTM-VERBATIM:run_sby_nvme_hctm.sh -->
+```
+
+```python
+<!-- NVME-HCTM-VERBATIM:nvme_hctm_model.py -->
+```
+
+```python
+<!-- NVME-HCTM-VERBATIM:formal_nvme_set_features_host_controlled_thermal_management_verification_model.py -->
+```
+
+```python
+<!-- NVME-HCTM-VERBATIM:nvme_hctm_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-HCTM-VERBATIM:tb_dut_nvme_hctm.sv -->
+```
+
+```systemverilog
+<!-- NVME-HCTM-VERBATIM:tb_sim_nvme_hctm.sv -->
+```
+
+## Formal NVMe Set Features Non-Operational Power State Configuration verification — proving the Set Features command (Admin opcode 09h) with Feature ID 11h, the Non-Operational Power State Permissive Mode Enable (NOPPME) bit, and the testbench for proving non-operational power-state behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Non-Operational Power State Configuration verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+Non-Operational Power State Configuration is the host's answer to a deceptively small question: when an NVMe controller is sitting in a non-operational power state — a state whose whole point is a power cap measured in milliwatts — may it briefly break that cap to do its own housekeeping? Set Features (Admin opcode `09h`, Feature ID `11h`) carries one meaningful bit, Non-Operational Power State Permissive Mode Enable (`NOPPME`). With `NOPPME` set, the controller may temporarily exceed a non-operational state's power limit, up to the limit of the last operational power state, to run controller-initiated background operations such as garbage collection in that state; with it clear, it must not exceed the state's cap for such work, so the work is deferred or the controller must first return to an operational state. Reach for this topic when you must prove that permission itself: that support was discovered before the bit was set, that setting it on an unsupported controller is rejected without disturbing the running value, that background work inside the cap always runs, that work above the cap runs only under the permission and never above the last operational state's limit, and that the saved value — not whatever a power policy last wrote — is what a reset restores. This is the formal companion to the earlier NVMe power topics: they survey power states, APST, and resets, this one owns the proof — a Python twin, an independent checker, an original SystemVerilog DUT replayed against the twin, and a SymbiYosys (SBY) wrapper whose assertions state the permissive-mode contract. What it is not: it is not the Power Management feature (`02h`, which selects the current power state), it is not Autonomous Power State Transition (`0Ch`, which decides when idle time moves the controller between states), and it does not make a non-operational state operational — I/O commands are still not processed there, and the permission covers power draw for background work, not host traffic.
+
+### 1. Command shape: Set Features, FID 11h, one bit in CDW11
+
+Set Features carries the Feature Identifier in `CDW10` bits 7:0 (`11h` here) and the Save bit (`SV`) in `CDW10` bit 31. The whole feature value is one dword with one defined bit: `CDW11` bit 0 is `NOPPME`, and the remaining bits are reserved. Get Features (Admin opcode `0Ah`, FID `11h`) reports the same dword back in completion dword 0, so a read-back of `00000001h` means permissive mode is enabled and `00000000h` means it is not — there is no other legal value to decode. That narrowness is exactly what makes the feature easy to get wrong in a testbench: a host stack that writes a whole policy word into `CDW11`, or a checker that masks the read-back down to bit 0 and never looks at the rest, can pass while reserved bits are being driven. The twin therefore treats any nonzero reserved bit as a rejected Set — Invalid Field in Command (`SCT` 0, `SC` `02h`), running and saved values untouched — and labels that as its chosen controller behaviour, since reserved-field handling is the kind of detail a proof must pin rather than assume. Support is discovered, not assumed: the Controller Attributes (`CTRATT`) field in Identify Controller reports Non-Operational Power State Permissive Mode support in bit 1. A controller with that bit clear does not offer host control of permissive mode, and a testbench that sets `NOPPME` anyway is grading a command the controller never claimed to accept. Host tooling mirrors the shape: nvme-cli exposes the feature as `nopsc` (`nvme set-feature --feature-id=0x11`), and libnvme's `nvme_set_features_nopsc()` takes a boolean `noppme` and a boolean `save` — one bit and the Save flag, nothing else.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | `CDW10` bits 7:0 | `11h` = Non-Operational Power State Configuration |
+| `SV` | `CDW10` bit 31 | save the value across power states |
+| `NOPPME` | `CDW11` bit 0 | permissive mode enable |
+| reserved | `CDW11` bits 31:1 | must be zero in the twin |
+| `CTRATT` bit 1 | Identify Controller | permissive mode supported |
+
+### 2. The power-state table and the permissive ceiling
+
+Permissive mode only means something against the controller's power-state table: up to 32 states in Identify Controller, each with a Maximum Power (`MP`), a Non-Operational State flag (`NOPS`) distinguishing operational from non-operational states, and entry and exit latencies. Operational states process I/O at reduced power; non-operational states do not process I/O and exist to idle at near-zero power. The twin's labelled table has five states — PS0 operational at 7000 mW, PS1 operational at 3500 mW, PS2 operational at 1500 mW, PS3 non-operational at 50 mW, and PS4 non-operational at 5 mW — a shape typical of a client SSD, where the deepest states sip single-digit milliwatts. PS2 is the last operational state, and its 1500 mW cap is the permissive ceiling: the most a controller in PS3 or PS4 may draw while doing background work under the permission. Two boundaries follow, and the testbench must keep them apart. The state cap (50 mW in PS3, 5 mW in PS4) is what the platform budgeted for idle; crossing it is the exception `NOPPME` governs. The ceiling (1500 mW) is absolute for this mechanism; work needing more than the last operational state's limit cannot run in a non-operational state at all, permission or not, and must wait for an operational state. A checker that only asserts "draw stayed below the ceiling" would miss a controller breaking its idle budget without permission, and a checker that only asserts "draw stayed below the state cap" would fail every legal permissive burst — the contract is the pair of bounds with the permission deciding which one applies.
+
+| State | Kind | Cap (twin) | Background work above cap |
+| --- | --- | --- | --- |
+| PS0 | operational | 7000 mW | never; cap is the limit |
+| PS1 | operational | 3500 mW | never; cap is the limit |
+| PS2 | operational, last | 1500 mW | never; this cap is the ceiling |
+| PS3 | non-operational | 50 mW | up to 1500 mW under the rules |
+| PS4 | non-operational | 5 mW | up to 1500 mW under the rules |
+
+### 3. The decision: allowed, permissive exceed, deferred
+
+Every background-work attempt in the twin carries a power draw in milliwatts and a kind — controller-initiated, or triggered by an Admin command — and resolves to one of three decisions. Allowed: the draw fits inside the current state's cap, so the work runs in any state, permission irrelevant; a 5 mW attempt in PS4 and a 7000 mW attempt in PS0 are the same shape. Permissive exceed: the controller is in a non-operational state, the draw is above that state's cap but at or below the 1500 mW ceiling, and the permission covers it — either `NOPPME` is set for controller-initiated work, or the work was triggered by an Admin command, which the twin allows to exceed the non-operational cap up to the same ceiling regardless of `NOPPME`, matching the specification's treatment of Admin commands and the background operations they trigger as activity a non-operational state may briefly power. Deferred: everything else — controller-initiated work above the cap with `NOPPME` clear, any work above the ceiling in a non-operational state, and work above the cap in an operational state, where there is no permissive mechanism to invoke. A deferred attempt leaves the draw at the state cap: the platform sees its idle budget honoured, and the work waits. The counters make the decision auditable — allowed, exceed, and deferred attempts are counted separately and persist across resets — because the field symptom of this feature is a power trace, and a platform team proving a battery-life policy needs to show not just that the bit was set but how often the drive actually used the permission. The formal wrapper states the core of it as invariants: draw above the cap only on a permissive exceed, an exceed only in a non-operational state at or below the ceiling, and a controller-initiated exceed only when `NOPPME` was set.
+
+### 4. Unsupported controllers and the rejected Set
+
+Setting `NOPPME` to 1 on a controller whose `CTRATT` bit 1 is clear aborts with Invalid Field in Command (`SC` `02h`) and changes nothing — the running value, the saved value, and the current power state all stay exactly as they were. The twin carries the Identify support bit as an input on the Set op so this branch is exercised directly rather than assumed away, and it labels one choice explicitly: clearing `NOPPME` (writing 0) is accepted whether or not the feature is supported, since asking for the restrictive behaviour is always safe to honour. That asymmetry is the kind of corner a host power policy hits in practice — a policy daemon that writes its desired setting to every drive in a fleet will meet drives without the feature, and it must distinguish "rejected because unsupported, leave it alone" from "applied". The fault program drives the point home in both directions: an unsupported Set of 1 against a running 0 is rejected and the read-back stays 0, and later an unsupported Set of 1 against a running, saved 1 is also rejected and the read-back stays 1 — rejection means untouched, not forced to either value. Reserved-bit Sets get the same treatment, including the combined case `80000001h`, where a legal `NOPPME` bit rides along with a reserved bit and the whole command still rejects: validation is over the dword, not over the one bit the host meant to write. A testbench that checks only the status code and not the untouched state has proved the controller said no, not that it kept its previous configuration.
+
+### 5. Interaction with APST and host power policy
+
+`NOPPME` does not move the controller between power states; APST and explicit Power Management Sets do that. What it changes is what the controller may do once it has arrived in a non-operational state, which is why the two features interact in the field: APST parks an idle drive in PS4 to save power, background garbage collection eventually wants to run, and whether the drive may burst toward operational power to do that work — visible as a brief rise in idle draw — or must defer it until the host wakes the drive is precisely the `NOPPME` decision. Host operating systems treat it as a power-policy knob, enabling permissive mode on AC power so maintenance keeps up, and disabling it on battery so the idle budget is strict; the twin's programs mirror that policy flip by toggling the bit while parked in PS3 and PS4 and watching the same 51 mW and 800 mW attempts change decision. The verification consequence is that the feature cannot be tested in PS0: a Set/Get round-trip in an operational state proves the bit landed, but only attempts issued from inside a non-operational state prove the permission governs anything. Equally, the exit-latency cost of waking to an operational state for deferred work is APST's accounting, not this feature's — `NOPPME` trades idle power for maintenance progress, it does not change how fast the drive wakes for I/O.
+
+### 6. Saveable values, SEL, and resets
+
+Get Features `SEL` selects which value is reported: `SEL` 0 current, `SEL` 1 default, `SEL` 2 saved, `SEL` 3 supported capabilities. The twin's controller is saveable, so `SEL` 3 reports `CDW0` = 5 (saveable plus changeable, not namespace-specific), the twin's labelled default is `NOPPME` 0, and `SEL` 2 reports the saved bit. A `SEL` above 3 aborts with Invalid Field in Command (`SC` `02h`) and changes nothing. Controller and subsystem resets in the twin restore the saved value (or the default), return the controller to PS0, and leave the lifetime allowed/exceed/deferred counters running, because counters that reset with the controller would erase exactly the field evidence they exist to keep. The clean program checks the agreement end to end: save `NOPPME` 1 while in PS4, wander through operational states and an unsaved clear, reset, and read back the saved 1 both times — then prove it governs by bursting from PS4 again after the reset. A platform that programs `NOPPME` at every boot and also saves it is belt-and-braces; a platform that only saves it must prove the reset-restore path, which is the path this topic's programs own. Note what a reset does not restore: the power state. Coming back in PS0 with the saved permission armed is the twin's labelled behaviour, and the next APST transition into PS4 is where the restored bit first matters.
+
+### 7. What permissive mode does not do
+
+Permissive mode does not authorize I/O in a non-operational state, does not raise any state's published Maximum Power, and does not oblige the controller to run background work — it is a permission, not a schedule, so a drive with `NOPPME` set may still defer work for its own reasons and a testbench must not assert that an exceed happens, only that one never happens without cover. It does not apply in operational states, where the state's own cap is simply the limit and a 1501 mW attempt in PS2 defers even with `NOPPME` set and even when Admin-triggered. It is distinct from the thermal mechanisms of the previous topics in this series — Host Controlled Thermal Management decides when heat forces mitigation, `NOPPME` decides whether idle-state maintenance may spend power — and from PCIe link power states, which govern the link rather than the controller's internal budget. Keeping those surfaces separate is what makes the assertions above — discovered support, one defined bit with reserved bits rejected, the state cap and the last-operational ceiling as separate bounds, Admin-triggered work distinguished from controller-initiated work, untouched state on every rejection, counters that survive resets — the whole story for this feature.
+
+### 8. The twin and the DUT
+
+The Python twin (`nvme_nopsc_model.py`) implements the feature over six ops — set, get, enter power state, background attempt, controller reset, subsystem reset — with the labelled rules stated in its header: the five-state cap table with a 1500 mW ceiling, `CTRATT` bit 1 carried on the Set op, reserved `CDW11` bits rejected, the three-way allowed/exceed/deferred decision with Admin-triggered work distinguished, saveable with `SEL` 3 reporting 5 and default 0. The independent checker (`nvme_nopsc_checker.py`) re-derives every trace record with separately written logic and runs a digit-mutation sweep over the canonical record serialization. The SystemVerilog DUT (`tb_dut_nvme_nopsc.sv`, synthesizable subset) implements the same state machine — current and saved `NOPPME`, current power state, last decision and draw, and the three counters, with one combinational decision path so the cap, ceiling, and permission checks cannot diverge between attempt kinds — and the simulation testbench replays the twin's clean, fault, and stress programs against it, comparing status and every state output after every op. The formal wrapper (`tb_formal_nvme_nopsc.sv`) leaves inputs unconstrained except reset-first and asserts the permissive-mode contract: draw above the cap only via a permissive exceed, an exceed only in a non-operational state at or below the ceiling, a controller-initiated exceed only with `NOPPME` set, nothing above the ceiling running in a non-operational state, a rejected Set changing nothing, resets restoring the saved value in PS0, and `SEL` handling exact, with covers for the exceed, deferred, and rejection paths.
+
+### 9. Worked example: park, defer, permit, burst, restore
+
+The clean program walks the lifecycle: Get Features before anything (current, default, and saved all 0; supported capabilities `CDW0` 5), entry into PS4, a 5 mW attempt allowed at the cap, an 800 mW controller-initiated attempt deferred with `NOPPME` clear, the same 800 mW Admin-triggered attempt exceeding, a saved Set of `NOPPME` 1 read back current and saved, the 800 mW attempt now exceeding on permission, a 1500 mW attempt exceeding exactly at the ceiling, a 1501 mW attempt deferred one milliwatt past it, PS3 boundary attempts at 50 and 51 mW, an unsaved clear flipping the 51 mW controller-initiated attempt back to deferred while the Admin-triggered one still exceeds, operational-state attempts at and past the PS2 and PS0 caps deferring with no permissive escape, and both resets restoring the saved 1 with a post-reset PS4 burst to prove it. The fault program attacks the validation surface: Get `SEL` 4 and 255, an unsupported Set of 1 rejected against both running values, a supported clear accepted, reserved-bit Sets including `80000001h` and `FFFFFFFEh` with `SV` set proving the saved value survives, entry into nonexistent PS5 and PS31, and 2000 mW attempts in PS4 deferring for both attempt kinds. The stress program (seed 512) mixes legal, reserved, and unsupported Sets with state entries and attempts across every boundary draw, so the DUT and twin must stay in lockstep through states no directed program enumerates.
+
+### 10. Verification results — and what is not claimed
+
+The twin runs clean 32 / faults 22 / stress 80 (seed 512) = 134 ops with the table and decision goldens asserted (caps 7000/3500/1500/50/5 mW; ceiling 1500 mW; at-cap allowed, above-cap deferred without permission, exceeding with permission or Admin trigger, one milliwatt past the ceiling deferred, operational caps absolute). The independent checker re-derives all 134 records with 0 violations; its digit-mutation sweep catches 2891 of 4037 single-digit mutations, and the uncaught remainder is the honest part of the result — most are digits the outcome genuinely does not depend on (a draw digit on a deferred attempt whose resulting draw is pinned to the state cap, an input digit on an op that ignores it), which no output-checking checker can catch, so the sweep is reported as measured rather than rounded up. Verilator lint is clean on the DUT and on the formal wrapper, and the Icarus Verilog simulation replay of all 134 ops against the DUT reports 0 mismatches. SymbiYosys and Yosys are not installed in this environment, so the depth-40 SBY proof is staged only and no proof verdict is claimed anywhere in this topic; `run_sby_nvme_nopsc.sh` says so and exits nonzero rather than pretending. What is proved here is twin/checker agreement plus DUT replay over the directed, fault, and stress programs; what is not claimed is an unbounded formal proof or any statement about a real controller's background-work schedule, burst duration, or actual milliwatt draw.
+
+### 11. Pitfalls
+
+- **Setting `NOPPME` without checking `CTRATT` bit 1.** Support is advertised in Identify Controller; on an unsupported controller the Set of 1 aborts with `SC` `02h`, and a policy daemon must not retry it as if it were transient.
+- **Testing only in PS0.** A Set/Get round-trip in an operational state proves the bit landed; only background attempts issued from a non-operational state prove the permission governs the draw.
+- **Confusing the state cap with the ceiling.** The non-operational cap is the idle budget `NOPPME` lets the controller cross; the last operational state's cap is the absolute limit of the crossing. Both bounds need assertions.
+- **Expecting the permission to force work.** `NOPPME` allows an exceed, it does not schedule one; assert that exceeds never happen without cover, not that they always happen with it.
+- **Driving reserved `CDW11` bits.** Only bit 0 is defined; a policy word written wholesale into `CDW11` is a rejected command in the twin and undefined behaviour to rely on anywhere.
+- **Forgetting the Admin distinction.** Admin-triggered background work may exceed the non-operational cap up to the ceiling without `NOPPME`; a checker that flags every exceed with the bit clear will fail legal Admin activity.
+- **Reading the counters without the resets.** Allowed/exceed/deferred counts are lifetime evidence in the twin; a reset restores the saved permission and PS0, not a clean slate, and interpreting post-reset counts as post-reset behaviour misreads the field data.
+
+### Summary
+
+Formal NVMe Set Features Non-Operational Power State Configuration verification (Admin opcode `09h`, FID `11h`) is proving the host's permission for idle-state housekeeping: support discovered via `CTRATT` bit 1 in Identify Controller, `NOPPME` alone in `CDW11` bit 0 with reserved bits rejected and every rejection (`SC` `02h`) leaving the running and saved values untouched, background work inside a state's cap always allowed, work above a non-operational cap allowed only up to the last operational state's limit and only under `NOPPME` for controller-initiated work (Admin-triggered work carrying its own cover), everything past the ceiling or above an operational cap deferred with the draw held at the cap, and the saved value restoring across resets with the decision counters running — proved here under labelled twin rules (five-state table, 1500 mW ceiling, saveable, default 0) by a Python twin, an independent checker, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting the permissive-mode contract, with the proof verdict honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification, Set Features / Get Features commands (Admin opcodes `09h` / `0Ah`), Non-Operational Power State Configuration feature (FID `11h`): `NOPPME` in `CDW11` bit 0; Identify Controller `CTRATT` bit 1 (Non-Operational Power State Permissive Mode supported) and the power-state descriptors with Maximum Power and the Non-Operational State flag.
+- NVM Express revision 1.3 changes overview: Non-Operational Power State Permissive Mode lets the controller temporarily exceed the power limits of any non-operational power state, up to the limits of the last operational power state, to run controller-initiated background operations in that state.
+- nvme-cli and libnvme documentation: feature `0x11` is `nopsc` (Non-Operational Power State Config) in `nvme set-feature` / `nvme get-feature`; `nvme_set_features_nopsc()` takes a boolean `noppme` and a boolean `save`.
+- Linux APST discussion and driver history: non-operational states are where an idle controller sleeps until woken, APST programs autonomous transitions into them, and background operations in deep states are the interaction `NOPPME` governs.
+
+### Code
+
+```systemverilog
+<!-- NVME-NOPSC-VERBATIM:tb_formal_nvme_nopsc.sv -->
+```
+
+```systemverilog
+<!-- NVME-NOPSC-VERBATIM:tb_nvme_nopsc.sby -->
+```
+
+```sh
+<!-- NVME-NOPSC-VERBATIM:run_sby_nvme_nopsc.sh -->
+```
+
+```python
+<!-- NVME-NOPSC-VERBATIM:nvme_nopsc_model.py -->
+```
+
+```python
+<!-- NVME-NOPSC-VERBATIM:formal_nvme_set_features_non_operational_power_state_configuration_verification_model.py -->
+```
+
+```python
+<!-- NVME-NOPSC-VERBATIM:nvme_nopsc_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-NOPSC-VERBATIM:tb_dut_nvme_nopsc.sv -->
+```
+
+```systemverilog
+<!-- NVME-NOPSC-VERBATIM:tb_sim_nvme_nopsc.sv -->
+```
