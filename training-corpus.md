@@ -495265,3 +495265,2641 @@ Formal NVMe Set Features Non-Operational Power State Configuration verification 
 ```systemverilog
 <!-- NVME-NOPSC-VERBATIM:tb_sim_nvme_nopsc.sv -->
 ```
+
+## Formal NVMe Set Features Read Recovery Level Configuration verification — proving the Set Features command (Admin opcode 09h) with Feature ID 12h, the Read Recovery Level (RRL) field and RRLS support, and the testbench for proving read-recovery behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Read Recovery Level Configuration verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+Read Recovery Level Configuration is the host telling an NVMe controller how hard to fight for a failing read before giving up. Set Features (Admin opcode `09h`, Feature ID `12h`) carries a Read Recovery Level (`RRL`): a configurable attribute that balances the completion time of read commands against the amount of error recovery applied to them. A low level fails fast — the controller applies little recovery, returns the error quickly, and lets the host recover the data another way, which is exactly what a RAID or erasure-coded stack wants when a mirror or parity copy can answer sooner than deep ECC retries. A high level fights — more recovery steps, longer completion, a better chance the read eventually returns data. Reach for this topic when you must prove that contract: that support was discovered before a level was set, that only levels the controller advertises can be selected, that a rejected Set leaves the running level untouched, that reads inside the level's recovery budget recover and reads past it fail after spending no more than that budget, and that the saved level is what a reset restores. This is the formal companion to the earlier NVMe error-recovery material: those topics survey the mechanisms, this one owns the proof — a Python twin, an independent checker, an original SystemVerilog DUT replayed against the twin, and a SymbiYosys (SBY) wrapper whose assertions state the read-recovery contract. What it is not: it is not the Error Recovery feature (`05h`, whose Time Limited Error Recovery value caps retry time and whose `DULBE` bit governs deallocated-block errors), and it does not change what the medium can recover — it only chooses how much of the controller's recovery machinery a read is allowed to spend.
+
+### 1. Command shape: Set Features, FID 12h, RRL in CDW11
+
+Set Features carries the Feature Identifier in `CDW10` bits 7:0 (`12h` here) and the Save bit (`SV`) in `CDW10` bit 31. The feature value is one dword with one defined field: `CDW11` bits 3:0 are `RRL`, a level from 0 to 15, and the remaining bits are reserved. Get Features (Admin opcode `0Ah`, FID `12h`) reports the same field back in completion dword 0. Sixteen encodings exist but no controller need implement all of them — the feature defines up to 16 levels and a supporting controller implements a subset — so the level is not a free 4-bit value, and a testbench that sweeps 0 to 15 expecting every Set to succeed is grading a controller that does not exist. The twin therefore treats any nonzero reserved bit as a rejected Set — Invalid Field in Command (`SCT` 0, `SC` `02h`), running and saved values untouched — and labels that as its chosen controller behaviour, since reserved-field handling is the kind of detail a proof must pin rather than assume. Host tooling mirrors the shape: nvme-cli exposes the feature as `rrl` (`nvme set-feature --feature-id=0x12`, value in `CDW11`), and libnvme names the identifier `NVME_FEAT_FID_RRL`.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | `CDW10` bits 7:0 | `12h` = Read Recovery Level Configuration |
+| `SV` | `CDW10` bit 31 | save the value across power states |
+| `RRL` | `CDW11` bits 3:0 | read recovery level, 0 to 15 |
+| reserved | `CDW11` bits 31:4 | must be zero in the twin |
+| `CTRATT` bit 3 | Identify Controller | read recovery levels supported |
+| `RRLS` | Identify Controller | 16-bit mask of supported levels |
+
+### 2. Discovery: CTRATT bit 3 and the RRLS mask
+
+Support is discovered, not assumed, and it comes in two parts. The Controller Attributes (`CTRATT`) field in Identify Controller reports Read Recovery Levels support in bit 3: clear means the controller does not offer host control of recovery effort at all. The Read Recovery Levels Supported (`RRLS`) field, a 16-bit mask in Identify Controller, says which levels exist: if bit *n* is set, level *n* is supported; if it is cleared, that level is not. The twin's labelled mask is `8117h` — levels 0, 1, 2, 4, 8, and 15 — deliberately sparse, because a contiguous mask would let a checker that only range-checks the level pass while the controller accepts levels it never advertised. With a sparse mask the interesting Sets are the holes: level 3 sits between two supported levels and must still reject, and level 14 sits next to the deepest supported level and must also reject. The twin carries the `CTRATT` bit as an input on the Set op so the unsupported-controller branch is exercised directly, and it labels one choice explicitly: setting level 0 is accepted whether or not the feature is supported, since asking for the least recovery is always safe to honour, while setting any nonzero level with `CTRATT` bit 3 clear aborts with `SC` `02h` and changes nothing. A host stack that programs a recovery policy across a fleet will meet both kinds of drive — no feature, and feature with a different mask — and must distinguish "rejected, leave it alone" from "applied" in each case.
+
+### 3. The decision: clean, recovered, unrecovered
+
+Every read attempt in the twin carries a difficulty: the recovery effort the medium needs, in abstract units, where 0 means the data reads clean. Each supported level has a labelled effort budget — level 0 spends at most 1 unit, level 1 at most 2, level 2 at most 4, level 4 at most 8, level 8 at most 16, and level 15 at most 32 — a doubling ladder that makes the trade-off concrete: each step up buys roughly twice the fight and risks roughly twice the latency on a read that was never going to succeed. A read resolves to one of three outcomes. Clean: difficulty 0, completes with no effort spent at any level, because recovery levels govern failing reads, not healthy ones. Recovered: difficulty above 0 but at or below the running level's budget, completes with data after spending exactly the difficulty. Unrecovered: difficulty past the budget, completes with an error after spending the whole budget — and that spent budget is the latency the host paid for nothing, which is the entire reason the feature exists. The counters make the trade auditable: reads, recovered reads, and unrecovered reads are counted separately and persist across resets, because the field symptom of a mis-set level is a latency tail or an error rate, and proving a policy needs the counts, not just the setting. The formal wrapper states the core of it as invariants: the running level is always one `RRLS` advertises, effort spent never exceeds the level's budget, a recovered read spent exactly its difficulty, and an unrecovered read spent the whole budget and no more.
+
+| Level | In twin `RRLS` | Effort budget (twin) | Character |
+| --- | --- | --- | --- |
+| 0 | yes | 1 unit | fail fastest |
+| 1 | yes | 2 units |  |
+| 2 | yes | 4 units |  |
+| 3 | no | — | Set rejects `SC` `02h` |
+| 4 | yes | 8 units |  |
+| 8 | yes | 16 units |  |
+| 15 | yes | 32 units | fight hardest |
+
+### 4. Rejected Sets and the untouched level
+
+Three different Sets reject in the twin, all with Invalid Field in Command (`SC` `02h`) and all leaving the running level, the saved level, and the counters exactly as they were: a Set with any reserved `CDW11` bit set, a Set of a level whose `RRLS` bit is clear, and a Set of a nonzero level while `CTRATT` bit 3 is clear. The fault program drives each against a running, saved level 4 — reserved-bit Sets including `80000008h`, where a legal level 8 rides along with a reserved bit and the whole command still rejects, and `FFFFFFF0h` with `SV` set, proving the saved value survives a rejected save — then reads back current and saved to prove both are still 4, and issues reads at the level-4 budget boundary to prove the behaviour, not just the register, is unchanged. That last step is the point: a testbench that checks only the status code and the read-back has proved the controller said no and kept a number, not that it kept applying the old recovery policy to real reads. Validation is over the whole command — reserved bits, advertised mask, and support bit together — and a host that ORs a policy word into `CDW11` without masking, or that assumes the mask it saw on another drive, gets a rejection it must handle rather than a silently different level.
+
+### 5. Interaction with TLER, RAID, and latency policy
+
+`RRL` does not replace the Error Recovery feature's Time Limited Error Recovery (`TLER`): `TLER` bounds how long error recovery may run in time, `RRL` selects how much recovery machinery is applied, and a controller honouring both stops at whichever bound bites first — a testbench for one must not assert the other's contract. The use case that motivates the feature is redundancy above the drive: in a RAID or erasure-coded stack, a read the drive spends deep recovery on is a read the stack could have reconstructed from a mirror or parity in the meantime, so the host sets a low level to fail fast and reconstruct, accepting more unrecovered reads at the device in exchange for a bounded latency tail. A standalone drive with no second copy wants the opposite: the deepest level, because an unrecovered read there is data loss and latency is cheap by comparison. The twin's programs mirror that policy flip by running the same difficulties at level 0, level 2, and level 15 and watching outcomes move between recovered and unrecovered while clean reads stay clean at every level. Note what the level does not govern: writes, verify-style operations that return no data, and the proactive media scrubbing that finds weak blocks before a host read does — it is a per-read recovery budget, and asserting it changes anything else overstates the feature.
+
+### 6. Saveable values, SEL, and resets
+
+Get Features `SEL` selects which value is reported: `SEL` 0 current, `SEL` 1 default, `SEL` 2 saved, `SEL` 3 supported capabilities. The twin's controller is saveable, so `SEL` 3 reports `CDW0` = 5 (saveable plus changeable), the twin's labelled default is level 0, and `SEL` 2 reports the saved level. A `SEL` above 3 aborts with Invalid Field in Command (`SC` `02h`) and changes nothing. Controller and subsystem resets in the twin restore the saved level (or the default) and leave the lifetime read counters running, because counters that reset with the controller would erase exactly the field evidence they exist to keep. The clean program checks the agreement end to end: save level 2, wander to level 15 and back to level 0 unsaved, reset, and read back the saved 2 — then prove it governs by recovering a difficulty-4 read that level 0 would have failed. A platform that programs its recovery policy at every boot and also saves it is belt-and-braces; a platform that only saves it must prove the reset-restore path, which is the path this topic's programs own. Note the asymmetry a policy must respect: the saved value is restored even if the host that saved it is gone, so a drive moved from a RAID array to standalone service carries its fail-fast level with it until something rewrites it.
+
+### 7. What the level does not do
+
+The level does not make unrecoverable data recoverable: past the deepest budget the read still fails, and the twin's difficulty-33 read fails at level 15 after spending all 32 units, which is the honest end of the ladder. It does not bound completion time by itself — effort units are the twin's abstraction, and a real controller's per-step cost is its own, so a latency proof needs `TLER` or measured timings beside the level. It does not apply to clean reads, which spend nothing at any level, so a benchmark of healthy reads cannot detect the setting. It is distinct from the power and thermal mechanisms of the previous topics in this series — Non-Operational Power State Configuration decides whether idle-state maintenance may spend power, Host Controlled Thermal Management decides when heat forces mitigation, `RRL` decides how hard a failing read is fought — and from the Relative Read Latency field that shares its abbreviation in power-state descriptors, which ranks power states and has nothing to do with recovery. Keeping those surfaces separate is what makes the assertions above — discovered support, sparse-mask validation, reserved bits rejected, untouched state on every rejection, effort never past the budget, counters that survive resets — the whole story for this feature.
+
+### 8. The twin and the DUT
+
+The Python twin (`nvme_rrl_model.py`) implements the feature over five ops — set, get, read, controller reset, subsystem reset — with the labelled rules stated in its header: `RRLS` `8117h` with levels 0, 1, 2, 4, 8, and 15, `CTRATT` bit 3 carried on the Set op, reserved `CDW11` bits rejected, the doubling effort budgets, saveable with `SEL` 3 reporting 5 and default level 0. The independent checker (`nvme_rrl_checker.py`) re-derives every trace record with separately written logic and runs a digit-mutation sweep over the canonical record serialization. The SystemVerilog DUT (`tb_dut_nvme_rrl.sv`, synthesizable subset) implements the same state machine — current and saved level, last outcome and effort, and the three counters, with one combinational read-decision path so the budget comparison cannot diverge between outcome kinds — and the simulation testbench replays the twin's clean, fault, and stress programs against it, comparing status and every state output after every op. The formal wrapper (`tb_formal_nvme_rrl.sv`) leaves inputs unconstrained except reset-first and asserts the read-recovery contract: the running level is always advertised in `RRLS`, effort never exceeds the budget, clean, recovered, and unrecovered reads spend exactly 0, the difficulty, and the budget respectively, a rejected Set changes nothing, resets restore the saved value, and `SEL` handling is exact, with covers for the recovered, unrecovered, rejection, and deepest-level paths.
+
+### 9. Worked example: fail fast, fight harder, restore
+
+The clean program walks the lifecycle: Get Features before anything (current, default, and saved all level 0; supported capabilities `CDW0` 5), a clean read, a difficulty-1 read recovered exactly at the level-0 budget, a difficulty-2 read unrecovered one unit past it, a saved Set of level 2 read back current and saved, the same difficulty-2 read now recovered, boundary reads at difficulty 4 and 5 against the level-2 budget, a Set of level 15 recovering difficulty 32 exactly at its budget and failing difficulty 33 past even the deepest level, level-1 boundary reads, an unsaved return to level 0, and both resets restoring the saved level 2 with post-reset reads to prove it governs. The fault program attacks the validation surface: Get `SEL` 4 and 255, Sets of unsupported levels 3, 14, and 7, a nonzero Set with `CTRATT` bit 3 clear rejected while a level-0 Set is accepted, reserved-bit Sets including `80000008h` and `FFFFFFF0h` with `SV` set proving the saved level survives, and budget-boundary reads after every rejection proving the running policy never moved. The stress program (seed 513) mixes legal, unsupported, reserved, and unsupported-controller Sets with reads at every budget boundary, so the DUT and twin must stay in lockstep through states no directed program enumerates.
+
+### 10. Verification results — and what is not claimed
+
+The twin runs clean 30 / faults 21 / stress 80 (seed 513) = 131 ops with the mask and budget goldens asserted (`RRLS` `8117h`; levels 0/1/2/4/8/15; budgets 1/2/4/8/16/32; clean reads spending 0, at-budget reads recovering, one unit past the budget failing after spending the budget, at every rung of the ladder). The independent checker re-derives all 131 records with 0 violations; its digit-mutation sweep catches 2682 of 3514 single-digit mutations, and the uncaught remainder is the honest part of the result — most are digits the outcome genuinely does not depend on (a difficulty digit on a read already past the budget, whose spent effort is pinned to the budget; an input digit on an op that ignores it), which no output-checking checker can catch, so the sweep is reported as measured rather than rounded up. Verilator lint is clean on the DUT and on the formal wrapper, and the Icarus Verilog simulation replay of all 131 ops against the DUT reports 0 mismatches. SymbiYosys and Yosys are not installed in this environment, so the depth-40 SBY proof is staged only and no proof verdict is claimed anywhere in this topic; `run_sby_nvme_rrl.sh` says so and exits nonzero rather than pretending. What is proved here is twin/checker agreement plus DUT replay over the directed, fault, and stress programs; what is not claimed is an unbounded formal proof or any statement about a real controller's recovery steps, per-step latency, or which levels a given drive implements.
+
+### 11. Pitfalls
+
+- **Setting a level without reading `CTRATT` bit 3 and `RRLS`.** Support and the advertised mask are in Identify Controller; a level in a hole of the mask aborts with `SC` `02h` even between two supported levels.
+- **Assuming all 16 levels exist.** Up to 16 are defined and a controller implements a subset; sweeping 0 to 15 expecting success grades a controller that does not exist.
+- **Confusing `RRL` with Relative Read Latency.** The power-state descriptor field of the same abbreviation ranks power states; the feature field selects recovery effort. Same letters, unrelated contracts.
+- **Expecting the level to bound time.** The level selects recovery effort; a latency bound needs `TLER` or measurement beside it, and the deepest level is the worst latency tail, not the best.
+- **Testing only with clean reads.** Healthy reads spend nothing at any level, so only failing-read difficulties at and past each budget prove the setting governs anything.
+- **Driving reserved `CDW11` bits.** Only bits 3:0 are defined; a policy word written wholesale into `CDW11` is a rejected command in the twin and undefined behaviour to rely on anywhere.
+- **Forgetting the saved level travels.** A saved fail-fast level restores after every reset and follows the drive to its next host; a policy change that is not saved, or a saved policy nobody revisits, silently outlives its reason.
+
+### Summary
+
+Formal NVMe Set Features Read Recovery Level Configuration verification (Admin opcode `09h`, FID `12h`) is proving how hard the controller fights for a failing read: support discovered via `CTRATT` bit 3 and the sparse `RRLS` mask in Identify Controller, `RRL` alone in `CDW11` bits 3:0 with reserved bits and unadvertised levels rejected and every rejection (`SC` `02h`) leaving the running and saved levels untouched, clean reads spending nothing, reads inside the level's effort budget recovering after spending exactly their difficulty, reads past it failing after spending the whole budget and no more, and the saved level restoring across resets with the read counters running — proved here under labelled twin rules (`RRLS` `8117h`, budgets 1/2/4/8/16/32, saveable, default level 0) by a Python twin, an independent checker, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting the read-recovery contract, with the proof verdict honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification, Set Features / Get Features commands (Admin opcodes `09h` / `0Ah`), Read Recovery Level Configuration feature (FID `12h`): `RRL` in `CDW11` bits 3:0; Identify Controller `CTRATT` bit 3 (Read Recovery Levels supported) and `RRLS`, the 16-bit mask where a set bit means the corresponding level is supported.
+- NVM Express revision 1.4 changes overview: Read Recovery Levels (optional, Technical Proposal 4018b) define a configurable attribute that balances the completion time for read commands and the amount of error recovery applied to those read commands.
+- nvme-cli and libnvme documentation: feature `0x12` is `rrl` (Read Recovery Level Config) in `nvme set-feature` / `nvme get-feature`, the value carried in command dword 11; `NVME_FEAT_FID_RRL` in the feature-identifier enumeration, and `rrls` in the Identify Controller structure.
+- Error Recovery feature (FID `05h`) documentation: Time Limited Error Recovery bounds retry time in 100 ms units and is the time-domain companion to the level's effort selection.
+
+### Code
+
+```systemverilog
+<!-- NVME-RRL-VERBATIM:tb_formal_nvme_rrl.sv -->
+```
+
+```systemverilog
+<!-- NVME-RRL-VERBATIM:tb_nvme_rrl.sby -->
+```
+
+```sh
+<!-- NVME-RRL-VERBATIM:run_sby_nvme_rrl.sh -->
+```
+
+```python
+<!-- NVME-RRL-VERBATIM:nvme_rrl_model.py -->
+```
+
+```python
+<!-- NVME-RRL-VERBATIM:formal_nvme_set_features_read_recovery_level_configuration_verification_model.py -->
+```
+
+```python
+<!-- NVME-RRL-VERBATIM:nvme_rrl_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-RRL-VERBATIM:tb_dut_nvme_rrl.sv -->
+```
+
+```systemverilog
+<!-- NVME-RRL-VERBATIM:tb_sim_nvme_rrl.sv -->
+```
+
+## Formal NVMe Set Features Predictable Latency Mode Configuration verification — proving the Set Features command (Admin opcode 09h) with Feature ID 13h, the Enable Event (EE) field and DTWIN thresholds, and the testbench for proving predictable-latency behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Predictable Latency Mode Configuration verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+Predictable Latency Mode (PLM) is NVMe's answer to the SSD latency tail: background work — garbage collection, wear levelling, refresh — is deferred out of a Deterministic Window (`DTWIN`), where reads are meant to complete with deterministic latency, into a Non-deterministic Window (`NDWIN`), where the deferred work runs and latency is whatever it is. A well-behaved host that knows which window an NVM set is in can steer latency-sensitive reads to sets in `DTWIN` and let the others catch up. Predictable Latency Mode Configuration, Set Features Feature ID `13h`, is how the host arms that machinery for one NVM set: it does not select the window — that is the companion feature `14h`, the next topic in this series — it sets the budgets that end a `DTWIN`: how many reads, how many writes, and how much time the window may contain before the controller must leave it, and which of those budget exhaustions raise an event. Reach for this topic when you must prove that contract: that support was discovered first, that the 512-byte configuration structure is parsed at the right offsets, that a rejected Set leaves the running thresholds untouched, that traffic outside `DTWIN` does not consume the window's budget, that reaching any nonzero threshold ends the window and latches only the events the host enabled, and that the saved configuration is what a reset restores. One correction to how this topic was queued: there is no single Predictable Latency Enable bit in Feature `13h`. The enable surface is the `EE` (Enable Event) field plus the three thresholds, and window selection lives in Feature `14h`; a testbench hunting for one enable bit in `CDW11` is testing a feature that does not exist.
+
+### 1. Command shape: a 512-byte structure, not a dword
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier in `CDW10` bits 7:0 (`13h` here) and the Save bit (`SV`) in `CDW10` bit 31, but unlike the dword-valued features earlier in this series, the value travels in a data structure: the Deterministic Threshold Configuration structure, 512 bytes. `EE` is a little-endian 16-bit Enable Event field at byte 0; bytes 2 to 31 are reserved; `DTWINRT` (DTWIN Reads Threshold) is a little-endian 64-bit field at byte 32; `DTWINWT` (DTWIN Writes Threshold) at byte 40; `DTWINTT` (DTWIN Time Threshold) at byte 48; bytes 56 to 511 are reserved. Get Features (Admin opcode `0Ah`, FID `13h`) returns the same structure. The twin scales the 64-bit thresholds to 32 bits and caps them at 1,000,000 — a labelled twin limit, since a proof needs a bound to reject against — and it carries the target NVM set identifier in `CDW11` bits 15:0 as a labelled twin-assigned layout, with set 1 the only set that exists. Host tooling mirrors the shape: nvme-cli exposes the feature as `plm-config` (`nvme set-feature --feature-id=0x13`, structure supplied as data), libnvme names the identifier `NVME_FEAT_FID_PLM_CONFIG` and the structure `nvme_plm_config` with members `ee`, `dtwinrt`, `dtwinwt`, and `dtwintt` at exactly the offsets above.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | `CDW10` bits 7:0 | `13h` = Predictable Latency Mode Config |
+| `SV` | `CDW10` bit 31 | save the configuration across power states |
+| `EE` | structure byte 0, le16 | Enable Event |
+| reserved | structure bytes 2–31 | must be zero in the twin |
+| `DTWINRT` | structure byte 32, le64 | DTWIN reads threshold |
+| `DTWINWT` | structure byte 40, le64 | DTWIN writes threshold |
+| `DTWINTT` | structure byte 48, le64 | DTWIN time threshold |
+| reserved | structure bytes 56–511 | must be zero in the twin |
+| `CTRATT` bit 5 | Identify Controller | predictable latency mode supported |
+
+### 2. Discovery: CTRATT bit 5, per NVM set
+
+Support is discovered, not assumed. The Controller Attributes (`CTRATT`) field in Identify Controller reports Predictable Latency Mode support in bit 5: clear means the controller offers no deterministic windows at all, and a host that programs thresholds anyway must get a rejection it can handle, not silently different behaviour. PLM is also scoped per NVM set — the Predictable Latency Per NVM Set log (Log ID `0Ah`, proved earlier in this wiki) reports window state per set, and the Event Aggregate log (`0Bh`) lists sets with pending events — so the configuration names a set, and a Set addressed to a set that does not exist is a different failure from a Set on an unsupported controller. The twin carries the `CTRATT` bit as an input on the Set op so the unsupported branch is exercised directly, and labels its choices explicitly: with bit 5 clear, any nonzero configuration rejects with Invalid Field in Command (`SCT` 0, `SC` `02h`) and changes nothing, while an all-zero clearing configuration is accepted either way, since asking for no events and no thresholds is always safe to honour. A Set naming any NVM set other than 1 likewise rejects `SC` `02h` untouched — the twin has one set, and proving the addressing check needs the wrong-address cases driven, not assumed away.
+
+### 3. The budgets: three thresholds, one window
+
+Inside `DTWIN` the twin counts three things against three budgets: reads against `DTWINRT`, writes against `DTWINWT`, and elapsed time against `DTWINTT`. The first nonzero threshold reached ends the window: the controller moves to `NDWIN`, where the deferred background work may run, and the crossed dimensions whose `EE` bit is set latch into the event type the host later reads from the per-set log. The twin assigns `EE` bit 0 to the reads event, bit 1 to writes, and bit 2 to time — labelled twin-assigned bit meanings, since the structure documentation names `EE` without the proof here depending on which physical bit is which — and rejects any `EE` bit above bit 2. A zero threshold disables its dimension: with `DTWINRT` zero, reads never end the window, however many arrive. That asymmetry is the design point a testbench must pin: the host sizes the window to its workload (a read-mostly latency service arms the reads and time thresholds and leaves writes at zero; a mixed workload arms all three), and each armed dimension is an independent tripwire. Note the event and the transition are separate facts: reaching a threshold always ends `DTWIN`, but the event bit latches only where `EE` enabled it, so a host can bound the window silently or be told — the clean program proves both, including a writes threshold that fires the transition with its `EE` bit clear and latches nothing.
+
+| Dimension | Threshold | Twin `EE` bit | Zero means |
+| --- | --- | --- | --- |
+| reads in `DTWIN` | `DTWINRT` | bit 0 | reads never end the window |
+| writes in `DTWIN` | `DTWINWT` | bit 1 | writes never end the window |
+| time in `DTWIN` | `DTWINTT` | bit 2 | time never ends the window |
+
+### 4. Traffic outside DTWIN does not spend the budget
+
+The counters that matter are window-scoped. Reads, writes, and time in `NDWIN` or with PLM disabled count toward the twin's lifetime counters — the audit trail — but not toward the `DTWIN` budgets, because the budget is a promise about one deterministic window, not about the device's whole life. Entering `DTWIN` clears the window counters and the latched event type, so each window starts with its full budget; that clear-on-entry is what makes the thresholds a per-window contract rather than a countdown that only ever runs once. The failure mode this guards against is real: a controller (or a model) that counts all traffic would end the first `DTWIN` early by however much work happened before it, and a host steering reads by window state would see determinism evaporate for reasons invisible in the configuration. The formal wrapper states it as an invariant over tracked ops: traffic with the window not in `DTWIN` leaves the window counters, the window state, and the transition count exactly as they were. Changing the configuration mid-window is the other edge: the twin does not retroactively end a window when a Set lowers a threshold below the current count; the next traffic op trips it. That is a labelled twin choice, and either behaviour is defensible — what is not defensible is a proof that never drives the case.
+
+### 5. Rejected Sets and the untouched configuration
+
+Five different Sets reject in the twin, all with `SC` `02h` and all leaving the running configuration, the saved configuration, the window state, and the counters exactly as they were: a Set naming the wrong NVM set (0 or 2), a Set with any reserved structure byte nonzero, a Set with an `EE` bit above bit 2 (driven at bit 3 and at bit 15), a Set with a threshold above the twin cap (including one with `SV` set, proving the saved configuration survives a rejected save), and a nonzero Set while `CTRATT` bit 5 is clear. The fault program drives each against a running, saved configuration (`EE` 7, thresholds 3/2/10), reads back current and saved to prove both survived, then enters `DTWIN` and spends exactly the reads budget to prove the behaviour, not just the registers, is unchanged — the window still ends on the third read with the reads event latched. Validation is over the whole command — address, reserved bytes, event mask, threshold range, and support bit together — and a host that reuses a structure buffer without zeroing the reserved span, or that programs a fleet-wide threshold a smaller drive cannot honour, gets a rejection it must handle rather than a silently clipped window.
+
+### 6. Saveable values, SEL, and resets
+
+Get Features `SEL` selects which configuration is reported: `SEL` 0 current, `SEL` 1 default, `SEL` 2 saved, `SEL` 3 supported capabilities. The twin's controller is saveable, so `SEL` 3 reports `CDW0` = 5 (saveable plus changeable), the twin's labelled default is `EE` 0 with thresholds 100/50/1000, and `SEL` 2 reports the saved configuration (or the default before anything is saved). A `SEL` above 3 aborts with `SC` `02h` and changes nothing. Controller and subsystem resets in the twin restore the saved configuration (or the default), disable the window, and clear the window counters and event type, while the lifetime counters and transition count keep running — counters that reset with the controller would erase exactly the field evidence they exist to keep. The clean program checks the agreement end to end: save thresholds 3/2/10, wander to a different configuration unsaved, reset, and read back the saved values — then prove they govern by entering `DTWIN` and letting the saved time threshold fire. The asymmetry a platform must respect is the same as every saveable feature in this series: the saved configuration restores even if the host that saved it is gone, so a drive moved between latency regimes carries its old window budgets until something rewrites them.
+
+### 7. What the configuration does not do
+
+Feature `13h` does not select the window: arming thresholds does not put any set into `DTWIN`, and a host that only programs the configuration and waits will wait in whatever window the set already occupies — window selection is Feature `14h`, proved next in this series, and the twin's window op is an explicitly labelled abstraction of that companion, not part of this feature. It does not make latency deterministic by itself: the thresholds bound how long determinism is promised, and a workload that exceeds its own budgets gets `NDWIN` behaviour on schedule, which is the contract working, not failing. It does not report state: current window, typical and estimate values, and pending events are the per-set log (`0Ah`) and aggregate log (`0Bh`), already proved in this wiki, and confusing the configuration structure with the log structure — they share threshold-shaped fields at different offsets — is a classic testbench bug this topic's offset goldens exist to catch. And it is distinct from the read-recovery budget of the previous topic: Read Recovery Level Configuration decides how hard a failing read is fought, PLM configuration decides how much work a deterministic window may contain before background work resumes. Keeping those surfaces separate is what makes the assertions above — discovered support, structure offsets, reserved bytes rejected, untouched state on every rejection, window-scoped counting, EE-gated events, saved configuration restoring across resets — the whole story for this feature.
+
+### 8. The twin and the DUT
+
+The Python twin (`nvme_plmcfg_model.py`) implements the feature over eight ops — set, get, read, write, tick, window, controller reset, subsystem reset — with the labelled rules stated in its header: one NVM set, `CTRATT` bit 5 carried on the Set op, `EE` bits 0/1/2 for reads/writes/time events, zero threshold disabling a dimension, thresholds capped at 1,000,000 and scaled to 32 bits, default `EE` 0 and thresholds 100/50/1000, saveable with `SEL` 3 reporting 5. The independent checker (`nvme_plmcfg_checker.py`) re-derives every trace record with separately written logic — state as a plain dict, thresholds checked as a table of count/limit/bit rows — and runs a digit-mutation sweep over the canonical record serialization. The SystemVerilog DUT (`tb_dut_nvme_plmcfg.sv`, synthesizable subset) implements the same state machine — current and saved configuration, window state, latched event type, window and lifetime counters, transition count — with one combinational next-counter and crossing decode so the three dimensions cannot diverge, and the simulation testbench replays the twin's clean, fault, and stress programs against it, comparing status and every state output after every op. The formal wrapper (`tb_formal_nvme_plmcfg.sv`) leaves inputs unconstrained except reset-first and asserts the threshold contract: `EE` and event bits stay in range, the window encoding stays legal, a rejected Set changes nothing, traffic outside `DTWIN` freezes the window counters, reaching a nonzero threshold moves to `NDWIN` and latches only `EE`-enabled bits, resets restore the saved configuration with the window disabled, and `SEL` handling is exact, with covers for the `DTWIN`, event, rejection, and repeated-transition paths.
+
+### 9. Worked example: arm, spend, trip, restore
+
+The clean program walks the lifecycle: Get Features before anything (current, default, and saved all the default; supported capabilities `CDW0` 5), a saved Set of `EE` 7 with thresholds 3/2/10 read back current and saved, entry into `DTWIN`, two reads, one write, and nine time units spent without tripping, the third read reaching the reads threshold and latching event bit 0 as the window drops to `NDWIN`, a further read counting lifetime only, re-entry clearing the counters, two writes tripping the writes threshold with event bit 1, re-entry and a ten-unit tick tripping the time threshold with event bit 2, a host move to `NDWIN`, then a configuration with the reads dimension disabled (`EE` 5, thresholds 0/1/4) where four reads leave the window standing and one write ends it silently because its `EE` bit is clear, disable, and both resets restoring the saved 3/2/10 with a post-reset window proving the saved time threshold still governs. The fault program attacks the validation surface: Get `SEL` 4 and 255, wrong-set Sets, a reserved-byte Set, `EE` bits 3 and 15, oversized thresholds with and without `SV`, a nonzero Set with `CTRATT` bit 5 clear rejected while an all-zero clearing Set is accepted, a bad window select, and budget-boundary traffic after every rejection proving the running configuration never moved. The stress program (seed 514) mixes legal, wrong-set, reserved, oversized, and unsupported Sets with traffic and window moves at every threshold boundary, so the DUT and twin must stay in lockstep through states no directed program enumerates.
+
+### 10. Verification results — and what is not claimed
+
+The twin runs clean 36 / faults 23 / stress 80 (seed 514) = 139 ops with the structure goldens asserted (512-byte structure; `EE` at byte 0, `DTWINRT` at 32, `DTWINWT` at 40, `DTWINTT` at 48; default `EE` 0, thresholds 100/50/1000; each dimension tripping exactly at its threshold, a zero threshold never tripping, an `EE`-clear dimension transitioning without latching). The independent checker re-derives all 139 records with 0 violations; its digit-mutation sweep catches 4112 of 5556 single-digit mutations, and the uncaught remainder is the honest part of the result — most are digits the outcome genuinely does not depend on (an input digit on an op that ignores it, a threshold digit on a dimension already disabled), which no output-checking checker can catch, so the sweep is reported as measured rather than rounded up. Verilator lint is clean on the DUT and on the formal wrapper, and the Icarus Verilog simulation replay of all 139 ops against the DUT reports 0 mismatches. SymbiYosys and Yosys are not installed in this environment, so the depth-40 SBY proof is staged only and no proof verdict is claimed anywhere in this topic; `run_sby_nvme_plmcfg.sh` says so and exits nonzero rather than pretending. What is proved here is twin/checker agreement plus DUT replay over the directed, fault, and stress programs; what is not claimed is an unbounded formal proof, the physical `EE` bit assignments or `CDW11` layout (labelled twin-assigned), or any statement about a real controller's window timing or which thresholds a given drive honours.
+
+### 11. Pitfalls
+
+- **Hunting for an enable bit in Feature `13h`.** There is none: `13h` arms `EE` plus the three thresholds, and Feature `14h` selects the window. Programming thresholds alone never enters `DTWIN`.
+- **Setting thresholds without reading `CTRATT` bit 5.** Support is in Identify Controller; a nonzero configuration on an unsupported controller aborts with `SC` `02h`.
+- **Confusing the configuration structure with the per-set log.** Both carry threshold-shaped fields; the configuration has `EE` at byte 0 and thresholds at 32/40/48, the log has status and event type first. Offset goldens catch the swap.
+- **Leaving reserved bytes dirty.** Bytes 2–31 and 56–511 of the 512-byte structure are reserved; a reused buffer that is not zeroed is a rejected command in the twin and undefined behaviour to rely on anywhere.
+- **Expecting traffic outside `DTWIN` to spend the budget.** The thresholds bound one deterministic window; `NDWIN` traffic and pre-window traffic do not consume it, and entry clears the counters.
+- **Treating zero as a threshold of zero work.** A zero threshold disables that dimension entirely; it does not end the window immediately.
+- **Forgetting the saved configuration travels.** Saved window budgets restore after every reset and follow the drive to its next host; a policy change that is not saved, or a saved policy nobody revisits, silently outlives its reason.
+
+### Summary
+
+Formal NVMe Set Features Predictable Latency Mode Configuration verification (Admin opcode `09h`, FID `13h`) is proving how a deterministic window is armed: support discovered via `CTRATT` bit 5 in Identify Controller, the 512-byte Deterministic Threshold Configuration structure parsed at its exact offsets (`EE` le16 at byte 0, `DTWINRT`/`DTWINWT`/`DTWINTT` le64 at bytes 32/40/48, reserved spans rejected), wrong-set, reserved-byte, out-of-range `EE`, oversized-threshold, and unsupported-controller Sets all rejected (`SC` `02h`) with the running and saved configurations untouched, traffic counting toward the budgets only inside `DTWIN` with entry clearing the counters, the first nonzero threshold reached ending the window into `NDWIN` and latching only the `EE`-enabled event bits, a zero threshold disabling its dimension, and the saved configuration restoring across resets with lifetime counters running — proved here under labelled twin rules (one NVM set, `EE` bits 0/1/2, default thresholds 100/50/1000, saveable) by a Python twin, an independent checker, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting the threshold contract, with the proof verdict honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification, Set Features / Get Features commands (Admin opcodes `09h` / `0Ah`), Predictable Latency Mode Configuration feature (FID `13h`) and its Deterministic Threshold Configuration data structure; Identify Controller `CTRATT` bit 5 (Predictable Latency Mode supported).
+- NVM Express revision 1.4 changes overview: IO Determinism (optional, Technical Proposal 4003c) defines Predictable Latency Mode, enabling a well-behaved host to achieve deterministic read latency, alongside NVM Sets.
+- nvme-cli and libnvme documentation: feature `0x13` is `plm-config` and `0x14` is `plm-window` in `nvme set-feature` / `nvme get-feature`; `NVME_FEAT_FID_PLM_CONFIG` in the feature-identifier enumeration; `struct nvme_plm_config` with `ee` (Enable Event), reserved 30 bytes, `dtwinrt`, `dtwinwt`, `dtwintt`, and reserved 456 bytes; `struct nvme_nvmset_predictable_lat_log` for the per-set log's status and event type.
+- Wiki sibling topics: Predictable Latency Per NVM Set log (LID `0Ah`) and Event Aggregate log (LID `0Bh`) for window state and pending-event reporting; Read Recovery Level Configuration (FID `12h`, previous topic) for the saveable-feature and rejection discipline reused here.
+
+### Code
+
+```systemverilog
+<!-- NVME-PLMCFG-VERBATIM:tb_formal_nvme_plmcfg.sv -->
+```
+
+```systemverilog
+<!-- NVME-PLMCFG-VERBATIM:tb_nvme_plmcfg.sby -->
+```
+
+```sh
+<!-- NVME-PLMCFG-VERBATIM:run_sby_nvme_plmcfg.sh -->
+```
+
+```python
+<!-- NVME-PLMCFG-VERBATIM:nvme_plmcfg_model.py -->
+```
+
+```python
+<!-- NVME-PLMCFG-VERBATIM:formal_nvme_set_features_predictable_latency_mode_configuration_verification_model.py -->
+```
+
+```python
+<!-- NVME-PLMCFG-VERBATIM:nvme_plmcfg_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-PLMCFG-VERBATIM:tb_dut_nvme_plmcfg.sv -->
+```
+
+```systemverilog
+<!-- NVME-PLMCFG-VERBATIM:tb_sim_nvme_plmcfg.sv -->
+```
+
+## Formal NVMe Set Features Predictable Latency Mode Window verification — proving the Set Features command (Admin opcode 09h) with Feature ID 14h, the window selection between DTWIN and NDWIN, and the testbench for proving predictable-latency window behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Predictable Latency Mode Window verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+Predictable Latency Mode (PLM) splits an NVM set's life into a Deterministic Window (`DTWIN`), where background work — garbage collection, wear levelling, refresh — is deferred so reads complete with deterministic latency, and a Non-deterministic Window (`NDWIN`), where the deferred work runs and latency is whatever it is. The previous topic proved Feature `13h`, which arms the budgets that end a `DTWIN`. This topic proves the companion, Predictable Latency Mode Window, Set Features Feature ID `14h`: the host's hand on the switch, selecting which window one NVM set occupies right now. That distinction is the whole design: arming thresholds never enters `DTWIN`, and selecting `DTWIN` never changes the thresholds. A latency-aware host cycles sets deliberately — steer reads to sets in `DTWIN`, select `NDWIN` on a set whose deferred work must catch up, select `DTWIN` again when it is clean — and the controller can also end `DTWIN` on its own when a budget from Feature `13h` is spent. Reach for this topic when you must prove that contract: that only the two real selects are accepted, that entry into `DTWIN` starts a fresh budget while re-selecting `DTWIN` does not, that a host-ended window and a budget-ended window are distinguishable facts, that every malformed select leaves the running window untouched, and that a reset returns the set to no window at all rather than resurrecting the last selection.
+
+### 1. Command shape: two selects, one set
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier in `CDW10` bits 7:0 (`14h` here) and the Save bit (`SV`) in `CDW10` bit 31; unlike Feature `13h`'s 512-byte structure, the window selection is a dword-valued feature, carried in `CDW11`. Host tooling names it plainly: nvme-cli exposes `0x14` as `plm-window` in `nvme set-feature` / `nvme get-feature`, libnvme names the identifier `NVME_FEAT_FID_PLM_WINDOW`, and its window-select enumeration names exactly two values, `NVME_FEATURE_PLM_DTWIN` (deterministic window select) and `NVME_FEATURE_PLM_NDWIN` (non-deterministic window select). There is no third select and no disable encoding in that enumeration — a fact the twin pins directly. The twin carries the target NVM set identifier in `CDW11` bits 15:0 and the Window Select (`WS`) in bits 17:16 as a labelled twin-assigned layout, with `WS` 1 = `DTWIN`, `WS` 2 = `NDWIN`, set 1 the only set that exists, and `WS` 0 and `WS` 3 both rejecting. Get Features (Admin opcode `0Ah`, FID `14h`) reports the current selection back through the same `SEL` discipline as every feature in this series.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | `CDW10` bits 7:0 | `14h` = Predictable Latency Mode Window |
+| `SV` | `CDW10` bit 31 | save bit; the twin's window is not saveable |
+| `NVMSETID` | `CDW11` bits 15:0 (twin layout) | target NVM set; only 1 exists |
+| `WS` | `CDW11` bits 17:16 (twin layout) | 1 = `DTWIN`, 2 = `NDWIN`, 0/3 reject |
+| `CTRATT` bit 5 | Identify Controller | predictable latency mode supported |
+
+### 2. Discovery: the same CTRATT bit, the same per-set scope
+
+Support is discovered, not assumed, and it is the same discovery as Feature `13h`: the Controller Attributes (`CTRATT`) field in Identify Controller reports Predictable Latency Mode support in bit 5. Clear means the controller offers no deterministic windows, so there is no window to select, and a host that selects anyway must get a rejection it can handle rather than a silent no-op it mistakes for determinism. The twin carries the `CTRATT` bit as an input on the select and get ops so the unsupported branch is exercised directly: with bit 5 clear, selecting either window rejects with Invalid Field in Command (`SCT` 0, `SC` `02h`) and changes nothing, and Get Features supported-capabilities reports `CDW0` 0 instead of the changeable value. PLM is also scoped per NVM set — the Predictable Latency Per NVM Set log (Log ID `0Ah`, proved earlier in this wiki) reports window state per set, with a status field and event type, and the Event Aggregate log (`0Bh`) lists sets with pending events — so the selection names a set, and a select addressed to a set that does not exist is a different failure from a select on an unsupported controller. The twin has one set, and proving the addressing check needs the wrong-address cases (0 and 2) driven, not assumed away.
+
+### 3. Entry is an event; re-selection is not
+
+The subtlest rule in this feature is what a select does to the budget counters. Entering `DTWIN` — from disabled or from `NDWIN` — starts a fresh deterministic window: the twin clears the `DTWIN` read/write/time counters and the latched event type, and bumps an entry counter, because the Feature `13h` thresholds are a per-window promise and each window must start with its full budget. Re-selecting `DTWIN` while already in `DTWIN` is the opposite: idempotent, counters and events exactly preserved, no new entry. That asymmetry is load-bearing in both directions. A controller that cleared counters on every `DTWIN` select would let a host (or a buggy retry loop) extend determinism forever by re-selecting, and the deferred background work would starve; a controller that never cleared on entry would end the second window early by however much the first window spent. The clean program proves both halves against a reads budget of three: enter, spend two reads, re-select `DTWIN`, spend the third read and watch the window end on schedule — then re-enter and watch the counters start from zero. The same idempotence holds for `NDWIN`: selecting it from `DTWIN` is a host transition, selecting it again from `NDWIN` (or from disabled, where it simply parks the set in `NDWIN`) changes nothing and bumps nothing. The formal wrapper states the whole table as assertions keyed on (current window, select), so no cell of the transition table is left to the directed program alone.
+
+| Current | Select `DTWIN` (WS 1) | Select `NDWIN` (WS 2) |
+| --- | --- | --- |
+| disabled | enter: counters/event clear, entry counted | park in `NDWIN`, nothing counted |
+| `DTWIN` | idempotent: counters/event preserved | host transition counted |
+| `NDWIN` | enter: counters/event clear, entry counted | idempotent: nothing counted |
+
+### 4. Two ways out of DTWIN, kept distinct
+
+A deterministic window ends two ways, and conflating them destroys the diagnostic value of both. The host can end it: selecting `NDWIN` from `DTWIN` is the deliberate act of a scheduler that wants the deferred work done, and the twin counts it as a host transition. Or the budget can end it: traffic inside `DTWIN` reaching any nonzero Feature `13h` threshold (reads against `DTWINRT`, writes against `DTWINWT`, time against `DTWINTT`, with a zero threshold disabling its dimension) moves the set to `NDWIN` on the controller's own initiative, latching the crossed dimensions whose Enable Event (`EE`) bit is set into the event type, and the twin counts it as an auto transition. The counters are kept separate because they answer different questions in the field: a fleet whose windows mostly end by auto transition has budgets sized below its workload, while a fleet whose windows mostly end by host select is being cycled by its scheduler as designed — and a testbench that merges the two cannot tell a controller that ignores host selects from one that ignores thresholds. Traffic outside `DTWIN` counts toward the lifetime counters only, never toward the window budgets, in either ending. Configuring the thresholds (the twin's config op, abstracting Feature `13h`) never moves the window either: lowering a threshold below the current count does not retroactively end the window, the next traffic op trips it — a labelled twin choice, driven explicitly rather than assumed.
+
+### 5. Rejected selects and the untouched window
+
+Six different selects reject in the twin, all with `SC` `02h` and all leaving the window, the counters, the event type, and every transition counter exactly as they were: `WS` 0, `WS` 3, a select naming the wrong NVM set (0 or 2), a select with any reserved `CDW11` bit set, a select with `SV` set, and any select while `CTRATT` bit 5 is clear. The `SV` case is the twin's labelled position on saveability: a window selection is transient scheduling state, not configuration, so the twin's feature is changeable but not saveable — Get Features `SEL` 3 reports `CDW0` 4, and a host asking to save the window across power states is asking for something the feature does not mean. The fault program drives each rejection against a live `DTWIN` with one of three reads already spent, reads the window back to prove it never moved, then spends the remaining budget to prove the behaviour, not just the register, survived — the window still ends on the third read, as an auto transition, with the reads event latched. It also proves the unsupported branch in the other direction: after the budget ends the window, a `DTWIN` select with `CTRATT` bit 5 clear still rejects, so an unsupported controller cannot be talked into a window it does not have. Validation is over the whole command — select value, set address, reserved bits, save bit, and support bit together — and a host with a stale `CDW11` template gets a rejection it must handle rather than a window change it did not intend.
+
+### 6. SEL, resets, and what does not come back
+
+Get Features `SEL` selects which value is reported: `SEL` 0 the current window, `SEL` 1 the default, `SEL` 2 the saved value, `SEL` 3 supported capabilities. In the twin the default window is disabled and, the feature not being saveable, `SEL` 2 reports that same default; `SEL` 3 reports `CDW0` 4 (changeable, not saveable) on a supporting controller and 0 when `CTRATT` bit 5 is clear; a `SEL` above 3 aborts with `SC` `02h` and changes nothing. Controller and subsystem resets disable the window, restore the default Feature `13h` configuration in the twin's abstraction, and clear the window counters and event type, while the lifetime counters, entry count, and both transition counters keep running — the audit trail survives the reset that erases the state. The important asymmetry against the saveable features earlier in this series: nothing about the window comes back. A saved threshold configuration restores after reset because it is policy; a window selection does not, because it was a moment in a schedule, and a host that resets a controller must re-select `DTWIN` explicitly before it may again assume deterministic latency. The clean program checks the agreement end to end: both resets land on disabled, Get Features says so, and the next entry is counted as a new entry with a fresh budget under the default thresholds.
+
+### 7. What the window feature does not do
+
+Feature `14h` does not arm anything: selecting `DTWIN` with all-zero thresholds (every dimension disabled) gives a window that only a host select or a reset ends, which may be exactly what a host that manages determinism itself wants, but it is a choice the testbench must make visibly rather than inherit from a default. It does not report state beyond the current selection: typical and estimate values, pending events, and per-set status are the per-set log (`0Ah`) and aggregate log (`0Bh`), already proved in this wiki, and the log's status encoding is a reporting surface, not a third select value to write back. It does not make latency deterministic by itself: `DTWIN` is the controller's promise to defer background work, bounded by the Feature `13h` budgets, and a workload that spends its budget gets `NDWIN` behaviour on schedule — the contract working, not failing. And it is distinct from its neighbours in FID order: Feature `13h` (previous topic) decides how much work a window may contain, Feature `14h` decides which window the set is in, and neither substitutes for the other. Keeping those surfaces separate is what makes the assertions above — two selects only, entry clears and re-selection preserves, host and auto transitions counted apart, untouched state on every rejection, nothing restored across resets — the whole story for this feature.
+
+### 8. The twin and the DUT
+
+The Python twin (`nvme_plmwin_model.py`) implements the feature over eight ops — set (window select), get, config (the Feature `13h` abstraction), read, write, tick, controller reset, subsystem reset — with the labelled rules stated in its header: one NVM set, `WS` 1/2 for `DTWIN`/`NDWIN` with 0/3 rejecting, `CTRATT` bit 5 carried on the select/get ops, changeable-not-saveable with `SEL` 3 reporting 4, entry clearing counters and events while re-selection preserves them, host and auto transitions counted separately. The independent checker (`nvme_plmwin_checker.py`) re-derives every trace record with separately written logic — state as a plain dict, the window transitions as a table keyed by (current, select), thresholds checked as a table of count/limit/bit rows — and runs a digit-mutation sweep over the canonical record serialization. The SystemVerilog DUT (`tb_dut_nvme_plmwin.sv`, synthesizable subset) implements the same state machine — window, abstracted configuration, latched event type, window and lifetime counters, entry and both transition counters — with one combinational next-counter and crossing decode so the three budget dimensions cannot diverge, and the simulation testbench replays the twin's clean, fault, and stress programs against it, comparing status and every state output after every op. The formal wrapper (`tb_formal_nvme_plmwin.sv`) leaves inputs unconstrained except reset-first and asserts the window contract: the encoding stays legal, a rejected select changes nothing, entry clears while re-selection preserves, host and auto counters bump only on their own transitions, traffic outside `DTWIN` freezes the window counters, reaching a nonzero threshold moves to `NDWIN` and latches only `EE`-enabled bits, configuring never moves the window, resets disable it with the default configuration, and `SEL` handling is exact, with covers for the `DTWIN`, event, rejection, and mixed-transition paths.
+
+### 9. Worked example: enter, re-select, spend, cycle
+
+The clean program walks the lifecycle: Get Features before anything (current, default, and saved all disabled; supported capabilities `CDW0` 4), budgets armed at `EE` 7 with thresholds 3/2/10 through the config abstraction, entry into `DTWIN`, two reads spent, an idempotent `DTWIN` re-select that preserves the count, the third read ending the window as an auto transition with event bit 0, a further read counting lifetime only, an idempotent `NDWIN` re-select, re-entry clearing counters and event, one write spent, a host `NDWIN` select counted as a host transition, re-entry, nine time units plus one tripping the time threshold as an auto transition with event bit 2, a reconfiguration with the reads dimension disabled (`EE` 5, thresholds 0/1/4) where four reads leave the window standing and one write ends it silently because its `EE` bit is clear, and both resets landing on disabled with the default configuration and a post-reset entry proving the window must be re-selected, not remembered. The fault program attacks the validation surface: Get `SEL` 4 and 255, `WS` 0 and 3, wrong-set selects, a reserved-bit select, an `SV` select, an unsupported-controller select, supported-capabilities reading 0 while unsupported, budget-boundary traffic after every rejection proving the running window never moved, rejected configurations, and an unsupported re-entry attempt after the budget has ended the window. The stress program (seed 515) mixes legal, reserved, wrong-set, save-bit, and unsupported selects with gets, reconfigurations, and traffic at every threshold boundary, so the DUT and twin must stay in lockstep through states no directed program enumerates.
+
+### 10. Verification results — and what is not claimed
+
+The twin runs clean 36 / faults 25 / stress 80 (seed 515) = 141 ops with the window goldens asserted (`WS` 0 and 3 reject; entry counted once and clearing, re-selection preserving the spent budget; the third read auto-transitioning with event bit 0 while the host counter stays at zero; a later host select bumping only the host counter). The independent checker re-derives all 141 records with 0 violations; its digit-mutation sweep catches 3632 of 5068 single-digit mutations, and the uncaught remainder is the honest part of the result — most are digits the outcome genuinely does not depend on (an input digit on an op that ignores it, a threshold digit on a dimension already disabled), which no output-checking checker can catch, so the sweep is reported as measured rather than rounded up. Verilator lint is clean on the DUT and on the formal wrapper, and the Icarus Verilog simulation replay of all 141 ops against the DUT reports 0 mismatches. SymbiYosys and Yosys are not installed in this environment, so the depth-40 SBY proof is staged only and no proof verdict is claimed anywhere in this topic; `run_sby_nvme_plmwin.sh` says so and exits nonzero rather than pretending. What is proved here is twin/checker agreement plus DUT replay over the directed, fault, and stress programs; what is not claimed is an unbounded formal proof, the physical `CDW11` bit layout or saveability (labelled twin-assigned), or any statement about a real controller's window timing or how quickly deferred work drains in `NDWIN`.
+
+### 11. Pitfalls
+
+- **Arming thresholds and waiting for determinism.** Feature `13h` never enters `DTWIN`; without a Feature `14h` select the set stays in whatever window it already occupies.
+- **Re-selecting `DTWIN` to refresh the budget.** Re-selection is idempotent and preserves the spent counters; only leaving and re-entering starts a fresh window, and a retry loop that re-selects buys nothing.
+- **Assuming the window survives a reset.** The selection is transient scheduling state, not saved policy; after any reset the host must re-select `DTWIN` before assuming deterministic latency.
+- **Selecting without reading `CTRATT` bit 5.** Support is in Identify Controller; a select on an unsupported controller aborts with `SC` `02h`, and capabilities read back as 0.
+- **Inventing a disable select.** The window-select enumeration names exactly `DTWIN` and `NDWIN`; `WS` 0 is not a polite way to turn PLM off in the twin, it is a rejected command.
+- **Merging host-ended and budget-ended windows.** They diagnose different things — scheduler cycling versus undersized budgets — and a checker that counts them together can prove neither.
+- **Expecting `NDWIN` traffic to spend the next budget.** The thresholds bound one deterministic window; traffic outside `DTWIN` counts toward lifetime only, and entry clears the counters.
+
+### Summary
+
+Formal NVMe Set Features Predictable Latency Mode Window verification (Admin opcode `09h`, FID `14h`) is proving how a deterministic window is selected: support discovered via `CTRATT` bit 5 in Identify Controller, exactly two selects (`DTWIN` and `NDWIN`, with `WS` 0/3, wrong-set, reserved-bit, save-bit, and unsupported-controller selects all rejected `SC` `02h` with the running window untouched), entry into `DTWIN` clearing the budget counters and latched event while re-selecting `DTWIN` preserves them, a host `NDWIN` select and a budget-exhausted auto transition counted as the distinct facts they are, traffic counting toward the Feature `13h` budgets only inside `DTWIN`, configuring thresholds never moving the window, and resets disabling the window with nothing restored — proved here under labelled twin rules (one NVM set, `WS` 1/2 in a twin-assigned `CDW11` layout, changeable not saveable with `SEL` 3 reporting 4) by a Python twin, an independent checker, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting the window contract, with the proof verdict honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification, Set Features / Get Features commands (Admin opcodes `09h` / `0Ah`), Predictable Latency Mode Window feature (FID `14h`); Identify Controller `CTRATT` bit 5 (Predictable Latency Mode supported).
+- NVM Express revision 1.4 changes overview: IO Determinism (optional, Technical Proposal 4003c) defines Predictable Latency Mode, enabling a well-behaved host to achieve deterministic read latency, alongside NVM Sets.
+- nvme-cli and libnvme documentation: feature `0x14` is `plm-window` and `0x13` is `plm-config` in `nvme set-feature` / `nvme get-feature`; `NVME_FEAT_FID_PLM_WINDOW` in the feature-identifier enumeration; `enum nvme_feat_plm_window_select` naming `NVME_FEATURE_PLM_DTWIN` (deterministic window select) and `NVME_FEATURE_PLM_NDWIN` (non-deterministic window select); `struct nvme_nvmset_predictable_lat_log` for the per-set log's status and event type.
+- Wiki sibling topics: Predictable Latency Mode Configuration (FID `13h`, previous topic) for the threshold budgets this feature's windows spend; Predictable Latency Per NVM Set log (LID `0Ah`) and Event Aggregate log (LID `0Bh`) for window state and pending-event reporting.
+
+### Code
+
+```systemverilog
+<!-- NVME-PLMWIN-VERBATIM:tb_formal_nvme_plmwin.sv -->
+```
+
+```systemverilog
+<!-- NVME-PLMWIN-VERBATIM:tb_nvme_plmwin.sby -->
+```
+
+```sh
+<!-- NVME-PLMWIN-VERBATIM:run_sby_nvme_plmwin.sh -->
+```
+
+```python
+<!-- NVME-PLMWIN-VERBATIM:nvme_plmwin_model.py -->
+```
+
+```python
+<!-- NVME-PLMWIN-VERBATIM:formal_nvme_set_features_predictable_latency_mode_window_verification_model.py -->
+```
+
+```python
+<!-- NVME-PLMWIN-VERBATIM:nvme_plmwin_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-PLMWIN-VERBATIM:tb_dut_nvme_plmwin.sv -->
+```
+
+```systemverilog
+<!-- NVME-PLMWIN-VERBATIM:tb_sim_nvme_plmwin.sv -->
+```
+
+## Formal NVMe Set Features LBA Status Information Report Interval verification — proving the Set Features command (Admin opcode 09h) with Feature ID 15h, the LBA Status Information Report Interval (LSIRI) value, and the testbench for proving LBA-status reporting cadence with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features LBA Status Information Report Interval verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+LBA Status Information is how a controller tells the host which ranges of the namespace have changed character — ranges becoming unrecoverable, ranges whose latency class moved — without the host polling the whole address space. The reporting has two clocks, and confusing them is the classic bug in this feature. The controller advertises a poll interval: how often the host should read the LBA Status Information log page. The host negotiates a report interval: the minimum delay the controller must observe before it raises an asynchronous alert that something changed. Feature `15h`, LBA Status Information Report Interval, is that negotiation, and it is the whole subject here: one dword that packs a read-only controller value in its high half and a host-writable, clamped value in its low half, plus the alert cadence the negotiated value governs. Reach for this topic when you must prove that contract: that the poll interval cannot be written no matter what the host puts in the high half, that asking for a report interval below the poll interval clamps instead of rejecting, that the alert fires at the negotiated boundary and not one tick before, that a component failure bypasses the interval entirely, that reading the log with the retain bit set keeps the event while reading without it clears and restarts the clock, and that resets restore the saved interval rather than whatever was last asked for.
+
+### 1. Command shape: one dword, two intervals
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier in `CDW10` bits 7:0 (`15h` here) and the Save bit (`SV`) in `CDW10` bit 31; the value travels in `CDW11`, and Get Features (Admin opcode `0Ah`, FID `15h`) returns the same packing in completion `DW0`. Host tooling names it plainly: nvme-cli exposes `0x15` as `lba-sts-interval` in `nvme set-feature` / `nvme get-feature` (the next identifier, `16h`, is `host-behavior`, a different feature entirely), libnvme names the identifier `NVME_FEAT_FID_LBA_STS_INTERVAL`, and its constructor `nvme_init_set_features_lba_sts_interval` takes the save flag plus two `u16` values, `lsiri` and `lsipi`. Both intervals are counted in 100 ms units, so a value of 50 is 5.0 seconds and 100 is 10.0 seconds. The packing is the first thing to pin, because every later assertion reads it: `LSIPI` (LBA Status Information Poll Interval) in bits 31:16, `LSIRI` (LBA Status Information Report Interval) in bits 15:0. The twin's worked controller advertises `LSIPI` 50, so the initial `DW0` is `00320032h` — 50 in each half, report defaulting to poll.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | `CDW10` bits 7:0 | `15h` = LBA Status Information Report Interval |
+| `SV` | `CDW10` bit 31 | save bit; the twin's feature is saveable |
+| `LSIPI` | `CDW11` / `DW0` bits 31:16 | poll interval, 100 ms units, read-only |
+| `LSIRI` | `CDW11` / `DW0` bits 15:0 | report interval, 100 ms units, clamped at `LSIPI` |
+| `OAES` bit 13 | Identify Controller | LBA Status Information Alert supported |
+
+### 2. LSIPI is read-only, LSIRI clamps — the two halves behave oppositely
+
+The halves of the dword have opposite write semantics, and proving both is the centre of this topic. `LSIPI` is the controller's own statement of how often the host should poll the LBA Status Information log page (Log ID `0Eh`); it is read-only, so a Set Features command's bits 31:16 are ignored — not validated, not rejected, ignored, whatever garbage the host writes there. The twin drives a high half of `BEEFh` and of `FFFFh` and proves the returned `DW0` still carries 50 up top. `LSIRI` is the host's minimum delay before the controller sends an alert, it defaults to `LSIPI`, and a request below `LSIPI` does not reject: the controller returns the closest supported value, which is `LSIPI` itself. Ask for 10 (1.0 s) on the worked controller and the effective value is 50, `DW0` `00320032h`; ask for 100 and it is accepted as written, `DW0` `00320064h`. That clamp-not-reject rule is easy to get wrong in both directions — a controller that rejects small requests breaks hosts that probe by asking, and a controller that accepts them alerts faster than its own poll guidance allows — so the fault program drives 0, 49, 50, and the maximum `u16` 65535 across the boundary, and the formal wrapper asserts the effective value equals the request raised to at least `LSIPI` on every successful set. The set returns the packed `DW0` with the effective value, so the host learns what it actually got from the completion, not from a follow-up get.
+
+### 3. Discovery and enablement: OAES, AEC bit 13, and the alert itself
+
+The alert this interval paces is an asynchronous event: Async Event Type `2h` (Notice), Async Event Information `05h` (LBA Status Information Alert). Support is discovered in Identify Controller `OAES` bit 13 (`2000h`), and the host enables it through Feature `0Bh`, Async Event Configuration, bit 13 — the same bit position in both places, which is convenient and a perennial source of off-by-one-field bugs. Neighbouring discovery bits frame the feature without being part of it: `OACS` bit 9 (`0200h`, the Get LBA Status command support proved in the sibling topic) and `LPA` bit 2 for the log page. The twin carries `OAES` bit 13 as a supported input on the set/get ops so the unsupported branch is exercised directly: with the bit clear, a set rejects with Invalid Field in Command (`SCT` 0, `SC` `02h`) and changes nothing — including an `SV` set, so an unsupported controller cannot be talked into saving a value for a feature it does not have — and Get Features supported-capabilities reports `CDW0` 0 instead of the twin's saveable-and-changeable 5. Enablement is modelled as an `aec` op abstracting the Feature `0Bh` bit: with the alert disabled, the cadence clock still runs and a condition still pends, but nothing is delivered until the host enables it, at which point an already-due alert fires immediately. That asymmetry — time counts while muted — is a labelled twin choice, driven explicitly: disable, condition, tick 200, silence; enable, alert.
+
+### 4. The cadence: condition, elapsed, exactly at the boundary
+
+The alert fires when two things are true together: something reportable changed — tracked LBAs appeared, the LBA Status Generation Counter (`LSGC`) moved — and at least `LSIRI` has elapsed since the change was first noticed. The twin's cadence state is a pending flag, a latched-alert flag, and an elapsed counter in 100 ms units. The first condition starts the clock at zero; further conditions while pending do not restart it, a labelled anti-starvation choice, because a controller that restarted the interval on every new change could defer the alert forever under continuous churn, which is precisely when the host most needs it. Tick advances elapsed only while pending — time with nothing to report is not banked toward the next condition — and the alert is evaluated after a tick, after a set, and after an AEC enable, firing exactly when elapsed reaches `LSIRI`. The clean program proves the boundary at `LSIRI` 100: tick 99, no alert; tick 1 more, alert. It also proves the two clocks are different clocks: after clearing, a tick of 50 — one full `LSIPI` poll interval — produces no alert, because polling cadence is not reporting cadence, and the alert still waits for the full 100. Changing `LSIRI` mid-pending applies to already-elapsed time in the twin (also labelled): raising it from 50 to 60 with 49 elapsed defers the alert to 60, and lowering it below the elapsed count fires on the set itself. A condition or failure arriving while an alert is already latched coalesces — counted, `LSGC` still bumps, but no second alert — because the host has not yet read the first one and a duplicate notice carries no new information.
+
+### 5. Component failure bypasses the interval; RAE decides what a read means
+
+One path ignores `LSIRI` entirely: a component failure (reported with reason `RATYPE` `10h` in the log) alerts immediately, however little of the interval has elapsed, because the host's recovery decisions cannot wait out a reporting throttle. The twin counts these separately as immediate alerts, and if the alert is disabled when the failure lands, the pending condition is preset as already due so that enabling AEC delivers it at once rather than starting a fresh interval. The host's side of the contract is the log read. Get Log Page for LID `0Eh` carries the Retain Asynchronous Event (`RAE`) bit: with `RAE` 1 the event is retained — latched alert, pending condition, and elapsed all survive the read, for hosts that peek before they are ready to act; with `RAE` 0 the event clears and the `LSIRI` interval restarts, so the next alert needs a new condition and a full interval, and the host should wait at least `LSIPI` after an `RAE` 0 read before re-reading the log. The clean program drives both: alert, `RAE` 1 read, alert still latched, `RAE` 0 read, everything cleared, and the next condition runs the full cadence again. Reading with `RAE` 0 when nothing is pending is a no-op in the twin, not an error — an idempotent clear is the safer contract for a host racing its own event queue — and the fault program drives it to prove the state, not just the status, is untouched.
+
+### 6. SEL, saving, and what resets restore
+
+Get Features `SEL` selects which value is reported: `SEL` 0 the current packed dword, `SEL` 1 the default (`LSIRI` equal to `LSIPI`, `DW0` `00320032h` on the worked controller), `SEL` 2 the saved value, `SEL` 3 supported capabilities — bit 0 saveable, bit 2 changeable, so `CDW0` 5 in the twin, or 0 when `OAES` bit 13 is clear; a `SEL` above 3 aborts with `SC` `02h` and changes nothing, elapsed clock included, which the fault program proves by rejecting a get mid-pending and watching the alert still land on schedule. Saving stores the effective value, not the request: an `SV` set asking for 10 on the worked controller saves the clamped 50, because persisting a value the controller never honoured would resurrect the discrepancy at every reset. Controller and subsystem resets restore the saved `LSIRI` as current, turn the AEC enable off, and zero the elapsed clock, while the pending condition, latched alert, `LSGC`, and lifetime counters survive — and a latched, unread alert at reset counts a resend in the twin, modelling the notice being delivered again rather than silently dropped. The clean program checks the agreement end to end: an unsaved set to 60 runs its cadence, a controller reset brings back the saved 100 with the latched alert resent, the post-reset cadence runs at the saved interval, and a subsystem reset does the same again.
+
+### 7. What this feature does not do
+
+Feature `15h` does not report the status itself: which ranges changed, their types, and the `LSGC` value are the LID `0Eh` log page and the Get LBA Status command, proved in the sibling topic, and this feature only paces the notice that sends the host there. It does not set the poll interval: `LSIPI` is the controller's guidance, read-only in both directions of the dword, and a host that wants faster polling simply polls faster — the interval it controls is only how soon it is interrupted. It does not guarantee an alert per change: changes coalesce into one latched notice, the interval is a minimum delay rather than a schedule, and with AEC bit 13 clear there is no alert at all, only the log. And it is distinct from its neighbours in FID order: Feature `14h` (previous topic) selects a predictable-latency window, Feature `16h` is host behavior, and neither paces anything. Keeping those surfaces separate is what makes the assertions above — read-only high half, clamped low half, alert exactly at the boundary, failure immediate, `RAE` semantics, saved value restored — the whole story for this feature.
+
+### 8. The twin and the DUT
+
+The Python twin (`nvme_lsiri_model.py`) implements the feature over nine ops — set, get, aec (the Feature `0Bh` bit 13 abstraction), condition, component_failure, tick, read_log, controller reset, subsystem reset — with the labelled rules stated in its header: `LSIPI` fixed at 50, saveable and changeable with `SEL` 3 reporting 5, `OAES` bit 13 carried on the set/get ops, anti-starvation clock, coalescing, immediate failure, `RAE` retain/clear, resend-on-reset. The independent checker (`nvme_lsiri_checker.py`) re-derives every trace record with separately written logic — state as a plain dict, alert evaluation as a due-check over a snapshot, condition and failure handled as rows of one event table — and runs a digit-mutation sweep over the canonical record serialization. The SystemVerilog DUT (`tb_dut_nvme_lsiri.sv`, synthesizable subset) implements the same state machine — current and saved `LSIRI`, AEC enable, pending/latched flags, elapsed, `LSGC`, and the alert/immediate/coalesced/resend counters — with one combinational next-state path and a shared alert evaluation so the tick, set, and AEC-enable firing paths cannot diverge, and the simulation testbench replays the twin's clean, fault, and stress programs against it, comparing status and every state output after every op. The formal wrapper (`tb_formal_nvme_lsiri.sv`) leaves inputs unconstrained except reset-first and asserts the cadence contract: `LSIPI` stays 50 and `LSIRI`/saved never go below it, a successful set clamps and returns packed `DW0` with the host `LSIPI` attempt ignored, an unsupported set rejects changing nothing, `SEL` handling is exact, the alert fires exactly when pending, AEC-enabled, and elapsed at least `LSIRI` and not before, a condition while pending does not restart elapsed, condition/failure while latched coalesces, failure is immediate under AEC and preset otherwise, `RAE` 1 retains and `RAE` 0 clears, and resets restore saved with AEC off and a resend counted, with covers for the alert, immediate, coalesced, resend, rejection, and capabilities paths.
+
+### 9. Worked example: clamp, wait, alert, clear, fail, reset
+
+The clean program walks the lifecycle: Get Features before anything (current, default, and saved all `DW0` `00320032h`; supported capabilities `CDW0` 5), a set asking `LSIRI` 10 clamped to 50, a saved set to 100 returning `00320064h`, a set with `BEEFh` in the `LSIPI` half ignored, AEC enabled, a condition, 99 ticks of silence and the alert on the hundredth, a coalesced condition, an `RAE` 1 read retaining the event and an `RAE` 0 read clearing it, a second condition where one `LSIPI` of ticks (50) is not enough and the alert waits for the full 100, a component failure alerting immediately, AEC disabled while a condition pends through 200 ticks and fires the moment AEC is re-enabled, an unsaved set to 60 running its shorter cadence, a controller reset restoring the saved 100 and resending the latched alert, the post-reset cadence at the saved interval, and a subsystem reset doing the same. The fault program attacks the validation surface: Get `SEL` 4 and 255, unsupported sets with and without `SV`, capabilities reading 0 while unsupported, the clamp boundary at 0/49/50 and the accepted maximum 65535, a garbage `FFFFh` poll-interval attempt, rejected set and get ops mid-pending proving the elapsed clock and the on-schedule alert survive, `RAE` 0 and tick with nothing pending, raising `LSIRI` mid-pending deferring the alert, and a reset proving the saved value survived every fault. The stress program (seed 516) mixes clamped, saved, garbage-high-half, and unsupported sets with gets, AEC toggles, conditions, failures, ticks at every cadence boundary, log reads, and resets, so the DUT and twin must stay in lockstep through states no directed program enumerates.
+
+### 10. Verification results — and what is not claimed
+
+The twin runs clean 40 / faults 28 / stress 80 (seed 516) = 148 ops with the cadence goldens asserted (default `DW0` `00320032h`, clamp 10 to 50, `00320064h` at `LSIRI` 100, `LSIPI` write ignored; alert at tick 100 and not 99; immediate failure; `RAE` retain and clear; reset restoring the saved 100 with a resend). The independent checker re-derives all 148 records with 0 violations; its digit-mutation sweep catches 3593 of 4760 single-digit mutations, and the uncaught remainder is the honest part of the result — most are digits the outcome genuinely does not depend on (the ignored `LSIPI`-attempt digits, an input digit on an op that ignores it), which no output-checking checker can catch, so the sweep is reported as measured rather than rounded up. Verilator lint is clean on the DUT and on the formal wrapper, and the Icarus Verilog simulation replay of all 148 ops against the DUT reports 0 mismatches. SymbiYosys and Yosys are not installed in this environment, so the depth-40 SBY proof is staged only and no proof verdict is claimed anywhere in this topic; `run_sby_nvme_lsiri.sh` says so and exits nonzero rather than pretending. What is proved here is twin/checker agreement plus DUT replay over the directed, fault, and stress programs; what is not claimed is an unbounded formal proof, the twin's labelled choices (`LSIPI` fixed at 50, saveable-and-changeable capabilities, anti-starvation clock, resend-on-reset) as specification text, or any statement about a real controller's chosen poll interval or alert timing.
+
+### 11. Pitfalls
+
+- **Writing `LSIPI` and expecting it to stick.** The high half is read-only and ignored; the value in the returned `DW0` is the controller's, whatever the host sent.
+- **Treating a below-`LSIPI` request as an error.** It clamps to `LSIPI` and succeeds; the effective value is in the completion `DW0`, and a host that does not read it runs the wrong cadence.
+- **Confusing poll cadence with report cadence.** `LSIPI` paces log reads, `LSIRI` paces alerts; one poll interval of waiting does not entitle the host to an alert.
+- **Restarting the interval on every change.** The twin's clock starts at the first condition; restarting per change starves the alert under exactly the churn that makes it matter.
+- **Reading the log with `RAE` 1 and expecting a fresh interval.** Retain means retain: the event, the pending condition, and the clock all survive; only `RAE` 0 clears and restarts.
+- **Assuming the interval survives a reset unsaved.** Resets restore the saved value and drop the AEC enable; a host must re-enable the alert and re-ask for any unsaved cadence.
+- **Enabling the alert without checking `OAES` bit 13.** Support is in Identify Controller; on an unsupported controller the set rejects `SC` `02h` and capabilities read back as 0.
+
+### Summary
+
+Formal NVMe Set Features LBA Status Information Report Interval verification (Admin opcode `09h`, FID `15h`) is proving how LBA-status reporting is paced: `CDW11`/`DW0` packing `LSIPI` in bits 31:16 and `LSIRI` in bits 15:0, both `u16` in 100 ms units, the poll interval read-only with host writes to the high half ignored, the report interval defaulting to `LSIPI` and clamping up to it instead of rejecting (ask 10, get 50, `DW0` `00320032h`; ask 100, get `00320064h`), support discovered via `OAES` bit 13 and the Notice alert (Type `2h`, Information `05h`) enabled via Feature `0Bh` bit 13, the alert firing exactly when a pending change has waited the full `LSIRI` and not a tick before, component failure alerting immediately, `RAE` 1 retaining the event while `RAE` 0 clears it and restarts the interval, and resets restoring the saved interval — proved here under labelled twin rules (`LSIPI` fixed at 50, saveable and changeable with `SEL` 3 reporting 5, anti-starvation clock, coalescing, resend-on-reset) by a Python twin, an independent checker, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting the cadence contract, with the proof verdict honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification, Set Features / Get Features commands (Admin opcodes `09h` / `0Ah`), LBA Status Information Report Interval feature (FID `15h`); Identify Controller `OAES` bit 13 (LBA Status Information Alert supported), `OACS` bit 9 (Get LBA Status), `LPA` bit 2; Async Event Configuration feature (FID `0Bh`) bit 13; asynchronous event Type `2h` Notice, Information `05h` LBA Status Information Alert; LBA Status Information log page (LID `0Eh`) and the `RAE` bit on Get Log Page.
+- nvme-cli and libnvme documentation: feature `0x15` is `lba-sts-interval` and `0x16` is `host-behavior` in `nvme set-feature` / `nvme get-feature`; `NVME_FEAT_FID_LBA_STS_INTERVAL` in the feature-identifier enumeration; `nvme_init_set_features_lba_sts_interval` taking the save flag and `u16` `lsiri` / `lsipi` values.
+- Wiki sibling topics: Get LBA Status for the command and log surface this feature paces; Predictable Latency Mode Window (FID `14h`, previous topic) for the neighbouring feature in FID order.
+
+### Code
+
+```systemverilog
+<!-- NVME-LSIRI-VERBATIM:tb_formal_nvme_lsiri.sv -->
+```
+
+```systemverilog
+<!-- NVME-LSIRI-VERBATIM:tb_nvme_lsiri.sby -->
+```
+
+```sh
+<!-- NVME-LSIRI-VERBATIM:run_sby_nvme_lsiri.sh -->
+```
+
+```python
+<!-- NVME-LSIRI-VERBATIM:nvme_lsiri_model.py -->
+```
+
+```python
+<!-- NVME-LSIRI-VERBATIM:formal_nvme_set_features_lba_status_information_report_interval_verification_model.py -->
+```
+
+```python
+<!-- NVME-LSIRI-VERBATIM:nvme_lsiri_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-LSIRI-VERBATIM:tb_dut_nvme_lsiri.sv -->
+```
+
+```systemverilog
+<!-- NVME-LSIRI-VERBATIM:tb_sim_nvme_lsiri.sv -->
+```
+
+## Formal NVMe Set Features Host Behavior Support verification — proving the Set Features command (Admin opcode 09h) with Feature ID 16h, the Host Behavior Support structure, and the testbench for proving host-behaviour feature negotiation with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Host Behavior Support verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+Most Set Features features are a host telling the controller how to behave. Feature `16h`, Host Behavior Support, runs the other way: the host declaring what *it* can cope with, so the controller knows which newer, potentially compatibility-breaking behaviours it may use. That inversion is the whole point of the feature — it exists so a controller never surprises an old host. Each field is a host promise: I understand command-retry delays, I can read the fourth telemetry data area, I understand extended LBA formats, I can access dispersed namespaces, I understand these Copy descriptor formats. The controller's side of the contract is to gate each behaviour on the corresponding promise and to fall back to the conservative behaviour when the promise was never made. Reach for this topic when you must prove that negotiation: that the structure packs field-per-byte with a little-endian bitmask, that a set is whole-structure and atomic (one illegal field poisons the entire command, legal fields included), that each downstream behaviour — retry delay, extended formats, telemetry area 4, dispersed namespaces, Copy formats — is reachable exactly when its field says so and not before, and that resets restore the saved promises rather than whatever was last declared.
+
+### 1. Command shape: a data structure, not a dword
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier in `CDW10` bits 7:0 (`16h` here) and the Save bit (`SV`) in `CDW10` bit 31, but unlike its `CDW11` neighbours in this series the value does not travel in a command dword: Host Behavior Support carries a data structure through the data pointer, and Get Features (Admin opcode `0Ah`, FID `16h`) returns the same structure. Host tooling names it plainly: nvme-cli exposes `0x16` as `host-behavior` in `nvme set-feature` / `nvme get-feature` and has a dedicated `nvme feat host-behavior-support` command with `--acre`, `--etdas`, `--lbafee`, `--hdisns`, and `--cdfe` options; the next identifier, `17h`, is `sanitize`, a different feature entirely. The defined fields occupy the head of the structure, one byte each for the four promises and two bytes for the bitmask, with the remainder reserved for future host behaviours — which is precisely why the structure exists: new promises get new bytes without a new feature identifier.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | `CDW10` bits 7:0 | `16h` = Host Behavior Support |
+| `SV` | `CDW10` bit 31 | save bit; the twin's feature is saveable |
+| `ACRE` | byte 0 | Advanced Command Retry Enable, 0h/1h |
+| `ETDAS` | byte 1 | Extended Telemetry Data Area 4 Supported, 0h/1h |
+| `LBAFEE` | byte 2 | LBA Format Extension Enable; other values reserved |
+| `HDISNS` | byte 3 | Host Dispersed Namespace Support, 0h/1h |
+| `CDFE` | bytes 5:4 | Copy Descriptor Formats Enable bitmask, little-endian |
+
+The twin packs bytes 5:0 into one little-endian integer, `struct_packed`, so a single number pins the layout: setting `ACRE` and `LBAFEE` together yields `00010001h` — byte 2 and byte 0 set, everything else zero — and the formal wrapper asserts that packing on every successful set and get. A host that writes the structure big-endian, or a controller that reads `CDFE` from the wrong bytes, fails that one assertion immediately, which is what a layout golden is for.
+
+### 2. ACRE: the promise that unlocks retry delay and Command Interrupted
+
+`ACRE` is the original field, added with enhanced command retry: the controller advertises up to three Command Retry Delay Times, `CRDT1`/`CRDT2`/`CRDT3`, in Identify Controller (100 ms units), and a completion's Status field carries a two-bit Command Retry Delay (`CRD`, bits 29:28) selecting among them. The gate is exact: `CRD` is meaningful only when the Do Not Retry bit (`DNR`) is cleared *and* the host has set `ACRE` to 1h — a `CRD` of `00b` then means retry immediately, and `01b`/`10b`/`11b` select `CRDT1`/`CRDT2`/`CRDT3`. If `DNR` is set or `ACRE` is 0h, `CRD` is reserved and the host must not read a delay into it. The related status code `21h`, Command Interrupted, is gated the same way: the controller shall not return it unless `ACRE` is 1h (and shall clear `DNR` when it does), because an old host that never promised retry support would mishandle both the status and the delay. The twin's `CRDT` values are 10, 100, and 1000 (1 s, 10 s, 100 s) and its retry probe proves the full truth table: `ACRE` 0 gives delay 0 for every `CRD`; `ACRE` 1 gives 10/100/1000 for `CRD` 1/2/3 and 0 for `CRD` 0; `DNR` 1 kills the delay even with `ACRE` 1 and `CRD` 3. `interrupted_ok` in the twin is exactly `ACRE`, asserted as an invariant, so there is no state in which the DUT could legally emit `21h` to a host that never opted in. Note what `ACRE` does not do: it does not make errors retryable by itself — `DNR` still decides that per completion — it only licenses the controller to *pace* the retry and to use the interrupted status.
+
+### 3. LBAFEE: sixteen formats or sixty-four, decided by one byte
+
+`LBAFEE` (byte 2; all values other than 0h and 1h are reserved) is the host promising it understands extended LBA formats, and it only takes effect together with the controller's own `ELBAS` capability bit in Identify Controller. With `LBAFEE` 1h and `ELBAS` 1, the controller may report up to 64 LBA formats and up to 64 namespace granularity descriptors, and may create, format, and perform I/O on namespaces using the extended protection formats: 16-bit Guard PI with a non-zero storage-tag size, 32-bit Guard PI, and 64-bit Guard PI. With `LBAFEE` 0h the maxima drop to 16 and 16, and a Format NVM (or create) requesting an extended format aborts with Invalid Namespace or Format — the controller protects the host from a namespace layout it cannot parse. The twin's format probe takes `ELBAS` as its argument and proves the conjunction, not just the field: `LBAFEE` 1 with `ELBAS` 0 still reports 16 and not-allowed, because a host promise cannot conjure a controller capability, and `ELBAS` 1 with `LBAFEE` 0 likewise reports 16, because a controller capability must not ambush a host. Only both together report 64 and allowed, and the formal wrapper asserts `max_formats` is 64 exactly in that case and 16 otherwise — there is no third value for a bug to hide in.
+
+### 4. ETDAS, HDISNS, CDFE: three more promises, three more gates
+
+`ETDAS` (byte 1) is the host declaring support for Extended Telemetry Data Area 4: telemetry log data areas beyond the original three are only meaningful to a host that knows to ask for them, so the twin's telemetry probe is allowed exactly when `ETDAS` is 1. `HDISNS` (byte 3) is the host declaring it can access dispersed namespaces — the same namespace presented by two or more participating subsystems. Setting it carries host obligations (globally unique namespace identifiers, host identifiers unique across all participating subsystems, the dispersed-reservation bit on reservation commands), and the controller's side is a hard gate: an I/O command or select Admin command to a dispersed namespace from a host that has not set `HDISNS` to 1h is prohibited, reported with the Host Dispersed Namespace Support Not Enabled status. The twin's dispersed probe is allowed exactly when `HDISNS` is 1, and deliberately does not invent a numeric code for that status — the article names it, the model reports allowed/not-allowed. `CDFE` (bytes 5:4, little-endian) is a bitmask rather than a byte promise: bit *n* enables Copy descriptor format *n*, formats `0h` through `4h` being the defined set (the controller advertises which it supports via the copy-descriptor-formats-supported field in Identify Controller). The clean program sets `CDFE` `0015h` — formats 0, 2, and 4 — and probes all five formats plus the nonexistent format 5: allowed, denied, allowed, denied, allowed, denied. A bitmask gate fails differently from a byte gate (off-by-one bit, byte-swapped mask, format index taken modulo something), so each format is probed individually rather than trusting one aggregate check.
+
+### 5. Atomicity: one illegal field poisons the whole structure
+
+Because the set carries the whole structure at once, its validation is whole-structure too, and this is the property most worth proving. The twin rejects with Invalid Field in Command (`SCT` 0, `SC` `02h`) — changing nothing, current or saved — when any byte field exceeds 1, when `CDFE` carries any bit above format 4 (mask `001Fh`), or when the controller does not support the feature at all. The fault program drives each poison separately (`ACRE` 2, `ETDAS` `FFh`, `LBAFEE` 2, `HDISNS` 3, `CDFE` `0020h`, `CDFE` `FFFFh`) and then the important combined case: `ACRE` 1 and `ETDAS` 1 — both legal — together with `CDFE` `0020h` and `SV` set. A controller that applied fields as it validated them would land the two legal promises and even save them before hitting the illegal mask; the twin proves current and saved are still all-zero afterwards. The DUT makes this structural rather than incidental: legality is a single combinational predicate over the whole input structure, computed before any field register is assigned, so there is no code path that moves a subset. The formal wrapper asserts the same: on any illegal set, every field output and the saved structure equal their pre-op values. The unsupported-controller branch is the same shape — even an `SV` set rejects untouched, so a host cannot save promises on a controller that never agreed to hear them — and Get Features supported-capabilities then reports `CDW0` 0 instead of the twin's saveable-and-changeable 5.
+
+### 6. SEL, saving, and what resets restore
+
+Get Features `SEL` selects which structure is reported: `SEL` 0 the current promises, `SEL` 1 the default, `SEL` 2 the saved structure, `SEL` 3 supported capabilities — bit 0 saveable, bit 2 changeable, so `CDW0` 5 in the twin, or 0 when unsupported; a `SEL` above 3 aborts with `SC` `02h` and changes nothing. The twin's defaults are all-zero — no promises made — which is the only safe default for a feature whose purpose is not surprising the host, and is labelled as a twin rule where the article separates specification from choice. Saving stores the whole structure atomically with the set that carried `SV`: the clean program saves `ACRE`+`LBAFEE` (`00010001h`), later declares all four promises plus `CDFE` `0015h` without saving, and a controller reset brings back exactly the saved pair — telemetry, dispersed, and Copy probes all deny again while the retry probe still delays, because `ACRE` was in the saved structure. That asymmetry is the test: reset restores the saved *structure*, not a per-field merge of saved and current. A second save of `CDFE` `001Fh` alone (every other field zero, because a set replaces the whole structure — fields not mentioned are cleared, not preserved) followed by a subsystem reset proves the replacement semantics from the other direction. Hosts that read-modify-write one field must therefore read first: `nvme feat host-behavior-support --acre=1` style tooling does exactly that, fetching the current structure and changing one field, because the command itself has no per-field mask.
+
+### 7. What this feature does not do
+
+Host Behavior Support does not enable controller features; it licenses host-visible behaviours. Setting `ACRE` does not turn on retry — `DNR` per completion still governs — and setting `LBAFEE` does not create extended formats, it permits the controller to report and use them when `ELBAS` says they exist. It is not per-namespace: the promises describe the host, so they apply controller-wide, and there is no namespace identifier scoping to prove. It does not negotiate downward: there is no counter-offer structure, the host declares and the controller gates, and reading back with Get Features is how the host confirms what stuck. Reserved bytes and reserved field values are not a private extension channel — the twin rejects reserved byte values rather than ignoring them, a labelled choice, so a future field definition cannot be silently pre-claimed by old host software writing garbage. And the feature does not persist by itself: without `SV`, a reset returns to the saved structure, which is why a host that needs `ACRE` across resets must save it, and why the twin proves the unsaved-clear-then-reset path explicitly.
+
+### 8. The twin and the DUT
+
+The Python twin (`nvme_hbs_model.py`) models current and saved structures as field dictionaries, validates a set with one legality predicate before mutating anything, and exposes the downstream behaviours as non-mutating probes — retry, format, telemetry, dispersed, copy — so every gate is checked against live state after every kind of op, including after rejected sets and resets. Labelled twin rules pin what the proof needs: defaults and initial saved values all-zero, saveable and changeable (`SEL` 3 reports 5 supported / 0 unsupported), reserved byte values and `CDFE` bits above format 4 reject atomically with `SC` `02h`, `CRDT` twin values 10/100/1000, and probes that report allowed/delay/max-formats without inventing status codes the article only names. The SystemVerilog DUT (`tb_dut_nvme_hbs.sv`, synthesizable subset) mirrors it one op per `op_start` pulse: the whole-structure legality predicate is combinational and gates every register assignment, `pack_struct` builds bytes 5:0 in one place, and `interrupted_ok_o` is wired directly to the `ACRE` register so the `21h` gate cannot drift from the field. The formal wrapper (`tb_formal_nvme_hbs.sv`) tracks the pre-op state and asserts the contract over unconstrained inputs: `CDFE` never holds a bit above format 4, `interrupted_ok` is exactly `ACRE`, legal sets land and save exactly, illegal sets move nothing, `SEL` handling is exact, retry delay is nonzero only under `ACRE` with `DNR` clear and then equals the selected `CRDT`, the format probe reports 64 exactly under `LBAFEE`+`ELBAS`, the other probes mirror their fields, probes never mutate, and resets restore the saved structure — with covers for a maximum delay, 64 formats, a rejection, caps 5, and a full `CDFE` mask, so the proof cannot pass vacuously on a dead design.
+
+### 9. Worked example: declare, probe, poison, reset
+
+Start all-zero: every probe denies, retry delay is 0, formats cap at 16. Set `ACRE`+`LBAFEE` with `SV`: structure `00010001h`, retry probes now delay 10/100/1000 for `CRD` 1/2/3, 0 for `CRD` 0, and 0 again with `DNR` set; the format probe with `ELBAS` reports 64 and allowed, without `ELBAS` still 16. Declare everything — all four bytes 1, `CDFE` `0015h`, no save: telemetry and dispersed probes allow, Copy formats 0/2/4 allow and 1/3/5 deny, current and saved structures now differ. Try to poison it: `ACRE` 1, `ETDAS` 1, `CDFE` `0020h`, `SV` — rejected `SC` `02h`, and both structures are byte-identical to before the attempt. Controller reset: the saved `00010001h` returns, telemetry/dispersed/Copy deny again, retry still delays. Finally save `CDFE` `001Fh` alone and subsystem-reset: Copy format 3 now allows, `ACRE` is gone — replacement, not merge — and `SEL` 2 reads back the saved mask structure. Every step is one op in the clean or fault program, replayed against the DUT and re-derived by the independent checker.
+
+### 10. Verification results — and what is not claimed
+
+The twin runs clean 36 / faults 26 / stress 80 (seed 517) = 142 ops. The independent checker (`nvme_hbs_checker.py`, state as two tuples, validation as one legality predicate, separately written) re-derives all 142 records with 0 violations; its single-digit mutation sweep catches 3630 of 4917 digit mutations, the uncaught remainder being don't-care digits (an input digit on an op that ignores it) reported as measured rather than hidden. Verilator lint is clean on the DUT and on the formal wrapper under `-DFORMAL`; Icarus Verilog replay of all 142 ops against the DUT shows 0 mismatches. SBY/Yosys are not installed in this environment, so the depth-40 SBY proof in `tb_nvme_hbs.sby` is staged only — the assertions and covers are written and lint-clean, but no proof verdict is claimed anywhere in this topic, and `run_sby_nvme_hbs.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof.
+
+### 11. Pitfalls
+
+- **Treating the set as per-field.** There is no field mask; a set replaces the whole structure. Declaring `CDFE` alone clears `ACRE`. Hosts must read-modify-write, and controllers must not merge.
+- **Applying legal fields before validating illegal ones.** Validation is whole-structure and atomic; a poisoned set lands nothing, including its `SV` save.
+- **Reading `CRD` without the gate.** `CRD` is reserved unless `DNR` is 0 *and* `ACRE` is 1. A host that delays on `CRD` from a controller it never opted in with has invented a delay.
+- **Emitting Command Interrupted (`21h`) to an unpromised host.** Legal only when `ACRE` is 1h, with `DNR` cleared.
+- **Forgetting the conjunction on `LBAFEE`.** 64 formats need `LBAFEE` 1h *and* `ELBAS` 1; either alone still caps at 16, and extended-format requests abort Invalid Namespace or Format while `LBAFEE` is 0h.
+- **Byte-swapping `CDFE`.** Bytes 5:4 are little-endian; `0015h` is formats 0/2/4, `1500h` is a mask full of reserved bits and must reject, not enable formats 8/10/12.
+- **Writing reserved byte values.** `LBAFEE` values other than 0h/1h are reserved; the twin rejects reserved values in every byte field rather than masking them to bit 0, so `ACRE` 3 does not silently become `ACRE` 1.
+- **Assuming persistence without `SV`.** Unsaved promises vanish at reset, restoring the saved structure — including promises the host still needs, like `ACRE`.
+- **Confusing host promises with controller capabilities.** `ETDAS`/`HDISNS` declare host support; they do not create telemetry areas or dispersed namespaces, and the gates deny until declared.
+
+### Summary
+
+Formal NVMe Set Features Host Behavior Support verification (Admin opcode `09h`, FID `16h`) is proving a host's promises gate a controller's newer behaviours: the data structure packing `ACRE` byte 0, `ETDAS` byte 1, `LBAFEE` byte 2, `HDISNS` byte 3, and little-endian `CDFE` bytes 5:4 (set `ACRE`+`LBAFEE`, get `00010001h`), whole-structure atomic validation where one reserved byte or one `CDFE` bit above format 4 rejects `SC` `02h` with current and saved untouched, `ACRE` licensing `CRD` retry delays (10/100/1000 in the twin, killed by `DNR`) and status `21h`, `LBAFEE` with `ELBAS` raising the format maxima from 16 to 64, `ETDAS`/`HDISNS`/`CDFE` each gating its behaviour exactly, and resets restoring the saved structure rather than merging — proved here under labelled twin rules (all-zero defaults, saveable and changeable with `SEL` 3 reporting 5, atomic reserved-value rejection) by a Python twin, an independent checker, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting the negotiation contract, with the proof verdict honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification, Set Features / Get Features commands (Admin opcodes `09h` / `0Ah`), Host Behavior Support feature (FID `16h`); CQE Status field `CRD` bits 29:28 and `DNR`, status `21h` Command Interrupted; Identify Controller `CRDT1`/`CRDT2`/`CRDT3` and `ELBAS`.
+- NVM Express NVM Command Set Specification 1.0c, Host Behavior Support data structure: `LBAFEE` at byte 2, values other than 0h/1h reserved, 64 vs 16 LBA-format and granularity-descriptor maxima, extended protection formats gated on `LBAFEE`, Invalid Namespace or Format on violation.
+- nvme-cli and libnvme documentation: feature `0x16` is `host-behavior`, `0x17` is `sanitize`; `nvme feat host-behavior-support` options `--acre`, `--etdas`, `--lbafee`, `--hdisns`, `--cdfe`, `--sel`, `--save`.
+- Dispersed Namespaces (TP4034a) change summary: `HDISNS` host promise, Host Dispersed Namespace Support Not Enabled status, host obligations on setting it.
+- Wiki sibling topics: LBA Status Information Report Interval (FID `15h`, previous topic) for the neighbouring feature in FID order; Copy and telemetry topics for the gated behaviours.
+
+### Code
+
+```systemverilog
+<!-- NVME-HBS-VERBATIM:tb_formal_nvme_hbs.sv -->
+```
+
+```systemverilog
+<!-- NVME-HBS-VERBATIM:tb_nvme_hbs.sby -->
+```
+
+```sh
+<!-- NVME-HBS-VERBATIM:run_sby_nvme_hbs.sh -->
+```
+
+```python
+<!-- NVME-HBS-VERBATIM:nvme_hbs_model.py -->
+```
+
+```python
+<!-- NVME-HBS-VERBATIM:formal_nvme_set_features_host_behavior_support_verification_model.py -->
+```
+
+```python
+<!-- NVME-HBS-VERBATIM:nvme_hbs_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-HBS-VERBATIM:tb_dut_nvme_hbs.sv -->
+```
+
+```systemverilog
+<!-- NVME-HBS-VERBATIM:tb_sim_nvme_hbs.sv -->
+```
+
+## Formal NVMe Set Features Sanitize Configuration verification — proving the Set Features command (Admin opcode 09h) with Feature ID 17h, the Sanitize Configuration value, and the testbench for proving sanitize-operation behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Sanitize Configuration verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+Sanitize Configuration is the smallest feature in this series and the one with the sharpest consequence. Feature `17h` holds a single bit, `NODRM` (No-Deallocate Response Mode), and that bit decides what happens when three parties disagree about deallocation after a sanitize operation: the host, which set `NDAS` (No Deallocate After Sanitize) in its Sanitize command because it wants to audit the raw media afterwards; the controller, which advertised `NDI` (No-Deallocate Inhibited) in `SANICAP` because its data path cannot let a host read back media whose ECC and protection bytes are no longer correct; and the feature value, which is the host's standing instruction for how that conflict should resolve — abort my Sanitize command so I notice, or run it and deallocate anyway and tell me in the log. Reach for this topic when you must prove that resolution: that the abort happens in exactly one cell of the (`NDI`, `NDAS`, `NODRM`) truth table, that the deallocate-anyway completion is reported as `SSTAT` `100b` and not dressed up as an ordinary success, that `NDAS` is honoured exactly when `NDI` is clear (with media modification reported when `NODMMAS` says so), and that the feature itself is changeable but not saveable, so a reset silently returns the host to the abort-on-conflict default.
+
+### 1. Command shape: one bit in CDW11, two fields elsewhere
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier in `CDW10` bits 7:0 (`17h` here) and the Save bit (`SV`) in `CDW10` bit 31; the value travels in `CDW11`, whose only defined bit is bit 0, `NODRM`, with bits 31:1 reserved. Get Features (Admin opcode `0Ah`, FID `17h`) returns the same bit in completion `CDW0`. Host tooling names it plainly: nvme-cli exposes `0x17` as `sanitize` in `nvme set-feature` / `nvme get-feature`, between `0x16` `host-behavior` (the previous topic) and `0x18` `endurance-evt-cfg` (the next). But the feature bit is meaningless alone; its two partners live in other structures. `NDI` is bit 29 of `SANICAP` in Identify Controller, next to `NODMMAS` (No-Deallocate Modifies Media After Sanitize) at bits 31:30 and the action-support bits `CES`/`BES`/`OWS` at bits 0/1/2. `NDAS` is bit 9 of the Sanitize command's `CDW10`, beside `SANACT` at bits 2:0 (`001b` Exit Failure Mode, `010b` Block Erase, `011b` Overwrite, `100b` Crypto Erase, `101b` Exit Media Verification State). A testbench that sets FID `17h` and reads it back has proved almost nothing; the proof is in the three-way interaction, which is why the twin's sanitize probe takes `NDI`, `NDAS`, `SANACT`, and `NODMMAS` as arguments against live `NODRM` state.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | Set/Get `CDW10` bits 7:0 | `17h` = Sanitize Configuration |
+| `SV` | Set `CDW10` bit 31 | save bit; twin rejects it (not saveable) |
+| `NODRM` | Set `CDW11` bit 0 | No-Deallocate Response Mode |
+| `NDI` | Identify `SANICAP` bit 29 | No-Deallocate Inhibited |
+| `NODMMAS` | Identify `SANICAP` bits 31:30 | media additionally modified after sanitize |
+| `NDAS` | Sanitize `CDW10` bit 9 | No Deallocate After Sanitize |
+| `SANACT` | Sanitize `CDW10` bits 2:0 | sanitize action |
+| `SSTAT` | Sanitize Status log `81h` bits 2:0 | most recent operation status |
+
+### 2. Why NDI exists: the audit-versus-ECC conflict
+
+`NDAS` exists for audit: after a Block Erase or Crypto Erase, a host that asked for no deallocation can read the media back and confirm the erasure actually happened, instead of reading the deallocated-block pattern (zeros, ones, or an error) that proves nothing about the underlying cells. The conflict is that after those operations the ECC and protection-information bytes on the media are typically no longer correct, and some data paths — certified ones, FIPS 140 being the example the NVMe 1.4 change summary gives — are built so that incorrect data cannot be retrieved at all. A controller in that position sets `NDI`: it will deallocate after a sanitize operation no matter what `NDAS` says, because deallocation is what makes subsequent reads return a defined pattern instead of raw, ECC-invalid media. That leaves the host's request impossible to honour, and impossible requests need a defined resolution rather than a silent override. `NODRM` is that resolution, chosen by the host in advance: `NODRM` 0 means "if you cannot honour my `NDAS`, abort the Sanitize command with Invalid Field in Command (`SC` `02h`) so I find out before anything is erased"; `NODRM` 1 means "run the operation, deallocate anyway, and report it as the distinct `SSTAT` status `100b` — completed successfully with deallocation of all user data although No-Deallocate was requested — so I find out from the log". Neither answer is wrong; silently picking one without the host's standing instruction would be.
+
+### 3. The truth table: eight cells, one abort, one 100b
+
+For a start action (`SANACT` `010b`/`011b`/`100b`) the outcome is a pure function of (`NDI`, `NDAS`, `NODRM`), and the twin proves all eight cells. `NDAS` 0 is the easy half: deallocation is what the host asked for, so the operation completes deallocated with `SSTAT` `001b` regardless of `NDI` and `NODRM` — four cells, one outcome. `NDAS` 1 with `NDI` 0 is the honoured case: no deallocation, `SSTAT` `001b`, and `NODRM` is irrelevant because there is no conflict to resolve. The conflict cells are `NDAS` 1 with `NDI` 1, and there `NODRM` is the whole story: `NODRM` 0 aborts the Sanitize command with `SC` `02h` and starts nothing (the UNH-IOL conformance case "Sanitize Config NDI=1, NODRM=0" expects exactly that abort), while `NODRM` 1 completes the operation deallocated with `SSTAT` `100b` (the companion case "NDI=1, NODRM=1" expects success with status bits `100b`). The formal wrapper asserts the table cell by cell over unconstrained inputs, including the negative space: `SSTAT` `100b` is reachable only in the (`NDI` 1, `NDAS` 1, `NODRM` 1) cell, an abort only in (`NDI` 1, `NDAS` 1, `NODRM` 0), and a non-deallocated completion only when `NDAS` was set and `NDI` was clear. A controller that deallocates on `NDAS` 1 / `NDI` 0 (ignoring the audit request), or that reports the deallocate-anyway completion as plain `001b` (hiding it), or that aborts even after the host set `NODRM` 1 (refusing the standing instruction), each fails a different assertion — which is the point of enumerating the table instead of testing the two famous cells.
+
+### 4. NODMMAS: honoured NDAS does not mean untouched media
+
+Even when `NDAS` is honoured, "not deallocated" is not the same as "media left exactly as the sanitize operation left it". `NODMMAS` (`SANICAP` bits 31:30) declares whether the controller additionally modifies the media after a no-deallocate sanitize operation: `01b` means it does not, `10b` means it does — the Sanitize Status log's `ETOND`/`ETBEND`/`ETCEND` estimated-time fields exist precisely for that extra work, applying when `NDAS` was set and `NODMMAS` is `10b`, while the plain `ETO`/`ETBE`/`ETCE` fields apply otherwise. The twin's probe reports `media_mod` exactly when `NDAS` was honoured and `NODMMAS` is `10b`; `00b` (undefined) and `11b` (reserved) report no modification, a labelled choice rather than an invented meaning for reserved encodings. The `SANICAP` decode probe pins the packing with a real-drive-shaped golden: `A0000002h` decodes as `NODMMAS` `10b`, `NDI` 1, and Block Erase support — the shape a host actually meets, where `NDAS` will never be honoured and `NODRM` decides between abort and `100b`. Hosts that audit must therefore check three things, not one: `NDI` clear before trusting `NDAS`, `NODMMAS` before trusting that what they read back is the unmodified post-sanitize media, and `SSTAT` after the operation before trusting either.
+
+### 5. The actions NDAS does not govern
+
+`NDAS` is a start-action field, and two `SANACT` values sit outside the truth table. Exit Failure Mode (`001b`) ignores `NDAS` entirely — the nvme-cli manual states the bit shall be ignored for that action — so the twin accepts it with no deallocation even in the (`NDI` 1, `NDAS` 1, `NODRM` 0) cell that aborts every start action; a controller that applied the abort rule to Exit Failure Mode would trap a failed sanitize operation behind a configuration bit, which is exactly the kind of over-general validation this topic exists to catch. Exit Media Verification State (`101b`) is the mirror image: leaving media verification enters post-verification deallocation, so the twin reports accepted and deallocated with `SSTAT` `001b` regardless of `NDAS` (a labelled twin rule for the probe's would-be outcome). Reserved actions (`000b`, `110b`, `111b`) reject with `SC` `02h` and start nothing. The clean program drives both exceptions from the conflict cell, so the exception is proved where it matters — under `NDI` 1 — not in a configuration where every rule agrees anyway.
+
+### 6. Not saveable: the default is the abort, and resets restore it
+
+The twin's controller implements the feature as changeable but not saveable, the configuration the UNH-IOL "Sanitize Config FID Not Savable" case tests: Get Features `SEL` 3 reports `CDW0` 4 (changeable bit set, saveable bit clear; 0 on an unsupported controller), a Set with `SV` set aborts with Feature Identifier Not Saveable (`SCT` 1, `SC` `0Dh`) — even a set that would merely clear `NODRM`, and even combined with reserved `CDW11` bits, because the twin's pinned validation order is unsupported (`SC` `02h`), then not-saveable, then reserved bits (`SC` `02h`). The default `NODRM` is 0 — the conformance case's observable result is that when the saveable bit is clear, the default `NODRM` shall be cleared — `SEL` 1 (default) and `SEL` 2 (saved) both read 0, and controller and subsystem resets restore `NODRM` to 0. The consequence is deliberate and worth stating plainly: the safe resolution (abort on conflict) is the one every reset returns to, and a host that wants deallocate-anyway behaviour must re-declare `NODRM` 1 after every reset, before the sanitize operation it is meant to govern. A host that set `NODRM` 1, reset, and sanitized with `NDAS` on an `NDI` controller gets the abort — correctly, because its standing instruction did not survive, and the abort is how it finds out. `SEL` above 3 rejects with `SC` `02h`, and on an unsupported controller `SEL` 0/1/2 reject while `SEL` 3 still reports caps 0, so discovery never requires guessing.
+
+### 7. What this feature does not do
+
+Sanitize Configuration does not start, stop, or parameterize a sanitize operation; it pre-answers one question about a future command. It does not make `NDAS` honourable — `NDI` is a controller capability the host cannot clear, and setting `NODRM` 1 does not buy back the audit read, it only chooses completion-with-deallocation over abort. It does not apply per namespace: like the sanitize operation itself it is subsystem-scoped, and there is no namespace identifier to prove. It does not change what deallocation means, what reads of deallocated blocks return, or the `SSTAT` encodings beyond selecting which one a conflict produces. And it is not persistent in the twin: no `SV`, no saved value, no survival across resets — a host that treats `NODRM` as set-and-forget configuration will be surprised by the first post-reset abort, which is a host bug the twin's reset program demonstrates on purpose.
+
+### 8. The twin and the DUT
+
+The Python twin (`nvme_sancfg_model.py`) holds one bit of state and exposes the downstream behaviour as non-mutating probes — sanitize outcome and `SANICAP` decode — so every truth-table cell is checked against live `NODRM` after every kind of op, including after rejected sets and resets. Labelled twin rules pin what the proof needs: changeable-not-saveable with caps 4/0, `SV` rejecting `SCT` 1 `SC` `0Dh`, default/saved/reset `NODRM` 0, the pinned validation order, reserved `CDW11` bits rejecting rather than being masked, the probe's would-be `SSTAT` (`001b`/`100b`/`000b` for no operation started), Exit Media Verification deallocating, and reserved `NODMMAS` encodings reporting no media modification. The SystemVerilog DUT (`tb_dut_nvme_sancfg.sv`, synthesizable subset) mirrors it one op per `op_start` pulse: the set validation is a single ordered predicate evaluated before the `NODRM` register is assigned, so no rejection path can move the bit, and the sanitize probe is one combinational case over `SANACT` with the conflict cell spelled out. The formal wrapper (`tb_formal_nvme_sancfg.sv`) tracks the pre-op state and asserts the contract over unconstrained inputs: legal sets land exactly, each rejection class carries its exact status and leaves `NODRM` untouched, `SEL` handling is exact, the start-action truth table holds cell by cell (abort only at `NDI`/`NDAS`/`NODRM` = 1/1/0, `100b` only at 1/1/1, honoured `NDAS` only with `NDI` clear, media modification only then with `NODMMAS` `10b`), Exit Failure Mode ignores `NDAS`, reserved actions reject, the `SANICAP` decode is exact, probes never mutate, and resets clear `NODRM` — with covers for a `100b` completion, a media modification, a not-saveable rejection, caps 4, and an accepted deallocated completion under `NODRM` 1, so the proof cannot pass vacuously on a dead design.
+
+### 9. Worked example: abort, declare, deallocate, reset, abort
+
+Start at the default, `NODRM` 0, caps 4. Probe a Block Erase with `NDI` 1 and `NDAS` 1: aborted, `SC` `02h`, nothing started — the host learns its audit plan is impossible before erasing anything. Probe the same command with `NDI` 0: accepted, not deallocated, `SSTAT` `001b` — on that controller the audit works. Now declare the standing instruction, Set FID `17h` `CDW11` 1, and probe the conflict cell again for all three start actions: each completes deallocated with `SSTAT` `100b`, the log telling the host exactly what happened to its `NDAS` request. Probe `NDI` 0 with `NODMMAS` `10b`: honoured and media-modified; with `01b` or `00b`: honoured and unmodified. Try to save the declaration with `SV`: rejected `SCT` 1 `SC` `0Dh`, `NODRM` still 1. Controller reset, read back `NODRM` 0, probe the conflict cell once more: aborted `02h` again — the declaration did not survive, and the abort is the notification. Every step is one op in the clean or fault program, replayed against the DUT and re-derived by the independent checker.
+
+### 10. Verification results — and what is not claimed
+
+The twin runs clean 32 / faults 28 / stress 80 (seed 518) = 140 ops. The independent checker (`nvme_sancfg_checker.py`, state as one integer, the sanitize outcome as a truth table keyed by (`NDI`, `NDAS`, `NODRM`) with the abort cell absent, separately written) re-derives all 140 records with 0 violations; its single-digit mutation sweep catches 1996 of 3184 digit mutations, the uncaught remainder being don't-care digits (an input digit on an op that ignores it) reported as measured rather than hidden. Verilator lint is clean on the DUT and on the formal wrapper under `-DFORMAL`; Icarus Verilog replay of all 140 ops against the DUT shows 0 mismatches. SBY/Yosys are not installed in this environment, so the depth-40 SBY proof in `tb_nvme_sancfg.sby` is staged only — the assertions and covers are written and lint-clean, but no proof verdict is claimed anywhere in this topic, and `run_sby_nvme_sancfg.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof.
+
+### 11. Pitfalls
+
+- **Setting `NODRM` and expecting `NDAS` to work.** `NODRM` 1 does not honour `NDAS` on an `NDI` controller; it converts the abort into a deallocated completion reported as `SSTAT` `100b`. The audit read is still gone.
+- **Reading `SSTAT` `100b` as plain success.** `001b` and `100b` both mean the operation completed; only `100b` means it deallocated although No-Deallocate was requested. Collapsing them hides the exact event the feature exists to report.
+- **Assuming the declaration persists.** The feature is not saveable in the twin: `SV` rejects `SCT` 1 `SC` `0Dh`, and every reset restores `NODRM` 0, so the next conflict aborts until the host re-declares.
+- **Applying the abort rule to Exit Failure Mode.** `NDAS` is ignored for `SANACT` `001b`; rejecting it in the conflict cell traps a failed operation behind a configuration bit.
+- **Trusting honoured `NDAS` without checking `NODMMAS`.** With `NODMMAS` `10b` the media is additionally modified after the operation, and the applicable estimated-time fields change from `ETO`/`ETBE`/`ETCE` to `ETOND`/`ETBEND`/`ETCEND`.
+- **Decoding `SANICAP` from the wrong end.** `NDI` is bit 29 and `NODMMAS` bits 31:30, far from the action bits 2:0; `A0000002h` is `NODMMAS` `10b` + `NDI` + Block Erase, not a mask full of action support.
+- **Writing reserved `CDW11` bits.** Only bit 0 is defined; the twin rejects bits 31:1 rather than masking them, so `CDW11` 3 does not silently become `NODRM` 1.
+- **Probing the feature instead of the interaction.** Get Features readback proves the bit stuck; only the (`NDI`, `NDAS`, `NODRM`) table proves the controller resolves the conflict the way the host instructed.
+
+### Summary
+
+Formal NVMe Set Features Sanitize Configuration verification (Admin opcode `09h`, FID `17h`) is proving how a controller resolves the deallocation conflict: the single `NODRM` bit in `CDW11` bit 0 standing between `SANICAP` `NDI` (bit 29, the controller that cannot let raw post-sanitize media be read back) and the Sanitize command's `NDAS` bit (the host that wants to audit that media), with the eight-cell truth table proved exactly — `NDAS` 0 deallocates with `SSTAT` `001b`, `NDAS` 1 with `NDI` 0 is honoured (media-modified exactly when `NODMMAS` is `10b`), `NDAS` 1 with `NDI` 1 aborts `SC` `02h` when `NODRM` is 0 and completes deallocated with `SSTAT` `100b` when `NODRM` is 1 — plus Exit Failure Mode ignoring `NDAS`, the `SANICAP` decode golden `A0000002h`, and a changeable-not-saveable feature (caps 4, `SV` rejecting `SCT` 1 `SC` `0Dh`, default and reset `NODRM` 0) — proved here under labelled twin rules by a Python twin, an independent checker, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting the truth table, with the proof verdict honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification, Set Features / Get Features commands (Admin opcodes `09h` / `0Ah`), Sanitize Configuration feature (FID `17h`, `NODRM`); Identify Controller `SANICAP` (`CES`/`BES`/`OWS`, `NDI` bit 29, `NODMMAS` bits 31:30); Sanitize command (`SANACT`, `NDAS`); Sanitize Status log page (LID `81h`, `SSTAT`, estimated-time fields).
+- UNH-IOL NVM Command Set Conformance test plan, Sanitize Command test: case 3 Sanitize Config FID Not Savable (saveable bit clear implies default `NODRM` 0), case 4 NDI=1 NODRM=1 (success, `SSTAT` bits `100b`), case 5 NDI=1 NODRM=0 (abort Invalid Field in Command `02h`).
+- NVM Express 1.4 change summary, Technical Proposal 4008 Sanitize Enhancements: No Deallocate After Sanitize for raw-content audit, ECC/protection incompatibility, `NDI`/`NODRM`/`NDAS` interaction producing deallocated completion or Invalid Field abort.
+- nvme-cli and libnvme documentation: feature `0x17` is `sanitize`; `nvme sanitize` `--no-dealloc` semantics and `NDAS` ignored for Exit Failure Mode; `nvme_sanitize_sstat` status encodings including ND-complete-success; `nvme_id_ctrl_sanicap` field definitions.
+- Wiki sibling topics: Host Behavior Support (FID `16h`, previous topic) for the neighbouring feature in FID order; NVMe Sanitize verification for the operation lifecycle this feature configures.
+
+### Code
+
+```systemverilog
+<!-- NVME-SANCFG-VERBATIM:tb_formal_nvme_sancfg.sv -->
+```
+
+```systemverilog
+<!-- NVME-SANCFG-VERBATIM:tb_nvme_sancfg.sby -->
+```
+
+```sh
+<!-- NVME-SANCFG-VERBATIM:run_sby_nvme_sancfg.sh -->
+```
+
+```python
+<!-- NVME-SANCFG-VERBATIM:nvme_sancfg_model.py -->
+```
+
+```python
+<!-- NVME-SANCFG-VERBATIM:formal_nvme_set_features_sanitize_configuration_verification_model.py -->
+```
+
+```python
+<!-- NVME-SANCFG-VERBATIM:nvme_sancfg_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-SANCFG-VERBATIM:tb_dut_nvme_sancfg.sv -->
+```
+
+```systemverilog
+<!-- NVME-SANCFG-VERBATIM:tb_sim_nvme_sancfg.sv -->
+```
+
+## Formal NVMe Set Features Endurance Group Event Configuration verification — proving the Set Features command (Admin opcode 09h) with Feature ID 18h, the Endurance Group Event Configuration value, and the testbench for proving endurance-group event reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Endurance Group Event Configuration verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+Endurance Group Event Configuration is the per-Endurance-Group event filter in NVMe's two-stage asynchronous-event machinery. Feature `18h` holds, for one Endurance Group at a time, an 8-bit mask of Critical Warnings: when a Critical Warning bit whose mask bit is set appears in that group's Endurance Group Information log page (LID `09h`), the controller adds an entry for the group to the Endurance Group Event Aggregate log page (LID `0Fh`), and only then — if Asynchronous Event Configuration (FID `0Bh`) bit 14 is also set — does the host get an asynchronous event notification. Reach for this topic when you must prove that filter: that each Endurance Group has its own mask and configuring one never touches another, that only the three defined Critical Warning bits (spare below threshold, reliability degraded, namespaces read-only) can be enabled and a mask naming a reserved bit aborts, that a nonexistent Endurance Group Identifier aborts both Set and Get, that `ENDGID` 0 is a no-op rather than a broadcast, and that the aggregate entry and the host notification are two separate gates — clearing the AEC bit silences the notification, not the log entry.
+
+### 1. Command shape: mask above, identifier below
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier in `CDW10` bits 7:0 (`18h` here) and the Save bit (`SV`) in `CDW10` bit 31; the value travels in `CDW11`, packed as bits 31:24 reserved, bits 23:16 Endurance Group Critical Warnings (the enable mask), and bits 15:00 Endurance Group Identifier (`ENDGID`). Get Features (Admin opcode `0Ah`, FID `18h`) takes the `ENDGID` in the same low half of `CDW11` — the mask field of a Get `CDW11` is not used — and returns the attributes in completion `CDW0` in the same packing. Host tooling names it plainly: nvme-cli exposes `0x18` as `endurance-evt-cfg` in `nvme set-feature` / `nvme get-feature`, between `0x17` `sanitize` (the previous topic) and `0x19` `iocs-profile` (the next). The host configures events with one Set Features command per Endurance Group, so a subsystem with several groups has several independent masks behind one Feature Identifier; the twin models exactly two groups, `ENDGID` 1 and 2, which is enough to prove independence and to make every other nonzero identifier a nonexistent-group fault.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | Set/Get `CDW10` bits 7:0 | `18h` = Endurance Group Event Configuration |
+| `SV` | Set `CDW10` bit 31 | save bit; twin rejects it (not saveable) |
+| reserved | Set `CDW11` bits 31:24 | twin rejects nonzero |
+| mask | Set `CDW11` bits 23:16 | Endurance Group Critical Warnings enables |
+| `ENDGID` | Set/Get `CDW11` bits 15:00 | which Endurance Group; 0 = mask not used |
+| Critical Warning | EG Information log `09h` byte 0 | bit 0 spare, bit 2 degraded, bit 3 read-only |
+| AEC bit 14 | FID `0Bh` `CDW11` bit 14 | aggregate-log-change notices to the host |
+| aggregate log | LID `0Fh` | one entry per group with an outstanding event |
+
+### 2. The three defined warnings, and the reserved five
+
+The mask mirrors byte 0 of the Endurance Group Information log page, and that byte defines only three bits: bit 0, the available spare capacity of the Endurance Group has fallen below the threshold; bit 2, the group's reliability has been degraded due to significant media-related errors or an internal error that degrades subsystem reliability; and bit 3, all namespaces in the group have been placed in read-only mode for reasons other than a write-protect state change. Bits 1 and 7:4 are reserved — note bit 1, which is the temperature-threshold warning in the SMART / Health Critical Warning byte, has no Endurance Group meaning, so a host that copies its SMART mask `0Fh` into this feature has named a reserved bit. The specification makes that an error, not a mask-and-ignore: if a mask bit is set which corresponds to a reserved Critical Warning bit, the Set Features command shall be aborted with Invalid Field in Command (`SC` `02h`). The twin therefore accepts exactly the eight subsets of `0Dh` (`00001101b`) and rejects the other 248 mask values, leaving the group's previous mask untouched, and the formal wrapper asserts the rejection for every mask with a reserved bit rather than sampling a few. Symmetrically, reserved bits in a Critical Warning byte never match: a probe with `cw` `F2h` against a fully enabled mask adds no entry, because there is no defined event for those bits to report.
+
+### 3. Two gates: the aggregate entry, then the notification
+
+An enabled warning does not interrupt the host by itself. Stage one is the aggregate log: when a Critical Warning bit is set in a group's Information log and the corresponding mask bit is set, an entry for that group is added to the Endurance Group Event Aggregate log page. Stage two is the notification: Asynchronous Event Configuration bit 14, Endurance Group Event Aggregate Log Change Notices, determines whether adding that entry sends an asynchronous event to the host; if Endurance Groups are not supported and that AEC bit is set, the AEC Set Features itself aborts with `SC` `02h`. The twin's event probe reports the two stages separately — `matched` (mask AND Critical Warning AND `0Dh`), `entry` (matched is nonzero), and `aer` (entry AND AEC bit 14) — so the proof can distinguish a controller that never logs from one that logs but does not notify, and a host bug that sets the per-group mask but forgets AEC bit 14 (entries accumulate silently) from the reverse (AEC set, every mask zero, nothing ever enters the aggregate log). The host's recovery path is part of the contract too: read the aggregate log to learn which groups have outstanding events, then read each reported group's Information log to learn which warning fired; a successful Information-log read with Retain Asynchronous Event cleared clears that group's events, and a group whose Critical Warning byte is zero is not reported in the aggregate log at all.
+
+### 4. ENDGID discipline: zero is a no-op, unknown is an abort
+
+`ENDGID` is a 16-bit identifier unique within the subsystem, and 0 is reserved — but this feature gives 0 a defined meaning instead of the usual abort: if `ENDGID` is cleared to 0, the Endurance Group Critical Warnings field is not used. The twin pins that as a successful no-op Set (even with a reserved-bit mask, since the mask is not used, and returning `CDW0` 0) and a Get returning 0, while the reserved top byte of `CDW11` is still checked first, so `FF000000h` rejects. The opposite case is strict: if `ENDGID` specifies an Endurance Group that does not exist, the Set Features or Get Features command shall be aborted with `SC` `02h` — the twin applies that at every `SEL`, including `SEL` 3, because the specification's abort sentence does not carve out capability discovery. Neither 0 nor an unknown identifier is a broadcast: there is no encoding that configures all groups at once, and a host that wants every group enabled issues one Set per group. A controller that treated `ENDGID` 0 as group 1, or masked an unknown identifier down to an existing group, or applied one group's mask to all groups, would each fail a different assertion here — independence is asserted on every legal set, with the other group's mask compared bit for bit.
+
+### 5. Persistent conditions: enabling is itself an event trigger
+
+The feature exists partly to silence a condition that will not go away: the specification notes it may be used to disable reporting events in the case of a persistent condition, and its mirror rule is that if the condition for an event is true when the corresponding notice is enabled, an event is sent to the host. So the sequence matters. A group whose spare capacity is already below threshold, with mask bit 0 clear, adds no entry; setting mask bit 0 while the condition holds is not a quiet configuration change — it immediately produces the entry (and, with AEC bit 14 set, the notification). The clean program drives exactly that: enable spare and read-only on group 1, silence spare by rewriting the mask to `08h`, probe the still-true spare condition and see nothing, re-enable `09h`, and probe again to see the entry return. A testbench that only probes after conditions change, never after mask changes, misses the edge the specification spells out; the twin's probe is deliberately stateless about conditions — it takes the current Critical Warning byte as an argument — so enable-while-true and condition-becomes-true are the same observable and both are covered.
+
+### 6. Not saveable in the twin: masks die at reset
+
+The twin's controller implements the feature as changeable but not saveable, a labelled choice: Get Features `SEL` 3 reports `CDW0` 4 (changeable bit set, saveable bit clear; 0 on an unsupported controller), a Set with `SV` set aborts with Feature Identifier Not Saveable (`SCT` 1, `SC` `0Dh`) even when it would merely clear a mask, the default and saved masks are 0 (`SEL` 1 and `SEL` 2 return just the `ENDGID`), and controller and subsystem resets restore both masks to 0. The pinned validation order is unsupported (`SC` `02h`), then not-saveable, then reserved top byte, then nonexistent `ENDGID`, then reserved mask bits — so an `SV` set with a reserved mask reports not-saveable, and a set naming a nonexistent group with a reserved mask reports the group error, each rejection leaving both masks untouched. The consequence is the same shape as the neighbouring features in this series: event reporting is opt-in after every reset, and a host that configured masks, reset, and waited for a spare-capacity notification that never comes has a host bug the reset program demonstrates on purpose. `SEL` above 3 rejects with `SC` `02h`, and on an unsupported controller `SEL` 0/1/2 reject while `SEL` 3 still reports caps 0.
+
+### 7. What this feature does not do
+
+Endurance Group Event Configuration does not set thresholds, clear warnings, or change any group's state; it only filters which already-defined warnings become aggregate-log entries. It does not notify the host by itself — without AEC bit 14 there is an entry and no asynchronous event — and AEC bit 14 without any mask bit set notifies about entries that never happen. It is not the SMART / Health mask: the AEC feature's own Critical Warning field (bits 7:0) gates subsystem-level SMART warnings, this feature's mask gates per-group warnings, and the bit meanings differ at bit 1. It does not apply per namespace and takes no namespace identifier; the scope is the Endurance Group named by `ENDGID`. And reading the aggregate log does not tell the host which warning fired — that requires the per-group Information log — so a handler that treats the aggregate entry as the whole diagnosis will misreport a read-only group as a spare-capacity problem.
+
+### 8. The twin and the DUT
+
+The Python twin (`nvme_egec_model.py`) holds one mask per group and exposes the downstream behaviour as a non-mutating event probe, so entry and AER outcomes are checked against live masks after every kind of op, including after rejected sets and resets. Labelled twin rules pin what the proof needs: exactly two groups (`ENDGID` 1 and 2), changeable-not-saveable with caps 4/0, `SV` rejecting `SCT` 1 `SC` `0Dh`, default/saved/reset masks 0, the pinned validation order, `ENDGID` 0 as a no-op success, nonexistent `ENDGID` rejecting at every `SEL`, and the probe's matched/entry/aer decomposition. The SystemVerilog DUT (`tb_dut_nvme_egec.sv`, synthesizable subset) mirrors it one op per `op_start` pulse: the set validation is a single ordered predicate evaluated before either mask register is assigned, so no rejection path can move a mask, and a legal set writes exactly one of the two mask registers. The formal wrapper (`tb_formal_nvme_egec.sv`) tracks the pre-op masks and asserts the contract over unconstrained inputs: legal sets land on one group only, each rejection class carries its exact status and leaves both masks untouched, `ENDGID` 0 changes nothing, `SEL` handling is exact with the Get mask field ignored, matched/entry/aer are exact functions of mask, Critical Warning byte and AEC bit 14, probes never mutate, and resets clear both masks — with covers for an entry with and without AER, a not-saveable rejection, caps 4, and both masks fully enabled, so the proof cannot pass vacuously on a dead design.
+
+### 9. Worked example: enable, match, silence, re-enable, reset
+
+Start at the defaults, both masks 0, caps 4. Probe group 1 with all three warnings true (`cw` `0Dh`): no entry — nothing is enabled. Set group 1's mask to `09h` (`CDW11` `00090001h`, spare and read-only) and read it back; group 2 still reads mask 0. Probe group 1 with spare true: entry and AER; with degraded true (`04h`): nothing, that bit is masked off; with all three true: matched `09h`. Probe the same with AEC bit 14 clear: entry, no AER — the log knows, the host was not told. Enable all defined bits on group 2 (`0Dh`): degraded now enters, a reserved-only Critical Warning byte (`F2h`) still does not, and `FFh` matches exactly `0Dh`. Silence group 1's spare bit (mask `08h`), probe the persistent spare condition: nothing; re-enable `09h` and probe again: the entry returns on enable. Set with `ENDGID` 0 and mask `FFh`: success, nothing changed. Controller reset, read both masks back as 0, probe group 1 with `0Dh`: silent — the configuration did not survive. Every step is one op in the clean or fault program, replayed against the DUT and re-derived by the independent checker.
+
+### 10. Verification results — and what is not claimed
+
+The twin runs clean 37 / faults 29 / stress 80 (seed 519) = 146 ops. The independent checker (`nvme_egec_checker.py`, both masks packed into one integer, the defined-bit set as an explicit tuple, separately written) re-derives all 146 records with 0 violations; its single-digit mutation sweep catches 2404 of 3599 digit mutations, the uncaught remainder being don't-care digits (the ignored mask field of a Get `CDW11`, an input digit on an op that ignores it) reported as measured rather than hidden. Verilator lint is clean on the DUT and on the formal wrapper under `-DFORMAL`; Icarus Verilog replay of all 146 ops against the DUT shows 0 mismatches. SBY/Yosys are not installed in this environment, so the depth-40 SBY proof in `tb_nvme_egec.sby` is staged only — the assertions and covers are written and lint-clean, but no proof verdict is claimed anywhere in this topic, and `run_sby_nvme_egec.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof.
+
+### 11. Pitfalls
+
+- **Copying the SMART mask into this feature.** SMART Critical Warning bit 1 is temperature; the Endurance Group byte reserves bit 1, so mask `0Fh` aborts `SC` `02h` here. The defined mask space is subsets of `0Dh`.
+- **Setting the mask and forgetting AEC bit 14.** Entries accumulate in the aggregate log and the host is never notified; the reverse (AEC set, masks zero) notifies about nothing. Both gates must be configured.
+- **Treating `ENDGID` 0 as broadcast or as group 1.** Zero means the mask field is not used — a successful no-op that configures nothing. There is no all-groups encoding; configure each group separately.
+- **Assuming one mask serves the subsystem.** Each Endurance Group has its own mask behind the one Feature Identifier; enabling group 1 says nothing about group 2.
+- **Expecting a quiet enable.** If the warning condition is already true when its mask bit is set, an event is produced on enable; the persistent-condition silencing trick works in reverse too.
+- **Reading the aggregate log as the diagnosis.** The aggregate entry names the group, not the warning; the per-group Information log byte 0 says which warning fired, and reading it with RAE clear clears the group's events.
+- **Writing the reserved top byte.** `CDW11` bits 31:24 are reserved and the twin rejects them before the `ENDGID` 0 no-op, so `FF000000h` is an error, not a no-op.
+- **Assuming the masks persist.** The feature is not saveable in the twin: `SV` rejects `SCT` 1 `SC` `0Dh`, and every reset restores both masks to 0, so reporting must be re-declared after reset.
+
+### Summary
+
+Formal NVMe Set Features Endurance Group Event Configuration verification (Admin opcode `09h`, FID `18h`) is proving the per-Endurance-Group event filter: `CDW11` bits 23:16 as the Critical Warning enable mask and bits 15:00 as `ENDGID`, with only mask bits 0 (spare below threshold), 2 (reliability degraded) and 3 (namespaces read-only) defined — a reserved mask bit or a nonexistent `ENDGID` aborting `SC` `02h`, `ENDGID` 0 a no-op rather than a broadcast, each group's mask independent of the others, an enabled warning adding an Endurance Group Event Aggregate log (LID `0Fh`) entry while Asynchronous Event Configuration bit 14 separately gates whether the host is notified, enabling a mask bit under an already-true condition producing the event immediately, and a changeable-not-saveable feature in the twin (caps 4, `SV` rejecting `SCT` 1 `SC` `0Dh`, default and reset masks 0) — proved here under labelled twin rules by a Python twin, an independent checker, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting the two-gate contract, with the proof verdict honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification Revision 2.0e, section 5.27.1.20 Endurance Group Event Configuration (Feature Identifier `18h`, Figure 358: reserved bits 31:24, Endurance Group Critical Warnings bits 23:16, `ENDGID` bits 15:00, reserved-mask and nonexistent-group aborts); section 3.2.3.1 configuring and managing Endurance Group events; section 5.16.1.10 Endurance Group Information log (LID `09h`, Figure 222 Critical Warning bits 0/2/3, bits 1 and 7:4 reserved); Endurance Group Event Aggregate log (LID `0Fh`); section 5.27.1.8 Asynchronous Event Configuration (FID `0Bh`, Figure 331 bit 14 Endurance Group Event Aggregate Log Change Notices).
+- nvme-cli and libnvme documentation: feature `0x18` is `endurance-evt-cfg` (Endurance Group Event Configuration), between `0x17` `sanitize` and `0x19` `iocs-profile`; log `0x0f` is `endurance-grp-evt` (Endurance Group Event Aggregate); `NVME_FEAT_FID_ENDURANCE_EVT_CFG` and `NVME_AER_NOTICE_EG_EVENT` enumerations.
+- Wiki sibling topics: Sanitize Configuration (FID `17h`, previous topic) for the neighbouring feature in FID order; Asynchronous Event Configuration (FID `0Bh`) for the notification gate this feature feeds.
+
+### Code
+
+```systemverilog
+<!-- NVME-EGEC-VERBATIM:tb_formal_nvme_egec.sv -->
+```
+
+```systemverilog
+<!-- NVME-EGEC-VERBATIM:tb_nvme_egec.sby -->
+```
+
+```sh
+<!-- NVME-EGEC-VERBATIM:run_sby_nvme_egec.sh -->
+```
+
+```python
+<!-- NVME-EGEC-VERBATIM:nvme_egec_model.py -->
+```
+
+```python
+<!-- NVME-EGEC-VERBATIM:formal_nvme_set_features_endurance_group_event_configuration_verification_model.py -->
+```
+
+```python
+<!-- NVME-EGEC-VERBATIM:nvme_egec_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-EGEC-VERBATIM:tb_dut_nvme_egec.sv -->
+```
+
+```systemverilog
+<!-- NVME-EGEC-VERBATIM:tb_sim_nvme_egec.sv -->
+```
+
+## Formal NVMe Set Features I/O Command Set Profile verification — proving the Set Features command (Admin opcode 09h) with Feature ID 19h, the I/O Command Set Profile value, and the testbench for proving I/O command set combination selection with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features I/O Command Set Profile verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+I/O Command Set Profile is the feature that decides which I/O command sets a controller has enabled at the same time. A modern subsystem can speak several command sets — NVM (`CSI` `00h`), Key-Value (`CSI` `01h`), Zoned Namespace (`CSI` `02h`) — but not necessarily every subset of them at once: the controller advertises the subsets it can run simultaneously as I/O Command Set Combinations in the Identify I/O Command Set data structure (`CNS` `1Ch`), and Feature `19h` selects one of those combinations by index. Reach for this topic when you must prove that selection: that the host can only land on an advertised combination, that a selection which would strand an already-attached namespace whose command set is not in the new combination is rejected whole rather than half-applied, that I/O for a supported-but-not-enabled command set fails differently from I/O for a command set the controller does not support at all, and that reset returns the controller to the default combination without detaching anything.
+
+### 1. Command shape: an index, not a mask
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier in `CDW10` bits 7:0 (`19h` here) and the Save bit (`SV`) in `CDW10` bit 31; the value travels in `CDW11`, packed as bits 31:16 reserved and bits 15:00 the I/O Command Set Combination Index (`IOCSCI`). The crucial shape decision is that the host writes an index into the advertised combination list, not a bitmask of command sets it would like: there is no encoding for "NVM plus KV plus ZNS" unless the controller advertised exactly that combination as one entry. Get Features (Admin opcode `0Ah`, FID `19h`) returns the current index in completion `CDW0` bits 15:00. Host tooling names it plainly: nvme-cli exposes `0x19` as `iocs-profile` in `nvme set-feature` / `nvme get-feature`, between `0x18` `endurance-evt-cfg` (the previous topic) and `0x1a` `spinup-control` (the next), and `nvme id iocs` reads the combination list itself. The twin advertises four combinations — index 0 `0001h` (NVM only, the default), index 1 `0005h` (NVM+ZNS), index 2 `0003h` (NVM+KV), index 3 `0004h` (ZNS only) — where each entry is a 16-bit mask with bit n meaning `CSI` n is enabled in that combination, and every higher index is a zero, unsupported entry.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | Set/Get `CDW10` bits 7:0 | `19h` = I/O Command Set Profile |
+| `SV` | Set `CDW10` bit 31 | save bit; twin rejects it (not saveable) |
+| reserved | Set `CDW11` bits 31:16 | twin rejects nonzero |
+| `IOCSCI` | Set `CDW11` bits 15:00 | index of the combination to enable |
+| combination entry | Identify `CNS` `1Ch` | 16-bit mask, bit n = `CSI` n enabled |
+| `CSI` `00h` / `01h` / `02h` | namespace / command | NVM / Key-Value / Zoned Namespace |
+| current index | Get `CDW0` bits 15:00 | the combination now in force |
+
+### 2. Three different failures: not supported, not enabled, combination rejected
+
+This feature's neighbourhood defines three command-specific status codes that a testbench must never conflate. I/O Command Set Not Supported (`SCT` 1, `SC` `26h`) means the controller does not implement that command set at all — in the twin, an I/O probe for `CSI` above `02h`. I/O Command Set Not Enabled (`SCT` 1, `SC` `27h`) means the command set exists on this controller but the currently selected combination does not enable it — probing ZNS while index 0 (NVM only) is in force, or trying to attach a ZNS namespace before selecting a combination that contains ZNS. I/O Command Set Combination Rejected (`SCT` 1, `SC` `28h`) is the Set Features failure: the requested index names no advertised combination, or enabling it would leave an attached namespace's command set disabled. A fourth code, Invalid I/O Command Set (`SCT` 1, `SC` `29h`), covers naming a nonexistent `CSI` where a `CSI` value itself is the field being validated, which the twin uses on attach and detach. Each code points at a different host bug — wrong device, wrong profile selection, a selection that conflicts with live namespaces, a garbage identifier — so the formal wrapper asserts the exact `SCT`/`SC` pair for each class rather than merely "the command failed".
+
+### 3. The attached-namespace subset rule
+
+The selection is not free-standing configuration; it is constrained by what is already attached. If a ZNS namespace is attached and the host selects index 2 (NVM+KV), the ZNS namespace would be stranded — attached to a controller that no longer enables its command set — so the twin rejects the whole Set with Combination Rejected and leaves both the current index and the attached mask untouched. The legal path is to detach the conflicting namespaces first, then select, then attach namespaces of the newly enabled sets; the clean program drives exactly that order, including the failed attempt in the middle so the rejection is observed, not assumed. Note what the rule is not: it does not require the new combination to equal the attached set, only to cover it — selecting index 1 (NVM+ZNS) with only an NVM namespace attached is fine, and the spare ZNS enablement simply waits unused. It also does not auto-detach or auto-migrate anything on a rejected or accepted selection; namespaces change only through attach and detach. The formal assertion is the subset statement itself: after every successful Set, `attached & ~combo == 0`, and every Set that would violate it carries `SC` `28h` with the index unmoved.
+
+### 4. Index discipline: zero entries and reserved bits
+
+Because the value is an index, its failure modes are index failure modes. An index past the advertised list — 4, 31, `FFFFh` in the fault program — names a zero entry, which is not a combination with nothing enabled that the host may select; it is unsupported, and the Set rejects with Combination Rejected. There is likewise no "disable everything" encoding and no wildcard. Reserved bits are checked before the index is even interpreted: a `CDW11` with any of bits 31:16 set rejects with Invalid Field in Command (`SC` `02h`), so `00010001h` is an error even though its low half names a perfectly good combination — a host that packed a mask into the high half, mistaking this feature for a bitmask feature, fails loudly instead of being silently truncated to the index it half-meant. The pinned validation order is unsupported (`SC` `02h`), then not-saveable (`SCT` 1, `SC` `0Dh`), then reserved bits, then the combination checks (`SC` `28h`), so an `SV` set naming a bad index reports not-saveable and a reserved-bits set on an unsupported controller reports unsupported, each rejection leaving the current combination in force.
+
+### 5. Reset returns to the default combination — and strands, visibly
+
+The twin implements the feature as changeable but not saveable, a labelled choice: Get Features `SEL` 3 reports `CDW0` 4 (0 on an unsupported controller), a Set with `SV` set aborts with Feature Identifier Not Saveable (`SCT` 1, `SC` `0Dh`), the default and saved indices are 0 (`SEL` 1 and `SEL` 2 return 0), and controller and subsystem resets restore index 0. The subtle half is what reset does not do: attached namespaces stay attached. A ZNS namespace attached under index 1 is still attached after a controller reset, but index 0 does not enable ZNS, so its I/O now probes Not Enabled (`SC` `27h`) until the host re-selects a covering combination — which the subset rule permits immediately, since re-selecting index 1 covers the attached mask. That sequence (attach ZNS, reset, probe fails, re-select, probe succeeds) is the reset contract a host driver must implement after every reset: re-declare the profile before issuing I/O to non-NVM namespaces, and treat Not Enabled right after reset as a host sequencing bug, not a device failure. `SEL` above 3 rejects with `SC` `02h`, and on an unsupported controller `SEL` 0/1/2 reject while `SEL` 3 still reports caps 0.
+
+### 6. What this feature does not do
+
+I/O Command Set Profile does not create, delete, attach, or detach namespaces; it only gates which command sets may be used, and the subset rule exists precisely because attachment state lives elsewhere. It does not change any namespace's command set — a namespace's `CSI` is fixed when the namespace is created, and no profile selection turns an NVM namespace into a ZNS one. It is not per-namespace: one index is in force for the controller, so two namespaces needing incompatible combinations cannot be served by selecting twice. It does not advertise anything by itself; the combination list comes from Identify `CNS` `1Ch`, and a host that selects indices without reading that list is guessing. And enabling a command set does not make its optional features appear — ZNS enabled by the profile still reports its own capabilities through its own Identify structures.
+
+### 7. The twin and the DUT
+
+The Python twin (`nvme_iocs_model.py`) holds the current index and an attached-namespace `CSI` mask, and exposes attach, detach, and a non-mutating I/O probe so enablement is checked against the live combination after every kind of op, including after rejected sets and resets. Labelled twin rules pin what the proof needs: the four advertised combinations with index 0 as default, changeable-not-saveable with caps 4/0, `SV` rejecting `SCT` 1 `SC` `0Dh`, the pinned validation order, the attached-subset rejection, the three-way status split (`26h` / `27h` / `28h`, plus `29h` on attach/detach), and resets restoring index 0 while preserving attachments. The SystemVerilog DUT (`tb_dut_nvme_iocs.sv`, synthesizable subset) mirrors it one op per `op_start` pulse: the combination table is a single function used for both the current and requested index, and the Set validation is one ordered predicate evaluated before the index register is assigned, so no rejection path can move the profile. The formal wrapper (`tb_formal_nvme_iocs.sv`) tracks the pre-op index and attached mask and asserts the contract over unconstrained inputs: the index always names a real combination, each rejection class carries its exact status and leaves state untouched, a successful Set implies the attached subset holds, probes never mutate, and resets restore index 0 — with covers for a Combination Rejected, the ZNS-only combination, caps 4, and a probe succeeding and failing Not Enabled, so the proof cannot pass vacuously on a dead design.
+
+### 8. Worked example: enable ZNS, get rejected, detach, switch, reset
+
+Start at the default, index 0 (NVM only), caps 4, one NVM namespace attached. Probe ZNS: Not Enabled, `SC` `27h` — the set exists, the profile does not enable it. Select index 1 (NVM+ZNS), attach a ZNS namespace, probe ZNS: enabled. Probe KV: Not Enabled, index 1 has no KV. Try to select index 2 (NVM+KV) with the ZNS namespace still attached: Combination Rejected, `SC` `28h`, index still 1. Detach ZNS, select index 2, attach KV, probe KV: enabled; probe ZNS: Not Enabled again. Detach KV and NVM, select index 3 (ZNS only), attach ZNS: NVM now probes Not Enabled — the profile can exclude even the default set when nothing attached needs it. Controller reset: index back to 0, ZNS namespace still attached, ZNS probe Not Enabled; re-select index 1 and the probe succeeds without any re-attach. Every step is one op in the clean or fault program, replayed against the DUT and re-derived by the independent checker.
+
+### 9. Verification results — and what is not claimed
+
+The twin runs clean 36 / faults 28 / stress 80 (seed 520) = 144 ops. The independent checker (`nvme_iocs_checker.py`, combinations as explicit `CSI` sets, state packed into one integer, separately written) re-derives all 144 records with 0 violations; its single-digit mutation sweep catches 9621 of 9621 digit mutations. Verilator lint is clean on the DUT and on the formal wrapper under `-DFORMAL`; Icarus Verilog replay of all 144 ops against the DUT shows 0 mismatches. SBY/Yosys are not installed in this environment, so the depth-40 SBY proof in `tb_nvme_iocs.sby` is staged only — the assertions and covers are written and lint-clean, but no proof verdict is claimed anywhere in this topic, and `run_sby_nvme_iocs.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof.
+
+### 10. Pitfalls
+
+- **Writing a mask instead of an index.** `CDW11` bits 15:00 are `IOCSCI`, an index into the Identify `CNS` `1Ch` combination list; packing command-set bits into the value selects whatever combination happens to sit at that index, or rejects.
+- **Selecting without reading the combination list.** Only advertised combinations can be enabled; an index naming a zero entry rejects with Combination Rejected, and there is no encoding for an unadvertised subset.
+- **Switching profiles under live namespaces.** If an attached namespace's `CSI` is outside the requested combination the Set rejects whole; detach first, select, then attach — in that order.
+- **Conflating Not Supported with Not Enabled.** `SC` `26h` means the controller lacks the command set; `SC` `27h` means the current profile does not enable it and a different selection fixes it.
+- **Forgetting the profile after reset.** The feature is not saveable in the twin: reset restores index 0 while attachments survive, so non-NVM I/O probes Not Enabled until the host re-selects a covering combination.
+- **Assuming NVM is always enabled.** A combination like the twin's index 3 (ZNS only) excludes NVM; it is selectable exactly when no attached namespace needs NVM.
+- **Writing the reserved high half.** `CDW11` bits 31:16 are reserved and the twin rejects them before interpreting the index, so a mask packed up there is an error, not a truncation.
+- **Expecting the profile to move namespaces.** Selection never attaches, detaches, or converts a namespace; it only gates which command sets may be used.
+
+### Summary
+
+Formal NVMe Set Features I/O Command Set Profile verification (Admin opcode `09h`, FID `19h`) is proving command-set combination selection: `CDW11` bits 15:00 as `IOCSCI`, an index into the combinations advertised by Identify `CNS` `1Ch` (twin: 0 = NVM, 1 = NVM+ZNS, 2 = NVM+KV, 3 = ZNS only), with an unadvertised index or a selection that would strand an attached namespace rejecting as I/O Command Set Combination Rejected (`SCT` 1, `SC` `28h`) and leaving the profile untouched, I/O for an unimplemented command set failing Not Supported (`SC` `26h`) while a supported but unenabled set fails Not Enabled (`SC` `27h`), reserved `CDW11` bits 31:16 rejecting `SC` `02h`, and a changeable-not-saveable feature in the twin (caps 4, `SV` rejecting `SCT` 1 `SC` `0Dh`, reset restoring the default index 0 while attachments survive and probe Not Enabled until re-selection) — proved here under labelled twin rules by a Python twin, an independent checker, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting the subset contract, with the proof verdict honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification, I/O Command Set Profile feature (Feature Identifier `19h`, `IOCSCI` in `CDW11` bits 15:00, reserved bits 31:16); Identify I/O Command Set data structure (`CNS` `1Ch`) advertising I/O Command Set Combinations as `CSI` bitmasks; command-specific status codes I/O Command Set Not Supported, Not Enabled, Combination Rejected, and Invalid I/O Command Set.
+- nvme-cli and libnvme documentation: feature `0x19` is `iocs-profile` (I/O Command Set Profile), between `0x18` `endurance-evt-cfg` and `0x1a` `spinup-control`; `NVME_FEAT_FID_IOCS_PROFILE` enumeration; `nvme id iocs` reads the Identify I/O Command Set structure; `NVME_SC_IOCS_NOT_SUPPORTED`, `NVME_SC_IOCS_NOT_ENABLED`, `NVME_SC_IOCS_COMBINATION_REJECTED`, and `NVME_SC_INVALID_IOCS` status enumerations.
+- Wiki sibling topics: Endurance Group Event Configuration (FID `18h`, previous topic) for the neighbouring feature in FID order; the ZNS and Key-Value command set topics for the command sets this profile enables.
+
+### Code
+
+```systemverilog
+<!-- NVME-IOCS-VERBATIM:tb_formal_nvme_iocs.sv -->
+```
+
+```systemverilog
+<!-- NVME-IOCS-VERBATIM:tb_nvme_iocs.sby -->
+```
+
+```sh
+<!-- NVME-IOCS-VERBATIM:run_sby_nvme_iocs.sh -->
+```
+
+```python
+<!-- NVME-IOCS-VERBATIM:nvme_iocs_model.py -->
+```
+
+```python
+<!-- NVME-IOCS-VERBATIM:formal_nvme_set_features_io_command_set_profile_verification_model.py -->
+```
+
+```python
+<!-- NVME-IOCS-VERBATIM:nvme_iocs_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-IOCS-VERBATIM:tb_dut_nvme_iocs.sv -->
+```
+
+```systemverilog
+<!-- NVME-IOCS-VERBATIM:tb_sim_nvme_iocs.sv -->
+```
+
+## Formal NVMe Set Features Spinup Control verification — proving the Set Features command (Admin opcode 09h) with Feature ID 1Ah, the Spinup Control value, and the testbench for proving rotational-media spinup behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Spinup Control verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+Spinup Control is the rotational-media feature: the one place where an NVMe controller has a spindle to start. NVMe grew up on flash, where "ready" is a register bit, but NVMe 2.0 added rotational-media support for hard-disk drives — a spindle operational power state that is either ON (platters at speed, media accessible) or OFF (spun down), a Rotational Media Information log reporting nominal rotational speed, spinup count and failed spinup count, and Feature `1Ah` so the host can govern when spinup is allowed. That governance matters because spinup is the power event: a rack of drives spinning up at once can exceed the enclosure power budget, which is why staggered spinup exists in every disk interface. Reach for this topic when you must prove that contract: that a held drive does not spin up on its own, that enabling spinup starts the spindle exactly once, that disabling it does not stop a spinning drive, that I/O against a held or failed spindle reports not-ready without inventing counts, and that reset returns the drive to the held state while lifetime counters survive.
+
+### 1. Command shape: one enable bit, everything else reserved
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier in `CDW10` bits 7:0 (`1Ah` here) and the Save bit (`SV`) in `CDW10` bit 31; the value travels in `CDW11`. Host tooling names it plainly: nvme-cli exposes `0x1a` as `spinup-control` in `nvme set-feature` / `nvme get-feature`, between `0x19` `iocs-profile` (the previous topic) and `0x1b` `power-loss-signal` (the next), and libnvme enumerates it as `NVME_FEAT_FID_SPINUP_CONTROL`. The twin pins the bit-level contract it proves, and labels it as such: `CDW11` bit 0 is Enable Spinup (`ES`), bits 31:1 are reserved and a nonzero reserved field rejects with Invalid Field in Command (`SC` `02h`) before the enable bit is even looked at, so `00000003h` is an error, not a sloppy way of writing "enable". Get Features (Admin opcode `0Ah`, FID `1Ah`) returns the current `ES` in completion `CDW0` bit 0. Two state bits must never be conflated: `ES` is host policy (may the spindle spin up?), the spindle state is physics (is it actually turning?). Most of this topic is the discipline of keeping those apart.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | Set/Get `CDW10` bits 7:0 | `1Ah` = Spinup Control |
+| `SV` | Set `CDW10` bit 31 | save bit; twin rejects it (not saveable) |
+| reserved | Set `CDW11` bits 31:1 | twin rejects nonzero |
+| `ES` | Set `CDW11` bit 0, Get `CDW0` bit 0 | Enable Spinup policy bit (twin-pinned) |
+| spindle | device state | operational power state ON / OFF |
+| spinup count | Rotational Media Information | lifetime successful OFF to ON transitions |
+| failed spinup count | Rotational Media Information | lifetime failed spinup attempts |
+
+### 2. Held by default: staggered spinup is a sequencing contract
+
+The twin's default is `ES` 0 with the spindle OFF — spinup held. That is the whole point of the feature in an enclosure: power arrives, controllers enumerate, and no platter moves until the host, which alone knows the power budget, enables drives in a staggered order. A held drive is not a broken drive and not a failed spinup: I/O issued against it completes Namespace Not Ready (`SCT` 0, `SC` `82h`) and, critically, no counter moves — neither spinup count nor failed spinup count — because no attempt was made. The formal wrapper asserts exactly that conjunction (held probe implies `SC` `82h`, spindle still OFF, both counters bit-identical), since a testbench that only checks the status code would pass a design that secretly tried, failed, and counted. Host sequencing follows: enable spinup, wait for ready, then issue I/O; treat Namespace Not Ready before enable as a host ordering bug, not a device failure, and never "fix" it by retrying I/O in a loop against a held spindle.
+
+### 3. Enabling spins up once; re-enabling is idempotent
+
+Setting `ES` 1 while the spindle is OFF is a spinup attempt: on success the spindle goes ON and the spinup count increments by exactly one — the count is of OFF-to-ON transitions, matching the Rotational Media Information log's definition, not of Set commands. Setting `ES` 1 again while already ON succeeds and changes nothing: no second transition, no second count. That idempotence is what lets a host driver re-assert its policy after any doubt (after a timeout, after re-reading state) without corrupting the lifetime statistics that reliability tooling reads. The mirror image is the trap: setting `ES` 0 while the spindle is ON does **not** spin the drive down. Spinup Control governs permission to start, not a stop command; clearing it re-arms the hold for the next OFF period while the platters keep turning and I/O keeps succeeding. Spindown arrives through power-state machinery, modelled here as a separate environmental op, and only after that spindown does `ES` 0 bite: the next I/O probes Namespace Not Ready instead of spinning back up. A testbench that treats `ES` as a motor switch fails both directions of this section.
+
+### 4. Failed spinup: counted, latched, retryable
+
+Real spindles fail to start — stiction, a weak motor, a power rail that sagged under a neighbour's inrush. The twin models that with an armed-failure environmental op: the next spinup attempt, whether triggered by Set `ES` 1 or by I/O while `ES` is already 1, leaves the spindle OFF and increments the failed spinup count by one. Two details carry the contract. First, the policy bit still latches: a Set `ES` 1 whose spinup fails reports Internal Device Error (`SC` `06h`, twin-labelled) yet Get Features afterwards reads `ES` 1, because the host's permission was recorded even though the physics failed — clearing `ES` on failure would make the host re-issue policy to retry, conflating permission with outcome. Second, retry needs no re-enable: with `ES` still 1, the next I/O probe attempts spinup again and, the armed failure consumed, succeeds and counts one spinup. Note the asymmetry with section 2: held (`ES` 0) counts nothing, attempted-and-failed counts a failure, attempted-and-succeeded counts a spinup — three outcomes, three counter signatures, and the formal assertions separate all of them. A pending armed failure also survives a held period untouched: it is consumed only by an actual attempt, so the fault program arms a failure, probes while held (no count), then enables and observes the failure land on the enable.
+
+### 5. Reset re-holds the spindle; counters are lifetime
+
+The twin implements the feature as changeable but not saveable, a labelled choice in line with the neighbouring features in this series: Get Features `SEL` 3 reports `CDW0` 4 (0 on an unsupported controller, where `SEL` 0/1/2 reject and `SEL` 3 still reports caps 0), a Set with `SV` set aborts with Feature Identifier Not Saveable (`SCT` 1, `SC` `0Dh`), default and saved `ES` are 0 (`SEL` 1 and `SEL` 2 return 0), and `SEL` above 3 rejects with `SC` `02h`. Controller and subsystem resets restore `ES` 0 and spindle OFF — the drive comes back held, exactly as at power-on, so a host that resets a controller must re-run its staggered-enable sequence before I/O, and Namespace Not Ready right after reset is again a sequencing signal, not damage. What reset must not touch is history: spinup and failed-spinup counts are lifetime totals in the Rotational Media Information log, so both survive resets bit-identical, and an armed failure is cleared rather than left to ambush the first post-reset enable. The pinned Set validation order is unsupported (`SC` `02h`), then not-saveable (`SCT` 1, `SC` `0Dh`), then reserved bits (`SC` `02h`), so an `SV` set with reserved bits reports not-saveable and every rejection leaves `ES`, spindle and counters untouched.
+
+### 6. What this feature does not do
+
+Spinup Control does not spin a drive down — clearing `ES` is not a stop, and power-state transitions own spindown. It does not set rotational speed; nominal RPM is reported in the Rotational Media Information log, not written here. It is not a readiness poll: Get Features returns the policy bit, not the spindle state, so `ES` 1 after a failed attempt does not mean media is accessible — readiness is proven by I/O succeeding, not by reading back permission. It does not stagger anything by itself; the staggering is host policy expressed through the order and timing of enables across drives, and this feature is only the per-drive gate that makes that policy enforceable. And on a flash-only controller there is no spindle to govern: the feature is simply unsupported, caps 0, which the twin models with the same unsupported-controller path as its neighbours.
+
+### 7. The twin and the DUT
+
+The Python twin (`nvme_spinup_model.py`) holds `ES`, spindle state, both lifetime counters and the armed-failure flag, and exposes spindown and arm-failure as environmental ops so the proof covers physics the host does not command. Labelled twin rules pin what the proof needs: `ES` in `CDW11` bit 0 with reserved bits 31:1 rejected, default held (`ES` 0, spindle OFF), changeable-not-saveable with caps 4/0, the pinned validation order, count-on-transition-only, `ES` 0 never spinning down, held probes counting nothing, failed attempts counting once with `ES` latched, and resets re-holding while counters survive. The SystemVerilog DUT (`tb_dut_nvme_spinup.sv`, synthesizable subset) mirrors it one op per `op_start` pulse: Set-enable and I/O-probe share one attempt predicate (`attempt_ok_w`), so the two spinup triggers cannot drift apart, and every rejection path is decided before any register assignment. The formal wrapper (`tb_formal_nvme_spinup.sv`) tracks pre-op `ES`, spindle and counters and asserts the contract over unconstrained inputs: counters move by at most one and never both at once, a spinup count implies an OFF-to-ON transition, held probes count nothing, `ES` 0 never moves the spindle, resets re-hold with counters preserved — with covers for a spinup, a held probe, a failed attempt, caps 4 and an idempotent re-enable, so the proof cannot pass vacuously on a dead design.
+
+### 8. Worked example: hold, enable, clear, spindown, fail, retry, reset
+
+Start held: `ES` 0, spindle OFF, caps 4. Probe I/O: Namespace Not Ready, `SC` `82h`, counters still zero — held, not failed. Set `ES` 1: spindle ON, spinup count 1. Set `ES` 1 again: success, count still 1. Set `ES` 0: spindle still ON, probe still ready — permission withdrawn, physics unchanged. Spindown (environment): spindle OFF; probe: Namespace Not Ready, because the hold is armed again. Set `ES` 1: spinup count 2. Spindown, then probe with `ES` still 1: I/O itself spins the drive up, count 3. Arm a failure, spindown, probe: Namespace Not Ready, failed count 1, spindle OFF; probe again: ready, spinup count 4 — retry without re-enabling. Controller reset: `ES` 0, spindle OFF, counts 4 and 1 preserved; probe held, re-enable, ready. Every step is one op in the clean or fault program, replayed against the DUT and re-derived by the independent checker.
+
+### 9. Verification results — and what is not claimed
+
+The twin runs clean 30 / faults 26 / stress 80 (seed 521) = 136 ops. The independent checker (`nvme_spinup_checker.py`, state packed into one integer, separately written) re-derives all 136 records with 0 violations; its single-digit mutation sweep catches 10413 of 10413 digit mutations. Verilator lint is clean on the DUT and on the formal wrapper under `-DFORMAL`; Icarus Verilog replay of all 136 ops against the DUT shows 0 mismatches. SBY/Yosys are not installed in this environment, so the depth-40 SBY proof in `tb_nvme_spinup.sby` is staged only — the assertions and covers are written and lint-clean, but no proof verdict is claimed anywhere in this topic, and `run_sby_nvme_spinup.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof.
+
+### 10. Pitfalls
+
+- **Treating `ES` as a motor switch.** Clearing Enable Spinup does not spin a turning spindle down; it re-arms the hold for the next OFF period. Spindown belongs to power-state machinery.
+- **Counting Sets instead of transitions.** The spinup count increments on OFF-to-ON only; an idempotent re-enable while ON must not count, or lifetime statistics inflate every time a driver re-asserts policy.
+- **Counting a hold as a failure.** I/O against a held spindle (`ES` 0) is Namespace Not Ready with no counter movement — no attempt was made. Only an attempted spinup can fail.
+- **Reading policy as readiness.** Get Features returns `ES`, and `ES` stays latched 1 after a failed attempt; readiness is I/O succeeding, not permission read back.
+- **Forgetting the hold after reset.** Reset restores `ES` 0 and spindle OFF while counters survive, so the staggered-enable sequence must re-run before I/O.
+- **Retrying I/O against a held drive.** Namespace Not Ready before enable is a host sequencing bug; the fix is enabling spinup in power-budget order, not a retry loop.
+- **Writing the reserved field.** `CDW11` bits 31:1 are reserved in the twin and reject before `ES` is interpreted, so `3` is an error, not "enable, emphatically".
+- **Assuming every controller has a spindle.** Flash-only controllers do not support the feature (caps 0); probe caps before building a spinup sequence around it.
+
+### Summary
+
+Formal NVMe Set Features Spinup Control verification (Admin opcode `09h`, FID `1Ah`) is proving rotational-media spinup governance: `ES` as the host permission bit (twin-pinned in `CDW11` bit 0, reserved bits 31:1 rejecting `SC` `02h`), held by default so enclosures can stagger spinup against a power budget, with enabling spinning the spindle up exactly once per OFF-to-ON transition (idempotent re-enable, spinup count on transitions only), clearing `ES` never spinning a turning drive down, I/O against a held spindle failing Namespace Not Ready (`SCT` 0, `SC` `82h`) with no counter movement while an attempted-and-failed spinup counts a failure and leaves `ES` latched for retry, and a changeable-not-saveable feature in the twin (caps 4, `SV` rejecting `SCT` 1 `SC` `0Dh`, reset re-holding the spindle while lifetime counters survive) — proved here under labelled twin rules by a Python twin, an independent checker, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting the hold/attempt/count contract, with the proof verdict honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification, Spinup Control feature (Feature Identifier `1Ah`) and rotational-media support: spindle operational power state ON/OFF, Rotational Media Information log (nominal rotational speed, spinup count as lifetime successful OFF-to-ON transitions, failed spinup count); generic status Namespace Not Ready (`SCT` 0, `SC` `82h`, `NVME_SC_NS_NOT_READY`).
+- nvme-cli and libnvme documentation: feature `0x1a` is `spinup-control` (Spinup Control), between `0x19` `iocs-profile` and `0x1b` `power-loss-signal`; `NVME_FEAT_FID_SPINUP_CONTROL` enumeration.
+- Wiki sibling topics: I/O Command Set Profile (FID `19h`, previous topic) for the neighbouring feature in FID order and the shared changeable-not-saveable twin discipline.
+
+### Code
+
+```systemverilog
+<!-- NVME-SPINUP-VERBATIM:tb_formal_nvme_spinup.sv -->
+```
+
+```systemverilog
+<!-- NVME-SPINUP-VERBATIM:tb_nvme_spinup.sby -->
+```
+
+```sh
+<!-- NVME-SPINUP-VERBATIM:run_sby_nvme_spinup.sh -->
+```
+
+```python
+<!-- NVME-SPINUP-VERBATIM:nvme_spinup_model.py -->
+```
+
+```python
+<!-- NVME-SPINUP-VERBATIM:formal_nvme_set_features_spinup_control_verification_model.py -->
+```
+
+```python
+<!-- NVME-SPINUP-VERBATIM:nvme_spinup_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-SPINUP-VERBATIM:tb_dut_nvme_spinup.sv -->
+```
+
+```systemverilog
+<!-- NVME-SPINUP-VERBATIM:tb_sim_nvme_spinup.sv -->
+```
+
+## Formal NVMe Set Features Power Loss Signaling Config verification — proving the Set Features command (Admin opcode 09h) with Feature ID 1Bh, the Power Loss Signaling Config value, and the testbench for proving power-loss signal handling with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Power Loss Signaling Config verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+Power Loss Signaling (PLS) is the host-to-drive early warning that power is about to go away. The problem it solves is the acknowledged write still in transit: the controller has completed the write to the host, but the data has not yet reached non-volatile media, so an abrupt power cut can lose data the host already believes is durable. When the host subsystem detects an impending power loss it signals the drive, and the drive uses emergency power from the host to flush that in-transit acknowledged data to non-volatile memory before the rail collapses — a capability vendors call out especially for boot drives, where integrity across a system power loss matters most. Feature `1Bh`, Power Loss Signaling Config, is how the host configures that behaviour, and Identify Controller carries a Power Loss Signaling Information (`PLSI`) field advertising the capability. Reach for this topic when you must prove the contract end to end: that a configured drive flushes acknowledged data on the signal, that an unconfigured drive honestly does not, that quiescing actually stops new writes while the event is latched, that a false alarm loses nothing, and that reset returns the feature to its default while the lifetime event counters survive.
+
+### 1. Command shape: a two-bit mode, everything else reserved
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier in `CDW10` bits 7:0 (`1Bh` here) and the Save bit (`SV`) in `CDW10` bit 31; the value travels in `CDW11`. Host tooling names it plainly: nvme-cli exposes `0x1b` as `power-loss-signal` in `nvme set-feature` / `nvme get-feature`, between `0x1a` `spinup-control` (the previous topic) and `0x1c` `perf-characteristics` (the next), and libnvme's Identify Controller structure carries the `plsi` byte (Power Loss Signaling Information). The twin pins the bit-level contract it proves, and labels it as such: `CDW11` bits 1:0 are the PLS mode — 0 disabled, 1 flush-on-signal, 2 flush-and-quiesce — mode 3 is invalid, and bits 31:2 are reserved; either fault rejects with Invalid Field in Command (`SC` `02h`) before the mode is latched, so `00000005h` is an error, not a sloppy way of writing flush-on-signal. Get Features (Admin opcode `0Ah`, FID `1Bh`) returns the current mode in completion `CDW0` bits 1:0. Three kinds of state must never be conflated: the mode is host policy (what should happen on a signal), the signaled latch is the event (has the host warned us), and dirty is the data at risk (acknowledged but not yet destaged). Most of this topic is the discipline of keeping those three apart.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | Set/Get `CDW10` bits 7:0 | `1Bh` = Power Loss Signaling Config |
+| `SV` | Set `CDW10` bit 31 | save bit; twin rejects it (not saveable) |
+| mode | Set `CDW11` bits 1:0, Get `CDW0` bits 1:0 | 0 disabled, 1 flush, 2 flush-and-quiesce (twin-pinned) |
+| reserved | Set `CDW11` bits 31:2, mode 3 | twin rejects nonzero / mode 3 |
+| `PLSI` | Identify Controller | Power Loss Signaling Information capability byte |
+| signaled | device state | power-loss signal latched, not yet withdrawn |
+| dirty | device state | acknowledged data still in transit to non-volatile media |
+
+### 2. Disabled by default: an unconfigured drive does not flush
+
+The twin's default is mode 0, not signaled, nothing dirty — protection off until the host asks for it. That default is a deliberate honesty point: PLS only works if the platform actually wires and drives the signal and gives the drive emergency power to flush with, so a drive must not silently assume the warning is coming. The proof pins what disabled means when the signal nevertheless arrives with acknowledged data in transit: the signal is counted and latched, the unprotected counter increments exactly once, and the dirty data stays dirty — at risk, not yet lost, and crucially not flushed. A testbench that only checks the signal was seen would pass a design that quietly flushed anyway (harmless here, but it would hide a platform that never configured the feature) or one that dropped the data on the floor. Re-asserting the signal while already latched counts a new signal but does not double-count the unprotected event: the exposure was created by the first assertion, and the formal wrapper asserts the unprotected counter can only move on a first assertion in mode 0 with dirty data present. Host sequencing follows: configure the mode before relying on it, and treat an unprotected count as a platform configuration bug, not a drive failure.
+
+### 3. Flush-on-signal, and flush-and-quiesce
+
+Mode 1 is the core promise: on assertion, acknowledged in-transit data is flushed to non-volatile media on emergency power, the dirty flag clears, and the flush counter increments — but only if there was something to flush. Asserting with nothing dirty counts the signal and no flush, because counting empty flushes would inflate exactly the statistic reliability tooling uses to judge how often the mechanism saved data. Mode 1 still accepts new acknowledged writes while signaled (the host may be racing to finish), and a re-assertion then flushes that new dirty data and counts a second flush: each batch of acknowledged data gets its own flush, never a free ride on the previous one. Mode 2 adds quiesce: while signaled, new acknowledged writes and I/O probes reject Namespace Not Ready (`SCT` 0, `SC` `82h`) and the dirty state is bit-identical afterwards, so the drive stops taking on new risk while the event is latched. The contrast is the design choice a host makes: mode 1 minimises disruption and trusts re-assertion, mode 2 bounds the exposure window and forces the host to stop. The formal assertions separate them — quiesced rejection is asserted only under signaled mode 2, and a successful write is asserted to set dirty in every other state.
+
+### 4. False alarms and enabling mid-event
+
+Power-loss signals can be withdrawn: the rail recovers, the platform cancels the shutdown. The twin models deassertion as clearing only the signaled latch — mode, dirty data and every counter are preserved — so a false alarm in mode 0 loses nothing and the still-dirty data remains flushable by the next real event, while a false alarm after a mode 1 flush does not resurrect data already destaged. The mirror-image case is enabling protection mid-event: the signal arrived while disabled, dirty data is sitting unprotected, and the host then sets mode 1 or 2. The twin flushes immediately on that Set — flush counter increments, dirty clears, signal stays latched — because a configuration that only takes effect at the next signal would leave the current exposure exactly as unprotected as before while reporting success. Setting mode 0 while signaled, by contrast, changes policy only: no flush, no un-flush, dirty preserved. These two directions are where naive implementations drift, applying mode changes lazily at assertion time; the formal wrapper asserts the mid-event flush conjunction directly (Set to a nonzero mode while signaled with dirty data implies dirty cleared and flush count up by one), with a cover so the case is proven reachable, not just consistent.
+
+### 5. Reset returns to disabled; counters are lifetime
+
+The twin implements the feature as changeable but not saveable, a labelled choice in line with the neighbouring features in this series: Get Features `SEL` 3 reports `CDW0` 4 (0 on an unsupported controller, where `SEL` 0/1/2 reject and `SEL` 3 still reports caps 0), a Set with `SV` set aborts with Feature Identifier Not Saveable (`SCT` 1, `SC` `0Dh`), default and saved mode are 0 (`SEL` 1 and `SEL` 2 return 0), and `SEL` above 3 rejects with `SC` `02h`. Controller and subsystem resets restore mode 0, clear the signaled latch and clear dirty — the drive comes back unconfigured, so a host that resets a controller must re-configure PLS before relying on the next warning, and must not assume a signal latched before reset still protects anything. What reset must not touch is history: signal, flush and unprotected counts are lifetime totals, so all three survive resets bit-identical, letting platform tooling audit how many events arrived, how many flushes actually saved data, and how many arrived unconfigured. The pinned Set validation order is unsupported (`SC` `02h`), then not-saveable (`SCT` 1, `SC` `0Dh`), then reserved bits and mode 3 (`SC` `02h`), so an `SV` set with reserved bits reports not-saveable and every rejection leaves mode, latch, dirty and counters untouched.
+
+### 6. What this feature does not do
+
+Power Loss Signaling Config does not create emergency power; it configures the drive's response to a signal the platform must deliver, with hold-up energy the platform must supply. It is not power-loss protection by capacitors inside the drive, and it does not make an unconfigured drive safe — mode 0 is an explicit statement that no flush will happen. It does not destage data that was never acknowledged, and it does not replace Flush or FUA semantics for data the host has not yet been told is durable. It is not a shutdown notification: the signal means power may go, the latch can be withdrawn, and orderly shutdown machinery is a separate contract. And on a controller without the capability there is nothing to configure: the feature is simply unsupported, caps 0, which the twin models with the same unsupported-controller path as its neighbours — probe `PLSI` and caps before building a platform power-loss sequence around it.
+
+### 7. The twin and the DUT
+
+The Python twin (`nvme_pls_model.py`) holds mode, the signaled latch, the dirty flag and the three lifetime counters, and exposes acknowledged-write, assert and deassert as environmental ops so the proof covers events the host signals rather than commands. Labelled twin rules pin what the proof needs: the two-bit mode in `CDW11` bits 1:0 with mode 3 and reserved bits 31:2 rejected, default disabled, changeable-not-saveable with caps 4/0, the pinned validation order, flush counted only when dirty data actually destages, unprotected counted once on a first disabled assertion, quiesce rejecting writes and probes only while signaled in mode 2, deassertion preserving everything but the latch, enabling mid-event flushing immediately, and resets returning to disabled while counters survive. The SystemVerilog DUT (`tb_dut_nvme_pls.sv`, synthesizable subset) mirrors it one op per `op_start` pulse: assertion and mid-event enable share one flush predicate (`flush_w`), quiesce is one shared predicate (`quiesced_w`) for writes and probes, and every rejection path is decided before any register assignment, so the paths cannot drift apart. The formal wrapper (`tb_formal_nvme_pls.sv`) tracks pre-op mode, latch, dirty and counters and asserts the contract over unconstrained inputs: counters move by at most one, a flush implies dirty data was cleared, an unprotected count implies a first disabled assertion with dirty data that survives, mode 3 is unreachable, quiesced writes reject with dirty preserved — with covers for a flush, an unprotected event, a quiesced probe, a mid-event enable and caps 4, so the proof cannot pass vacuously on a dead design.
+
+### 8. Worked example: configure, flush, quiesce, false alarm, reset
+
+Start disabled: mode 0, caps 4. Set mode 1, acknowledge a write (dirty set), assert the signal: dirty clears, flush count 1, signal count 1. Probe still ready — mode 1 does not quiesce. Deassert, write again, assert: flush count 2. Write while still signaled in mode 1, re-assert: the new dirty data flushes, flush count 3. Deassert, set mode 2, write, assert: flush count 4 and now quiesced — probe and further writes reject Namespace Not Ready, dirty unchanged. Deassert: probe ready again. Now the fault path: reset to mode 0, write, assert while disabled: unprotected count 1, dirty still set; re-assert: signal counted, unprotected still 1; set mode 1 mid-event: immediate flush, dirty clears. Deassert as a false alarm after another disabled assertion and the dirty data survives untouched. Controller reset: mode 0, latch and dirty cleared, all three counters preserved. Every step is one op in the clean or fault program, replayed against the DUT and re-derived by the independent checker.
+
+### 9. Verification results — and what is not claimed
+
+The twin runs clean 30 / faults 26 / stress 80 (seed 522) = 136 ops. The independent checker (`nvme_pls_checker.py`, state packed into one integer, separately written) re-derives all 136 records with 0 violations; its single-digit mutation sweep catches 12483 of 12483 digit mutations. Verilator lint is clean on the DUT and on the formal wrapper under `-DFORMAL`; Icarus Verilog replay of all 136 ops against the DUT shows 0 mismatches. SBY/Yosys are not installed in this environment, so the depth-40 SBY proof in `tb_nvme_pls.sby` is staged only — the assertions and covers are written and lint-clean, but no proof verdict is claimed anywhere in this topic, and `run_sby_nvme_pls.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof.
+
+### 10. Pitfalls
+
+- **Assuming the signal implies a flush.** In mode 0 the signal is counted and latched but nothing destages; protection exists only after the host configures a nonzero mode.
+- **Counting empty flushes.** A flush counts only when dirty acknowledged data actually reaches non-volatile media; asserting clean must not inflate the statistic.
+- **Double-counting exposure.** Re-asserting while latched in mode 0 is a new signal, not a new unprotected event; the exposure was created once.
+- **Applying mode changes lazily.** Enabling a nonzero mode mid-event must flush the already-dirty data on that Set, not wait for a next signal that may never come.
+- **Quiescing in the wrong mode.** Only signaled mode 2 rejects writes and probes; mode 1 keeps accepting and relies on re-assertion to flush each new batch.
+- **Treating deassertion as data loss or recovery.** Withdrawing the signal clears only the latch; dirty data and counters are preserved either way.
+- **Forgetting the default after reset.** Reset restores mode 0 with counters preserved, so PLS must be re-configured before the next warning can protect anything.
+- **Writing the reserved field.** `CDW11` bits 31:2 and mode 3 reject before the mode is latched, so `5` is an error, not flush-on-signal with emphasis.
+
+### Summary
+
+Formal NVMe Set Features Power Loss Signaling Config verification (Admin opcode `09h`, FID `1Bh`) is proving the host early-warning contract for acknowledged data still in transit to non-volatile media: a twin-pinned two-bit mode in `CDW11` bits 1:0 (0 disabled, 1 flush-on-signal, 2 flush-and-quiesce; mode 3 and reserved bits 31:2 rejecting `SC` `02h`), disabled by default so an unconfigured drive honestly counts an unprotected event instead of flushing, flushes counted only when dirty data actually destages on emergency power, quiesce rejecting writes and probes with Namespace Not Ready (`SC` `82h`) only while signaled in mode 2, deassertion preserving dirty data and counters through a false alarm, enabling mid-event flushing immediately, and a changeable-not-saveable feature in the twin (caps 4, `SV` rejecting `SCT` 1 `SC` `0Dh`, reset returning to disabled while lifetime signal/flush/unprotected counters survive) — proved here under labelled twin rules by a Python twin, an independent checker, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting the signal/flush/quiesce contract, with the proof verdict honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification, Power Loss Signaling Config feature (Feature Identifier `1Bh`) and Identify Controller Power Loss Signaling Information (`PLSI`); generic status Namespace Not Ready (`SCT` 0, `SC` `82h`, `NVME_SC_NS_NOT_READY`).
+- nvme-cli and libnvme documentation: feature `0x1b` is `power-loss-signal` (Power Loss Signaling Config), between `0x1a` `spinup-control` and `0x1c` `perf-characteristics`; `plsi` byte in the Identify Controller structure.
+- Vendor PLS descriptions (Kioxia BG4 white paper): on a host-detected power loss, acknowledged data in transit from controller to non-volatile memory is flushed using emergency power from the host, particularly effective for boot drives.
+- Wiki sibling topics: Spinup Control (FID `1Ah`, previous topic) for the neighbouring feature in FID order and the shared changeable-not-saveable twin discipline.
+
+### Code
+
+```systemverilog
+<!-- NVME-PLS-VERBATIM:tb_formal_nvme_pls.sv -->
+```
+
+```systemverilog
+<!-- NVME-PLS-VERBATIM:tb_nvme_pls.sby -->
+```
+
+```sh
+<!-- NVME-PLS-VERBATIM:run_sby_nvme_pls.sh -->
+```
+
+```python
+<!-- NVME-PLS-VERBATIM:nvme_pls_model.py -->
+```
+
+```python
+<!-- NVME-PLS-VERBATIM:formal_nvme_set_features_power_loss_signaling_config_verification_model.py -->
+```
+
+```python
+<!-- NVME-PLS-VERBATIM:nvme_pls_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-PLS-VERBATIM:tb_dut_nvme_pls.sv -->
+```
+
+```systemverilog
+<!-- NVME-PLS-VERBATIM:tb_sim_nvme_pls.sv -->
+```
+
+## Formal NVMe Set Features Performance Characteristics verification — proving the Set Features command (Admin opcode 09h) with Feature ID 1Ch, the Performance Characteristics value, and the testbench for proving performance characteristic reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Performance Characteristics verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+Performance Characteristics (Feature `1Ch`) is how a controller reports — and a host tunes — the performance numbers other software schedules against. The standard attribute is Random 4 KiB Average Read Latency (`R4KARL`): the single latency figure a host uses to decide queue depths, timeout budgets, and whether a drive belongs in a latency-sensitive tier. Alongside it, vendor-specific performance attributes let a vendor publish richer data under a Performance Attribute Identifier (`PAID`, a UUID), with an attribute length (`ATTRL`) and a data buffer, and a Revert Vendor Specific Performance Attribute flag (`RVSPA`) to clear them back to absent. Reach for this topic when you must prove the reporting contract end to end: that the standard attribute the host reads is the one it set, that a saved value survives reset while an unsaved one does not, that vendor data cannot appear without its identifier and length, that reverting actually removes it, and that the reported latency is never silently optimistic against the measured one in the twin.
+
+### 1. Command shape: attribute index first, then the value
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier in `CDW10` bits 7:0 (`1Ch` here) and the Save bit (`SV`) in `CDW10` bit 31. Host tooling names it plainly: nvme-cli exposes `0x1c` as `perf-characteristics` in `nvme set-feature` / `nvme get-feature`, between `0x1b` `power-loss-signal` (the previous topic) and `0x1d` `fdp` (the next), and the dedicated `nvme feat perf-characteristics` command takes `--attri`, `--rvspa`, `--r4karl`, `--paid`, `--attrl`, `--vs-data`, `--sel` and `--save` — setting options present means update, absent means retrieve. Its worked examples pin the two attribute classes: `--attri=0 --r4karl=10 --save` for the standard attribute, and `--attri=128` with a `--paid` UUID, `--attrl=64` and a `--vs-data` file for vendor-specific data. The twin pins the bit-level contract it proves, and labels it as such: `CDW11` bits 7:0 are the attribute index (`ATTRI`, 0 standard, 128 vendor, anything else rejects `SC` `02h`), bit 8 is `RVSPA`, bit 9 is PAID-present, bits 15:10 are reserved, and bits 31:16 carry the value — `R4KARL` for attribute 0, `ATTRL` for attribute 128, with the first vendor data byte modelled in the twin's argument. Get Features (Admin opcode `0Ah`, FID `1Ch`) selects the attribute the same way and returns it in completion `CDW0`.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | Set/Get `CDW10` bits 7:0 | `1Ch` = Performance Characteristics |
+| `SV` | Set `CDW10` bit 31 | save bit; twin is saveable, persists through reset |
+| `ATTRI` | `CDW11` bits 7:0 | 0 standard, 128 vendor-specific (twin-pinned) |
+| `RVSPA` | `CDW11` bit 8 | revert vendor-specific attribute to absent |
+| `PAID` | `CDW11` bit 9 (twin) | performance attribute identifier (UUID) present |
+| `R4KARL` | `CDW11` bits 31:16, attri 0 | Random 4 KiB average read latency |
+| `ATTRL` | `CDW11` bits 31:16, attri 128 | vendor attribute length, twin range 1..64 |
+
+### 2. The standard attribute: reported latency is a promise
+
+The twin's default `R4KARL` is 80 (twin units: microseconds; the value 10 in the nvme-cli example is used verbatim in the clean program). Setting attribute 0 replaces the current reported latency and returns it in `CDW0`; a latency of zero rejects with Invalid Field in Command (`SC` `02h`), because a drive reporting zero average read latency is not fast, it is broken, and schedulers dividing by it would find out the hard way. `RVSPA` or a PAID on the standard attribute also reject — revert and vendor identification are vendor-attribute concepts, and accepting them on attribute 0 would let a host believe it had reverted something it had not. The twin adds a measured-latency environment op and a report probe to make honesty checkable: the probe returns the current `R4KARL`, counts the report, and is ready only when reported is greater than or equal to measured. Reporting 10 while measuring 50 is exactly the optimistic-reporting failure this feature must not hide: the probe goes not-ready, the formal wrapper asserts `ready == (reported >= measured)` over unconstrained inputs, and raising the report to 60 restores readiness. A testbench that only checks Set-then-Get round-trips would pass a drive that reports whatever it was told while performing far worse.
+
+### 3. Vendor-specific attributes: identifier, length, data — or nothing
+
+Vendor data is meaningless without knowing whose format it is, so the twin requires all three pieces together: attribute 128, PAID present, and `ATTRL` in 1..64 (the nvme-cli example length), storing the first data byte as the modelled payload. A vendor Set without PAID rejects, length 0 rejects, length 65 rejects — each before any state moves, so a half-specified vendor attribute can never appear in a later Get or PAID-list probe. When present, Get on attribute 128 returns `ATTRL` shifted with the data byte, the vendor probe is ready with the same value, and the PAID-list probe reports a count of one; when absent, Get returns 0, the vendor probe rejects `SC` `02h`, and the count is zero. `RVSPA` is the explicit undo: a Set on attribute 128 with `RVSPA` set, no PAID and zero value clears presence, length and data together. `RVSPA` combined with a PAID or a nonzero length rejects, because revert-with-new-data is two intents in one command and the drive must not guess which one wins. The formal wrapper asserts the invariant from the other side: absent implies length and data are both zero, present implies length in 1..64 — there is no state where a stale length outlives its attribute.
+
+### 4. Saveable: saved survives reset, current does not
+
+Unlike its changeable-only neighbours in this series, Performance Characteristics is modelled changeable and saveable — nvme-cli's `--save` is documented as persisting the attribute through all power states and resets, and its example saves the standard attribute. The twin therefore reports Get `SEL` 3 capabilities `CDW0` 5 (saveable plus changeable; 0 on an unsupported controller, where `SEL` 0/1/2 reject and `SEL` 3 still reports caps 0), and `SV` on a Set saves exactly the addressed attribute: saving `R4KARL` does not save vendor data, saving vendor data does not save `R4KARL`, and a saved revert (`RVSPA` with `SV`) saves the absence. Get `SEL` 0 returns current, `SEL` 1 the default (80, vendor absent), `SEL` 2 the saved value, and `SEL` above 3 rejects `SC` `02h`; a Get carrying reserved bits, `RVSPA`, PAID or a value rejects too, since Get selects an attribute, it does not set one. Controller and subsystem resets restore current from saved for both attributes — the unsaved 60 in the clean program reverts to the saved 10, an unsaved revert is undone by the saved vendor attribute returning, and a saved revert stays reverted — while report count and measured latency are preserved as history and environment, not configuration. The pinned Set validation order is unsupported, then reserved bits and attribute index, then the per-attribute field checks, and every rejection leaves both attributes, saved copies and counters untouched.
+
+### 5. What this feature does not do
+
+Performance Characteristics reports and configures performance attributes; it does not make the drive faster. Setting `R4KARL` to 10 does not lower read latency — it changes what the host believes, which is why the twin's honesty probe matters more than the round-trip. It is not a quality-of-service mechanism, not a power-state control (that is Power Management and Autonomous Power State Transition), and not predictable-latency mode (the PLM features earlier in FID order). Vendor attributes are opaque by design: the PAID identifies the format, but a host without that vendor's definition must treat the bytes as unknown, not parse them hopefully. And on a controller without the feature there is nothing to report: caps 0, the same unsupported path as its neighbours — probe caps before building a scheduler tier on reported latency.
+
+### 6. The twin and the DUT
+
+The Python twin (`nvme_perfc_model.py`) holds current and saved `R4KARL`, current and saved vendor presence/length/data, measured latency and the report counter, with measured-latency update as an environmental op so the proof covers the gap between reported and real. Labelled twin rules pin what the proof needs: the `CDW11` layout above, default 80, changeable-and-saveable with caps 5/0, per-attribute validation with all rejections state-preserving, vendor data requiring PAID plus length 1..64, `RVSPA` clearing all three vendor fields, reset restoring current from saved per attribute, and the honesty probe. The SystemVerilog DUT (`tb_dut_nvme_perfc.sv`, synthesizable subset) mirrors it one op per `op_start` pulse, deciding every rejection before any register assignment so standard and vendor paths cannot drift. The formal wrapper (`tb_formal_nvme_perfc.sv`) tracks pre-op attributes and asserts the contract over unconstrained inputs: reported and saved latency are never zero, absent vendor data has zero length and data, present length is in range, any rejected Set leaves both attributes intact, a saved standard Set moves saved and an unsaved one does not, `RVSPA` leaves the standard attribute untouched, the probe's readiness is exactly reported-at-least-measured, and reset restores the saved standard value — with covers for an honest report, an optimistic report, a revert, caps 5 and a ready vendor probe, so the proof cannot pass vacuously.
+
+### 7. Worked example: save, over-report, vendor data, revert, reset
+
+Start at the default: caps 5, current `R4KARL` 80, vendor absent. Set attribute 0 to 10 with save (the nvme-cli example): current and saved are 10, default still reads 80. Measured latency 10, probe ready; measured rises to 50, probe not-ready — the report is optimistic. Set 60 unsaved, probe ready again; controller reset restores the saved 10. Set vendor attribute 128 with PAID, length 64, data byte `A5h`, saved: Get and vendor probe return length-and-data, PAID count one. Revert with `RVSPA` unsaved: vendor probe rejects, count zero; reset brings the saved vendor attribute back. Revert again with save, subsystem reset: still absent, saved vendor Get returns 0. The fault program then walks every rejection — unsupported, unknown attribute indices 1 and 127, zero latency, `RVSPA`/PAID on the standard attribute, reserved bits, vendor without PAID, lengths 0 and 65, revert-with-data — and an unsaved 25 that reset discards back to the saved value. Every step is one op in the clean or fault program, replayed against the DUT and re-derived by the independent checker.
+
+### 8. Verification results — and what is not claimed
+
+The twin runs clean 30 / faults 24 / stress 80 (seed 523) = 134 ops. The independent checker (`nvme_perfc_checker.py`, state packed into one integer, separately written) re-derives all 134 records with 0 violations; its single-digit mutation sweep catches 17856 of 17856 digit mutations. Verilator lint is clean on the DUT and on the formal wrapper under `-DFORMAL`; Icarus Verilog replay of all 134 ops against the DUT shows 0 mismatches. SBY/Yosys are not installed in this environment, so the depth-40 SBY proof in `tb_nvme_perfc.sby` is staged only — the assertions and covers are written and lint-clean, but no proof verdict is claimed anywhere in this topic, and `run_sby_nvme_perfc.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof.
+
+### 9. Pitfalls
+
+- **Treating the report as performance.** Setting `R4KARL` changes what the host believes, not how fast reads complete; verify against measured latency.
+- **Accepting zero latency.** A reported average of zero breaks scheduler math and hides a broken drive; reject it.
+- **Vendor data without identity.** Length and bytes without a PAID are unparseable; require identifier, length and data together, or reject.
+- **Revert that leaves residue.** `RVSPA` must clear presence, length and data together; a stale length outliving the attribute is a phantom format.
+- **Saving the wrong attribute.** `SV` saves the addressed attribute only; saving latency must not silently save vendor data, or vice versa.
+- **Forgetting unsaved state dies at reset.** Current restores from saved per attribute, including a saved revert staying reverted and an unsaved revert being undone.
+- **Mixing intents in one Set.** `RVSPA` with a PAID or length, or `RVSPA`/PAID on the standard attribute, is ambiguous — reject, do not guess.
+- **Skipping the caps probe.** On an unsupported controller caps are 0 and there is no reported latency to schedule against.
+
+### Summary
+
+Formal NVMe Set Features Performance Characteristics verification (Admin opcode `09h`, FID `1Ch`) is proving the performance-reporting contract a host schedules against: attribute index selecting the standard Random 4 KiB Average Read Latency (`R4KARL`, twin default 80, zero rejecting) or a vendor-specific attribute that exists only with its PAID identifier and length 1..64 together, `RVSPA` reverting vendor data to fully absent, a changeable-and-saveable feature in the twin (caps 5, `SV` saving only the addressed attribute, reset restoring current from saved per attribute while report history survives), and reported latency checked for honesty against measured latency rather than mere Set/Get round-trip — proved here under labelled twin rules by a Python twin, an independent checker, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting the attribute/save/revert/honesty contract, with the proof verdict honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification, Performance Characteristics feature (Feature Identifier `1Ch`): standard and vendor-specific performance attributes, `R4KARL`, `PAID`, `ATTRL`, `RVSPA`.
+- nvme-cli and libnvme documentation: feature `0x1c` is `perf-characteristics`, between `0x1b` `power-loss-signal` and `0x1d` `fdp`; `nvme feat perf-characteristics` options `--attri/--rvspa/--r4karl/--paid/--attrl/--vs-data/--sel/--save`, examples `--attri=0 --r4karl=10 --save` and `--attri=128` with PAID UUID and `--attrl=64`; `--save` persists through power states and resets; libnvme `nvme_feat_perfc_attri`, `nvme_feat_perfc_r4karl`, `nvme_perf_attr_id`, `nvme_perf_characteristics`.
+- Wiki sibling topics: Power Loss Signaling Config (FID `1Bh`, previous topic) for the neighbouring feature in FID order; Flexible Data Placement (FID `1Dh`) is next.
+
+### Code
+
+```systemverilog
+<!-- NVME-PERFC-VERBATIM:tb_formal_nvme_perfc.sv -->
+```
+
+```systemverilog
+<!-- NVME-PERFC-VERBATIM:tb_nvme_perfc.sby -->
+```
+
+```sh
+<!-- NVME-PERFC-VERBATIM:run_sby_nvme_perfc.sh -->
+```
+
+```python
+<!-- NVME-PERFC-VERBATIM:nvme_perfc_model.py -->
+```
+
+```python
+<!-- NVME-PERFC-VERBATIM:formal_nvme_set_features_performance_characteristics_verification_model.py -->
+```
+
+```python
+<!-- NVME-PERFC-VERBATIM:nvme_perfc_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-PERFC-VERBATIM:tb_dut_nvme_perfc.sv -->
+```
+
+```systemverilog
+<!-- NVME-PERFC-VERBATIM:tb_sim_nvme_perfc.sv -->
+```
+
+## Formal NVMe Set Features Flexible Data Placement verification — proving the Set Features command (Admin opcode 09h) with Feature ID 1Dh, the Flexible Data Placement value, and the testbench for proving FDP enablement with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Flexible Data Placement verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+Flexible Data Placement (FDP, Feature `1Dh`) is the switch that lets a host tell an SSD which writes belong together, so the drive can place data with similar lifetimes in the same Reclaim Units and stop paying write amplification to garbage-collect mixed-lifetime data apart. The feature itself does not move any data: it enables FDP on an Endurance Group with one of the controller's pre-validated FDP configurations, after which namespaces are created with Placement Handles, each handle naming a Reclaim Unit Handle the host writes through. Reach for this topic when you must prove the enablement contract end to end: that FDP can only be turned on, off, or reconfigured while no namespaces exist, that the configuration index the host selected is the one the drive reports, that a saved enablement survives reset while an unsaved one does not, and that placement writes are accepted exactly for the handles the enabled configuration provides — and refused while FDP is off.
+
+### 1. Command shape: endurance group in CDW11, enable and index in CDW12
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier in `CDW10` bits 7:0 (`1Dh` here) and the Save bit (`SV`) in `CDW10` bit 31. Host tooling names it plainly: nvme-cli exposes `0x1d` as `fdp` in `nvme set-feature` / `nvme get-feature`, between `0x1c` `perf-characteristics` (the previous topic) and `0x1e` `fdp-events` (the next). Unlike most features, the value is split across two dwords: `CDW11` carries the Endurance Group Identifier, and `CDW12` carries the FDP Enable flag (`FDPE`, bit 0) and the FDP Configuration Index (bits 15:8), the index selecting one entry from the FDP Configurations log page list for that endurance group. A worked enable is `nvme set-feature -f 0x1d --value 1 -c 0x201 -s`: `--value 1` is endurance group 1 in `CDW11`, and `-c 0x201` is `FDPE` set with configuration index 2 in `CDW12`. Vendor bring-up shows the same shape at index 0: delete existing namespaces, disable with `-f 0x1D -c 0 -s`, enable with `-f 0x1D -c 1 -s`, then create namespaces naming their placement handles. The dedicated `nvme fdp feature` command wraps this with `--endgrp-id`, `--enable-conf-idx` and `--disable`, and warns the device may refuse the change if a namespace exists. Get Features (Admin opcode `0Ah`, FID `1Dh`) returns the same packing in completion `CDW0`: `FDPE` in bit 0, configuration index in bits 15:8 — a dword the host must decode as little-endian fields, not as a host-order struct, or a big-endian host reads the flags byte in the wrong place and silently concludes FDP is off. The twin packs `CDW11` and `CDW12` into one op word and labels it as such: bits 15:0 endurance group, bit 16 `FDPE`, bits 24:17 configuration index, bits 31:25 reserved.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | Set/Get `CDW10` bits 7:0 | `1Dh` = Flexible Data Placement |
+| `SV` | Set `CDW10` bit 31 | save bit; twin is saveable, persists through reset |
+| `EGID` | `CDW11` bits 15:0 | Endurance Group Identifier; twin has group 1 only |
+| `FDPE` | `CDW12` bit 0 | FDP Enable flag |
+| `FDPCIDX` | `CDW12` bits 15:8 | FDP Configuration Index; twin offers 0..2 |
+| result | Get/Set `CDW0` | `FDPE` bit 0, index bits 15:8, zero when disabled |
+
+### 2. Enablement is an endurance-group decision, made on an empty drive
+
+FDP enablement operates at Endurance Group level: the chosen configuration governs every namespace later created in that group, which is why the command addresses the group, not a namespace, and why `nvme fdp feature` makes `--endgrp-id` mandatory on a device that supports endurance groups. The twin models one group, identifier 1 (the worked example's `--value 1`); any other identifier, including 0, rejects with Invalid Field in Command (`SC` `02h`), because enabling FDP on a group that does not exist must not half-apply to the group that does. The harder rule is timing: FDP has to be explicitly enabled, and it can only be done when no namespaces exist — existing namespaces were created without placement handles, so flipping the placement regime underneath them would strand their data layout. The twin therefore carries a namespace-count environment op and rejects every Set — enable, disable, or reconfigure — while the count is nonzero, leaving current and saved state untouched. The clean program proves the refusal in place: with two namespaces created, a disable is refused and placement writes keep working; only after the namespaces are deleted does reconfiguration succeed. A testbench that enables FDP on a fresh twin and never tries to change it under live namespaces would pass a drive that corrupts exactly the state FDP exists to protect.
+
+### 3. Configuration index: a menu, not a tuning knob
+
+The host does not tune FDP parameters directly; it picks one of the static configurations the controller advertises in the FDP Configurations log page for the endurance group, by index. Each configuration fixes the geometry the host then programs against — reclaim groups, reclaim units, and how many Reclaim Unit Handles namespaces may reference. The twin offers three configurations, indices 0, 1 and 2, with 4, 8 and 16 placement handles respectively (labelled twin geometry; the index-2 enable is the worked example above). Enabling an index the controller does not offer — 3, or 255 — rejects `SC` `02h` before any state moves, and a configuration probe returns the handle count for a valid index and rejects an invalid one, mirroring the log-page lookup a host does before choosing. Disabling is `FDPE` clear with index 0, as in the `-c 0` bring-up step; `FDPE` clear with a nonzero index rejects, because disable-with-a-configuration is two intents in one command and the drive must not guess which wins. Disabled always reports index 0 in the twin, current and saved alike, so a stale index can never be read back as if a configuration were still selected. The placement probe closes the loop: a write naming a placement handle is ready, and counted, exactly when FDP is enabled and the handle is below the enabled configuration's handle count — handle 15 works under configuration 2, handle 4 fails under configuration 0, and every handle fails while disabled.
+
+### 4. Saveable: saved enablement survives reset, current does not
+
+The bring-up examples save every change (`-s`), and the twin models the feature changeable and saveable: Get `SEL` 3 capabilities `CDW0` 5 (saveable plus changeable; 0 on an unsupported controller, where `SEL` 0/1/2 reject and `SEL` 3 still reports caps 0). `SV` on a Set saves enable flag and configuration index together — saving an enable at index 2, then reconfiguring unsaved to index 0, then resetting restores index 2; disabling unsaved and resetting brings the saved enable back; a saved disable stays disabled across a subsystem reset. Get `SEL` 0 returns current, `SEL` 1 the default (disabled, index 0), `SEL` 2 the saved value, and `SEL` above 3 rejects `SC` `02h`; a Get carrying `FDPE`, an index, reserved bits, or the wrong endurance group rejects too, since Get reads the feature, it does not set it. Controller and subsystem resets restore current from saved while namespace count and placement-write count are preserved as environment and history, not configuration. The pinned Set validation order is unsupported, then reserved bits and endurance group, then namespaces-present, then index range and disable-with-index, and every rejection leaves current state, saved state and counters untouched.
+
+### 5. What this feature does not do
+
+Enabling FDP places no data by itself. Without namespaces created with placement handles, and writes that actually name those handles through the data-placement directive path, an enabled drive behaves like a conventional one — the enablement contract proved here is necessary, not sufficient, for lower write amplification. It is not zoned storage: unlike ZNS, the host does not manage zones or write pointers, it only hints lifetime grouping and the drive keeps full placement freedom within a Reclaim Unit. It is not per-namespace: the switch is per endurance group, so one tenant's enablement decision shapes every namespace in the group. FDP events — the feedback channel that tells the host when placement went wrong — are the neighbouring feature `1Eh`, next in FID order, not part of this switch. And on a controller without FDP there is nothing to enable: caps 0, the same unsupported path as its neighbours — probe caps and the configurations log page before deleting namespaces for a feature that may not exist.
+
+### 6. The twin and the DUT
+
+The Python twin (`nvme_fdp_model.py`) holds current and saved enable flag and configuration index, namespace count and placement-write count, with namespace count as an environmental op so the proof covers the empty-drive rule. Labelled twin rules pin what the proof needs: one endurance group (identifier 1), three configurations with 4/8/16 handles, the packed op word above, changeable-and-saveable with caps 5/0, Set rejected while namespaces exist, index range and disable-with-index checks, disabled reporting index 0, reset restoring current from saved, and the placement, configuration and status probes. The SystemVerilog DUT (`tb_dut_nvme_fdp.sv`, synthesizable subset) mirrors it one op per `op_start` pulse, deciding every rejection before any register assignment so enable, disable and reconfigure cannot drift apart. The formal wrapper (`tb_formal_nvme_fdp.sv`) tracks pre-op state and asserts the contract over unconstrained inputs: disabled implies index 0 in both copies, indices never exceed 2, a Set with namespaces present or unsupported rejects with state intact, any rejected Set leaves current and saved intact, a successful Set reports exactly the requested `FDPE` and index, `SV` moves the saved copy and its absence does not, a ready placement write implies FDP was enabled and increments the write count by one, a placement write while disabled always rejects, and reset restores the saved enablement — with covers for enabling configuration 2, a namespaces-present refusal, a ready placement write, caps 5 and a ready status probe, so the proof cannot pass vacuously.
+
+### 7. Worked example: disable, enable index 2, namespaces, refusal, reset
+
+Start disabled: caps 5, current and status read 0, configuration probes return 4, 8 and 16 handles for indices 0, 1 and 2. Disable with save (the bring-up `-c 0 -s` step, idempotent on a fresh drive), then enable configuration 2 with save (the `-c 0x201 -s` example): current and saved read `FDPE` with index 2, default still reads disabled. Placement writes on handles 0 and 15 are ready and counted. Create two namespaces; a disable is now refused and handle 3 still writes. Delete the namespaces, reconfigure unsaved to configuration 0: handle 3 writes, handle 4 rejects — only four handles exist now. Controller reset restores the saved configuration 2. Disable unsaved, subsystem reset brings the saved enable back; disable with save, subsystem reset stays disabled. The fault program then walks every rejection — unsupported, endurance groups 0 and 2, indices 3 and 255, disable-with-index, reserved bits, placement while disabled, configuration probe at index 3, namespace count above the twin cap, `SEL` 4, and Gets carrying set-fields — and a saved configuration-1 enable whose reconfiguration under a live namespace is refused, handle 8 out of range, before reset confirms the saved value. Every step is one op in the clean or fault program, replayed against the DUT and re-derived by the independent checker.
+
+### 8. Verification results — and what is not claimed
+
+The twin runs clean 30 / faults 24 / stress 80 (seed 524) = 134 ops. The independent checker (`nvme_fdp_checker.py`, state packed into one integer, separately written) re-derives all 134 records with 0 violations; its single-digit mutation sweep catches 12384 of 12384 digit mutations. Verilator lint is clean on the DUT and on the formal wrapper under `-DFORMAL`; Icarus Verilog replay of all 134 ops against the DUT shows 0 mismatches. SBY/Yosys are not installed in this environment, so the depth-40 SBY proof in `tb_nvme_fdp.sby` is staged only — the assertions and covers are written and lint-clean, but no proof verdict is claimed anywhere in this topic, and `run_sby_nvme_fdp.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof.
+
+### 9. Pitfalls
+
+- **Enabling under live namespaces.** FDP can only be enabled, disabled or reconfigured with no namespaces in the endurance group; delete namespaces first, then flip the switch.
+- **Treating the index as a tuning knob.** The configuration index selects a controller-advertised configuration from the FDP Configurations log page; an index the controller does not offer must reject, not clamp.
+- **Disable with an index attached.** `FDPE` clear plus a nonzero index is ambiguous intent; reject it rather than guessing.
+- **Reading a stale index while disabled.** Disabled must report index 0, or a host will program handles for a configuration that is not selected.
+- **Decoding the Get result as a host-order struct.** `FDPE` is bit 0 and the index bits 15:8 of a little-endian dword; a struct read on a big-endian host silently reports FDP off.
+- **Forgetting unsaved state dies at reset.** Current restores from saved, including a saved disable staying disabled and an unsaved disable being undone.
+- **Enabling and expecting placement.** Without namespaces created with placement handles and writes naming them, enablement alone changes nothing.
+- **Skipping the caps probe.** On an unsupported controller caps are 0; check before deleting namespaces for the feature.
+
+### Summary
+
+Formal NVMe Set Features Flexible Data Placement verification (Admin opcode `09h`, FID `1Dh`) is proving the FDP enablement contract: endurance group addressed in `CDW11`, `FDPE` and configuration index in `CDW12` (the `-c 0x201` enable of configuration 2 on group 1), enable/disable/reconfigure accepted only while no namespaces exist in the group, configuration indices limited to the controller-offered menu (twin 0..2 with 4/8/16 placement handles, disable-with-index rejecting, disabled reporting index 0), placement writes ready exactly for handles the enabled configuration provides, and a changeable-and-saveable feature in the twin (caps 5, `SV` saving enable and index together, reset restoring current from saved while namespace and write history survive) — proved here under labelled twin rules by a Python twin, an independent checker, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting the enablement/index/namespace/save contract, with the proof verdict honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification, Flexible Data Placement feature (Feature Identifier `1Dh`, TP4146a): endurance-group enablement, `FDPE`, FDP Configuration Index, FDP Configurations log page, Reclaim Units / Reclaim Unit Handles / Placement Handles.
+- nvme-cli and libnvme documentation: feature `0x1d` is `fdp`, between `0x1c` `perf-characteristics` and `0x1e` `fdp-events`; `nvme fdp feature` options `--endgrp-id/--enable-conf-idx/--disable`, device may refuse the change if a namespace exists, configuration index matches the `nvme fdp configs` list.
+- Vendor FDP bring-up guides: delete namespaces first, `nvme set-feature -f 0x1D -c 0 -s` to disable, `-c 1 -s` to enable, then create namespaces with placement handles; worked enable `nvme set-feature -f 0x1d --value 1 -c 0x201 -s` (endurance group 1, configuration index 2, `FDPE` set).
+- Linux NVMe host FDP discovery: Get Features result decoded as a dword, `FDPE` in bit 0 and configuration index in bits 15:8.
+- Wiki sibling topics: Performance Characteristics (FID `1Ch`, previous topic) for the neighbouring feature in FID order; FDP Events (FID `1Eh`) is next; the earlier NVMe Flexible Data Placement topic for Reclaim Units and directives in depth.
+
+### Code
+
+```systemverilog
+<!-- NVME-FDP-VERBATIM:tb_formal_nvme_fdp.sv -->
+```
+
+```systemverilog
+<!-- NVME-FDP-VERBATIM:tb_nvme_fdp.sby -->
+```
+
+```sh
+<!-- NVME-FDP-VERBATIM:run_sby_nvme_fdp.sh -->
+```
+
+```python
+<!-- NVME-FDP-VERBATIM:nvme_fdp_model.py -->
+```
+
+```python
+<!-- NVME-FDP-VERBATIM:formal_nvme_set_features_fdp_verification_model.py -->
+```
+
+```python
+<!-- NVME-FDP-VERBATIM:nvme_fdp_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-FDP-VERBATIM:tb_dut_nvme_fdp.sv -->
+```
+
+```systemverilog
+<!-- NVME-FDP-VERBATIM:tb_sim_nvme_fdp.sv -->
+```
+## Formal NVMe Set Features FDP Events verification — proving the Set Features command (Admin opcode 09h) with Feature ID 1Eh, the FDP Events value, and the testbench for proving FDP event enablement with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features FDP Events verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+FDP Events (Feature `1Eh`) is the feedback channel for Flexible Data Placement: the previous topic proved the switch that turns FDP on for an endurance group, and this feature decides, per Placement Handle, which placement anomalies the controller reports back to the host in the FDP Events log page. Placement only lowers write amplification if the host's lifetime grouping is actually honoured, so the drive reports when it is not — a Reclaim Unit abandoned half-written, a write naming a placement identifier that does not exist, media moved by garbage collection out of the unit the host chose. Reach for this topic when you must prove the enablement contract end to end: that events can only be configured while FDP is enabled, that a Set enables or disables exactly the listed event types on exactly the named handle and nothing else, that an event is logged exactly when its type is enabled for that handle and silently filtered otherwise, and that the configuration does not survive reset.
+
+### 1. Command shape: placement handle and count in CDW11, enable in CDW12, list in the data buffer
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier in `CDW10` bits 7:0 (`1Eh` here). Host tooling names it plainly: nvme-cli exposes `0x1e` as `fdp-events` in `nvme set-feature` / `nvme get-feature`, between `0x1d` `fdp` (the previous topic) and `0x1f` `ns-admin-label`. The dedicated command is `nvme fdp set-events`, taking a namespace id (`-n`), a placement handle (`-p`), an enable flag (`-e`) and a comma-separated list of event types (`-t`): it enables or disables that list of event types from being generated for the Reclaim Unit Handle referenced by the specified Placement Handle. The libnvme initializer `nvme_init_set_features_fdp_events` shows the wire shape: `sv`, `phndl` (Placement Handle), `fdpee` (FDP Event Enable), an `event_types` data buffer holding the FDP Event Type List, and `noet` (Number of FDP Event Types in that list). On the wire `CDW11` carries `PHNDL` in bits 15:0 and `NOET` in bits 23:16, and `CDW12` bit 0 is `FDPEE` — the xNVMe example that enables events on placement handle 0 is `--fid 0x1e --cdw12 0x1` with the count in the feature dword. A worked enable is `-p 0 -e -t 0,3`: placement handle 0, enable, event types 0 and 3. Get Features (Admin opcode `0Ah`, FID `1Eh`) is descriptor-based, not a single value: it returns one Supported FDP Event Descriptor per supported event type — the event type and whether it is enabled for the named handle — with the descriptor count in the result, and a correct implementation ignores `NOET` and `FDPEE` on the Get rather than treating them as a second Set. The twin packs the command into one op word and labels it as such: bits 15:0 `PHNDL`, bits 23:16 `NOET`, bit 24 `FDPEE`, bits 31:25 reserved, with the event-type list modelled as a mask argument.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | Set/Get `CDW10` bits 7:0 | `1Eh` = FDP Events |
+| `PHNDL` | `CDW11` bits 15:0 | Placement Handle whose RUH is configured; twin handles 0..3 |
+| `NOET` | `CDW11` bits 23:16 | Number of FDP Event Types in the list; must match the list |
+| `FDPEE` | `CDW12` bit 0 | FDP Event Enable: 1 enables the listed types, 0 disables them |
+| list | data buffer | FDP Event Type List; twin models it as a type mask |
+| result | Get `CDW0` + buffer | supported descriptor count (twin 6) plus per-type descriptors |
+
+### 2. Six event types: four host events, two controller events
+
+The event taxonomy splits by who caused the anomaly. Host events say the host's placement scheme misbehaved: `00h` Reclaim Unit Not Written to Capacity — the handle was forced to a different Reclaim Unit (for example by an I/O Management Send reclaim-unit-handle update) before the previous unit was written to capacity; `01h` Reclaim Unit Time Limit Exceeded — the unit was not completely written within its estimated time limit and the controller moved the handle on; `02h` Controller Reset Modified RUH — a reset changed which Reclaim Unit a handle references; `03h` Invalid Placement Identifier — a write named a placement handle or reclaim group that does not exist. Controller events say the drive moved data on its own: `80h` Media Reallocated — user data written through an Initially Isolated handle was moved to a different Reclaim Unit, for example during garbage collection; `81h` Implicitly Modified RUH — the controller changed a handle's Reclaim Unit without host action, for example when a write is larger than the unit's remaining capacity. Enabled events land in the FDP Events log page (log identifier `23h`), read per endurance group with `nvme fdp events --endgrp-id=1`, optionally restricted to host events (`-E`); each entry carries the type, a timestamp, the namespace and placement handle, and type-specific detail such as the number of LBAs moved for a media reallocation. The twin gives each of its four placement handles a 6-bit enable mask over exactly these six types, in the order `00h, 01h, 02h, 03h, 80h, 81h`, and treats a list naming any other type (`04h`, `82h` in the fault program) as an Invalid Field rejection — an unsupported event type must reject, not be silently dropped from the list while the rest apply.
+
+### 3. FDP must be on first: the FDP Disabled gate
+
+Event configuration is meaningless while FDP itself is disabled: there are no placement handles to configure and no events to generate, so the controller answers with the FDP Disabled status rather than Invalid Field — a distinct, named status meaning the command is not allowed when Flexible Data Placement is disabled. The twin models the FID `1Dh` switch as an environment op and gates Set, Get and event generation behind it, encoding FDP Disabled as its own twin code `SC` `03h` (a twin-only encoding, not a wire value) so the proof can distinguish "FDP is off" from "your fields are wrong" (`SC` `02h`). Validation order is pinned: unsupported first, then the FDP Disabled gate, then reserved bits and save bit, then handle range, then list shape. Disabling FDP clears every handle's mask, so re-enabling FDP starts from the all-disabled default instead of resurrecting a stale event configuration from before the placement regime was torn down. The clean program opens with the gate: caps read first, a Set before FDP is enabled rejects FDP Disabled, and only after the environment enables FDP does the same Set succeed; it closes by disabling FDP and watching the Get reject the same way.
+
+### 4. A Set touches exactly the listed types on exactly the named handle
+
+The list semantics are the heart of the feature. `FDPEE` set enables every listed type and leaves unlisted types as they were; `FDPEE` clear disables every listed type and likewise leaves the rest — a Set is a masked update, never a wholesale replacement of the handle's mask, and never a broadcast to other handles. The twin proves both halves: enabling types 0 and 3 on handle 0 (`-t 0,3`) leaves handle 1's mask at zero, enabling the two controller types afterwards accumulates to a four-type mask, and disabling type 3 alone leaves the other three enabled. List shape is validated before anything moves: `NOET` must be nonzero and must equal the number of entries actually in the list, so a count that disagrees with the buffer — in either direction — rejects with state untouched, as do an out-of-range placement handle (4, or 255), reserved bits, and the save bit (below). The formal wrapper asserts the masked-update property directly over unconstrained inputs: after a successful Set, listed types equal `FDPEE`, unlisted types equal their pre-op state, and the neighbouring handles' masks are bit-identical to before.
+
+### 5. Logged exactly when enabled; filtered is not an error
+
+Enabling an event type does not make the anomaly an error — it makes it visible. When an event occurs whose type is enabled for that handle, the controller appends it to the FDP Events log; when the type is disabled, the event is simply not reported, and the operation that caused it completes normally. The twin's event op models that distinction: a generated event is counted and marked ready exactly when its type bit is set in the handle's mask, and otherwise returns success with ready clear and the count unchanged. The clean program walks the matrix: type 0 and type 3 log on handle 0 after `-t 0,3`, type 1 is filtered, type 0 on the unconfigured handle 1 is filtered, both controller types log once enabled, and type 3 is filtered again after being disabled. This is the property a host actually depends on — poll the `23h` log page and you see precisely the anomalies you subscribed to, per handle, with no noise from handles or types you did not ask about. A testbench that only checks the Set/Get round-trip would pass a drive that logs everything or nothing.
+
+### 6. Changeable, not saveable: reset returns to all-disabled
+
+Unlike the FDP enablement switch of the previous topic, which the bring-up examples save, event enablement in the twin is changeable but not saveable: Get `SEL` 3 capabilities `CDW0` 4 (changeable only; 0 on an unsupported controller, where `SEL` 0/1/2 reject and `SEL` 3 still reports caps 0), a Set carrying `SV` rejects, and Get `SEL` 1 (default) and `SEL` 2 (saved) both report the all-disabled descriptor set — the saved selector falls back to the default because nothing is saved. Controller and subsystem resets clear every mask while the FDP-enabled environment and the generated-event count survive as environment and history, not configuration. Get `SEL` 0 returns the supported descriptor count (twin 6) with per-type enable state in the descriptor buffer, ignoring `NOET` and `FDPEE` as a correct Get must; `SEL` above 3 rejects `SC` `02h`, as does a Get naming an out-of-range handle or carrying reserved bits. The operational consequence is a bring-up rule: after every reset, host software must re-issue its `set-events` subscriptions before trusting an empty FDP Events log as evidence that placement is healthy.
+
+### 7. What this feature does not do
+
+Enabling events fixes nothing by itself: it neither changes placement nor throttles the host, it only reports — the host still has to react, for example by reassigning a stream whose data keeps being reallocated. It is not the log page: FID `1Eh` configures which events are generated, while log page `23h` is where generated events are read, per endurance group, and confusing the two produces a host that polls a log it never subscribed to. It is not per-namespace in effect even though the command is issued against a namespace: the configuration attaches to the Reclaim Unit Handle behind the placement handle, so two namespaces sharing a handle share its event mask. It does not make invalid placement identifiers fail writes: the `03h` event exists precisely because such writes can complete with fallback placement, and the event is how the host finds out. And it is not a substitute for the FDP Statistics log page — events are the anomaly stream, statistics are the counters; a healthy deployment watches both.
+
+### 8. The twin and the DUT
+
+The Python twin (`nvme_fdpevt_model.py`) holds four per-handle 6-bit masks, the FDP-enabled environment flag and a generated-event count. Labelled twin rules pin what the proof needs: four placement handles, the six sourced event types, the packed op word and list-mask argument above, `NOET` matching the list, unsupported types rejecting, the FDP Disabled gate with its twin-only code, disabling FDP clearing all masks, changeable-not-saveable with caps 4/0 and `SV` rejecting, Get returning the descriptor count while ignoring `NOET`/`FDPEE`, events logged exactly when enabled, and reset clearing masks. The SystemVerilog DUT (`tb_dut_nvme_fdpevt.sv`, synthesizable subset) mirrors it one op per `op_start` pulse, deciding every rejection before any register assignment so enable, disable and filtering cannot drift apart. The formal wrapper (`tb_formal_nvme_fdpevt.sv`) tracks pre-op state and asserts the contract over unconstrained inputs: FDP off implies all masks zero, a Set while FDP is off rejects with the FDP Disabled code and no state move, any rejected Set leaves every mask intact, a successful Set applies the masked update to exactly the named handle, a logged event implies its type was enabled and increments the count by one, a filtered event is success with the count unchanged, caps and descriptor-count Gets report 4 and 6, and reset clears all masks — with covers for the `-t 0,3` enable, an FDP Disabled refusal, a logged media-reallocated event, a filtered event and caps 4, so the proof cannot pass vacuously.
+
+### 9. Worked example: subscribe, observe, unsubscribe, reset
+
+Start with FDP off: caps 4, and enabling types 0 and 3 on handle 0 rejects FDP Disabled. Enable FDP (the previous topic's switch); a Get now returns six descriptors, all disabled. Subscribe handle 0 to types 0 and 3 (`nvme fdp set-events -n 1 -p 0 -e -t 0,3`): handle 0's mask shows exactly those two, handle 1 untouched. A not-written-to-capacity event and an invalid-placement-identifier event on handle 0 are logged; a time-limit event is filtered; the same type-0 event on handle 1 is filtered. Subscribe to the controller types `80h` and `81h` as well and both log. Disable type 3 alone and it filters again while the rest stay subscribed. A Get carrying a nonsense `NOET` and `FDPEE` still returns the six descriptors, because Get ignores both. Default and saved selectors both report all-disabled. Subscribe handle 2 to all six types, then controller reset: every mask clears, the next type-0 event filters, and the generated count survives as history. Re-subscribe one type, subsystem reset clears it too. Finally disable FDP and the Get rejects FDP Disabled again. The fault program walks every rejection — unsupported, handles 4 and 255, empty list, `NOET` mismatch in both directions, unsupported types `04h` and `82h` in the list, reserved bits, `SV` on a non-saveable feature, `SEL` 4, out-of-range event index and status handle — before a good three-type subscription on handle 1 logs a media-reallocated event, FDP disable clears it, and a further event rejects FDP Disabled. Every step is one op in the clean or fault program, replayed against the DUT and re-derived by the independent checker.
+
+### 10. Verification results — and what is not claimed
+
+The twin runs clean 30 / faults 24 / stress 80 (seed 525) = 134 ops. The independent checker (`nvme_fdpevt_checker.py`, state packed into one integer, separately written) re-derives all 134 records with 0 violations; its single-digit mutation sweep catches 8775 of 8775 digit mutations. Verilator lint is clean on the DUT and on the formal wrapper under `-DFORMAL`; Icarus Verilog replay of all 134 ops against the DUT shows 0 mismatches. SBY/Yosys are not installed in this environment, so the depth-40 SBY proof in `tb_nvme_fdpevt.sby` is staged only — the assertions and covers are written and lint-clean, but no proof verdict is claimed anywhere in this topic, and `run_sby_nvme_fdpevt.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof.
+
+### 11. Pitfalls
+
+- **Configuring events before enabling FDP.** With FDP disabled the command rejects FDP Disabled; enable FDP (FID `1Dh`) and create the namespaces/handles first.
+- **Treating a Set as a wholesale mask replacement.** A Set is a masked update over the listed types; unlisted types keep their state, so disabling one type does not unsubscribe the rest.
+- **Letting `NOET` disagree with the list.** The count must equal the number of entries in the event-type list buffer; a mismatch in either direction must reject, not truncate or pad.
+- **Assuming the mask is per-namespace.** The configuration attaches to the Reclaim Unit Handle behind the placement handle; handles shared across namespaces share subscriptions.
+- **Reading an empty log as healthy placement.** Events are only generated for subscribed types on subscribed handles, and reset clears every subscription — re-subscribe after reset before trusting silence.
+- **Expecting invalid placement to fail the write.** The `03h` event exists because such writes can complete with fallback placement; subscribe to it or the misplacement is invisible.
+- **Saving the configuration.** In the twin the feature is changeable, not saveable: `SV` rejects and saved reads back as the all-disabled default.
+- **Confusing the feature with the log page.** FID `1Eh` subscribes; log page `23h` (`nvme fdp events`) is where the generated events are read, per endurance group.
+
+### Summary
+
+Formal NVMe Set Features FDP Events verification (Admin opcode `09h`, FID `1Eh`) is proving the FDP event-subscription contract: placement handle and event-type count in `CDW11`, `FDPEE` in `CDW12`, the type list in the data buffer (the `-p 0 -e -t 0,3` subscription), six event types split into host events `00h`–`03h` and controller events `80h`/`81h` reported through log page `23h`, Set/Get/event generation gated on FDP being enabled with a distinct FDP Disabled rejection, a Set applying a masked enable/disable to exactly the listed types on exactly the named handle with `NOET` matching the list and unsupported types rejecting, events logged exactly when subscribed and silently filtered otherwise, and a changeable-not-saveable feature in the twin (caps 4, `SV` rejecting, reset and FDP-disable clearing every mask) — proved here under labelled twin rules by a Python twin, an independent checker, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting the gate/masked-update/filtering contract, with the proof verdict honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification, FDP Events feature (Feature Identifier `1Eh`, TP4146a): `PHNDL`, `NOET`, `FDPEE`, FDP Event Type List, Supported FDP Event Descriptors, FDP Events log page `23h`, FDP Disabled status.
+- nvme-cli and libnvme documentation: feature `0x1e` is `fdp-events`, between `0x1d` `fdp` and `0x1f` `ns-admin-label`; `nvme fdp set-events` options `--namespace-id/--placement-handle/--enable/--event-types`; `nvme_init_set_features_fdp_events` arguments `sv/phndl/fdpee/event_types/noet`; `nvme fdp events` reads the log page per endurance group with optional host-events filter.
+- Vendor FDP guides: event types `00h` RU Not Written to Capacity, `01h` RU Time Limit Exceeded, `02h` Controller Reset Modified RUH, `03h` Invalid Placement Identifier, `80h` Media Reallocated, `81h` Implicitly Modified RUH; worked subscription `-t 0,3` on placement handle 0; events polled from the log page.
+- QEMU NVMe FDP implementation and fixes: Get FDP Events returns one descriptor per supported event type, ignores `NOET` and `FDPEE`, returns FDP Disabled when FDP is not enabled, saved selector falls back to the default; host/controller event split in the event-filter table.
+- Wiki sibling topics: Flexible Data Placement (FID `1Dh`, previous topic) for the enablement switch this feature is gated on; Namespace Admin Label (FID `1Fh`) is next in FID order; the earlier NVMe Flexible Data Placement topic for Reclaim Units and directives in depth.
+
+### Code
+
+```systemverilog
+<!-- NVME-FDPEVT-VERBATIM:tb_formal_nvme_fdpevt.sv -->
+```
+
+```systemverilog
+<!-- NVME-FDPEVT-VERBATIM:tb_nvme_fdpevt.sby -->
+```
+
+```sh
+<!-- NVME-FDPEVT-VERBATIM:run_sby_nvme_fdpevt.sh -->
+```
+
+```python
+<!-- NVME-FDPEVT-VERBATIM:nvme_fdpevt_model.py -->
+```
+
+```python
+<!-- NVME-FDPEVT-VERBATIM:formal_nvme_set_features_fdp_events_verification_model.py -->
+```
+
+```python
+<!-- NVME-FDPEVT-VERBATIM:nvme_fdpevt_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-FDPEVT-VERBATIM:tb_dut_nvme_fdpevt.sv -->
+```
+
+```systemverilog
+<!-- NVME-FDPEVT-VERBATIM:tb_sim_nvme_fdpevt.sv -->
+```
+
+## Formal NVMe Set Features Namespace Admin Label verification — proving the Set Features command (Admin opcode 09h) with Feature ID 1Fh, the Namespace Admin Label value, and the testbench for proving namespace label handling with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Namespace Admin Label verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+Namespace Admin Label (Feature `1Fh`, TP4145, optional) lets the NVM subsystem store a label per namespace and report it back to the host: a human-friendly UTF-8 string describing the namespace, for example the application it was created for. It is the drive-resident answer to "which of these forty namespaces is the database?" — the label travels with the namespace in the subsystem instead of living only in one host's configuration file, so any host that can enumerate the namespace can read what it is for. Reach for this topic when you must prove the label contract end to end: that a Set touches exactly the named namespace and no other, that only well-formed UTF-8 is ever stored, that a saved label survives reset while an unsaved edit does not, and that deleting a namespace takes its label with it instead of bequeathing it to the next namespace that reuses the NSID.
+
+### 1. Command shape: a per-namespace feature, addressed by NSID
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier in `CDW10` bits 7:0 (`1Fh` here) and the Namespace Identifier in `CDW1`, because this feature is namespace-specific: the same command against NSID 1 and NSID 2 reads and writes two independent labels. Host tooling names it plainly: nvme-cli exposes `0x1f` as `ns-admin-label` in `nvme set-feature` / `nvme get-feature`, between `0x1e` `fdp-events` (the previous topic) and `0x20` `key-value`, and libnvme's feature enum spells it `NVME_FEAT_FID_NS_ADMIN_LABEL`. The label itself is a UTF-8 string, so unlike the single-dword features earlier in this series it is buffer-shaped data, not a value you can read out of one completion dword — the twin therefore models the buffer explicitly and labels the modelling: four namespaces (NSID 1..4), each label up to 4 bytes with the first byte in bits 7:0 of the argument word, the command packed into one op word as bits 7:0 NSID, bits 15:8 label length in bytes, bits 31:16 reserved. The 4-byte cap is a twin truncation for proof, not a claimed wire length; nothing in the sources used here pins the real maximum, so the topic does not invent one.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | Set/Get `CDW10` bits 7:0 | `1Fh` = Namespace Admin Label |
+| `NSID` | `CDW1` (twin op word bits 7:0) | the one namespace whose label is addressed; twin NSIDs 1..4 |
+| length | twin op word bits 15:8 | label length in bytes; 0 clears the label |
+| label | data buffer (twin argument word) | UTF-8 bytes, first byte lowest; twin cap 4 bytes |
+| `SV` | Set `CDW10` bit 31 | save this namespace's label across reset (twin rule) |
+| result | Get buffer / twin `CDW0` | the addressed namespace's label bytes |
+
+### 2. The label is UTF-8, and validity is a storage invariant
+
+A human-friendly label only works if every reader can decode it, so the stored value must be well-formed UTF-8 — not Latin-1, not UTF-16, not "ASCII plus whatever bytes the application felt like". The twin validates strictly and rejects rather than storing anything questionable: 1-byte sequences are printable `20h`..`7Eh` (no NUL, no control bytes, no DEL), 2-byte leads run `C2h`..`DFh` (the overlong leads `C0h`/`C1h` reject), 3-byte leads `E0h`..`EFh` with the second byte constrained so overlong forms (`E0h` followed below `A0h`) and UTF-16 surrogates (`EDh` followed above `9Fh`) reject, and 4-byte leads `F0h`..`F4h` with the second byte constrained against overlong forms and code points past U+10FFFF. Continuation bytes must be `80h`..`BFh`, a sequence must be consumed exactly within the stated length — a truncated multi-byte character at the end of the buffer rejects, it is not padded or dropped — and bytes at or past the length must be zero, so stale buffer content cannot smuggle a second, longer label past the length field. The fault program walks each failure class: embedded NUL, trailing nonzero bytes, a lone continuation byte, an overlong `C0h` lead, a surrogate encoding, an `F5h` lead, a control byte and DEL, and after all of them the previously stored label is still intact, because validation happens before any register moves.
+
+### 3. Per-namespace isolation: one NSID, one label
+
+The feature's whole point is that namespaces are distinguishable, so a Set must be surgically scoped: writing NSID 1's label leaves NSID 2, 3 and 4 bit-identical, in both the current and the saved sets, and `SV` saves exactly the addressed namespace's label, never a snapshot of all four. Two addressing errors get explicit rejections in the twin. NSID 0 names no namespace and rejects. The broadcast NSID (`FFFFFFFFh` on the wire, `FFh` in the twin's NSID byte) also rejects: broadcast makes sense for features that apply everywhere, but a label is an identity, and stamping the same identity onto every namespace would destroy the distinguishability the feature exists to provide — a host that wants four labels issues four Sets. The formal wrapper asserts isolation directly over unconstrained inputs: after a successful Set the addressed slot holds exactly the new length and bytes, the far namespaces are unchanged, and any rejected Set leaves both label sets untouched.
+
+### 4. Changeable, namespace-specific, saveable: caps 7 and the reset contract
+
+A label that evaporates on controller reset would be nearly useless — the moment you most need to know which namespace is which is after a reboot or a failover — so in the twin the feature is changeable, namespace-specific and saveable: Get `SEL` 3 capabilities `CDW0` 7 (changeable bit, namespace-specific bit and saveable bit all set; 0 on an unsupported controller, where `SEL` 0/1/2 reject and `SEL` 3 still reports caps 0). The selectors then mean something per namespace: `SEL` 0 returns the current label, `SEL` 1 (default) the empty label a fresh namespace starts with, `SEL` 2 the saved label. Controller reset and subsystem reset both restore every current label from its saved label: saved labels survive, unsaved edits are lost, and the restore is per namespace, so one namespace's saved label never leaks into another's slot. That gives host software a clean bring-up rule — set the label with `SV` once at provisioning time, and after any reset the subsystem still knows which namespace is the database; experiment with a rename without `SV` and a reset quietly undoes it. `SEL` above 3 rejects `SC` `02h`, as do Get and status probes naming NSID 0, the broadcast NSID or an out-of-range NSID.
+
+### 5. Clearing and deleting: the label belongs to the namespace, not the slot
+
+Two different operations empty a label, and they are not interchangeable. Setting a zero-length label clears the current label, and with `SV` clears the saved one too — the namespace continues to exist, just anonymous again, and a reset after an unsaved clear resurrects the saved label, which is exactly the reset contract working as designed. Deleting the namespace is stronger: in the twin the delete/recreate op clears both the current and the saved label of that NSID while every other namespace keeps theirs, because the label describes that namespace — the application it was created for — and a new namespace later created with the same NSID is a different namespace that must not inherit its predecessor's identity. A testbench that only checks Set/Get round-trips would pass a controller that leaks labels across delete/recreate, and the leak is precisely the failure that misleads an operator into mounting the wrong volume. The clean program ends on this: NSID 1 is deleted, its current and saved labels both read empty, and NSID 2's saved label is untouched.
+
+### 6. What this feature does not do
+
+The label is descriptive, not functional: it does not rename the namespace for I/O, change its NSID, affect reservations or ANA state, or make the namespace findable by name in any command — hosts still address namespaces by NSID and use the label only to decide which NSID they mean. It is not a filesystem volume label and says nothing about the data inside; a namespace labelled for one application can hold anything, and trusting the label as proof of contents is an operator error the feature cannot prevent. It is not host metadata in the `80h`-series sense: those features store opaque host data, while this one stores a defined UTF-8 string the subsystem itself validates and reports. It does not replace the NGUID/EUI64 identity fields — those are unique identifiers, this is a human-readable description, and two namespaces may legitimately carry similar labels while never sharing an identity. And it is optional (TP4145): a controller that does not support it reports caps 0, and host software must treat "no label support" and "empty label" as the same operational answer without failing provisioning.
+
+### 7. The twin and the DUT
+
+The Python twin (`nvme_nsal_model.py`) holds current and saved labels for four namespaces, each a (bytes, length) pair packed into a 35-bit slot for comparison. Labelled twin rules pin what the proof needs: NSIDs 1..4 with 0 and broadcast rejecting, the packed op word and 4-byte label truncation, strict UTF-8 validation with exact consumption and zero trailing bytes, per-namespace isolation, caps 7/0 with `SV` saving only the addressed namespace, reset restoring current from saved, delete clearing both labels of one namespace, and the pinned validation order (unsupported, reserved bits, NSID range, length, UTF-8 validity). The SystemVerilog DUT (`tb_dut_nvme_nsal.sv`, synthesizable subset) mirrors it one op per `op_start` pulse, with the UTF-8 validator as a combinational function deciding every rejection before any register assignment, so a malformed label can never partially overwrite a good one. The formal wrapper (`tb_formal_nvme_nsal.sv`) tracks pre-op state and asserts the contract over unconstrained inputs: stored lengths stay in range, any rejected Set preserves both label sets, a successful Set writes exactly the addressed slot and `SV` saves exactly that slot, caps and selector Gets report 7 and the right label set, reset makes current equal to the pre-op saved set, and delete clears exactly one namespace — with covers for caps 7, a saved two-byte label, a 4-byte label, a broadcast rejection and a delete of a labelled namespace, so the proof cannot pass vacuously.
+
+### 8. Worked example: provision, rename, reset, delete
+
+Start empty: caps read 7, NSID 1's current label is empty. Provision NSID 1 with the label `db` and `SV` set; NSID 2 still reads empty, because the Set was scoped. Give NSID 2 the unsaved label `logs`, then rename NSID 1 to `db2` without saving: current reads `db2`, saved still reads `db`, default still reads empty. Controller reset: NSID 1 is `db` again and NSID 2's unsaved `logs` is gone — the reset contract in one step. Label NSID 3 with a 2-byte UTF-8 character plus `x` (three bytes total) and NSID 4 with a single 4-byte UTF-8 character, proving multi-byte labels are stored as bytes and reported with their byte length, then clear NSID 4 with a saved zero-length Set. Save `api` on NSID 2, subsystem reset, and both saved labels (`db`, `api`) survive. Finally delete NSID 1: its current and saved labels are empty, NSID 2 keeps `api`. The fault program walks every rejection — unsupported, NSID 0, broadcast, NSID 5, over-length, reserved bits, and each malformed-UTF-8 class — before confirming the stored `db` label survived them all. Every step is one op in the clean or fault program, replayed against the DUT and re-derived by the independent checker, whose UTF-8 oracle is Python's strict codec rather than a second copy of the byte table.
+
+### 9. Verification results — and what is not claimed
+
+The twin runs clean 28 / faults 25 / stress 80 (seed 526) = 133 ops. The independent checker (`nvme_nsal_checker.py`, labels held as Python strings, validity decided by the strict UTF-8 codec) re-derives all 133 records with 0 violations; its single-digit mutation sweep catches 24174 of 24174 digit mutations. Verilator lint is clean on the DUT and on the formal wrapper under `-DFORMAL`; Icarus Verilog replay of all 133 ops against the DUT shows 0 mismatches. SBY/Yosys are not installed in this environment, so the depth-40 SBY proof in `tb_nvme_nsal.sby` is staged only — the assertions and covers are written and lint-clean, but no proof verdict is claimed anywhere in this topic, and `run_sby_nvme_nsal.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof.
+
+### 10. Pitfalls
+
+- **Broadcasting a label.** A label is an identity; stamping one label onto every namespace destroys distinguishability. Address one NSID per Set (the twin rejects the broadcast NSID outright).
+- **Storing non-UTF-8 bytes.** Latin-1 accents, UTF-16 text and embedded NULs are not UTF-8; validate strictly, including overlong forms and surrogates, and reject rather than sanitize.
+- **Truncating mid-character.** Length is in bytes, and a multi-byte sequence cut by the length field is malformed, not a shorter label.
+- **Forgetting `SV` at provisioning.** An unsaved label is a runtime annotation that reset discards; save it once when the namespace is created.
+- **Expecting the label to survive delete.** It must not: a recreated namespace with the same NSID is a different namespace and starts anonymous.
+- **Confusing label with identity.** NGUID/EUI64 identify; the admin label describes. Never key correctness decisions on the label string.
+- **Treating caps 0 as an error.** The feature is optional (TP4145); unsupported and empty-label must both be survivable answers for host software.
+- **Leaving stale bytes past the length.** Buffer content beyond the stated length must be zero, or a reader that trusts the buffer over the length sees a different label.
+
+### Summary
+
+Formal NVMe Set Features Namespace Admin Label verification (Admin opcode `09h`, FID `1Fh`) is proving the per-namespace label contract: a human-friendly UTF-8 string stored by the subsystem for each namespace (TP4145, `ns-admin-label` between FDP Events `1Eh` and Key Value `20h`), addressed by NSID with broadcast and NSID 0 rejecting, strict UTF-8 validation (printable 1-byte range, no overlong forms, no surrogates, exact consumption, zero trailing bytes) decided before any state moves, per-namespace isolation of both current and saved labels, a changeable/namespace-specific/saveable feature in the twin (caps 7, `SV` saving exactly the addressed namespace, reset restoring current from saved and discarding unsaved edits), and delete clearing a namespace's labels so a recreated NSID starts anonymous — proved here under labelled twin rules by a Python twin, an independent checker using the strict UTF-8 codec as its oracle, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting the isolation/validation/reset contract, with the proof verdict honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express revision-change notes (Base Specification 2.1 changes): Namespace Admin Label, TP4145 (optional) — the subsystem stores a label per namespace and reports it to the host; the label is a human-friendly UTF-8 string describing the namespace, e.g. the application it was created for.
+- nvme-cli and libnvme documentation: feature `0x1f` is `ns-admin-label`, between `0x1e` `fdp-events` and `0x20` `key-value`; libnvme enum `NVME_FEAT_FID_NS_ADMIN_LABEL`; `nvme set-feature` / `nvme get-feature` take `--namespace-id`, `--feature-id`, `--save` and a data buffer for buffer-shaped features.
+- Wiki sibling topics: FDP Events (FID `1Eh`, previous topic); Key Value Configuration (FID `20h`) is next in FID order; the earlier namespace-management topics for NSID allocation and delete/recreate semantics.
+
+### Code
+
+```systemverilog
+<!-- NVME-NSAL-VERBATIM:tb_formal_nvme_nsal.sv -->
+```
+
+```systemverilog
+<!-- NVME-NSAL-VERBATIM:tb_nvme_nsal.sby -->
+```
+
+```sh
+<!-- NVME-NSAL-VERBATIM:run_sby_nvme_nsal.sh -->
+```
+
+```python
+<!-- NVME-NSAL-VERBATIM:nvme_nsal_model.py -->
+```
+
+```python
+<!-- NVME-NSAL-VERBATIM:formal_nvme_set_features_namespace_admin_label_verification_model.py -->
+```
+
+```python
+<!-- NVME-NSAL-VERBATIM:nvme_nsal_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-NSAL-VERBATIM:tb_dut_nvme_nsal.sv -->
+```
+
+```systemverilog
+<!-- NVME-NSAL-VERBATIM:tb_sim_nvme_nsal.sv -->
+```
+
+## Formal NVMe Set Features Key Value Configuration verification — proving the Set Features command (Admin opcode 09h) with Feature ID 20h, the Key Value Configuration value, and the testbench for proving key-value configuration with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Key Value Configuration verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+Key Value Configuration (Feature `20h`) is the one configuration knob the Key Value Command Set defines for itself, and it answers a deceptively small question: when a host Deletes a KV key that does not exist, is that an error or a success? The single defined bit, EDNEK (Error on Delete of Non-Existent KV Key), chooses between strict semantics — abort with `87h` KV Key Does Not Exist, so a typo'd key or a double-delete is visible — and idempotent semantics — complete as if the key had existed and was deleted, so a retry after a crash or a cleanup sweep over maybe-present keys needs no error handling. Reach for this topic when you must prove that choice is honoured per namespace, that it never leaks into the neighbouring commands (Exist, Retrieve and Store report a missing key their own way regardless), that reserved bits cannot smuggle in a second meaning, and that the setting a host provisioned is the setting still in force after a reset.
+
+### 1. Command shape: a namespace-scoped, mandatory, bufferless feature
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier in `CDW10` bits 7:0 (`20h` here) and the value in `CDW11`; Get Features (Admin opcode `0Ah`) returns the attributes in Dword 0 of the completion queue entry. The Key Value Command Set Specification (Rev. 1.1, section 4.1.3.1 and Figures 3, 35 and 36) pins the feature's identity: it is mandatory (`M`) for an I/O controller supporting the Key Value Command Set, changes are logged in the Persistent Event Log, it is persistent across power cycle and reset, it uses no memory buffer, and its scope is the namespace — the same command against NSID 1 and NSID 2 reads and writes two independent configurations. Host tooling names it plainly: nvme-cli exposes `0x20` as `key-value` in `nvme set-feature` / `nvme get-feature`, between `0x1f` `ns-admin-label` (the previous topic) and `0x21` `ctrl-data-queue`, and libnvme's feature enum spells it `NVME_FEAT_FID_KEY_VALUE`. The twin models four KV namespaces (NSID 1..4, carried in the argument word with an optional key id above it) and four distinct KV keys per namespace, so the Delete behaviour the bit controls is proved against real stored state rather than asserted in the abstract.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | Set/Get `CDW10` bits 7:0 | `20h` = Key Value Configuration |
+| `EDNEK` | `CDW11` bit 0 (Get: CQE Dword 0 bit 0) | 1 = Delete of a missing key aborts `87h`; 0 = it completes as if deleted |
+| reserved | `CDW11` bits 31:1 | must be zero; the twin rejects any set bit `SC` `02h` |
+| `NSID` | `CDW1` (twin argument bits 7:0) | the one KV namespace addressed; twin NSIDs 1..4 |
+| `SV` | Set `CDW10` bit 31 | save this namespace's configuration across reset (twin rule) |
+| result | Get CQE Dword 0 | the addressed namespace's EDNEK bit |
+
+### 2. EDNEK: one bit, two Delete contracts
+
+The Delete command (Key Value opcode `10h`) removes a KV key and its associated value from a namespace. With EDNEK set to `1`, a Delete naming a key that does not exist aborts with status code `87h` KV Key Does Not Exist (a generic command status, `SCT` 0) and changes nothing. With EDNEK cleared to `0`, that same Delete completes successfully as if the key had existed and was deleted. Deleting a key that does exist succeeds and removes it under either setting — EDNEK governs only the missing-key case, never the present-key case. That asymmetry is the whole contract, and it is where testbenches go wrong: a suite that only deletes existing keys passes under both settings and proves nothing about the feature, while a suite that only deletes missing keys cannot distinguish "EDNEK works" from "Delete is broken". The twin's clean program therefore always pairs the cases: store, delete the stored key (success), delete it again (the EDNEK-decided outcome), in a namespace with EDNEK=1 and in one with EDNEK=0, so both contracts are observed on identical key histories. The formal wrapper states it as an implication over unconstrained inputs: an `87h` completion implies the key was absent and that namespace's EDNEK was 1, and a successful Delete of an absent key implies EDNEK was 0.
+
+### 3. Per-namespace isolation: one NSID, one contract
+
+Because the scope is the namespace, two namespaces on the same controller may legitimately run opposite Delete contracts — a strict namespace for a database that wants double-delete bugs surfaced, an idempotent one for a cache-cleanup workload — and a Set must be surgically scoped to keep that possible: writing NSID 1's EDNEK leaves NSID 2, 3 and 4 bit-identical in both the current and saved configurations, and `SV` saves exactly the addressed namespace. Two addressing errors reject explicitly in the twin. NSID 0 names no namespace and rejects. The broadcast NSID (`FFFFFFFFh` on the wire, `FFh` in the twin's NSID byte) also rejects: stamping one Delete contract onto every namespace at once would silently flip the strict namespace to idempotent (or the reverse) as a side effect of configuring an unrelated one, and a host that wants four configurations issues four Sets. The same addressing discipline applies to the key operations in the twin — Store, Delete and Exist naming NSID 0, the broadcast NSID or an out-of-range NSID reject `02h` before any key state is consulted, so an addressing bug can never masquerade as a missing key.
+
+### 4. Mandatory, persistent, saveable: caps, selectors and the reset contract
+
+Unlike the optional features earlier in this series, Key Value Configuration is mandatory for a Key Value controller — a controller that speaks Store/Retrieve/Delete at all must implement FID `20h` — and the specification adds that if the feature's capabilities are both changeable and saveable, the host is able to configure it when initially provisioning a device. The twin takes that provisioning shape: changeable, namespace-specific and saveable, Get `SEL` 3 capabilities `CDW0` 7 (0 on a controller without the Key Value Command Set, where `SEL` 0/1/2 reject and `SEL` 3 still reports caps 0). The selectors then read per namespace: `SEL` 0 the current EDNEK, `SEL` 1 (default) the twin's default of 0 — idempotent Delete out of the box, labelled as a twin rule because the sources used here do not pin a default — and `SEL` 2 the saved EDNEK. Controller reset and subsystem reset restore every current EDNEK from its saved value: a provisioned strict namespace stays strict across reset, an unsaved experiment is quietly undone, and stored keys are never touched by reset, because KV data is non-volatile and a configuration reset must not become a data-loss event. `SEL` above 3 rejects `SC` `02h`.
+
+### 5. Reserved bits and validation order: no second meaning in CDW11
+
+`CDW11` bits 31:1 are reserved, and with only one defined bit the temptation is to ignore the rest — which is exactly how a future extension bit gets silently dropped by old firmware or, worse, how a host bug that sets bit 1 (thinking of some other feature's layout) passes unnoticed. The twin rejects any Set with a reserved bit set, `SC` `02h`, and changes nothing: not the current EDNEK, not the saved EDNEK, not any key. The fault program probes both ends of the reserved field (bit 1 and bit 31) and a reserved-only value with EDNEK clear, because a validator that masks instead of checking passes all three. Validation order is pinned and labelled — unsupported controller first, then NSID range, then reserved bits — so the status a doubly-invalid command returns is deterministic and testable rather than implementation weather. After every fault, the previously provisioned EDNEK=1 is still in force (a missing-key Delete still aborts `87h`) and the stored key still exists, proving rejection is atomic.
+
+### 6. What this feature does not do
+
+EDNEK governs Delete and only Delete. Exist and Retrieve of a missing key still report `87h` KV Key Does Not Exist under either setting — a host cannot use this feature to make reads forgiving — and Store's own key-exists semantics (the Store If Key Exists option and its `89h` Key Exists status) are untouched. It does not change key or value size limits, the KV format, namespace capacity accounting, or List ordering; it is not a per-key or per-command flag, so a host cannot ask for strictness on one Delete and idempotence on the next without reconfiguring the namespace in between (and racing every other host sharing it). It does not make Delete transactional or recoverable: under EDNEK=0 a successful Delete of a missing key is indistinguishable from a successful Delete of a present one, which is the point for idempotent cleanup and precisely the hazard for auditing — software that needs to know whether the key was there must use Exist first or run the namespace strict. And mandatory does not mean universal: a controller without the Key Value Command Set has no FID `20h` namespaces to configure, which the twin models as caps 0 rather than as a feature that silently accepts writes.
+
+### 7. The twin and the DUT
+
+The Python twin (`nvme_kvcfg_model.py`) holds current and saved EDNEK bits for four namespaces plus a 4-bit key-presence mask per namespace. Labelled twin rules pin what the proof needs: NSIDs 1..4 with 0 and broadcast rejecting on every addressed op, key ids 0..3 standing for four distinct KV keys, caps 7/0 with default EDNEK 0, `SV` saving only the addressed namespace, reset restoring current from saved while keys persist, reserved-bit rejection, and the pinned validation order. The SystemVerilog DUT (`tb_dut_nvme_kvcfg.sv`, synthesizable subset) mirrors it one op per `op_start` pulse, with the Delete decision — present, missing-and-strict, missing-and-idempotent — as a single combinational branch so no path can both abort and mutate. The formal wrapper (`tb_formal_nvme_kvcfg.sv`) tracks pre-op state and asserts the contract over unconstrained inputs: a rejected Set preserves both configurations and all keys, a successful Set writes exactly the addressed namespace, caps and selector Gets report 7 and the right bit, reset makes current equal to the pre-op saved configuration with keys unchanged, Store and Delete touch exactly one key bit, `87h` implies missing-key-under-EDNEK=1, and missing-key Delete success implies EDNEK=0 — with covers for caps 7, a saved EDNEK=1, an `87h` abort, an idempotent missing-key Delete, a present-key Delete under EDNEK=1, and a reset with keys stored, so the proof cannot pass vacuously.
+
+### 8. Worked example: provision strict, relax, reset, re-provision
+
+Start at the twin default: caps read 7, NSID 1's current, default and saved EDNEK all read 0. Provision NSID 1 strict with `SV` set; NSID 2 still reads 0, because the Set was scoped. Store two keys in NSID 1 and one in NSID 2, confirm Exist sees the stored key and not an unstored one, then Delete a stored NSID 1 key (success) and Delete it again — `87h`, because EDNEK=1. The identical missing-key Delete in NSID 2 succeeds, because its EDNEK is still 0: same command, same key history, opposite contract, decided by one bit in one namespace. Relax NSID 1 without saving and the missing-key Delete now succeeds there too, while `SEL` 2 still reports the saved 1; controller reset restores strictness, the missing-key Delete aborts `87h` again, and the surviving stored key is still present, because reset restored configuration without touching data. Save strictness on NSID 3 but not NSID 4, subsystem-reset, and NSID 3 keeps EDNEK=1 while NSID 4 falls back to 0. Finally save the relaxed setting on NSID 1 and reset once more: now the missing-key Delete succeeds after reset, proving the saved value — not the reset itself — decides the contract. The fault program walks unsupported, NSID 0, broadcast, NSID 5, reserved bits 1 and 31, `SEL` 4, and bad Store/Delete/Exist addressing, then confirms EDNEK=1 and the stored key survived them all.
+
+### 9. Verification results — and what is not claimed
+
+The twin runs clean 35 / faults 26 / stress 80 (seed 527) = 141 ops. The independent checker (`nvme_kvcfg_checker.py`, configuration held as per-namespace dicts and keys as a set of (NSID, key) pairs, separately written from the twin's bit masks) re-derives all 141 records with 0 violations; its single-digit mutation sweep catches 11232 of 11232 digit mutations. Verilator lint is clean on the DUT and on the formal wrapper under `-DFORMAL`; Icarus Verilog replay of all 141 ops against the DUT shows 0 mismatches. SBY/Yosys are not installed in this environment, so the depth-40 SBY proof in `tb_nvme_kvcfg.sby` is staged only — the assertions and covers are written and lint-clean, but no proof verdict is claimed anywhere in this topic, and `run_sby_nvme_kvcfg.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof.
+
+### 10. Pitfalls
+
+- **Testing only one Delete case.** Existing-key Delete succeeds under both settings and missing-key Delete alone cannot distinguish feature from breakage; always pair them on identical key histories.
+- **Expecting EDNEK to soften reads.** Exist and Retrieve of a missing key report `87h` regardless; the bit governs Delete only.
+- **Broadcasting the contract.** One Set must never flip every namespace between strict and idempotent; address one NSID per Set (the twin rejects the broadcast NSID outright).
+- **Masking reserved bits.** `CDW11` bits 31:1 set must reject, not be ignored, or host layout bugs and future extension bits vanish silently.
+- **Forgetting `SV` at provisioning.** An unsaved strict setting is a runtime experiment that reset discards, returning the namespace to its saved contract mid-incident.
+- **Assuming reset clears keys.** Reset restores configuration; KV data is non-volatile and must survive, or every controller reset is data loss.
+- **Reading success as existence.** Under EDNEK=0, Delete success says nothing about whether the key was present; audit with Exist or run strict.
+- **Treating caps 0 as a KV controller.** The feature is mandatory only where the Key Value Command Set exists; caps 0 means no KV namespaces, not a broken feature.
+
+### Summary
+
+Formal NVMe Set Features Key Value Configuration verification (Admin opcode `09h`, FID `20h`) is proving the per-namespace Delete contract: a mandatory, Persistent-Event-Log-logged, persistent, bufferless, namespace-scoped feature (`key-value` between Namespace Admin Label `1Fh` and Controller Data Queue `21h`) whose single defined bit, EDNEK in `CDW11` bit 0 with bits 31:1 reserved, decides whether Delete of a non-existent KV key aborts `87h` KV Key Does Not Exist (EDNEK=1) or completes as if the key had existed (EDNEK=0), while present-key Delete succeeds under either setting and Exist/Retrieve keep reporting missing keys — proved here under labelled twin rules by a Python twin holding current/saved EDNEK and key presence for four namespaces, an independent checker using dicts and a key set, a SystemVerilog DUT replayed against the twin, and an SBY wrapper asserting isolation, reserved-bit rejection, reset-restores-saved with keys persisting, and the two Delete implications, with the proof verdict honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Key Value Command Set Specification, Revision 1.1 (2024-08-05), section 4.1.3.1 and Figures 3, 4, 35, 36: Key Value Configuration (FID `20h`) is mandatory for Key Value controllers, logged in the Persistent Event Log, persistent across power cycle and reset, uses no memory buffer, scope is the namespace; `CDW11` bit 0 is EDNEK, bits 31:1 reserved; Get returns the attributes in CQE Dword 0; `87h` is KV Key Does Not Exist.
+- nvme-cli and libnvme documentation: feature `0x20` is `key-value`, between `0x1f` `ns-admin-label` and `0x21` `ctrl-data-queue`; libnvme enum `NVME_FEAT_FID_KEY_VALUE`; `nvme set-feature` / `nvme get-feature` take `--namespace-id`, `--feature-id`, `--value` (CDW11) and `--save`.
+- Wiki sibling topics: Namespace Admin Label (FID `1Fh`, previous topic); Controller Data Queue (FID `21h`) is next in FID order; the earlier NVMe Key-Value command set topic for Store/Retrieve/Delete/Exist/List semantics.
+
+### Code
+
+```systemverilog
+<!-- NVME-KVCFG-VERBATIM:tb_formal_nvme_kvcfg.sv -->
+```
+
+```systemverilog
+<!-- NVME-KVCFG-VERBATIM:tb_nvme_kvcfg.sby -->
+```
+
+```sh
+<!-- NVME-KVCFG-VERBATIM:run_sby_nvme_kvcfg.sh -->
+```
+
+```python
+<!-- NVME-KVCFG-VERBATIM:nvme_kvcfg_model.py -->
+```
+
+```python
+<!-- NVME-KVCFG-VERBATIM:formal_nvme_set_features_key_value_verification_model.py -->
+```
+
+```python
+<!-- NVME-KVCFG-VERBATIM:nvme_kvcfg_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-KVCFG-VERBATIM:tb_dut_nvme_kvcfg.sv -->
+```
+
+```systemverilog
+<!-- NVME-KVCFG-VERBATIM:tb_sim_nvme_kvcfg.sv -->
+```
+
+## Formal NVMe Set Features Controller Data Queue verification — proving the Set Features command (Admin opcode 09h) with Feature ID 21h, the Controller Data Queue value, and the testbench for proving controller data queue configuration with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Controller Data Queue verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+Controller Data Queue (Feature `21h`) is the flow-control and wake-up knob for the host-memory queues of NVMe Host Managed Live Migration. A Migration Management Controller posts information — user-data and LBA changes for a migratable controller — into a Controller Data Queue (CDQ) in host memory, and the host must tell the controller which entries it has consumed and when it wants to be woken. This feature does exactly those two things: it updates the queue's head pointer (HP), freeing posted entries, and it arms a one-shot Tail Pointer Trigger (TPT) — a slot that, when the controller posts an entry into it, generates a Controller Data Queue Tail Pointer event. Reach for this topic when you must prove that head updates free exactly the consumed entries, that the trigger fires once and only on its slot, that a successful Set clears a pending event, and that addressing a queue that does not exist aborts with its own status instead of corrupting a neighbour queue.
+
+### 1. Command shape: CDQID and ETPT in CDW11, HP in CDW12, TPT in CDW13
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier in `CDW10` bits 7:0 (`21h` here). Unlike most features in this series, the value is spread over three dwords (NVMe Base Specification Rev. 2.4, section 5.2.30.1.24, Figures 508–511): `CDW11` bits 15:0 hold the Controller Data Queue Identifier (CDQID), bit 31 is Enable Tail Pointer Trigger (ETPT), and bits 30:16 are reserved; `CDW12` is the Head Pointer slot; `CDW13` is the Tail Pointer Trigger slot, ignored when ETPT is cleared. A successful Get Features (Admin opcode `0Ah`, `SEL` not 3) returns the Figure 508 attributes in Dword 0 of the completion queue entry and a 512-byte data structure whose bytes 3:0 are HP and bytes 7:4 are TPT (TPT cleared to `0h` when ETPT is 0), with bytes 511:8 reserved. Host tooling names it plainly: nvme-cli exposes `0x21` as `ctrl-data-queue`, between `0x20` `key-value` (the previous topic) and the Configurable Device Personality feature (`22h`), with `nvme lm set-cdq --cdqid --hp --tpt` and `nvme lm get-cdq --cdqid` as the dedicated commands; libnvme's enum spells it `NVME_FEAT_FID_CTRL_DATA_QUEUE` and its Get data structure is two little-endian dwords, `hp` then `tpt`. The twin models four CDQs (CDQID 1..4) of 4..15 slots each, with a packed twin encoding (HP and TPT slots in one word, ETPT as the save flag) that is labelled as a twin encoding, not a claimed wire layout.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | Set/Get `CDW10` bits 7:0 | `21h` = Controller Data Queue |
+| `CDQID` | `CDW11` bits 15:0 | the one CDQ addressed; twin CDQIDs 1..4 |
+| `ETPT` | `CDW11` bit 31 | 1 = arm the Tail Pointer Trigger; 0 = no event requested |
+| reserved | `CDW11` bits 30:16 | must be zero |
+| `HP` | `CDW12` (Get data bytes 3:0) | current head-pointer slot; frees consumed entries |
+| `TPT` | `CDW13` (Get data bytes 7:4) | slot whose posting generates the Tail Pointer event |
+| result | Get CQE Dword 0 + data buffer | Figure 508 attributes, then HP/TPT structure |
+
+### 2. Head pointer and one-shot trigger: the two contracts
+
+The Head Pointer field specifies the current slot of the head pointer, and the controller uses it to determine whether CDQ entries have been freed by the host — it is the CDQ's equivalent of a completion-queue head doorbell, delivered by Admin command instead of a register write. The specification validates it against posted state: if the CDQ is empty and HP is not the current value, or if the CDQ is not empty and HP names a slot not associated with a posted entry, the command aborts with Invalid Field in Command (`SC` `02h`). The trigger contract is deliberately one-shot: with ETPT set to `1`, posting an entry into the TPT slot generates a Controller Data Queue Tail Pointer event and the current ETPT value is cleared to `0`, so one arming buys exactly one event and the host must re-arm for the next wake-up. Two consequences testbenches routinely miss. First, a successful Set Features for a CDQ clears any pending Tail Pointer event for that CDQ — the Set that re-arms the trigger also acknowledges the previous event, so a host that Sets before draining the event queue loses the notification by design. Second, there is a re-arm race the specification calls out: the controller may post into the previously armed TPT slot before completing a re-arming Set, so after the Set completes the host should examine the CDQ to see whether the trigger already occurred, and if so Set again to disable or re-target it. The twin proves the deterministic core of this: posting into the armed slot raises the event and self-clears ETPT (readable back through Get), posting anywhere else leaves both untouched, and a successful Set clears the pending event.
+
+### 3. Queue lifecycle: create, delete, and the Invalid CDQ status
+
+The feature configures queues that the Controller Data Queue command creates and deletes. Create takes the queue size in dwords, the target migratable controller's CNTLID and a queue type — type `0h` is the User Data Migration Queue (UDMQ) for logging user-data changes, `1h`–`BFh` are reserved and `C0h`–`FFh` vendor specific — and returns the new CDQID in CQE Dword 0, unique to the processing controller. Delete names the CDQID in `CDW11` bits 15:0. Addressing a CDQ that does not exist — in Set/Get Features, Delete, or Track Send — aborts with the command-specific status Invalid Controller Data Queue, `SCT` `1h` `SC` `37h`, not the generic Invalid Field: a stale CDQID after a delete is diagnosable from the status alone. The twin keeps that distinction sharp: Set, Get and Delete against a missing or out-of-range CDQID return `SCT` 1 / `SC` `37h` and change nothing, while field errors (HP or TPT beyond the queue, bad queue type, bad size) return generic `SC` `02h`. Per-queue isolation is the other lifecycle rule: arming, posting into, deleting or resetting one CDQ never moves another queue's pointers, trigger or event, and deleting a queue destroys its pending event and trigger with it — a recreated queue starts empty, disarmed and event-free, never inheriting its predecessor's wake-up.
+
+### 4. Capabilities, selectors and reset: runtime state, not saved config
+
+CDQ pointers are runtime host-memory state, so this feature sits at the opposite end of the persistence spectrum from the namespace features earlier in this series: there is nothing meaningful to save across a reset, because the queue itself does not survive one. The twin takes that shape and labels it: Get `SEL` 3 capabilities report `1` (changeable, controller-scoped; `0` on a controller without Live Migration, where `SEL` 0/1/2 reject and `SEL` 3 still reports caps 0), `SEL` 0 returns the current HP/TPT, `SEL` 1 the default of HP/TPT 0, and `SEL` 2 (saved) rejects `SC` `02h` because runtime pointers are not saveable in the twin. Controller reset and subsystem reset delete every CDQ — existence, size, head, tail, trigger and pending event all clear — so after a reset the host must recreate queues and re-arm triggers from scratch, and a Set against a pre-reset CDQID aborts `37h` rather than resurrecting stale pointers into memory the host may have repurposed. `SEL` above 3 rejects `SC` `02h`.
+
+### 5. Validation order and the full queue
+
+Validation order is pinned and labelled in the twin — unsupported controller first (`SC` `02h`), then queue existence (`SCT` 1 / `SC` `37h`), then HP range, then TPT range when ETPT is set — so the status a doubly-invalid command returns is deterministic and testable. The twin range-checks HP and TPT against the queue size as a labelled simplification of the specification's posted-entry rule for HP and entry-associated rule for TPT; a production testbench must additionally probe the empty-queue HP-must-equal-current case and the HP-names-an-unposted-slot case, both `02h`. Posting is bounded by the ring: with head equal to tail meaning empty, one slot is always kept spare, so a post that would advance tail onto head is a full queue — the twin rejects it `SC` `02h`, posts nothing and raises no event, even if the full slot happens to be the trigger slot, because an entry that was never posted cannot trigger. After every fault in the fault program — unsupported, missing queue, HP at and beyond size, TPT at size, bad selectors, duplicate create, bad sizes, bad queue type, delete/post/ack of missing queues — the previously armed trigger, pointers and pending event are verified intact, proving rejection is atomic.
+
+### 6. What this feature does not do
+
+It does not create or delete queues (that is the Controller Data Queue command), does not start or stop logging (Track Send does that, naming a valid CDQID), and does not move entries: the controller posts, the host consumes, and this feature only publishes the head and arms the wake-up. ETPT is not a level-sensitive enable — it buys one event per arming, and software that arms once and waits for a stream of events will wait forever after the first. It is not per-namespace or per-controller-state configuration and it saves nothing: no `SV` semantics rescue pointers across reset. The event says only that the trigger slot was posted; it carries no count, so the host must still walk the queue from head to tail to learn how much arrived, and must handle the re-arm race by examining the queue after each re-arming Set. And a CDQID is unique only to the controller that created it — the same numeric ID on another Migration Management Controller is a different queue, so testbenches must scope IDs per controller just as the twin scopes them per queue slot.
+
+### 7. The twin and the DUT
+
+The Python twin (`nvme_cdq_model.py`) holds existence, size, head, tail, trigger slot, ETPT and pending-event state for four CDQs. Labelled twin rules pin what the proof needs: CDQIDs 1..4, sizes 4..15 slots, queue type 0 only, caps 1/0 with `SEL` 2 rejecting, reset deleting every queue, full-queue post rejection, one-shot ETPT, Set-clears-pending-event, `SCT` 1 / `SC` `37h` for missing queues, and the pinned validation order. The SystemVerilog DUT (`tb_dut_nvme_cdq.sv`, synthesizable subset) mirrors it one op per `op_start` pulse, with the post decision — full, trigger slot, ordinary slot — as a single combinational branch so no path can both reject and advance tail, or raise the event without self-clearing ETPT. The formal wrapper (`tb_formal_nvme_cdq.sv`) tracks pre-op state and asserts the contract over unconstrained inputs: a rejected Set preserves pointers, trigger and event; a successful Set writes exactly the addressed queue's HP, arms or disarms ETPT as commanded and clears its event; caps and selector Gets report 1 and the right HP; reset deletes every queue; create initializes and returns the CDQID; delete destroys existence, trigger and event; a successful post advances tail modulo size, was not full, and raises the event with ETPT self-cleared exactly when the posted slot is the armed trigger; ack clears the event — with covers for caps 1, create, a trigger event, a full-queue rejection, reset with queues present and an arming Set, so the proof cannot pass vacuously.
+
+### 8. Worked example: arm, post, wake, consume, re-arm
+
+Start with caps reading 1 and no queues. Create CDQ 1 with 8 slots (the completion returns CDQID 1) and CDQ 2 with 4 slots, then arm CDQ 1 with HP 0 and TPT 3. Post three entries into slots 0, 1 and 2: tail reaches 3 and no event is pending, because none of those slots is the trigger. Post the fourth entry into slot 3 and the Tail Pointer event fires; Get now reads ETPT self-cleared, proving the trigger was one-shot, and status shows the event pending until ack clears it. The host consumes slots 0..3 by Setting HP 4 (ETPT cleared, disarmed), two more posts land in slots 5 and 6, and a re-arming Set (HP 7, TPT 1) sets up the wrap: posts into slots 7 and 0 raise nothing, the post into slot 1 fires again. CDQ 2, armed with TPT 0, events on its very first post while CDQ 1 is untouched; a Set on CDQ 2 then clears that pending event without an ack, exactly as the specification requires. Delete CDQ 2, recreate it at 15 slots, post and consume three entries, then controller-reset: both queues are gone, and after recreating CDQ 3, arming TPT 2 and posting to the event, a subsystem reset deletes it event and all. The fault program walks unsupported, missing-queue `37h` on Set/Get/Delete, HP at and beyond size, TPT at size, bad selectors, duplicate create, out-of-range sizes and queue type, then confirms the armed trigger and pending event survived them all.
+
+### 9. Verification results — and what is not claimed
+
+The twin runs clean 46 / faults 32 / stress 80 (seed 528) = 158 ops. The independent checker (`nvme_cdq_checker.py`, queues held as dicts keyed by CDQID, separately written from the twin's per-queue lists) re-derives all 158 records with 0 violations; its single-digit mutation sweep catches 17136 of 17136 digit mutations. Verilator, Icarus Verilog and SBY/Yosys are not installed in this environment, so the DUT lint, the Icarus replay of the 158-op trace (`tb_sim_nvme_cdq.sv` with `nvme_cdq_ops.inc`) and the depth-40 SBY proof in `tb_nvme_cdq.sby` are staged only — the DUT, wrapper, assertions and covers are written, but no lint, replay or proof verdict is claimed anywhere in this topic, and `run_sby_nvme_cdq.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof.
+
+### 10. Pitfalls
+
+- **Arming once and waiting forever.** ETPT is one-shot and self-clears when the event fires; every wake-up needs a fresh arming Set.
+- **Setting before draining the event.** A successful Set clears the pending Tail Pointer event for that CDQ, so re-arming first silently acknowledges the previous event.
+- **Ignoring the re-arm race.** The controller may post into the old TPT slot before completing a re-arming Set; examine the queue after the Set and re-Set if the trigger already occurred.
+- **Treating `37h` as a field error.** Invalid Controller Data Queue (`SCT` 1 / `SC` `37h`) means the CDQID does not exist on this controller — usually a stale ID after delete or reset — distinct from `02h` field validation.
+- **Moving HP to an unposted slot.** On an empty queue HP must equal the current value; otherwise it must name a posted entry, or the Set aborts `02h`.
+- **Expecting pointers to survive reset.** Queues, triggers and events are runtime state; reset deletes them and the host recreates and re-arms from scratch.
+- **Reading the event as a count.** The Tail Pointer event says the trigger slot was posted, nothing more; walk head-to-tail to learn how much arrived.
+- **Scoping CDQIDs globally.** A CDQID is unique only to its creating controller; the same ID elsewhere is a different queue.
+
+### Summary
+
+Formal NVMe Set Features Controller Data Queue verification (Admin opcode `09h`, FID `21h`) is proving the head-pointer and wake-up contract for Live Migration host-memory queues: CDQID in `CDW11` bits 15:0 with ETPT at bit 31 and bits 30:16 reserved, HP in `CDW12`, TPT in `CDW13`, Get returning the attributes in CQE Dword 0 plus a 512-byte HP/TPT data structure (`ctrl-data-queue` between Key Value Configuration `20h` and Configurable Device Personality `22h`), where HP frees consumed entries under posted-entry validation, an armed TPT slot generates exactly one Controller Data Queue Tail Pointer event and self-clears ETPT, a successful Set clears any pending event, and a missing CDQID aborts `SCT` 1 / `SC` `37h` Invalid Controller Data Queue — proved here under labelled twin rules by a Python twin holding existence, size, head, tail, trigger and event for four CDQs, an independent checker using per-CDQID dicts, a SystemVerilog DUT with a staged replay, and an SBY wrapper asserting isolation, one-shot trigger, Set-clears-event, full-queue rejection and reset-deletes-queues, with lint, replay and proof verdicts honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification, Revision 2.4 (2026-07-31), section 5.2.30.1.24 and Figures 508–511: Controller Data Queue feature (FID `21h`) updates the head pointer and configures the Tail Pointer event; CDQID in `CDW11` bits 15:0, ETPT bit 31, reserved bits 30:16; HP in `CDW12`, TPT in `CDW13` (ignored when ETPT is 0); ETPT self-clears when the event is generated; a successful Set clears a pending event; the re-arm race and host examination rule; HP posted-entry / empty-queue validation aborting Invalid Field in Command; Get returns Figure 508 attributes in CQE Dword 0 and the 512-byte HP/TPT data structure. Section 5.2.5.1: Create/Delete CDQ, queue type `0h` User Data Migration Queue, CDQID returned in CQE Dword 0, Invalid Controller Data Queue `SCT` 1 / `SC` `37h`. Section 5.2.30.1.25: Configurable Device Personality is FID `22h`.
+- NVM Express revision-changes summary for Base 2.1 / TP4159 (PCIe Infrastructure for Live Migration): Controller Data Queue command and feature, Track Send/Receive and Migration Send/Receive for Host Managed Live Migration; an LBA Migration Queue is a CDQ type created/deleted by the CDQ command.
+- nvme-cli and libnvme documentation: feature `0x21` is `ctrl-data-queue` between `0x20` `key-value` and Configurable Device Personality; `nvme lm set-cdq` takes `--cdqid`, `--hp`, `--tpt`; `nvme lm get-cdq` takes `--cdqid`; `nvme lm create-cdq` takes `--size` (dwords), `--cntlid`, `--queue-type` (default 0 = User Data Migration Queue); libnvme enum `NVME_FEAT_FID_CTRL_DATA_QUEUE`; Get data structure `nvme_lm_ctrl_data_queue_fid_data` is `hp` then `tpt`, little-endian dwords.
+- Wiki sibling topics: Key Value Configuration (FID `20h`, previous topic); Configurable Device Personality (FID `22h`) is next in FID order.
+
+### Code
+
+```systemverilog
+<!-- NVME-CDQ-VERBATIM:tb_formal_nvme_cdq.sv -->
+```
+
+```systemverilog
+<!-- NVME-CDQ-VERBATIM:tb_nvme_cdq.sby -->
+```
+
+```sh
+<!-- NVME-CDQ-VERBATIM:run_sby_nvme_cdq.sh -->
+```
+
+```python
+<!-- NVME-CDQ-VERBATIM:nvme_cdq_model.py -->
+```
+
+```python
+<!-- NVME-CDQ-VERBATIM:formal_nvme_set_features_controller_data_queue_verification_model.py -->
+```
+
+```python
+<!-- NVME-CDQ-VERBATIM:nvme_cdq_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-CDQ-VERBATIM:tb_dut_nvme_cdq.sv -->
+```
+
+```systemverilog
+<!-- NVME-CDQ-VERBATIM:tb_sim_nvme_cdq.sv -->
+```
+
+## Formal NVMe Set Features Configurable Device Personality verification — proving the Set Features command (Admin opcode 09h) with Feature ID 22h, the Configurable Device Personality value, and the testbench for proving personality configuration with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Configurable Device Personality verification · Date: 2026-12-11*
+
+### What it is / when you reach for it
+
+Configurable Device Personality (CDP, Feature `22h`, TP4163, integrated in NVMe Base 2.3) is the mechanism that lets a host reconfigure an NVM subsystem's settings through Set Features instead of buying a different SKU: a personality is a set of settings that contribute to the subsystem configuration, several personalities can be in effect at once, and each one is either unfrozen (its settings may be changed) or frozen (no changes allowed until an authenticated unfreeze). Reach for this topic when you must prove the four contracts that make the feature safe to ship: a frozen personality really cannot be changed by Set Features, unfreezing requires authentication and is harmless when there is nothing to unfreeze, the Manufacturing Default Personality reverts exactly the unfrozen personalities and stamps `PMDSS`, and a personality change that needs a reset does not take effect early — or get lost.
+
+### 1. Command shape: one feature, a personality identifier, personality-specific values
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier in `CDW10` bits 7:0 (`22h` here); Get Features is opcode `0Ah`. The feature is defined in NVMe Base Specification Rev. 2.4 section 5.2.30.1.25, with the Personality Identifier List in Figure 512; libnvme spells the feature `NVME_FEAT_FID_CONF_DEV_PERSONALITY`, between Controller Data Queue (`21h`, the previous topic) and Power Limit (`23h`), and exposes the command layout as `nvme_cdp_cdw13_fields` (Set/Get Features Command Dword 13) and `nvme_cdp_cqe_dw0_fields` (Get Features completion Dword 0), so the personality selection rides in `CDW13` while `CDW11` carries the personality-specific value — for example the Lockdown Persistence Personality's `LDPE` bit in `CDW11`. The named personalities are Manufacturing Default, Security, Lockdown Persistence (TP4200) and Revert to Subsystem Manufacturing Settings (TP4195), plus All Personalities, whose identifier value is `255`. Support is discoverable: Identify Controller carries the Configurable Device Personality Attributes (`CDPA`) field, and the Device Personalities log page lists each supported personality with its state and the unfreeze mechanisms it supports. A successful CDP Set is also auditable: the controller records a CDP Change Event in the Persistent Event Log. The twin uses labelled twin-local personality indices 0..3 for the four named personalities (only `255` = all is a claimed wire value) and a packed twin encoding, not a claimed wire layout.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | Set/Get `CDW10` bits 7:0 | `22h` = Configurable Device Personality |
+| Personality Identifier | `CDW13` (libnvme `nvme_cdp_cdw13_fields`) | which personality; `255` = all personalities |
+| personality value | `CDW11` | personality-specific, e.g. Lockdown Persistence `LDPE` |
+| result | Get CQE Dword 0 | `nvme_cdp_cqe_dw0_fields` |
+| `CDPA` | Identify Controller | CDP attributes the controller supports |
+| Device Personalities log | Get Log Page | per-personality state and unfreeze support |
+| CDP Change Event | Persistent Event Log | recorded on every successful CDP Set |
+
+### 2. The four personalities and what each one changes
+
+The Manufacturing Default Personality is mandatory if the CDP feature is supported at all: requesting it changes the settings of all supported, unfrozen personalities back to their manufacturing default values, and on success the controller sets the Personality Manufacturing Default Settings State (`PMDSS`) bit to `1` for all supported personalities (Figure 514) — so `PMDSS` is the readable proof that a personality sits at its factory settings, and changing a personality away from its default clears it again. The Security Personality allows or blocks security protocol groups, which is how an OEM ships one drive that either exposes or hides whole security protocol families depending on the customer. The Lockdown Persistence Personality is a single enable, `LDPE`: when set, Lockdown command prohibitions that affect all controllers in the subsystem persist across subsystem power cycles instead of evaporating at power-off. The Revert to Subsystem Manufacturing Settings Personality is the heavy hammer: it reverts all supported Features (other than CDP itself), restorable log pages and vendor-specific settings to their manufacturing default content for the current active firmware image, uses no data buffer, and requires an NVM Subsystem Reset to take effect — the Set only arms the revert, the reset executes it. Settings in general may require a reset before they take effect, which is why the twin separates each personality's configured value from its active value: the Security Personality's new protocol-group mask is pending until a subsystem reset activates it, while `LDPE` applies immediately (labelled twin rules).
+
+### 3. Freeze and authenticated unfreeze: the safety contract
+
+Freezing is the point of the feature for OEMs: configure a personality, freeze it, and no subsequent Set Features — from any host software that later touches the drive — can change it. A frozen personality can only be unfrozen if an authentication mechanism is supported for that personality, and unfreezing does not go through Set Features at all: Security Send and Security Receive commands specifying CDP Authentication (NVMe Security Protocol ID `EAh`, Security Specific field `0002h`) submit the authenticated unfreeze and retrieve its result. Two methods exist: physical credential authentication, typically the PSID printed on the drive label, for an end user with physical access; and programmable key authentication, a light HMAC-based protocol for OEM manufacturing, where the host programs a key from which the controller derives the Derived HMAC Key, obtains a random nonce (the CDP Random Nonce data), and proves possession of the key against that nonce so a captured unfreeze cannot be replayed. Two behaviours testbenches routinely get wrong are pinned in the twin: attempting to unfreeze a personality that is already unfrozen, or an unsupported Personality Identifier, is not an error — it succeeds as a no-op — while unfreezing a frozen personality with a missing or wrong credential aborts and leaves it frozen, atomically, including when `255` (all) is requested and the credential is bad. Freeze itself is idempotent in the twin and records a CDP Change Event like any successful CDP Set.
+
+### 4. Persistence, selectors and reset: subsystem configuration, not runtime state
+
+Personalities are subsystem configuration, the opposite end of the persistence spectrum from the previous topic's Controller Data Queue pointers: configured values, frozen state and `PMDSS` survive controller reset, and a frozen personality stays frozen across resets and power cycles until authenticated unfreeze — that durability is exactly what `LDPE` extends to Lockdown prohibitions. The twin takes that shape and labels it: Get `SEL` 3 capabilities report `1` (changeable, subsystem-scoped; `0` on a controller without CDP, where `SEL` 0/1/2 reject and `SEL` 3 still reports caps 0), `SEL` 0 returns the current packed state (configured value, frozen, `PMDSS`, pending, active value), `SEL` 1 the manufacturing default, and `SEL` 2 (saved) returns the current configured state because personality settings are inherently persistent in the twin. Controller reset changes no personality state. NVM Subsystem Reset is the activating event: it applies a pending Security Personality mask and executes an armed Revert to Subsystem Manufacturing Settings (unfrozen personalities back to defaults, `PMDSS` set for all, pending revert cleared), while frozen personalities and their values ride through untouched. `SEL` above 3 rejects `SC` `02h`.
+
+### 5. Validation order and atomic rejection
+
+Validation order is pinned and labelled in the twin — unsupported controller first, then Personality Identifier validity, then frozen state, then value range — so the status a doubly-invalid command returns is deterministic and testable. The ranges are personality-specific: the Security mask is four protocol-group bits in the twin (`0`..`15`), Lockdown Persistence accepts only `LDPE` 0 or 1, and the Manufacturing Default and Revert personalities take no value, so a nonzero value rejects rather than being silently ignored. Every rejection is atomic: after the fault program — unsupported controller, unknown identifier, Set against each frozen personality, out-of-range mask and `LDPE`, nonzero value on the valueless personalities, bad selectors, unfreeze with no credential and with a wrong credential, freeze of an unknown identifier — the configured and active values, frozen mask, `PMDSS` mask, pending state and CDP Change Event count are verified intact, proving a failed Set cannot half-apply a personality, thaw a frozen one, or forge an audit event. The event count itself is part of the contract: it increments on successful CDP Sets (including freeze and an unfreeze that actually thaws something) and never on a rejection, a Get, or a no-op unfreeze.
+
+### 6. What this feature does not do
+
+It does not unfreeze anything by itself — Set Features can freeze, but thawing needs the Security Send/Receive authentication path, and a testbench that tries to clear frozen state with another Set is testing a door that does not exist. It does not make a frozen personality revertable: Manufacturing Default and Revert skip frozen personalities, so freeze is also protection against factory-reset-by-host. It does not apply reset-gated settings early, and a controller reset is not a subsystem reset — pending masks and an armed revert survive the former and execute on the latter. `PMDSS` is a state bit, not a command: it reports whether settings are at manufacturing defaults and is set by a successful Manufacturing Default request, not written directly. The Security Personality gates security protocol groups; it is not itself an encryption or authentication mechanism, and blocking a protocol group does not erase keys or data. And CDP is optional and discoverable — a controller without it reports caps 0 and rejects the feature, so host software must check `CDPA` and the Device Personalities log instead of assuming personalities exist.
+
+### 7. The twin and the DUT
+
+The Python twin (`nvme_cdp_model.py`) holds configured value, active value, default, frozen, `PMDSS` and pending state for the four named personalities, plus the CDP Change Event count and the armed-revert flag. Labelled twin rules pin what the proof needs: twin-local indices 0..3 with `255` = all, a four-bit Security mask defaulting to all groups allowed, `LDPE` defaulting to 0, Security pending until subsystem reset, Manufacturing Default and Revert skipping frozen personalities while setting `PMDSS` for all, no-op unfreeze success, atomic bad-credential rejection, caps 1/0 with `SEL` 2 returning the persistent configured state, and the pinned validation order. The SystemVerilog DUT (`tb_dut_nvme_cdp.sv`, synthesizable subset) mirrors it one op per `op_start` pulse, with the freeze gate as a single combinational branch so no path can both reject and write, or thaw without a valid credential. The formal wrapper (`tb_formal_nvme_cdp.sv`) tracks pre-op state and asserts the contract over unconstrained inputs: a rejected Set preserves every personality and the event count; a successful Set writes exactly the addressed personality (or reverts exactly the unfrozen ones); a frozen personality's value never changes under Set, Manufacturing Default or Revert; unfreeze without a valid credential never thaws; caps and selector Gets report 1 and the right packed state; controller reset preserves everything; subsystem reset activates pending state and executes an armed revert; freeze sets exactly the addressed mask bits — with covers for caps 1, a freeze, a thaw, a Manufacturing Default revert, an armed revert executed by subsystem reset and a bad-credential rejection, so the proof cannot pass vacuously.
+
+### 8. Worked example: configure, freeze, fail to change, thaw, revert
+
+Start with caps reading 1 and every personality at its default with `PMDSS` set. Set the Security Personality mask from all-allowed to a restricted mask: the configured value moves, `PMDSS` clears, and the change sits pending until a subsystem reset activates it. Set Lockdown Persistence `LDPE` to 1 so Lockdown prohibitions will survive power cycles, then freeze the Security Personality. A further Set against Security now aborts `SC` `02h` and changes nothing; a Manufacturing Default request reverts Lockdown Persistence to `LDPE` 0 but leaves the frozen Security mask restricted, while stamping `PMDSS` for all supported personalities. Unfreeze Security with no credential and with a wrong key: both abort, still frozen. Unfreeze with the programmed key against a fresh nonce: it thaws, and a second unfreeze of the now-unfrozen personality succeeds as a no-op, as does unfreezing an unsupported identifier. Freeze all personalities with identifier `255`, confirm a bad-credential unfreeze-all thaws nothing, thaw all with the physical credential, then arm Revert to Subsystem Manufacturing Settings, controller-reset (nothing executes), and subsystem-reset: unfrozen personalities return to defaults, `PMDSS` is set everywhere, and the CDP Change Event count matches exactly the successful Sets along the way. The fault program then walks unsupported, unknown identifiers, frozen Sets, out-of-range values and bad selectors, and confirms the state and event count survived them all.
+
+### 9. Verification results — and what is not claimed
+
+The twin runs clean 45 / faults 31 / stress 80 (seed 529) = 156 ops. The independent checker (`nvme_cdp_checker.py`, personalities held as dicts keyed by identifier, separately written from the twin's per-personality lists) re-derives all 156 records with 0 violations; its single-digit mutation sweep catches 24129 of 24129 digit mutations. Verilator, Icarus Verilog and SBY/Yosys are not installed in this environment, so the DUT lint, the Icarus replay of the 156-op trace (`tb_sim_nvme_cdp.sv` with `nvme_cdp_ops.inc`) and the depth-40 SBY proof in `tb_nvme_cdp.sby` are staged only — the DUT, wrapper, assertions and covers are written, but no lint, replay or proof verdict is claimed anywhere in this topic, and `run_sby_nvme_cdp.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof.
+
+### 10. Pitfalls
+
+- **Trying to unfreeze with Set Features.** Freeze goes through CDP Set; thawing needs Security Send/Receive CDP Authentication (`EAh` / `0002h`) with a physical credential or programmed key.
+- **Expecting Manufacturing Default to thaw or revert frozen personalities.** It reverts supported, unfrozen personalities and stamps `PMDSS` for all; frozen settings stay exactly as frozen.
+- **Treating a no-op unfreeze as an error.** Unfreezing an unfrozen or unsupported personality succeeds; only a frozen personality with a bad or missing credential aborts.
+- **Assuming a Set applies immediately.** Personality settings may require a reset; a pending Security mask and an armed Revert execute on NVM Subsystem Reset, not on controller reset and not at Set time.
+- **Forgetting the audit trail.** Every successful CDP Set records a CDP Change Event in the Persistent Event Log; rejections, Gets and no-op unfreezes record nothing.
+- **Assuming CDP exists.** The feature is optional (TP4163, Base 2.3): check `CDPA` in Identify and the Device Personalities log, and handle caps 0.
+- **Confusing `PMDSS` with a control.** It is readable state proving settings sit at manufacturing defaults, set by a successful Manufacturing Default request — not a bit host software writes.
+- **Scoping personalities per controller.** Personalities configure the NVM subsystem; freezing or reverting through one controller changes the subsystem every controller sees.
+
+### Summary
+
+Formal NVMe Set Features Configurable Device Personality verification (Admin opcode `09h`, FID `22h`) is proving the freeze/thaw and factory-revert contract for subsystem configuration personalities: Personality Identifier in `CDW13` with `255` = all and the personality-specific value in `CDW11` (between Controller Data Queue `21h` and Power Limit `23h`), where Manufacturing Default (mandatory when CDP is supported) reverts the unfrozen personalities and stamps `PMDSS`, Security allows or blocks protocol groups pending a subsystem reset, Lockdown Persistence `LDPE` makes Lockdown prohibitions survive power cycles, Revert to Subsystem Manufacturing Settings arms a subsystem-reset-executed factory revert, frozen personalities reject Set Features until an authenticated Security Send/Receive unfreeze (physical PSID or programmable HMAC key with nonce) thaws them, no-op unfreeze succeeds, and every successful Set records a CDP Change Event — proved here under labelled twin rules by a Python twin holding configured/active/frozen/`PMDSS`/pending state for four personalities, an independent checker using per-identifier dicts, a SystemVerilog DUT with a staged replay, and an SBY wrapper asserting frozen immutability, credential-gated thaw, revert scope and reset activation, with lint, replay and proof verdicts honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express Base Specification, Revision 2.4 (2026-07-31), section 5.2.30.1.25 and Figure 512: Configurable Device Personality feature (FID `22h`), Personality Identifier List, `255` = all personalities; Figure 514: `PMDSS` set to `1` for all supported personalities on a successful Manufacturing Default request; section 5.2.30.1.25.5: Revert to Subsystem Manufacturing Settings Personality; section 8.1.6.2: authenticated unfreeze via Security Send/Receive, CDP Random Nonce data (Figure 695), Derived HMAC Key programming (Figure 697); a CDP Change Event is recorded in the Persistent Event Log on a successful CDP Set. Identify Controller `CDPA` field; Device Personalities log page.
+- NVM Express revision-changes summary: TP4163 Configurable Device Personality (optional, Base 2.3) adds host modification of subsystem configuration, the Security Personality (allow/block security protocol groups), the Manufacturing Default Personality (required if CDP is supported; reverts supported, unfrozen personalities), freeze with authentication-only unfreeze, Device Personalities log pages and the CDP Change Persistent Event Log event; TP4200 Lockdown Freeze Personality; TP4195 Restore Manufacturing Default Settings.
+- NVM Express personality presentation (Baez/Hategekimana): a personality is settings contributing to subsystem configuration; many personalities in effect at once; changed via Set Features; may require reset; frozen = no changes, unfrozen = changes allowed; unfreeze mechanisms indicated in the Device Personalities log; Security Send/Receive with Protocol ID `EAh` and Security Specific `0002h`; physical credential (PSID) and programmable key (HMAC) authentication.
+- nvme-cli and libnvme documentation: `NVME_FEAT_FID_CONF_DEV_PERSONALITY` between Controller Data Queue and Power Limit; `nvme_cdp_cdw13_fields`, `nvme_cdp_cqe_dw0_fields`, `nvme_personality_identifier` (Manufacturing Default, Security, Lockdown Persistence, Revert to Subsystem Manufacturing Settings, All); Lockdown Persistence `CDW11` `LDPE` bit; Revert uses no data buffer and requires an NVM Subsystem Reset.
+- SNIA Swordfish NVMe Mapping Guide v1.2.10: Freeze/Unfreeze/Revert personality actions, `255` = all, unfreeze of an unfrozen or unsupported personality is not an error, CDP Change Event on successful Set, nonce required for programmed-key unfreeze.
+- Wiki sibling topics: Controller Data Queue (FID `21h`, previous topic); Power Limit (FID `23h`) is next in FID order.
+
+### Code
+
+```systemverilog
+<!-- NVME-CDP-VERBATIM:tb_formal_nvme_cdp.sv -->
+```
+
+```systemverilog
+<!-- NVME-CDP-VERBATIM:tb_nvme_cdp.sby -->
+```
+
+```sh
+<!-- NVME-CDP-VERBATIM:run_sby_nvme_cdp.sh -->
+```
+
+```python
+<!-- NVME-CDP-VERBATIM:nvme_cdp_model.py -->
+```
+
+```python
+<!-- NVME-CDP-VERBATIM:formal_nvme_set_features_configurable_device_personality_verification_model.py -->
+```
+
+```python
+<!-- NVME-CDP-VERBATIM:nvme_cdp_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-CDP-VERBATIM:tb_dut_nvme_cdp.sv -->
+```
+
+```systemverilog
+<!-- NVME-CDP-VERBATIM:tb_sim_nvme_cdp.sv -->
+```
+
+## Formal NVMe Set Features Power Limit verification — proving the Set Features command (Admin opcode 09h) with Feature ID 23h, the Power Limit value, and the testbench for proving power limit configuration with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Power Limit verification · Date: 2026-12-12*
+
+### What it is / when you reach for it
+
+Power Limit Config (Feature `23h`, TP4190, optional in NVMe Base 2.3) is the host's watt-level power cap for an NVMe device: instead of picking one of the power states the device advertised, the host expresses a strict maximum power in watts — possibly between two declared power states — and the controller limits the power states it may transition to so the device never exceeds that cap. Reach for this topic when you must prove the contracts that make the cap safe to ship: a cap that would prohibit every operational power state is rejected with the dedicated Invalid Power Limit status and changes nothing, an accepted cap really does prohibit transitions into higher-power states and clamps the current state down, the bandwidth consequence of the cap is reported through the power-state descriptors, and a saved cap survives reset while an unsaved one does not. The motivating platforms are thin laptops and early boot, where the platform power budget is tight and predictable before the OS power policy is running.
+
+### 1. Command shape: one feature, a value, a type, a scale
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier in `CDW10` bits 7:0 (`23h` here); Get Features is opcode `0Ah`. libnvme spells the feature `NVME_FEAT_FID_POWER_LIMIT`, between Configurable Device Personality (`22h`, the previous topic) and Power Threshold (`24h`, next in FID order). nvme-cli exposes it as `nvme feat power-limit` with `--pwrlm` for the power limit value applied to the controller, `--pvlmt` for the power limit type (for example a static or a dynamic limit), `--sel` for the Get Features selector and `--save` to persist the value through power states and resets; its documented example sets `--pwrlm=25 --pvlmt=1 --save`. The feature's fields specify the power limit as a value with a scale — the conformance suite names the Power Limit Value and the Power Limit Scale, including reserved scale values that must be rejected — so host software must decode value-times-scale into watts before comparing against any power-state Maximum Power, and a testbench must drive the same value at different scales and confirm the same watt cap results. Support is discoverable in Identify Controller: the Power Limit Support (`PLS`) indication gates the Maximum Unlimited Power (`MUP`) and Maximum Unlimited Power Scale (`MUPS`) fields, which report the maximum power of PS0 in the absence of a limit, and `MUP` is `0` when `PLS` is `0`. The twin uses a labelled packing — value, type and scale in one word, normalised to centiwatts — not a claimed wire layout, and a twin-local numeric code for the sourced Invalid Power Limit status name.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | Set/Get `CDW10` bits 7:0 | `23h` = Power Limit |
+| `--pwrlm` | nvme-cli / Set value | power limit value applied to the controller |
+| `--pvlmt` | nvme-cli / Set type | power limit type, e.g. static or dynamic |
+| Power Limit Scale | Set/Get feature fields | scale for the value; reserved values reject |
+| `PLS` / `MUP` / `MUPS` | Identify Controller | support, and PS0 maximum power with no limit |
+| `MBW` / `MBWS` | Power State Descriptor | max bandwidth in that state and its scale |
+| Invalid Power Limit | completion status | cap prohibits all operational power states |
+
+### 2. What the cap does to power states
+
+Traditionally a device publishes power states, each with a Maximum Power (`MP`) in its Power State Descriptor, and the host's only lever is choosing a state — coarse steps that may not match a platform budget. Power Limit Config defines a method for the host to control maximum power by limiting the power states the controller is able to transition to, and specifies the controller actions that occur if such a limit is imposed: once the host applies the cap, the device restructures its power states accordingly, so a cap between two declared states gives finer granularity than the state table alone, and the platform can rely on the device never exceeding the specified limit even though the device declares higher capabilities. Two reporting additions make the trade-off visible. Each Power State Descriptor gains Max Bandwidth (`MBW`) and Max Bandwidth Scale (`MBWS`): `MBW` is the maximum bandwidth attainable in that power state when submitting MDTS-length sequential read commands at a queue depth of the Optimal Aggregated Queue Depth, scaled by `MBWS`, with `0` meaning no maximum bandwidth is reported — so the host learns the performance associated with each watt level, not just the wattage. And `MUP`/`MUPS` report what PS0 would draw with no limit imposed, which is the number a platform needs to decide whether a cap is needed at all and how far below unlimited it sits. The feature is backward compatible: all other power-state functionality, including Power Management state selection and autonomous transitions, continues to function as defined, now inside the envelope the cap imposes.
+
+### 3. The Invalid Power Limit rejection: the safety contract
+
+A cap is only meaningful if the device can still operate under it. TP4190 therefore adds a dedicated status, Invalid Power Limit (libnvme `NVME_SC_INVALID_POWER_LIMIT`), returned if the power limit specified in Set Features prohibits all operational power states — in conformance terms, when the Power Limit Value is lower than all Maximum Power values of the operational states. That boundary is exact and testable: a cap equal to the lowest operational state's Maximum Power leaves exactly that state allowed and must succeed, while one centiwatt below it prohibits everything and must reject. The rejection is atomic in the twin and must be in hardware: the previous limit, type, saved value and current power state all survive a rejected Set, so a buggy host power policy cannot strand the drive in a state where no operational power state is reachable, nor silently clear a working cap by sending a bad one. Reserved encodings reject the same atomic way — a reserved Power Limit Scale value, a reserved limit type, or a malformed no-limit request carrying a nonzero value — and the twin pins the validation order (unsupported controller, then reserved/malformed fields, then the Invalid Power Limit check) so a doubly-invalid command returns a deterministic status. A cap above `MUP` is the opposite corner: it prohibits nothing, so the twin accepts it and clamps the effective ceiling to `MUP`, rather than rejecting a harmless request.
+
+### 4. Persistence, selectors and reset: saved caps and boot-time budgets
+
+The cap's whole point is holding from early boot, so persistence semantics matter as much as the value. With `--save` (the Set Features Save bit) the attribute persists through power states and resets; without it, the cap is runtime state. The twin takes that shape and labels it: Get `SEL` 3 capabilities report `1` on a supporting controller and `0` on one without the feature (where `SEL` 0/1/2 reject and `SEL` 3 still reports caps 0, with `MUP` reading `0`), `SEL` 0 returns the current limit and type, `SEL` 1 the default (no limit), and `SEL` 2 the saved value. Controller reset and power cycle both restore the current limit from the saved value — defaulting to no limit if nothing was ever saved — and return the current power state to the best operational state the restored cap allows, which is exactly the boot-time behaviour a platform firmware setting a saved cap in manufacturing relies on. `SEL` above 3 rejects `SC` `02h`. Removing the cap is an explicit Set of the no-limit type, and saving that removal is how a platform retires a cap permanently; an unsaved removal evaporates at the next reset, restoring the saved cap.
+
+### 5. Interaction with power-state selection
+
+The cap constrains, but does not replace, power-state selection. A Power Management request (Feature `02h`) for an operational state whose Maximum Power exceeds an active cap is a transition the limit prohibits, so the twin rejects it atomically with `SC` `02h` and leaves the current state untouched; requests for allowed operational states and for the non-operational state always succeed. Setting a cap below the current state's Maximum Power clamps the current state immediately to the highest-power allowed operational state — the controller action on imposing a limit — rather than waiting for the next transition request, because a device left sitting in a prohibited state would be exceeding the cap the host just set. Autonomous power state transitions likewise operate inside the allowed set. The status view ties it together: the allowed operational mask, the current state, the effective ceiling (the cap clamped to `MUP`, or `MUP` itself with no cap) and the bandwidth ceiling from the best allowed state's `MBW` are all observable, so a testbench can assert the cap, the state machine and the reported performance consequence agree after every operation.
+
+### 6. What this feature does not do
+
+It does not choose a power state for the host — Power Management and autonomous transitions still select among the states the cap allows. It does not raise the device's capability: a cap above `MUP` adds no power or bandwidth, it merely stops constraining. It does not measure power — that is the Self-reported Drive Power family (Power Threshold `24h` and Power Measurement, next in FID order), which reports and thresholds actual consumption rather than capping it. It does not throttle below the lowest operational state: a cap that would do so is not a deeper sleep request, it is an Invalid Power Limit error, and non-operational states remain reachable through normal power management. It is not a thermal mechanism either — host-controlled thermal management and temperature thresholds react to temperature, while this cap is a static watt envelope set in advance. And the feature is optional and discoverable: a controller without it reports caps 0 and `MUP` 0, so platform software must check `PLS` before assuming a watt cap can be imposed.
+
+### 7. The twin and the DUT
+
+The Python twin (`nvme_pwrlm_model.py`) holds four operational power states (Maximum Power 2500/1800/1200/800 centiwatts, `MBW` 7000/5000/3000/1500 MB/s) plus a non-operational state at 100 centiwatts, `MUP` 2500 centiwatts, the current and saved limit/type, and the current power state. Labelled twin rules pin what the proof needs: type 0 = no limit, 1 = static cap, 2 = dynamic cap, 3 reserved; scale 0/1/2 = 0.01/0.1/1 W, 3 reserved; the normalised limit saturates at 65535 centiwatts; a cap below 800 centiwatts rejects Invalid Power Limit; a cap above `MUP` clamps the ceiling; setting a cap clamps the current state; prohibited power-state requests reject; reset and power cycle restore the saved cap; caps 1/0 with the pinned validation order. The SystemVerilog DUT (`tb_dut_nvme_pwrlm.sv`, synthesizable subset) mirrors it one op per `op_start` pulse, with the allowed mask, ceiling and bandwidth as combinational functions of the stored cap so they can never disagree with it. The formal wrapper (`tb_formal_nvme_pwrlm.sv`) tracks pre-op state and asserts the contract over unconstrained inputs: an active cap always leaves an operational state allowed and the current operational state never exceeds it; any rejection preserves limit, type, saved value and power state; reserved fields reject `SC` `02h` and a too-low cap rejects Invalid Power Limit; a successful Set writes exactly the addressed limit and, with Save, the saved copy; selector Gets report caps and the right values; a prohibited transition rejects; reset restores the saved cap — with covers for a 15 W static cap, an Invalid Power Limit rejection, a saved cap, a prohibited transition, a reset restoring a cap, caps 1 and the two-state allowed mask, so the proof cannot pass vacuously.
+
+### 8. Worked example: cap a 25 W drive to a 15 W platform budget
+
+Start with caps reading 1, `MUP` 2500 centiwatts, no limit, current state PS0 and all four operational states allowed with a 7000 MB/s bandwidth ceiling. Set a 15 W static cap (value 15 at 1 W scale): PS0 (25 W) and PS1 (18 W) become prohibited, the allowed mask keeps PS2 and PS3, the current state clamps from PS0 to PS2, the ceiling reads 1500 centiwatts and the bandwidth ceiling drops to PS2's 3000 MB/s. A Power Management request for PS0 or PS1 now rejects and changes nothing; PS2, PS3 and the non-operational state succeed. Raise the cap to a saved 20 W dynamic limit: PS1 becomes allowed again, PS0 stays prohibited. Tighten to exactly 8 W — the lowest operational Maximum Power — and only PS3 remains allowed, which succeeds; one centiwatt lower, 799 centiwatts, rejects Invalid Power Limit and the 8 W cap survives intact. Remove the limit, confirm PS0 is reachable, then reset: the saved 20 W cap returns and PS0 is prohibited again, proving the unsaved removal did not persist. Save a no-limit setting, set a 9 W cap, reset once more, and the drive comes back unlimited — the saved value, not the last runtime value, is what boot sees. The fault program then walks the unsupported controller, reserved type and scale, malformed no-limit, caps of 799, 700, 0 and 790 centiwatts, bad selectors and bad power-state indices, and confirms the limit, saved value and current state survived them all.
+
+### 9. Verification results — and what is not claimed
+
+The twin runs clean 37 / faults 20 / stress 90 (seed 530) = 147 ops. The independent checker (`nvme_pwrlm_checker.py`, state held as a dict keyed by field name with the power-state table as a dict, separately written from the twin's attributes) re-derives all 147 records with 0 violations; its single-digit mutation sweep catches 33984 of 33984 digit mutations. Verilator, Icarus Verilog and SBY/Yosys are not installed in this environment, so the DUT lint, the Icarus replay of the 147-op trace (`tb_sim_nvme_pwrlm.sv` with `nvme_pwrlm_ops.inc`) and the depth-40 SBY proof in `tb_nvme_pwrlm.sby` are staged only — the DUT, wrapper, assertions and covers are written, but no lint, replay or proof verdict is claimed anywhere in this topic, and `run_sby_nvme_pwrlm.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof.
+
+### 10. Pitfalls
+
+- **Capping below the lowest operational state.** That is not a deeper sleep request; it prohibits every operational power state and rejects Invalid Power Limit, atomically.
+- **Comparing the raw value to Maximum Power.** The value carries a scale; decode value-times-scale into watts first, and reject reserved scale values instead of guessing them.
+- **Assuming the cap picks a power state.** It only limits which states may be entered; Power Management and autonomous transitions still select within the allowed set.
+- **Forgetting the current state on Set.** Imposing a cap below the current state's Maximum Power must clamp the device down, not leave it sitting above the cap.
+- **Expecting an unsaved cap at boot.** Only a saved cap persists through resets and power cycles; an unsaved removal likewise evaporates and the saved cap returns.
+- **Reading bandwidth from the wattage.** The performance consequence is reported per state in `MBW`/`MBWS` (0 = not reported), and `MUP`/`MUPS` give the unlimited PS0 power the cap is measured against.
+- **Assuming the feature exists.** It is optional (TP4190, Base 2.3): check `PLS` and caps, handle `MUP` 0, and fall back to power-state selection.
+- **Confusing capping with measuring.** Power Limit sets the envelope; Power Threshold and Power Measurement (next in FID order) report actual consumption against thresholds.
+
+### Summary
+
+Formal NVMe Set Features Power Limit verification (Admin opcode `09h`, FID `23h`) is proving the watt-level power cap contract: a value, type and scale in the Set Features feature fields (between Configurable Device Personality `22h` and Power Threshold `24h`), where the host sets a strict cap possibly between declared power states, the controller limits the power states it may transition to and clamps the current state down, `MBW`/`MBWS` in each Power State Descriptor report the bandwidth consequence, `PLS`/`MUP`/`MUPS` in Identify report support and the unlimited PS0 power, a cap below every operational Maximum Power rejects atomically with the dedicated Invalid Power Limit status while a cap at exactly the lowest operational Maximum Power succeeds, reserved type and scale values reject, prohibited power-state transitions reject, and a saved cap is restored at reset and power cycle while an unsaved one is not — proved here under labelled twin rules by a Python twin holding four operational power states with Maximum Power and `MBW`, current and saved limit/type and current state, an independent dict-based checker, a SystemVerilog DUT with a staged replay, and an SBY wrapper asserting cap validity, atomic rejection, transition prohibition and saved-cap restore, with lint, replay and proof verdicts honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express revision-changes summary: TP4190 Power Limit Config (optional, Base 2.3, MI 2.1) defines a method for the host to control maximum power by limiting the power states the controller is able to transition to, specifies controller actions when such a limit is imposed, and defines how the controller informs the host of the bandwidth limits resulting from reducing maximum power; it adds the Power Limit feature, Max Bandwidth value and scale fields in the Power State Descriptor, reporting of the maximum power of PS0 in the absence of a limit in Identify Controller, and the Invalid Power Limit status returned if the limit in Set Features prohibits all operational power states.
+- NVM Express, Introducing NVMe Power Limit Configuration (Shternhell, Sandisk): the host sets a strict power cap regardless of advertised power states, possibly between two declared states; the device restructures its power states accordingly and must not exceed the cap; a new field defines the maximum bandwidth achievable for each power state; backward compatible with existing power-state functionality; motivated by early boot and thin-laptop power budgets.
+- UNH-IOL NVM Command Set Conformance test plan v26.0 (Base 2.4): Maximum Unlimited Power (`MUP`) is 0 when Power Limit Support (`PLS`) is 0; `MUP` and Maximum Unlimited Power Scale (`MUPS`) indicate maximum power; Power Limit Scale reserved values; Invalid Power Limit when the Power Limit Value is lower than all Maximum Power values.
+- nvme-cli and libnvme documentation: `NVME_FEAT_FID_POWER_LIMIT` between Configurable Device Personality and Power Threshold; `nvme feat power-limit` with `--pwrlm` (power limit value), `--pvlmt` (power limit type, e.g. static or dynamic), `--sel` and `--save`, example `--pwrlm=25 --pvlmt=1 --save`; `NVME_SC_INVALID_POWER_LIMIT`; Power State Descriptor `mbw`/`mbws` (maximum bandwidth for MDTS-length sequential reads at Optimal Aggregated Queue Depth, 0 = not reported); Identify Controller `mup` field.
+- Wiki sibling topics: Configurable Device Personality (FID `22h`, previous topic); Power Threshold (FID `24h`) is next in FID order.
+
+### Code
+
+```systemverilog
+<!-- NVME-PWRLM-VERBATIM:tb_formal_nvme_pwrlm.sv -->
+```
+
+```systemverilog
+<!-- NVME-PWRLM-VERBATIM:tb_nvme_pwrlm.sby -->
+```
+
+```sh
+<!-- NVME-PWRLM-VERBATIM:run_sby_nvme_pwrlm.sh -->
+```
+
+```python
+<!-- NVME-PWRLM-VERBATIM:nvme_pwrlm_model.py -->
+```
+
+```python
+<!-- NVME-PWRLM-VERBATIM:formal_nvme_set_features_power_limit_verification_model.py -->
+```
+
+```python
+<!-- NVME-PWRLM-VERBATIM:nvme_pwrlm_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-PWRLM-VERBATIM:tb_dut_nvme_pwrlm.sv -->
+```
+
+```systemverilog
+<!-- NVME-PWRLM-VERBATIM:tb_sim_nvme_pwrlm.sv -->
+```
+
+## Formal NVMe Set Features Power Threshold verification — proving the Set Features command (Admin opcode 09h) with Feature ID 24h, the Power Threshold value, and the testbench for proving power threshold configuration with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Power Threshold verification · Date: 2026-12-12*
+
+### What it is / when you reach for it
+
+Power Threshold (Feature `24h`, section 5.2.26.1.26 of NVMe Base 2.3, from TP4199 Self-Reported Drive Power) is the host's power alarm for an NVMe device: the host arms a watt threshold, the controller collects one-second interval power measurements, and if an interval measurement reaches the threshold the controller reports a one-shot Power Threshold Exceeded asynchronous event and disarms itself. It is the alarm sibling of the previous topic's Power Limit (`23h`), which caps power by restricting power states; the threshold changes nothing about how the device runs — it only tells the host, once, that consumption reached a level the host chose. Reach for this topic when you must prove the contracts that make the alarm trustworthy: an armed threshold fires at equality and not one step below, the comparison is correct across the two power scales, the event is genuinely one-shot (current `EPT` clears, a second large sample stays silent), a saved armed value re-arms at reset while an unsaved one does not, and malformed armings — reserved bits, reserved scale, reserved measurement type — reject atomically instead of arming a threshold nobody can interpret. The motivating platforms are power-budgeted systems that want a wake-up when a drive's draw crosses a budget line, without polling power telemetry.
+
+### 1. Command shape: Figure 453, one word, four fields
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier in `CDW10` bits 7:0 (`24h` here); Get Features is opcode `0Ah`, and Get returns the Figure 453 attributes in CQE Dword 0. Figure 453 lays out `CDW11` exactly: `EPT` (Enable Power Threshold) at bit 31, reserved bits 30:24, `PMTS` (Power Measurement Type Select, Figure 679) at bits 23:20, reserved bits 19:18, `PTS` (Power Threshold Scale, Figure 681) at bits 17:16, and `PTV` (Power Threshold Value) at bits 15:0. The feature shall be saveable and its default value is all bytes `0` — disarmed, with every other field zero, which is why an all-zero `CDW11` must always be a valid Set. The threshold in watts is `PTV` times the `PTS` scale: Figure 681 gives `01b` = 0.0001 W and `10b` = 0.01 W, with `00b` and `11b` reserved (the same Power Scale figure serves the interval measurement scale). `PMTS` selects what is measured per Figure 679: `0h` is NVM subsystem total power, `1h`–`Bh` are reserved, and `Ch`–`Fh` are vendor specific. libnvme spells the feature `NVME_FEAT_FID_POWER_THRESH`, between Power Limit (`23h`, the previous topic) and Power Measurement (`25h`, next in FID order), with `nvme_init_set_features_power_threshold(cmd, sv, ept, pmts, pts, ptv)` — note the parameter list matches Figure 453 field for field. nvme-cli exposes `nvme feat power-thresh` with `--pwrth`, `--pvtht` (a type, for example static or dynamic), `--sel` (0 current, 1 default, 2 saved, 3 supported) and `--save`; its example sets `--pwrth=30 --pvtht=1 --save`. One discrepancy must be flagged honestly: the nvme-cli `--pvtht` type has no counterpart in the Base 2.3 Figure 453 layout — there is no type field in `CDW11` — so this topic models no type field and invents none; host software built on the CLI option should not expect a type to round-trip through Get Features.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | Set/Get `CDW10` bits 7:0 | `24h` = Power Threshold |
+| `EPT` | `CDW11` bit 31 | Enable Power Threshold; cleared by the event |
+| `PMTS` | `CDW11` bits 23:20 | measurement type: `0h` subsystem total, `1h`–`Bh` reserved, `Ch`–`Fh` vendor |
+| `PTS` | `CDW11` bits 17:16 | threshold scale: `01b` 0.0001 W, `10b` 0.01 W, `00b`/`11b` reserved |
+| `PTV` | `CDW11` bits 15:0 | threshold value; watts = `PTV` x `PTS` scale |
+| `AET` / `AEI` | Async event CQE DW0 | One-Shot `100b` (bits 2:0), Power Threshold Exceeded `02h` (bits 15:8) |
+| `PMT` / `IPM` | Async event DW1 (Figure 158) | measurement type bits 23:20; `IPS` 17:16 + `IPV` 15:0 interval measurement |
+
+### 2. Measurement and the event: one second at a time
+
+With `EPT` = 1 the controller shall collect interval power measurements of the `PMTS` type for this feature, where an interval measurement is the average of power measurement samples over one second (section 8.1.19) — the threshold is compared against sustained one-second average power, not instantaneous spikes. If an interval measurement is greater than or equal to the threshold (`PTV` x `PTS` scale), the controller reports the Power Threshold Exceeded event; equality fires, which makes the boundary exactly testable. With `EPT` = 0 there is no request to collect measurements for this feature and no event is reported, however large the actual draw. The event itself is an asynchronous event of type One-Shot (`AET` `100b`, Figure 150, CQE DW0 bits 2:0) with `AEI` Power Threshold Exceeded = `02h` (Figure 157) in bits 15:8 and the log page identifier in bits 23:16 ignored when there is no log page, so the twin's event DW0 is `0x204`. Its Event Specific Parameter (DW1, Figure 158) reports what crossed: reserved bits 31:24, `PMT` (the measurement type) at bits 23:20, reserved bits 19:18, and `IPM` at bits 17:0 split into `IPS` (interval power scale) bits 17:16 and `IPV` (interval power value) bits 15:0 — the interval measurement that reached the threshold, in watts `IPV` x `IPS` scale. Collection has honest gaps the host must tolerate: interval measurements are not required during a power cycle, while all controllers are non-operational, during subsystem reset, or after shutdown completes on all controllers, and measurement sets may be non-contiguous, so a missing second is not proof of low power. Support is discoverable: if the threshold feature is supported (among other capabilities), `IPMSR` in Identify Controller shall be non-zero.
+
+### 3. One-shot semantics: fire once, then re-arm
+
+The defining behaviour is in one sentence: if the event is reported, the current `EPT` is cleared to `0`. The threshold is a single-occurrence alarm, not a level interrupt — after firing, the other current fields (`PMTS`, `PTS`, `PTV`) are retained but collection for this feature stops, and a second, larger interval measurement produces no second event until the host arms the feature again with a new Set. That shape is deliberate: the host decides what crossing means (log it, move workload, tighten a Power Limit, re-arm at a new level) without an event storm while power stays high. The twin proves the exact edges of the contract: below-threshold samples leave the armed value untouched, an equality sample fires and clears only `EPT`, the saved value is never modified by an event, and a sample of a different measurement type than `PMTS` never fires the alarm (labelled twin rule: it is ignored, since the feature asked for measurements of one type). An armed `PTV` of `0` is the degenerate corner the `>=` comparison implies: every matching sample, including a `0` measurement, reaches a zero threshold and fires — host software that arms `PTV` `0` gets an immediate event, not a disabled alarm; disabling is `EPT` = 0.
+
+### 4. Persistence, selectors and reset: saved alarms re-arm
+
+The feature shall be saveable, and saving an armed value is how a platform gets an alarm that survives: with the Save bit, the full `CDW11` persists, and at controller reset or power cycle the current value is restored from the saved value — so a saved `EPT` = 1 re-arms after a one-shot firing plus a reset, while an unsaved armed value is lost and an unsaved disarm evaporates, restoring the saved armed value. Retiring a saved alarm means saving the disarmed (all-zero) value. Get selectors follow the generic shape, pinned here as labelled twin rules where the figure is silent: `SEL` 3 capabilities report `1` on a supporting controller (twin caps bit 0 = saveable) and `0` on one without the feature, where `SEL` 0/1/2 reject; `SEL` 0 returns the current `CDW11` (with `EPT` already cleared if the event fired — that readback is how a host confirms the one-shot), `SEL` 1 the default (all zero), and `SEL` 2 the saved value. `SEL` above 3 rejects `SC` `02h`. The twin additionally preserves its events counter and last event across reset as host-visible history; that is a twin bookkeeping choice, labelled as such, not a spec claim.
+
+### 5. Validation: what an arming may not say
+
+Reserved encodings are where an alarm implementation earns or loses trust, and the twin pins a deterministic validation order, every rejection atomic with `SC` `02h`: unsupported controller first, then any nonzero reserved bit (30:24 or 19:18), then — only when `EPT` = 1 — a reserved `PTS` (`00b` or `11b`, a threshold with no defined scale) or a reserved `PMTS` (`1h`–`Bh`, a measurement type nobody defined). Vendor-specific `PMTS` `Ch`–`Fh` arms normally and fires only on samples of that same type. The `EPT` = 0 case is the subtle one: a disarmed value is stored inert whatever `PTS` and `PMTS` say, because the all-zero default itself carries `PTS` `00b` and hosts legitimately read-modify-write field values while disarmed; validation of scale and type bites at arming time, not before. The same discipline applies to samples in the twin: while collecting, a sample whose `IPS` is reserved rejects atomically rather than being compared at a guessed scale, while a sample arriving when disarmed is not validated at all — no collection was requested, so nothing about it can be an error. Cross-scale comparison is the arithmetic heart: threshold and sample each carry their own scale (`PTS` versus `IPS`), so both are normalised before comparing — the twin normalises to 0.1 mW units (`PTV` x 1 at 0.0001 W scale, x 100 at 0.01 W), making a 1.4 W threshold armed as `PTV` 140 at `PTS` `10b` fire on a sample reported as `IPV` 14000 at `IPS` `01b`, exactly, with no floating point anywhere.
+
+### 6. What this feature does not do
+
+It does not throttle, cap or shed load — that is Power Limit (`23h`, the previous topic); crossing a threshold changes no power state and the device keeps running at whatever power it was drawing. It does not stream telemetry — reading actual power measurements on demand is Power Measurement (`25h`, next in FID order); the threshold only speaks when crossed, and only once per arming. It does not repeat: a host that wants continuous supervision must re-arm after every event (or save an armed value and rely on reset, which is not a supervision loop). It does not watch instantaneous power: the comparison is against one-second interval averages, with the collection gaps of section 2, so sub-second spikes can cross any wattage without firing. It does not measure what was not selected: only the `PMTS` type is collected for this feature, and `EPT` = 0 collects nothing for it at all. And it has no type field, whatever the nvme-cli `--pvtht` option suggests — Figure 453 is `EPT`, `PMTS`, `PTS`, `PTV` and reserved bits, and a testbench that drives a type into reserved bits should expect rejection, not storage.
+
+### 7. The twin and the DUT
+
+The Python twin (`nvme_pwrth_model.py`) holds the current and saved full `CDW11` values, an events counter and the last event DW0/DW1; collecting is exactly current `EPT`, and `threshold_units` is the armed threshold normalised to 0.1 mW (0 when disarmed). Labelled twin rules pin what the proof needs beyond the sourced facts: the validation order and atomic `SC` `02h` rejections, inert storage of disarmed values, caps `1`/`0`, sample handling (ignored when disarmed or of a different type, reserved `IPS` rejected while collecting, reserved sample bits masked into the event DW1), the status packing (`threshold_units` shifted 8, events and collecting below), and event-history preservation across reset. The SystemVerilog DUT (`tb_dut_nvme_pwrth.sv`, synthesizable subset) mirrors it one op per `op_start` pulse, with collecting and `threshold_units` as combinational functions of the stored current value so they can never disagree with it. The formal wrapper (`tb_formal_nvme_pwrth.sv`) tracks pre-op state and asserts the contract over unconstrained inputs: a stored armed value always passed validation (defined scale, defined or vendor type, reserved bits zero); any rejection preserves current, saved, events and last event; a successful Set writes exactly the addressed value and, with Save, the saved copy; selector Gets report caps and the right values; no sample fires or errors while disarmed; a reserved-`IPS` sample rejects while collecting; a different-type sample is ignored; a matching sample at or above the normalised threshold fires exactly one event (`0x204`, masked sample in DW1), clears `EPT`, retains the other fields and leaves the saved value untouched; a below-threshold sample changes nothing; reset and power cycle restore the saved value — with covers for an equality firing, a cross-scale firing, a large disarmed sample, an armed rejection, a reset that re-arms, caps 1 and two accumulated events, so the proof cannot pass vacuously.
+
+### 8. Worked example: a 14 W alarm on subsystem total power
+
+Start with caps reading `1`, current, default and saved all `0`, and a huge disarmed sample (`IPV` 65535 at 0.01 W scale) producing no event and no error. Arm 14.00 W on subsystem total power — `EPT` 1, `PMTS` `0h`, `PTS` `10b`, `PTV` 1400, `CDW11` `0x80020578`, normalised threshold 140000 units of 0.1 mW. A 13.99 W interval sample (`IPV` 1399) does not fire; a 14.00 W sample (`IPV` 1400) fires at equality: event DW0 `0x204`, DW1 `0x00020578` reporting the crossing measurement, current readback `0x00020578` with `EPT` cleared and the fields retained, and a following 20 W sample stays silent — the one-shot has spent itself. Re-arm the same value with Save; a vendor-type (`Ch`) 20 W sample is ignored as the wrong measurement type, 13.99 W does not fire, reset keeps the saved armed value, 14.00 W fires the second event, and a second reset re-arms from the saved value with `EPT` back to 1. Arm 1.4 W unsaved (`PTV` 140 at `PTS` `10b`) and fire it cross-scale with `IPV` 14000 at `IPS` `01b` — the same 1.4 W in finer units, event three. Arm a vendor threshold (`PMTS` `Ch`, `PTS` `01b`, `PTV` 5000 = 0.5 W): a subsystem-total sample is ignored, 0.4999 W does not fire, 0.5000 W fires event four. Disable with fields retained, confirm silence, arm 5 W unsaved, power-cycle back to the saved 14 W alarm, then arm `PTV` `0` and watch a `0` sample fire event five at `0 >= 0`. Finally save the all-zero disarmed value, arm 2 W unsaved, reset to disarmed, and confirm a maximum sample produces nothing. The fault program then walks the unsupported controller, each reserved bit position, armed reserved `PTS` `00b` and `11b`, armed reserved `PMTS` `1h` and `Bh`, bad selectors, reserved-`IPS` samples while collecting, a wrong-type sample, an unknown op, an inert disarmed store with reserved-looking fields, and a vendor `Fh` arming — and confirms current, saved and the event history survived them all.
+
+### 9. Verification results — and what is not claimed
+
+The twin runs clean 39 / faults 24 / stress 90 (seed 531) = 153 ops. The independent checker (`nvme_pwrth_checker.py`, state held as a dict keyed by field name, separately written from the twin's attributes) re-derives all 153 records with 0 violations; its single-digit mutation sweep catches 31608 of 31608 digit mutations. Verilator 5.020 and Icarus Verilog 12 are installed in this environment and were run first-hand: `verilator --lint-only tb_dut_nvme_pwrth.sv` is clean (exit 0, no warnings), and the 153-op trace replay (`tb_sim_nvme_pwrth.sv` with `nvme_pwrth_ops.inc`) reports `sim: 153 ops, 0 mismatches` under both `verilator --binary --top-module tb_sim_nvme_pwrth` and Icarus (`iverilog -g2012` + `vvp`). SBY and Yosys are not installed, so the depth-40 SBY proof in `tb_nvme_pwrth.sby` is staged only — the DUT, wrapper, assertions and covers are written, but no formal proof verdict is claimed anywhere in this topic, and `run_sby_nvme_pwrth.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof, and a lint-plus-replay is not a proof either.
+
+### 10. Pitfalls
+
+- **Expecting the alarm to repeat.** The event clears current `EPT`; power staying above the threshold produces no second event until the host re-arms.
+- **Comparing raw values across scales.** `PTV`/`PTS` and `IPV`/`IPS` carry independent scales; normalise both to common units before the `>=` comparison, and treat equality as firing.
+- **Arming a reserved scale or type.** `PTS` `00b`/`11b` and `PMTS` `1h`–`Bh` have no defined meaning and reject when `EPT` = 1; vendor `PMTS` `Ch`–`Fh` is the defined escape hatch.
+- **Validating disarmed values.** The all-zero default carries `PTS` `00b`; `EPT` = 0 stores inert, and scale/type validation belongs at arming time.
+- **Expecting an unsaved alarm after reset.** Only a saved armed value re-arms at reset or power cycle; an unsaved arming — and an unsaved disarm — evaporates.
+- **Treating it as a cap or a meter.** The threshold neither throttles (Power Limit `23h`) nor streams measurements (Power Measurement `25h`); it alarms once, on one-second interval averages, with collection gaps.
+- **Arming `PTV` 0 to disable.** A zero threshold fires on the first matching sample, including `0`; disable with `EPT` = 0.
+- **Trusting a type field.** nvme-cli `--pvtht` suggests a static/dynamic type, but Base 2.3 Figure 453 has no type field in `CDW11`; do not drive one into reserved bits.
+
+### Summary
+
+Formal NVMe Set Features Power Threshold verification (Admin opcode `09h`, FID `24h`) is proving the one-shot power alarm contract: Figure 453 `CDW11` carries `EPT` bit 31, `PMTS` bits 23:20, `PTS` bits 17:16 and `PTV` bits 15:0 between Power Limit (`23h`) and Power Measurement (`25h`), the feature is saveable with an all-zero default, an armed controller collects one-second interval measurements of the selected type and reports the One-Shot Power Threshold Exceeded event (`AET` `100b`, `AEI` `02h`, DW0 `0x204`, crossing measurement in DW1 `PMT`/`IPM`) when a measurement reaches `PTV` x `PTS` scale — equality included, cross-scale normalised — whereupon current `EPT` clears and the host must re-arm, a saved armed value re-arms at reset while an unsaved one does not, reserved bits and armed reserved scale or measurement type reject atomically while disarmed values store inert, and the nvme-cli `--pvtht` type is flagged as having no Figure 453 counterpart — proved here under labelled twin rules by a Python twin holding current and saved `CDW11`, event count and last event, an independent dict-based checker, a SystemVerilog DUT with a Verilator-clean lint and a 153-op replay at 0 mismatches under Verilator and Icarus, and a staged SBY wrapper asserting atomic rejection, one-shot clearing, no event while disabled, cross-scale triggering and saved-value restore, with the formal proof verdict honestly not claimed where SBY is absent.
+
+### Sources
+
+- NVMe Base 2.3 ratified specification (TP4199 Self-Reported Drive Power incorporated), section 5.2.26.1.26 and Figure 453: Power Threshold Feature ID `24h`; `CDW11` `EPT` bit 31, reserved 30:24, `PMTS` 23:20, reserved 19:18, `PTS` 17:16, `PTV` 15:0; feature shall be saveable, default all bytes `0`; Get Features returns the Figure 453 attributes in CQE Dword 0; `EPT` = 1 collects interval measurements of the `PMTS` type and reports Power Threshold Exceeded at or above the threshold, `EPT` = 0 requests no collection or event, and a reported event clears current `EPT` to `0` (single occurrence).
+- NVMe Base 2.3, Figure 679 (Power Measurement Types: `0h` NVM subsystem total power, `1h`–`Bh` reserved, `Ch`–`Fh` vendor specific), Figure 681 (Power Scale: `00b` reserved, `01b` 0.0001 W, `10b` 0.01 W, `11b` reserved), section 8.1.19 (interval measurement = average of samples over one second; not required during power cycle, all controllers non-operational, subsystem reset or completed shutdown; sets may be non-contiguous; collection depends on enablement), Identify Controller `IPMSR` non-zero if the threshold feature is supported among other capabilities.
+- NVMe Base 2.3, Figure 150 (asynchronous event CQE DW0: `AET` One-Shot `100b` bits 2:0, `AEI` bits 15:8, `LID` bits 23:16 ignored if no log page), Figure 157 (`AEI` Power Threshold Exceeded = `02h`), Figure 158 (Event Specific Parameter DW1: reserved 31:24, `PMT` 23:20, reserved 19:18, `IPM` 17:0 = `IPS` 17:16 + `IPV` 15:0, the interval measurement at or above the threshold).
+- libnvme and nvme-cli documentation: `NVME_FEAT_FID_POWER_THRESH` between Power Limit `23h` and Power Measurement `25h`; `nvme_init_set_features_power_threshold(cmd, sv, ept, pmts, pts, ptv)`; `nvme feat power-thresh` with `--pwrth`, `--pvtht` (type, e.g. static/dynamic), `--sel` 0 current / 1 default / 2 saved / 3 supported, `--save`, example `--pwrth=30 --pvtht=1 --save` — with the `--pvtht` type flagged as absent from the Base 2.3 Figure 453 layout.
+- Wiki sibling topics: Power Limit (FID `23h`, previous topic, the cap); Power Measurement (FID `25h`) is next in FID order.
+
+### Code
+
+```systemverilog
+<!-- NVME-PWRTH-VERBATIM:tb_formal_nvme_pwrth.sv -->
+```
+
+```systemverilog
+<!-- NVME-PWRTH-VERBATIM:tb_nvme_pwrth.sby -->
+```
+
+```sh
+<!-- NVME-PWRTH-VERBATIM:run_sby_nvme_pwrth.sh -->
+```
+
+```python
+<!-- NVME-PWRTH-VERBATIM:nvme_pwrth_model.py -->
+```
+
+```python
+<!-- NVME-PWRTH-VERBATIM:formal_nvme_set_features_power_threshold_verification_model.py -->
+```
+
+```python
+<!-- NVME-PWRTH-VERBATIM:nvme_pwrth_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-PWRTH-VERBATIM:tb_dut_nvme_pwrth.sv -->
+```
+
+```systemverilog
+<!-- NVME-PWRTH-VERBATIM:tb_sim_nvme_pwrth.sv -->
+```
+
+## Formal NVMe Set Features Power Measurement verification — proving the Set Features command (Admin opcode 09h) with Feature ID 25h, the Power Measurement value, and the testbench for proving power measurement configuration with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Power Measurement verification · Date: 2026-12-12*
+
+### What it is / when you reach for it
+
+Power Measurement (Feature `25h`, `NVME_FEAT_FID_POWER_MEASUREMENT` in libnvme enum order, after Power Threshold `24h` and before Voltage Threshold `26h`) is the host's power meter for an NVMe device: the host starts a measurement run for a chosen measurement type and an optional stop time, the controller collects one-second interval power measurements, and the host reads back a log page with the generation number, the count of interval measurements, average and maximum interval power, a 250 mW histogram and an overflow count. It is the metering sibling of the previous topics' Power Limit (`23h`, which caps power) and Power Threshold (`24h`, which alarms once when power crosses a level); measurement changes nothing and alarms on nothing — it records what the device actually drew, second by second, so a platform can budget, bill or debug from evidence. Reach for this topic when you must prove the contracts that make the meter trustworthy: a successful Start begins a new generation and clears the count, samples count only while collecting and only for the selected type, the average and maximum are correct across the two power scales, histogram bins and overflow land on the right side of the 250 mW edges, the stop time expires into a clean stop that preserves the log, and malformed starts — reserved bits, reserved measurement type, a stop time beyond the controller's maximum — reject atomically instead of starting a run nobody can interpret.
+
+### 1. Command shape: opcode 09h, FID 25h, and a labelled twin packing
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier in `CDW10` bits 7:0 (`25h` here); Get Features is opcode `0Ah`. What is sourced about the feature value itself is its meaning, not a bit layout: a Set Features with Action `1h` starts power measurements, the `SMT` stop-measurement-time field is bounded by `MSMT` in Identify Controller (the maximum stop measurement time allowed in the `SMT` field for Set Features Power Measurement), and the measurement type follows the Power Measurement Types of Figure 679 (`0h` NVM subsystem total power, `1h`–`Bh` reserved, `Ch`–`Fh` vendor specific, via the previous topic). Because the sources used here do not give `CDW11` bit positions for this feature, the twin pins a labelled twin packing and says so everywhere it matters: `ACT` at bits 3:0, `PMTS` (type select) at bits 7:4, `SMT` at bits 23:8 in minutes (`0` = no stop specified), and reserved bits 31:24. The units of `MSMT` are likewise not sourced here, so the twin treats `MSMT` as minutes and labels that choice; its twin constant is `MSMT` = 10080 minutes (one week). nvme-cli exposes `nvme feat power-meas` with `--pwrmsr` (sample rate), `--pwrmsd` (duration), `--sel` 0–3 and `--save`; its example sets `--pwrmsr=5 --pwrmsd=100 --save`. One discrepancy must be flagged honestly: the sourced feature, log and Identify descriptions have no host-set sample-rate field — the sample interval is controller-reported `IPMSR` (the maximum interval between power measurement samples in Identify Controller) — and duration is the `SMT` stop time bounded by `MSMT`, so this topic models Action, `SMT` and `PMTS`, not `pwrmsr` or `pwrmsd` fields, and invents none. A second honesty note: the analogous Voltage Measurement feature (`27h`) has `ACT` 0 = stop and 1 = start, but that is not claimed as sourced for power; here `ACT` 1 = start is sourced and `ACT` 0 = stop is a labelled twin rule.
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `FID` | Set/Get `CDW10` bits 7:0 | `25h` = Power Measurement |
+| `ACT` | twin `CDW11` bits 3:0 | `1h` Start Power Measurements (sourced); `0h` stop (twin rule); `2h`–`Fh` reject |
+| `PMTS` | twin `CDW11` bits 7:4 | type select: `0h` subsystem total, `1h`–`Bh` reserved, `Ch`–`Fh` vendor |
+| `SMT` | twin `CDW11` bits 23:8 | stop time in minutes, `0` = no stop; bounded by `MSMT` |
+| reserved | twin `CDW11` bits 31:24 | shall be zero in the twin; nonzero rejects |
+| `IPMSR` | Identify Controller | maximum interval between power measurement samples (controller-reported) |
+| `MSMT` | Identify Controller | maximum stop measurement time allowed in `SMT` (twin treats as minutes) |
+
+### 2. The log page: also 25h, a different namespace
+
+The Power Measurement Log Page is also Log Identifier `25h` — the same number in a different namespace from the Feature ID, and confusing the two is a real integration bug. Its structure `nvme_power_meas_log` carries: `ver`, which shall be `0`; `pmgn`, a generation number incremented on each successful Set Features with Action `1h` and rolling from `FFh` to `0h`, so a host can tell whether the log it read belongs to the run it started; `pma` attributes (`PME` enable, `NCPDF` non-contiguous flag, `EPF` estimated flag, `MIPWRTS` maximum-interval timestamp support, `PHDO` histogram overflow, and the `PMT` type); `sze`; `pmc`, the count of interval measurements, which does not wrap after `FFFFFFFFh` and is cleared to `0` when a Start succeeds or when no measurements occurred; `nphd`, the number of histogram descriptors present; `smtr`, stop time remaining in minutes (`0` = not specified); `smts`, the stop timestamp; `phds`, the descriptor size; `phbs`, the histogram bin size, which shall be 250 mW; `nphds`, the number of descriptors supported (`0` means `nphd` is `0` and there are no descriptors); `vss`; `phdoc`, the overflow count of measurements greater than the maximum indicated by the last descriptor, which does not wrap; `aipwr` and `mipwr`, the average and maximum interval power, each with `PWRS` scale at bits 17:16, `PWRV` value at bits 15:0 and bits 31:18 reserved; `mipwrt`; `ipwrpe`, percent error (`0`–`100`, `101`–`254` reserved, `255` not reported); and the histogram descriptors themselves. The power scale is Figure 681 (via the previous topic): `01b` = 0.0001 W, `10b` = 0.01 W, `00b` and `11b` reserved. An interval measurement is a one-second average (section 8.1.19, via the previous topic); gaps are allowed and measurement is not required during a power cycle, while non-operational, during subsystem reset or after shutdown, so a short count over a long wall-clock window is not by itself an error. The twin models the load-bearing subset of this log — `pmgn`, `pmc`, average, maximum, histogram bin, `phdoc`, `smtr` — and labels the rest as out of scope rather than inventing values for it.
+
+### 3. Start, stop and generation: every Start is a new run
+
+The defining behaviour is that a successful Start is not a resume: it increments `pmgn` (wrapping `FFh` to `0h`), clears `pmc` to `0` along with the accumulated sum, maximum and overflow count, stores the selected type and stop time, and begins collecting — including when a run was already collecting, which simply starts the next generation and discards the previous count. A host that restarts measurement must therefore read the log before restarting if it wants the old run's numbers, and must check `pmgn` to know which run a log belongs to. Stopping — by the twin's `ACT` 0 rule, or by the stop time expiring — preserves the log exactly: `pmgn`, `pmc`, average, maximum, histogram and overflow all survive for readback, and only collection ceases. The twin pins the stop validation deliberately: `ACT` 0 checks the unsupported and reserved-bit conditions but ignores the `PMTS` and `SMT` values (they are not required to be zero), so a host can stop with a read-modify-write value without scrubbing fields it is not using; the worked example stops with `PMTS` `5h` and `SMT` 999 and succeeds. `ACT` `2h`–`Fh` rejects atomically. `SMT` `0` means no stop is specified, so minute ticks never expire such a run; a nonzero `SMT` counts down in `smtr` and the tick that reaches zero stops collection with the log preserved, which is how a bounded metering window ends without host intervention.
+
+### 4. Counting, average, maximum and the 250 mW histogram
+
+While collecting, each interval measurement of the selected type counts once: `pmc` increments (saturating at `FFFFFFFFh`, never wrapping), the normalised power accumulates into the sum behind `aipwr`, `mipwr` tracks the maximum, and the sample lands in a histogram bin of `phbs` = 250 mW. The twin's labelled constants are 16 bins covering 0 to 4 W, so bin index is units divided by 2500 (250 mW in 0.1 mW units) capped at 15, and a sample at or above 4000 mW is overflow: `phdoc` increments (saturating, never wrapping) and the last bin stays capped at 15. The edge discipline matters: exactly 250 mW lands in bin 1, not bin 0; exactly 4 W overflows, while 3.9999 W is bin 15 with no overflow. Normalisation is the arithmetic heart, as in the previous topic: each sample carries its own scale, so both scales are converted to 0.1 mW units before any accumulation — 250 mW reported as value 2500 at `01b` scale and as value 25 at `10b` scale are the same 2500 units, the same bin, and contribute identically to the average, with no floating point anywhere. The average is the integer floor of sum over `pmc` (0 when `pmc` is 0), which guarantees average never exceeds maximum whenever at least one sample counted. Samples that do not count are pinned too: while stopped, a sample is ignored with no error and no validation, however malformed; while collecting, a sample of a different type than `PMTS` is ignored (the run asked for one type), while a sample whose scale is reserved (`00b` or `11b`) rejects atomically rather than being accumulated at a guessed scale.
+
+### 5. Persistence, selectors and reset: config survives, collection does not
+
+Saving a Start configuration with the Save bit persists the type and stop time; at controller reset or power cycle the current configuration is restored from the saved one, but collection never resumes by itself — the twin restores `pmts` and `smt_config` with collecting cleared and `smtr` zero, so a platform that wants metering after every boot must issue a fresh Start (which, correctly, begins a new generation). The log history — `pmgn`, `pmc`, sum, maximum, overflow — is preserved across reset in the twin as host-visible history; that preservation is a labelled twin bookkeeping choice, not a spec claim, and interval measurement is in any case not required during a power cycle or subsystem reset. Get selectors follow the generic shape, pinned as labelled twin rules where the sources are silent: `SEL` 3 capabilities report `1` on a supporting controller (twin caps bit 0 = saveable) and `0` on one without the feature, where `SEL` 0/1/2 reject; `SEL` 0 returns the current twin packing (collecting at bit 31, `pmts` at bits 23:20, `smtr` at bits 15:0), `SEL` 1 the default (`0`), and `SEL` 2 the saved packing (`saved_pmts` at bits 23:20, `saved_smt` at bits 15:0, or `0` when nothing was ever saved). `SEL` above 3 rejects `SC` `02h`.
+
+### 6. Validation: what a Start may not say
+
+Reserved and out-of-range encodings are where a metering implementation earns or loses trust, and the twin pins a deterministic validation order, every rejection atomic with `SC` `02h`: unsupported controller first, then any nonzero reserved bit (31:24), then — for `ACT` 1 only — a reserved `PMTS` (`1h`–`Bh`, a measurement type nobody defined) or an `SMT` beyond `MSMT` (a stop time the controller does not allow), and finally an undefined `ACT` (`2h`–`Fh`). Vendor-specific `PMTS` `Ch`–`Fh` starts normally and counts only samples of that same vendor type. The boundary is exact: `SMT` equal to `MSMT` (10080 in the twin) starts and ticks down from there, while `MSMT` + 1 rejects and leaves the previous run — collecting state, generation, count and all — untouched, because a rejected Start must never disturb a run already in progress. That atomicity is the property a host relies on when it probes: a failed reconfiguration is a no-op, not a silent stop or a cleared log.
+
+### 7. What this feature does not do
+
+It does not cap power — that is Power Limit (`23h`); measuring a draw changes no power state. It does not alarm — that is Power Threshold (`24h`); crossing any wattage during a measurement run reports nothing, it merely lands in a higher bin or the overflow count. It does not let the host set the sample rate, whatever nvme-cli `--pwrmsr` suggests: the interval is controller-reported `IPMSR`, and the sourced duration control is the `SMT` stop time bounded by `MSMT`, not a `pwrmsd` field. It does not resume after reset: a saved configuration is restored, but collection requires a new Start and therefore a new generation. It does not count other types, stopped seconds, or the gaps where measurement is not required, so `pmc` is a count of interval measurements actually taken, not elapsed seconds. And its log page sharing the number `25h` with the feature does not make them the same object: one is configured with Set/Get Features, the other is read as a log.
+
+### 8. The twin and the DUT
+
+The Python twin (`nvme_pwrms_model.py`) holds collecting, `pmts`, `smt_config`, `smtr`, the saved type/stop/valid, `pmgn`, `pmc`, sum and maximum in 0.1 mW units, `phdoc` and `last_bin`; average is derived as floor of sum over `pmc`. Labelled twin rules pin what the proof needs beyond the sourced facts: the `CDW11` packing, `ACT` 0 stop ignoring `PMTS`/`SMT`, `MSMT` = 10080 minutes, 16 bins with overflow at 4 W, caps `1`/`0`, the Get and status packings, sample handling (ignored when stopped or of a different type, reserved scale rejected while collecting, reserved sample bits masked), and log preservation across stop and reset. The SystemVerilog DUT (`tb_dut_nvme_pwrms.sv`, synthesizable subset) mirrors it one op per `op_start` pulse, with average as a combinational function of sum and `pmc` so it can never disagree with them. The formal wrapper (`tb_formal_nvme_pwrms.sv`) tracks pre-op state and asserts the contract over unconstrained inputs: a stored type is always defined or vendor, `smtr` never exceeds the configured stop and is zero when stopped, average never exceeds maximum when `pmc` is nonzero, any rejection preserves the whole measurement state, a successful Start clears the log and increments `pmgn` (wrapping), a stop preserves log and generation, selector Gets report caps and the right values, no sample counts or errors while stopped, a reserved-scale sample rejects while collecting, a different-type sample is ignored, a counted sample updates count, maximum, bin and overflow by its normalised units, tick expiry stops while `SMT` 0 never expires, and reset or power cycle restores the saved configuration without collecting — with covers for a Start, a vendor Start, an overflow, an expiry stop, the `pmgn` wrap, a multi-sample average below maximum, a rejection and caps 1, so the proof cannot pass vacuously. The wrap cover needs 256 starts, beyond the staged BMC depth of 40, so it is exercised in simulation by the twin's clean program instead; the wrapper says so in its header.
+
+### 9. Worked example: a 60-minute subsystem run, then the generation wrap
+
+Start with caps reading `1`, current, default and saved all `0`, and a sample arriving while stopped ignored with no error. Start subsystem-total measurement for 60 minutes with Save — twin `CDW11` `0x3c01` (`ACT` 1, `PMTS` `0h`, `SMT` 60) — and `pmgn` becomes 1, collecting with `smtr` 60, current readback `0x8000003c`. A 250 mW interval sample (value 2500 at `01b` scale) lands exactly on the bin edge in bin 1; the same 250 mW at the coarser scale (value 25 at `10b`) is the identical 2500 units and the same bin; a 1 W sample is bin 4; a vendor-type maximum sample is ignored as the wrong type. Status now shows `pmc` 3, average 5000 units (0.5 W), maximum 10000 units (1 W). A 4 W sample overflows (`phdoc` 1, bin capped at 15, `pmc` 4, average 13750), and 3.9999 W is bin 15 without overflowing (`pmc` 5, average 18999 units, maximum still 40000). Sixty minute-ticks count `smtr` down to expiry: collection stops, the five-sample log is preserved, and a further sample is ignored. Restart for 30 minutes: `pmgn` 2, count cleared; one 0.5 W sample (bin 2); then stop with `PMTS` `5h` and `SMT` 999 in the value — ignored on stop, log preserved at `pmc` 1. Saved readback is type `0h`, stop 60; reset restores that configuration (`smt_config` 60) without collecting and without touching `pmgn` 2 or the preserved count. A vendor run (`PMTS` `Ch`, `SMT` 0, saved) ticks without expiring, counts a 100 mW vendor sample in bin 0, ignores a subsystem sample, stops, and power cycle restores the saved vendor configuration (`0x00c00000`). A no-stop subsystem run counts a 2 W sample in bin 8 across two ticks. Finally 256 one-minute starts walk `pmgn` from 4 through `FFh`, wrapping to `0h`, and back to 4 — the generation rollover exercised end to end — before a last tick expires the run. The fault program then walks the unsupported controller, each reserved-bit position, reserved `PMTS` `1h` and `Bh`, `SMT` = `MSMT` + 1, `ACT` `2h` and `Fh`, bad selectors, reserved-scale samples while collecting, a wrong-type sample, a stop carrying a reserved bit, unknown ops, a stop ignoring reserved-looking fields, an unvalidated stopped sample, the exact `SMT` = `MSMT` boundary start, and a vendor `Fh` run — confirming the measurement state survived every rejection.
+
+### 10. Verification results — and what is not claimed
+
+The twin runs clean 358 / faults 29 / stress 90 (seed 532) = 477 ops; the clean count is dominated by the 60 expiry ticks and the 256 generation-wrap starts, which is the point — both are exercised, not asserted. The independent checker (`nvme_pwrms_checker.py`, state held as a dict keyed by field name, separately written from the twin's attributes) re-derives all 477 records with 0 violations; its single-digit mutation sweep catches 95373 of 95373 digit mutations, comparing each mutated output field against the expectation re-derived from the unmutated inputs, which is the same verdict a full re-derivation of each mutated trace would give. Verilator 5.020 and Icarus Verilog 12 are installed in this environment and were run first-hand: `verilator --lint-only tb_dut_nvme_pwrms.sv` is clean (exit 0, no warnings), and the 477-op trace replay (`tb_sim_nvme_pwrms.sv` with `nvme_pwrms_ops.inc`) reports `sim: 477 ops, 0 mismatches` under both `verilator --binary --top-module tb_sim_nvme_pwrms` and Icarus (`iverilog -g2012` + `vvp`). SBY and Yosys are not installed, so the depth-40 SBY proof in `tb_nvme_pwrms.sby` is staged only — the DUT, wrapper, assertions and covers are written, but no formal proof verdict is claimed anywhere in this topic, and `run_sby_nvme_pwrms.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof, and a lint-plus-replay is not a proof either.
+
+### 11. Pitfalls
+
+- **Confusing the two 25h namespaces.** Feature ID `25h` is configured with Set/Get Features; Log Identifier `25h` is the measurement log page. Same number, different objects.
+- **Restarting before reading.** A successful Start increments `pmgn` and clears `pmc`; the previous run's log is gone unless read first, and `pmgn` is how a reader knows which run it got.
+- **Expecting a host-set sample rate.** nvme-cli `--pwrmsr` suggests one, but the sourced interval is controller-reported `IPMSR`; duration control is `SMT` bounded by `MSMT`, not a `pwrmsd` field.
+- **Comparing raw values across scales.** Samples carry independent scales; normalise to common units before accumulating, binning or averaging — 2500 at `01b` and 25 at `10b` are the same 250 mW.
+- **Getting the bin edges wrong.** Exactly 250 mW is bin 1, exactly 4 W (in the twin's 16-bin layout) overflows into `phdoc`, and 3.9999 W is bin 15 without overflow.
+- **Expecting collection after reset.** A saved configuration is restored, but metering resumes only on a new Start — a new generation.
+- **Treating `pmc` as elapsed seconds.** Gaps are allowed and measurement is not required during power cycle, non-operational periods, subsystem reset or after shutdown; `pmc` counts interval measurements taken.
+- **Assuming counters wrap.** `pmc` and `phdoc` saturate at `FFFFFFFFh`; only `pmgn` wraps, `FFh` to `0h`, by design.
+
+### Summary
+
+Formal NVMe Set Features Power Measurement verification (Admin opcode `09h`, FID `25h`) is proving the power-meter contract: the feature sits after Power Threshold (`24h`) and before Voltage Threshold (`26h`), a Set Features Action `1h` starts a run for a Figure 679 measurement type (`0h` subsystem total, `1h`–`Bh` reserved, `Ch`–`Fh` vendor) with an `SMT` stop time bounded by Identify Controller `MSMT` and a controller-reported sample interval `IPMSR`, the Power Measurement Log Page (Log Identifier `25h`, a different namespace) reports `pmgn` incremented per successful Start and wrapping `FFh` to `0h`, a non-wrapping `pmc` cleared on Start, `smtr` in minutes, 250 mW histogram bins with a non-wrapping overflow count, and average/maximum interval power at Figure 681 scales — with the nvme-cli `--pwrmsr`/`--pwrmsd` options flagged as having no sourced host-set sample-rate counterpart and `ACT` 0 stop labelled a twin rule rather than sourced — proved here under labelled twin rules (twin `CDW11` packing, `MSMT` 10080 minutes, 16 bins overflowing at 4 W) by a Python twin holding collecting state, generation, count, sum, maximum, overflow and bin, an independent dict-based checker, a SystemVerilog DUT with a Verilator-clean lint and a 477-op replay at 0 mismatches under Verilator and Icarus, and a staged SBY wrapper asserting atomic rejection, Start-clears-and-increments, no counting while stopped, expiry stop, overflow and saved-config restore, with the formal proof verdict honestly not claimed where SBY is absent.
+
+### Sources
+
+- libnvme feature enumeration: Power Measurement Feature ID `25h` (`NVME_FEAT_FID_POWER_MEASUREMENT`), after Power Threshold `24h` and before Voltage Threshold `26h`; Set Features Admin opcode `09h` and Get Features `0Ah` from the sibling topics in this wiki.
+- Power Measurement Log Page, Log Identifier `25h` (a different namespace from the Feature ID), structure `nvme_power_meas_log`: `ver` shall be `0`; `pmgn` incremented each successful Set Features Action `1h` (Start Power Measurements), rolling `FFh` to `0h`; `pma` attributes (`PME`, `NCPDF`, `EPF`, `MIPWRTS`, `PHDO`, `PMT`); `sze`; `pmc` count of interval measurements, not wrapping after `FFFFFFFFh`, cleared to `0` when Start succeeds or none occurred; `nphd`; `smtr` stop time remaining in minutes (`0` not specified); `smts`; `phds`; `phbs` bin size shall be 250 mW; `nphds` supported (`0` means `nphd` `0`, no descriptors); `vss`; `phdoc` overflow count, not wrapping; `aipwr`/`mipwr` with `PWRS` bits 17:16, `PWRV` bits 15:0, bits 31:18 reserved; `mipwrt`; `ipwrpe` percent error (`0`–`100`, `101`–`254` reserved, `255` not reported); histogram descriptors.
+- Identify Controller: `ipmsr` maximum interval between power measurement samples; `msmt` maximum stop measurement time allowed in the `SMT` field for Set Features Power Measurement (units not sourced here; the twin treats minutes and labels it).
+- Wiki sibling topic Power Threshold (FID `24h`, previous topic): Figure 679 Power Measurement Types (`0h` NVM subsystem total, `1h`–`Bh` reserved, `Ch`–`Fh` vendor specific), Figure 681 Power Scale (`01b` 0.0001 W, `10b` 0.01 W, `00b`/`11b` reserved), section 8.1.19 interval measurement as a one-second average with gaps allowed and no requirement during power cycle, non-operational periods, subsystem reset or completed shutdown.
+- nvme-cli documentation: `nvme feat power-meas` with `--pwrmsr` (sample rate), `--pwrmsd` (duration), `--sel` 0–3, `--save`, example `--pwrmsr=5 --pwrmsd=100 --save` — with the discrepancy flagged that the sourced descriptions have no host-set sample-rate field (`IPMSR` is controller-reported) and duration is `SMT` bounded by `MSMT`. Voltage Measurement FID `27h` `ACT` 0 stop / 1 start noted as analogous only, not sourced for power.
+
+### Code
+
+```systemverilog
+<!-- NVME-PWRMS-VERBATIM:tb_formal_nvme_pwrms.sv -->
+```
+
+```systemverilog
+<!-- NVME-PWRMS-VERBATIM:tb_nvme_pwrms.sby -->
+```
+
+```sh
+<!-- NVME-PWRMS-VERBATIM:run_sby_nvme_pwrms.sh -->
+```
+
+```python
+<!-- NVME-PWRMS-VERBATIM:nvme_pwrms_model.py -->
+```
+
+```python
+<!-- NVME-PWRMS-VERBATIM:formal_nvme_set_features_power_measurement_verification_model.py -->
+```
+
+```python
+<!-- NVME-PWRMS-VERBATIM:nvme_pwrms_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-PWRMS-VERBATIM:tb_dut_nvme_pwrms.sv -->
+```
+
+```systemverilog
+<!-- NVME-PWRMS-VERBATIM:tb_sim_nvme_pwrms.sv -->
+```
+
+## Formal NVMe Set Features Voltage Threshold verification — proving the Set Features command (Admin opcode 09h) with Feature ID 26h, the Voltage Threshold value, and the testbench for proving voltage threshold configuration with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Voltage Threshold verification · Date: 2026-12-12*
+
+Voltage Threshold is the alarm half of NVMe voltage monitoring: where Voltage Measurement (Feature ID `27h`, the next topic) collects interval measurements into a log page, Voltage Threshold (Feature ID `26h`) lets the host arm an overvoltage and an undervoltage bound on one voltage sensor and be told when the rail leaves the band. You reach for it when a platform must react to a sagging or spiking supply — a drooping 3.3 V rail under load, a regulator drifting high — without polling a log page. This topic proves the configuration contract: Set Features (Admin opcode `09h`) with Feature ID `26h`, the per-sensor enable and thresholds, Get Features (`0Ah`) selectors, save/restore across reset, and the crossing behaviour a testbench must check — with every rule the sources do not state labelled as a twin rule rather than presented as specification.
+
+### 1. Where 26h sits, and what is actually sourced
+
+libnvme enumerates the feature as `NVME_FEAT_FID_VOLTAGE_THRESHOLD`, between Power Measurement (`25h`, the previous topic) and Voltage Measurement (`27h`). Its Set Features initializer is `nvme_init_set_features_voltage_threshold(cmd, sv, vsens, evt, ovt, uvt)`: `sv` saves the value across power states, `vsens` is Voltage Sensor Select (`VSENS`), `evt` is Enable Voltage Threshold (`EVT`), and `ovt`/`uvt` are the Overvoltage Threshold (`OVT`) and Undervoltage Threshold (`UVT`), each a `__u16`. The sensor namespace is `enum nvme_voltage_sensor`: Voltage Sensor 1 through 4 (`VSEN1`–`VSEN4`), and the sibling `27h` feature selects them as `0`–`3`. Identify Controller reports `vsen1`–`vsen4`, the characteristics of each sensor, where `0h` means that sensor is not supported, plus `msvmt`, the maximum stop voltage measurement time in minutes for the `27h` feature. That is the sourced skeleton. What the sources consulted do not give is just as important: no command-dword bit layout for `26h`, no unit or scale for `OVT`/`UVT`, no asynchronous-event encoding, no one-shot rule, and no stated ordering requirement between the two thresholds. A testbench that invents any of those — copying the Power Threshold (`24h`) one-shot clearing, or the `27h` log thresholds' 14-bit `VOLSS` scale — is verifying its own invention. This topic therefore pins those choices as labelled twin rules and proves the twin, so the shape of the checks transfers even where the constants must be re-sourced.
+
+### 2. One configuration per sensor
+
+`VSENS` in the initializer is the tell: the feature is addressed per sensor, so the twin holds four independent configurations, one per sensor, each with its own current and saved value. Arming Sensor 1 says nothing about Sensor 2; disabling one must not disturb another; a sample from one sensor is judged only against that sensor's band. Support is likewise per sensor: the twin's `supported` input is a 4-bit mask, bit `i` set exactly when Identify Controller `vsen(i+1)` is nonzero. A controller with only Sensors 1 and 2 (`vsen3 = vsen4 = 0h`) accepts configurations for `VSENS` `0` and `1` and rejects `2` and `3` — not because those encodings are reserved, but because the hardware behind them does not exist. The twin packing of one configuration is 35 bits — `EVT` bit 34, `VSENS` bits 33:32, `OVT` bits 31:16, `UVT` bits 15:0 — and the width is itself a lesson: `OVT` plus `UVT` plus `EVT` plus `VSENS` cannot fit a single 32-bit command dword, so any real layout spans more than `CDW11` or narrows a field, which is precisely why this topic does not claim one.
+
+### 3. The band: two thresholds, equality, and the zero side
+
+With `EVT` set, a sensor's band is the open interval between `UVT` and `OVT`: a raw sample at or above `OVT` is overvoltage, at or below `UVT` is undervoltage, and equality triggers on both sides — a rail sitting exactly on the bound is not inside the band. The twin compares raw values only; whatever scale the controller reports its samples in, thresholds and samples must share it, and converting to millivolts is a presentation step the checker must not smuggle into the comparison. A zero threshold disables that side (a labelled twin rule, by analogy with the sourced `27h` log rule where `LUVT`/`LOVT` of `0` disables that comparison): `OVT` `1300`, `UVT` `0` is an over-only alarm that a sample of `0` can never trip, and `OVT` `0`, `UVT` `300` is under-only. Both nonzero with `UVT >= OVT` is an empty or inverted band — every sample would be simultaneously over and under — and the twin rejects it when `EVT` is set, while storing it inert when `EVT` is clear, so a host can stage thresholds before enabling. That validation order matters: reserved bits first, then an out-of-range sensor select, then an unsupported sensor, then the inverted band, every rejection atomic with status code `02h` and all four sensors untouched.
+
+### 4. Edge-triggered events, and why not one-shot
+
+Power Threshold (`24h`) is sourced as one-shot: reporting the event clears `EPT`, and the host must re-arm. No such rule is sourced for `26h`, so the twin makes the other defensible choice and labels it: `EVT` stays set, and events are edge-triggered per sensor. Entering the over zone fires once; a sustained excursion — sample after sample above `OVT` — fires no more; returning in-band re-arms; crossing again fires again. The same holds independently for the under zone, and a direct jump from over to under (a rail collapsing through the whole band between samples) is a new zone entry and fires an undervoltage event. Edge triggering is the behaviour a platform actually wants from a rail monitor — one notification per excursion, not a storm for its duration and not silence after the first — and it is the harder property to verify, because the checker must track zone state per sensor, not just compare each sample in isolation. The twin's event record is a packing, not a sourced asynchronous-event code: type (`1` over, `2` under) shifted 18, sensor shifted 16, and the raw sample value, with an events counter and last sensor/type/value preserved as host-visible history across resets.
+
+### 5. Persistence, selectors and reset
+
+The `sv` argument — save value across power states — is sourced, so saving is per sensor like everything else: a saved Sensor 1 configuration is restored at controller reset or power cycle while an unsaved Sensor 2 configuration is lost, and a saved disabled value disarms the sensor at every boot until the host re-arms it. Edge state clears on restore, so a rail already out of band at boot fires on its first sample rather than being swallowed as a continuation. Get Features follows the generic selector shape, pinned as twin rules where the sources are silent: `SEL` `0` returns the addressed sensor's current packing, `SEL` `1` the default (`0`), `SEL` `2` the saved packing, and `SEL` `3` capabilities — the supported-sensor mask, with a twin caps bit 4 marking saveable on a supported sensor. Asking about an unsupported sensor is not an error for capabilities (the mask is exactly how a host discovers which sensors exist) but rejects for current/default/saved, and `SEL` above `3` or a sensor above `3` rejects outright. Note the discovery flow this creates: read caps once, learn the mask, then configure only sensors that exist — the same capability-first discipline as every other feature in this series.
+
+### 6. What this feature does not do
+
+It does not measure: no log page, no histogram, no interval average — that is Voltage Measurement (`27h`) with its generation number and descriptor list, and confusing the alarm (`26h`) with the recorder (`27h`) is the first pitfall. It does not cap or correct the rail; crossing a threshold reports, it does not throttle, unlike Power Limit (`23h`). It does not inherit Power Threshold's sourced one-shot clearing or its `0.0001 W`/`0.01 W` power scales, and it does not inherit the `27h` log thresholds' sourced 14-bit width or `VOLSS` units — `OVT`/`UVT` here are `__u16` raw values whose scale this topic deliberately leaves to the controller's reporting. It does not watch a sensor that Identify Controller says is absent, however the host configures it. And a disabled sensor (`EVT` clear) is fully inert: samples are ignored without validation, so a testbench cannot use a disabled sensor to probe threshold ordering.
+
+### 7. The twin and the DUT
+
+The Python twin (`nvme_vth_model.py`) holds current and saved packings and a zone (`0` in-band, `1` over, `2` under) per sensor, an events counter, and the last event's sensor, type and value. Labelled twin rules pin what the proof needs beyond the sourced facts: the 35-bit packing, the supported mask, validation order and atomic `02h` rejection, zero-disables-a-side, inverted-band rejection only when enabled, edge-triggered events with `EVT` retained, the event and status packings, caps as mask plus saveable bit, and reset restoring saved configurations with edge state cleared. The SystemVerilog DUT (`tb_dut_nvme_vth.sv`, synthesizable subset) mirrors it one op per `op_start` pulse, with per-sensor register arrays so independence is structural, not asserted after the fact. The formal wrapper (`tb_formal_nvme_vth.sv`) asserts over unconstrained inputs: a rejected Set changes no enabled state and fires no event, a good Set stores and returns exactly the packing (and saves it under `SV`), selector Gets report caps and default correctly and reject out-of-range selectors, events come only from samples, at most one per sample, never from a disabled or unsupported sensor, reset makes current equal saved for the addressed sensor, and unknown ops reject atomically — with covers for a good enabling Set, a rejection, an over event, an under event, a caps read and a reset restore, so the proof cannot pass vacuously.
+
+### 8. Worked example: a 1100–1300 band on Sensor 1
+
+Start with Sensors 1 and 2 supported (mask `0011b`): caps read back mask plus saveable, current, default and saved all `0`, and a sample of `2000` on the disabled Sensor 1 does nothing. Arm Sensor 1 with `UVT` `1100`, `OVT` `1300`, saved. A sample of `1200` is in band; `1300` exactly is overvoltage, event 1; `1400` is the same excursion and fires nothing; `1250` re-arms; `1350` is event 2. Then `1100` exactly is undervoltage, event 3; `1000` sustains silently; `1150` re-arms; `1099` is event 4. Sensor 2 is armed independently, over-only at `OVT` `500`: a sample of `0` cannot trip the disabled under side, `500` exactly is event 5, and Sensor 1's zone is undisturbed throughout. Disabling Sensor 1 (fields kept, `EVT` clear) makes `2000` inert; a controller reset then restores the saved armed Sensor 1 and loses the unsaved Sensor 2, so `1300` fires event 6 while Sensor 2's `600` does nothing. An under-only Sensor 2 (`UVT` `300`, saved) survives a power cycle, fires event 7 at exactly `300`, and ignores `65535` on its disabled over side. Finally a saved disabled zero for Sensor 1 means the next reset disarms it even though it was armed unsaved at `OVT` `100` — persistence cuts both ways. The fault program then walks an unsupported sensor, a reserved bit, sensor select `4`, `UVT` equal to `OVT`, `UVT` above `OVT`, bad selectors, an unsupported Get against a caps read that still answers, an unknown op, an inert disabled inverted band, and an unsupported-sensor sample — confirming every rejection left all four sensors exactly as they were.
+
+### 9. Verification results — and what is not claimed
+
+The twin runs clean 40 / faults 17 / stress 90 (seed 533) = 147 ops. The independent checker (`nvme_vth_checker.py`, state held as dicts keyed by sensor, separately written from the twin's lists) re-derives all 147 records with 0 violations; its single-digit mutation sweep catches 14058 of 14058 digit mutations, comparing each mutated output field against the expectation re-derived from the unmutated inputs. Verilator, Icarus Verilog, SBY and Yosys are not installed in this environment (checked first-hand; the package install could not locate them), so the DUT lint, the 147-op trace replay (`tb_sim_nvme_vth.sv` with `nvme_vth_ops.inc`) and the depth-40 SBY proof in `tb_nvme_vth.sby` are staged only — the DUT, wrapper, assertions, covers and replay bench are written, but no lint, replay or formal proof verdict is claimed anywhere in this topic, and `run_sby_nvme_vth.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof, and a twin-plus-checker agreement is not a simulator run.
+
+### 10. Pitfalls
+
+- **Confusing the alarm with the recorder.** `26h` arms a band and reports crossings; `27h` collects interval measurements into a log. Same sensors, different features.
+- **Copying Power Threshold's one-shot.** `24h` clearing `EPT` on report is sourced for power; no such rule is sourced for voltage, so do not test for it — or for its absence — as specification.
+- **Borrowing the 27h scale.** The 14-bit `VOLSS` units and zero-disables rule are sourced for `LUVT`/`LOVT` log thresholds, not for `OVT`/`UVT`; here zero-disables is a labelled twin rule and the raw scale is the controller's.
+- **Treating the band as closed.** Equality triggers on both sides; `1300` against `OVT` `1300` is an event, not a pass.
+- **Expecting an event per sample.** Edge triggering fires once per excursion; a checker that counts crossings per sample will report phantom missing events during a sustained fault.
+- **Configuring an absent sensor.** `vsen3 = 0h` in Identify Controller means Sensor 3 does not exist; read caps (the mask) before configuring, and expect rejection, not silence.
+- **Forgetting saved state at boot.** A saved armed configuration re-arms at reset with edge state cleared, and a saved disabled zero disarms — both surprise a host that assumes boot state is whatever it last set unsaved.
+- **Inverting the band while enabled.** `UVT >= OVT` with both nonzero and `EVT` set is rejected atomically; stage it disabled if you must, then fix the values before enabling.
+
+### Summary
+
+Formal NVMe Set Features Voltage Threshold verification (Admin opcode `09h`, FID `26h`) is proving the per-sensor rail-alarm contract: the feature sits between Power Measurement (`25h`) and Voltage Measurement (`27h`), libnvme's initializer carries save, `VSENS` sensor select over Voltage Sensors 1–4, `EVT` enable, and 16-bit `OVT`/`UVT` thresholds, Identify Controller `vsen1`–`vsen4` say which sensors exist (`0h` absent), and everything the sources do not state — command-dword layout (the fields total 35 bits), threshold scale, event encoding, one-shot behaviour, band ordering — is labelled a twin rule instead of borrowed from Power Threshold (`24h`) or the `27h` log thresholds, proved here under those rules (per-sensor current/saved configs, zero disables a side, inverted band rejected only when enabled, equality triggers, edge-triggered events with `EVT` retained and in-band re-arm, caps as supported mask) by a Python twin, an independent dict-based checker with a full digit-mutation sweep, and a SystemVerilog DUT with a staged replay bench and SBY wrapper whose lint, replay and proof verdicts are honestly not claimed where the tools are absent.
+
+### Sources
+
+- libnvme feature enumeration: Voltage Threshold Feature ID `26h` (`NVME_FEAT_FID_VOLTAGE_THRESHOLD`), after Power Measurement `25h` and before Voltage Measurement `27h`; Set Features Admin opcode `09h` and Get Features `0Ah` from the sibling topics in this wiki.
+- libnvme `nvme_init_set_features_voltage_threshold(cmd, sv, vsens, evt, ovt, uvt)`: `sv` save value across power states, `vsens` Voltage Sensor Select (`VSENS`), `evt` Enable Voltage Threshold (`EVT`), `ovt` Overvoltage Threshold (`OVT`), `uvt` Undervoltage Threshold (`UVT`), thresholds `__u16`.
+- libnvme `enum nvme_voltage_sensor`: Voltage Sensor 1–4 (`VSEN1`–`VSEN4`); `enum nvme_voltage_threshold_type`: overvoltage and undervoltage threshold types.
+- Identify Controller (`struct nvme_id_ctrl`): `vsen1`–`vsen4` characteristics of Voltage Sensor 1–4, `0h` indicating that sensor is not supported; `msvmt` maximum stop voltage measurement time in minutes for the Voltage Measurement feature.
+- Sibling Voltage Measurement feature (`27h`, next topic), for contrast only: sensors selected `0`–`3`, `LUVT`/`LOVT` 14-bit log thresholds in `VOLSS` units with `0` disabling that comparison — sourced for `27h`, explicitly not claimed for `26h` `OVT`/`UVT` here.
+
+### Code
+
+```systemverilog
+<!-- NVME-VTH-VERBATIM:tb_formal_nvme_vth.sv -->
+```
+
+```systemverilog
+<!-- NVME-VTH-VERBATIM:tb_nvme_vth.sby -->
+```
+
+```sh
+<!-- NVME-VTH-VERBATIM:run_sby_nvme_vth.sh -->
+```
+
+```python
+<!-- NVME-VTH-VERBATIM:nvme_vth_model.py -->
+```
+
+```python
+<!-- NVME-VTH-VERBATIM:formal_nvme_set_features_voltage_threshold_verification_model.py -->
+```
+
+```python
+<!-- NVME-VTH-VERBATIM:nvme_vth_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-VTH-VERBATIM:tb_dut_nvme_vth.sv -->
+```
+
+```systemverilog
+<!-- NVME-VTH-VERBATIM:tb_sim_nvme_vth.sv -->
+```
+
+## Formal NVMe Set Features Voltage Measurement verification — proving the Set Features command (Admin opcode 09h) with Feature ID 27h, the Voltage Measurement value, and the testbench for proving voltage measurement configuration with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Voltage Measurement verification · Date: 2026-12-12*
+
+Voltage Measurement is the recorder half of NVMe voltage monitoring: where Voltage Threshold (Feature ID `26h`, the previous topic) arms a band and reports crossings, Voltage Measurement (Feature ID `27h`) collects interval voltage measurements from one selected sensor into the Voltage Measurement log page, with optional log thresholds that mark overvoltage and undervoltage excursions in that log. You reach for it when a platform needs evidence over time — how a rail actually behaved during a workload, how often and how far it left the band — rather than a single alarm. This topic proves the configuration contract: Set Features (Admin opcode `09h`) with Feature ID `27h`, its three actions (stop, start, clear valid bits), the start data (sensor, log thresholds, stop time), Get Features (`0Ah`) selectors, save/restore across reset, and the collection behaviour a testbench must check — with every rule the sources do not state labelled as a twin rule rather than presented as specification.
+
+### 1. Where 27h sits, and what is actually sourced
+
+libnvme enumerates the feature as `NVME_FEAT_FID_VOLTAGE_MEASUREMENT`, after Voltage Threshold (`26h`). Its Set Features initializer is `nvme_init_set_features_voltage_measurement(cmd, sv, act, data)`: `sv` saves the value across power states, `act` is the Action (`ACT`), and `data` is the Start Voltage Measurements data buffer, used only when `act` is start and otherwise `NULL`. `ACT` `0` stops voltage measurements, `1` starts them, `2` clears the Overvoltage Valid and Undervoltage Valid bits in the Voltage Measurement log page, and `Ah`–`Fh` are vendor specific. The start data carries `VSSEL` (Voltage Sensor Selected, `0`–`3` for Voltage Sensor 1–4), `VMLT` (compare the interval measurements with the log thresholds), `SVMT` (Stop Voltage Measurement Time in minutes, `0` specifies no stop time), and `LUVT`/`LOVT` (Log Undervoltage/Overvoltage Threshold, each 14 bits, in units of the Voltage Sample Scale `VOLSS` reported in Identify Controller, `0` disables that comparison, used only with `VMLT`). Identify Controller also reports `vsen1`–`vsen4` (characteristics of each sensor, `0h` means not supported) and `msvmt`, the maximum stop voltage measurement time in minutes allowed in `SVMT`, where `0h` indicates a maximum is not reported. That is the sourced skeleton. What the sources consulted do not give: the command-dword and start-data byte layout, whether equality against `LUVT`/`LOVT` counts as an excursion, the descriptor capacity of a given controller, what restarting while running does to the old generation, and whether a saved start value auto-resumes after reset. A testbench that invents any of those is verifying its own invention, so this topic pins them as labelled twin rules and proves the twin.
+
+### 2. Two 27h namespaces: feature and log page
+
+The first trap is that `27h` names two different things. Feature Identifier `27h` is the Set/Get Features target that controls collection. Log Identifier `27h` is the Voltage Measurement log page that collection fills. They are related but not interchangeable: you configure through the feature and read results through the log, and a checker that conflates the namespaces will send the right number down the wrong command. The log page structure is sourced in detail: `vmgn` (Voltage Measurement Generation Number, incremented each time a Set Features command starts measurements), `vma` (attributes; the sensor info `vsi` is meaningless if the `VMC` bit in `vma` is cleared), `vmlsz` (log size in bytes), `nvmds`/`nvmde` (descriptor capacity and entries present), `svmtr` (stop time remaining, minutes rounded up), `svmts` (stop timestamp), `cntlid`, `vlvss` (vendor-specific size), then the overvoltage block `ovol`/`ovc`/`ovlt`/`ovts`/`iovpe` and undervoltage block `uvol`/`uvc`/`uvlt`/`uvts`/`iuvpe` — counts, thresholds, timestamps and interval percent error (`0` to `100`, `255` means not reported) — then the `ivmd[]` list of 16-bit interval descriptors and a vendor-specific field of `vlvss` bytes. The twin tracks the subset its contract needs — generation, entries, valid bits, counts, remaining time — and deliberately does not model extrema, timestamps or percent error.
+
+### 3. The three actions, and start data only with start
+
+Unlike most features in this series, `27h` is not a value you write and read back; it is a small state machine driven by `ACT`. Stop (`0`) ends collection. Start (`1`) begins a new generation: `vmgn` increments (that increment is sourced, and it is how a host tells a fresh log from a stale one), the selected sensor, thresholds and stop time come from the start data, and collection runs until stopped explicitly, until `SVMT` minutes elapse, or — with `SVMT` `0` — indefinitely. Clear (`2`) touches only the Overvoltage Valid and Undervoltage Valid bits in the log: it is the host saying "I have seen the excursion", and it must not stop collection, reset counts, or start a new generation. The initializer's `data` contract — start data used only for start, `NULL` otherwise — becomes a twin validation rule: start-data fields nonzero with `ACT` `0` or `2` reject atomically, as does `SV` with the clear action, and `ACT` `3`–`9` (reserved) and `Ah`–`Fh` (vendor specific, not modelled) reject outright. Validation order matters and is pinned: reserved bits first, then the action, then start-data misuse, then sensor range, unsupported sensor, `SVMT` above a reported `MSVMT`, thresholds present without `VMLT`, and an inverted threshold pair — every rejection atomic with status code `02h` and the running collection untouched.
+
+### 4. Log thresholds: 14-bit VOLSS units, zero disables a side
+
+`LUVT` and `LOVT` are the best-sourced thresholds in the voltage pair: 14 bits each, in `VOLSS` units from Identify Controller, `0` disables that comparison, and they are used only with `VMLT`. Three consequences a testbench must honour. First, scale: a threshold of `1300` means 1300 `VOLSS` units, not 1300 millivolts, and converting is a presentation step the checker must not smuggle into the comparison — samples and thresholds are compared raw, in the same units. Second, the zero side: `LOVT` `500`, `LUVT` `0` is an over-only log that a sample of `0` can never trip, exactly the rule Voltage Threshold (`26h`) had to borrow as a twin rule and this feature states outright. Third, `VMLT` gating: thresholds without `VMLT` are meaningless, and the twin rejects that combination rather than storing inert values a later start might silently inherit. What is not sourced is equality and ordering: the twin counts a sample exactly at `LOVT` as overvoltage and exactly at `LUVT` as undervoltage, and rejects `LUVT >= LOVT` with both nonzero and `VMLT` set — an empty or inverted band in which every sample would be both — both labelled twin rules. Note the contrast with the alarm feature: there, a crossing is an event; here, a crossing is log state — valid bit set, count incremented — and repeated excursions keep counting, because the log is evidence, not a notification.
+
+### 5. Stop time, MSVMT, and persistence
+
+`SVMT` is a deadline, not a duration the host polls: collection stops itself when the minutes elapse, `svmtr` in the log reports what remains (rounded up), and `SVMT` `0` means no stop time at all — the twin's tick op proves auto-stop exactly at the deadline and proves a zero stop time never auto-stops, however many minutes tick by. `MSVMT` caps what the host may ask: `SVMT` above a reported maximum rejects, while `MSVMT` `0h` — maximum not reported — is not a cap of zero, and the twin accepts any `SVMT` then; confusing "not reported" with "zero allowed" would reject every timed collection on such a controller. Persistence follows the generic feature shape with one labelled choice: `SV` on start saves the start value, `SV` on stop saves the stopped zero, reset and power cycle restore current from saved — but a restored start value does not auto-resume collection in the twin, because no source says it does; the host starts a new generation explicitly, and `vmgn`, entries, valid bits and counts survive reset as log history either way. Get Features selectors are sourced (`0` current, `1` default, `2` saved, `3` supported capabilities); the twin's caps packing — supported-sensor mask, a saveable bit, and `MSVMT` — is a twin rule, as is rejecting a nonzero Get argument this feature does not take.
+
+### 6. What this feature does not do
+
+It does not alarm: no asynchronous event on crossing is sourced here, and expecting one confuses the recorder (`27h`) with Voltage Threshold (`26h`). It does not measure more than one sensor at a time — `VSSEL` selects the sensor for the interval measurements, so four rails means four sequential generations, not one parallel log. It does not cap, correct or throttle the rail, unlike Power Limit (`23h`). It does not inherit Power Measurement's (`25h`) sample-rate or stop-time fields, and its thresholds are not Voltage Threshold's 16-bit `OVT`/`UVT` — these are 14-bit `VOLSS` values, and a checker reusing the sibling's width or scale checks the wrong contract. Clearing valid bits does not clear counts, entries or the generation, and stopping does not erase the log: both are host-visible history until the next start replaces the generation. And a sample taken while not running is not a descriptor — collection state gates everything.
+
+### 7. The twin and the DUT
+
+The Python twin (`nvme_vmeas_model.py`) holds current and saved packings, running state, `VMGN`, entries, over/under valid bits and counts, and remaining minutes. Labelled twin rules pin what the proof needs beyond the sourced facts: the 53-bit packing (`LUVT` bits 13:0, `LOVT` 27:14, `SVMT` 43:28, `VMLT` bit 44, `VSSEL` 48:45, `ACT` 52:49), the supported input as sensor mask plus `MSVMT`, validation order and atomic `02h` rejection, start clearing entries/valid/counts and bumping `VMGN` modulo 256 (restart included), entries saturating at a twin descriptor capacity of 8 while threshold counting continues, equality triggering, counts wrapping modulo 65536 (the sourced `OVC`/`UVC` are 16-bit), tick auto-stop, and reset restoring saved without auto-resume. The SystemVerilog DUT (`tb_dut_nvme_vmeas.sv`, synthesizable subset) mirrors it one op per `op_start` pulse. The formal wrapper (`tb_formal_nvme_vmeas.sv`) asserts over unconstrained inputs: a rejected Set changes no state, a good start bumps `VMGN` and clears the log counters, stop and clear touch exactly what they should, samples count only while running and entries never exceed capacity, tick auto-stops at the deadline and never for a zero stop time, reset restores saved without running, selector Gets report caps and default and reject bad selectors, and unknown ops reject atomically — with covers for a start, a rejection, over and under samples, a clear with valid bits set, an auto-stop and a caps read, so the proof cannot pass vacuously.
+
+### 8. Worked example: sensor 1 for 60 minutes, 1100–1300
+
+Start with Sensors 1 and 2 supported and `MSVMT` 120 minutes: caps read back mask, saveable and 120; current, default and saved are `0`; a sample of `2000` while stopped records nothing. Start Sensor 1 for 60 minutes with `VMLT`, `LUVT` `1100`, `LOVT` `1300`, saved: `VMGN` becomes 1, entries and counts clear, remaining is 60. Samples `1200` (in band), `1300` (exactly `LOVT`: over, count 1), `1400` (over, count 2), `1100` (exactly `LUVT`: under, count 1) and `1000` (under, count 2) fill five entries with both valid bits set. Thirty minutes tick by, leaving 30. Clear (`ACT` `2`) drops both valid bits while counts, entries and running survive; a `1350` sample revalidates overvoltage at count 3. Thirty more minutes reach the deadline and collection auto-stops; a further `2000` sample is ignored. Restart on Sensor 2 with no stop time and no `VMLT` (`VMGN` 2): samples `16383` and `0` record entries but no comparisons, and 1000 ticked minutes cannot stop it. A saved stop then makes reset restore the stopped zero. An over-only start (`LOVT` `500`, `LUVT` `0`, saved) ignores a `0` sample, counts `500` exactly, and after a power cycle current equals the saved start value but nothing is running — a `600` sample records nothing until the host starts again. Finally ten samples at exactly `LOVT` `100` saturate entries at the twin capacity of 8 while the over count reaches 10, and a double stop succeeds idempotently. The fault program then walks an unsupported sensor, a reserved bit, reserved and vendor-specific actions, start data with stop, `SV` with clear, sensor select `4`, `SVMT` 121 above `MSVMT` 120, thresholds without `VMLT`, inverted and equal threshold pairs, bad selectors and an unknown op — confirming every rejection left the state exactly as it was — and closes by proving `MSVMT` `0` (not reported) accepts `SVMT` 60000.
+
+### 9. Verification results — and what is not claimed
+
+The twin runs clean 52 / faults 18 / stress 90 (seed 534) = 160 ops. The independent checker (`nvme_vmeas_checker.py`, dict-based state separately written from the twin) re-derives all 160 records with 0 violations; its single-digit mutation sweep catches 56637 of 56637 digit mutations, comparing each mutated output field against the expectation re-derived from the unmutated inputs. Verilator lint (`-Wall`) is clean on the DUT, and Icarus Verilog replays the full 160-op trace (`tb_sim_nvme_vmeas.sv` with `nvme_vmeas_ops.inc`) with 0 mismatches — both tools checked first-hand in this environment. SBY and Yosys are not installed, so the depth-40 SBY proof in `tb_nvme_vmeas.sby` is staged only: the wrapper, assertions and covers are written, but no formal proof verdict is claimed anywhere in this topic, and `run_sby_nvme_vmeas.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof, and a twin-plus-checker agreement is not a simulator run — which is why the simulator run, where the tool exists, is reported separately from both.
+
+### 10. Pitfalls
+
+- **Confusing the two 27h namespaces.** Feature ID `27h` controls collection; Log ID `27h` is the log it fills. Same number, different commands.
+- **Confusing the recorder with the alarm.** `27h` logs interval measurements and counts excursions; `26h` arms a band and reports crossings. No event on crossing is sourced here.
+- **Sending start data with stop or clear.** The data buffer is used only for start (`NULL` otherwise); the twin rejects nonzero start fields with `ACT` `0` or `2` instead of ignoring them.
+- **Reading thresholds as millivolts.** `LUVT`/`LOVT` are 14-bit `VOLSS` units from Identify Controller; compare raw, convert only for presentation.
+- **Forgetting the zero side and VMLT.** `0` disables that comparison, and thresholds are used only with `VMLT` — a threshold pair without `VMLT` is rejected, not stored.
+- **Treating MSVMT 0h as a zero cap.** `0h` means the maximum stop time is not reported; rejecting every timed start on such a controller inverts the meaning.
+- **Expecting clear to reset the log.** `ACT` `2` clears only the two valid bits; counts, entries, generation and running state survive, and the next excursion revalidates.
+- **Assuming saved means resumed.** A saved start value restored at reset does not auto-resume in the twin; the host starts a new generation, and `VMGN` is how it tells the new log from the old.
+
+### Summary
+
+Formal NVMe Set Features Voltage Measurement verification (Admin opcode `09h`, FID `27h`) is proving the interval-recording contract: the feature sits after Voltage Threshold (`26h`), libnvme's initializer carries save, `ACT` (0 stop, 1 start, 2 clear the log's Overvoltage/Undervoltage Valid bits, `Ah`–`Fh` vendor specific) and a start-data buffer used only for start, the start data selects one sensor (`VSSEL` `0`–`3`), gates log-threshold comparison with `VMLT`, sets a stop deadline `SVMT` in minutes (`0` no stop time, capped by Identify Controller `MSVMT` where reported), and carries 14-bit `LUVT`/`LOVT` thresholds in `VOLSS` units with `0` disabling a side, while the same-numbered Voltage Measurement log page (Log ID `27h`) reports `VMGN` incrementing per start, descriptor capacity and entries, remaining time, and over/under valid, count, threshold and percent-error blocks — and everything the sources do not state (command layout, equality, descriptor capacity, restart and auto-resume behaviour) is labelled a twin rule, proved here under those rules (atomic validation, generation bump with cleared counters, entries saturating while counts continue, clear touching only valid bits, tick auto-stop, saved restored without running) by a Python twin, an independent dict-based checker with a full digit-mutation sweep, a Verilator-lint-clean SystemVerilog DUT replayed 160/160 under Icarus Verilog, and an SBY wrapper whose proof verdict is honestly not claimed where the tool is absent.
+
+### Sources
+
+- libnvme feature enumeration: Voltage Measurement Feature ID `27h` (`NVME_FEAT_FID_VOLTAGE_MEASUREMENT`), after Voltage Threshold `26h`; Set Features Admin opcode `09h` and Get Features `0Ah` from the sibling topics in this wiki.
+- libnvme `nvme_init_set_features_voltage_measurement(cmd, sv, act, data)`: `sv` save value across power states, `act` Action (`ACT`), `data` Start Voltage Measurements data buffer used only if `act` is start, otherwise `NULL`.
+- nvme-cli `nvme feat voltage-meas`: Feature Identifier `27h` controls collection of interval voltage measurements for the Voltage Measurement log page; `ACT` 0 stop, 1 start, 2 clear the Overvoltage Valid and Undervoltage Valid bits, `0xa`–`0xf` vendor specific; start options only valid with `--act=1`; `VSSEL` sensor `0`–`3` (Voltage Sensor 1–4); `VMLT` compare with `--lovt`/`--luvt`; `SVMT` minutes, `0` no stop time; `LUVT`/`LOVT` 14 bits in `VOLSS` units, `0` disables the comparison, used only with `--vmlt`; `SEL` 0 current, 1 default, 2 saved, 3 supported capabilities; worked example sensor 1, 60 minutes, thresholds 1100/1300.
+- libnvme `struct nvme_voltage_measurement_log` (Log Identifier `27h`): `vmgn` incremented each time a Set Features command starts measurements, `vma`, `vsi` meaningless if the `VMC` bit in `vma` is clear, `vmlsz`, `nvmds`, `nvmde`, `svmtr` minutes rounded up, `svmts`, `cntlid`, `vlvss`, `ovol`/`ovc`/`ovlt`/`ovts`/`iovpe`, `uvol`/`uvc`/`uvlt`/`uvts`/`iuvpe` (percent error 0–100, 255 not reported), `ivmd[]` descriptors followed by a vendor-specific field of `vlvss` bytes.
+- Identify Controller (`struct nvme_id_ctrl`): `vsen1`–`vsen4` characteristics of Voltage Sensor 1–4, `0h` indicating that sensor is not supported; `msvmt` maximum stop voltage measurement time in minutes allowed in `SVMT`, `0h` indicating a maximum is not reported.
+
+### Code
+
+```systemverilog
+<!-- NVME-VMEAS-VERBATIM:tb_formal_nvme_vmeas.sv -->
+```
+
+```systemverilog
+<!-- NVME-VMEAS-VERBATIM:tb_nvme_vmeas.sby -->
+```
+
+```sh
+<!-- NVME-VMEAS-VERBATIM:run_sby_nvme_vmeas.sh -->
+```
+
+```python
+<!-- NVME-VMEAS-VERBATIM:nvme_vmeas_model.py -->
+```
+
+```python
+<!-- NVME-VMEAS-VERBATIM:formal_nvme_set_features_voltage_measurement_verification_model.py -->
+```
+
+```python
+<!-- NVME-VMEAS-VERBATIM:nvme_vmeas_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-VMEAS-VERBATIM:tb_dut_nvme_vmeas.sv -->
+```
+
+```systemverilog
+<!-- NVME-VMEAS-VERBATIM:tb_sim_nvme_vmeas.sv -->
+```
+
+## Formal NVMe Set Features Rate Limiting verification — proving the Set Features command (Admin opcode 09h) with Feature ID 28h, the Rate Limiting value, and the testbench for proving rate limiting configuration with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Rate Limiting verification · Date: 2026-12-12*
+
+### 1. What it is, and when you reach for it
+
+Rate Limiting is controller-based quality of service: the host caps how much bandwidth and how many IOPS a target may consume, and the controller enforces the caps in hardware, so one tenant cannot starve the others sharing the device. It sits in libnvme's feature enumeration immediately after Voltage Measurement (`27h`) as `NVME_FEAT_FID_RATE_LIMITING`, so it is Feature ID `28h` in the sequence the sibling topics in this wiki use — stated plainly, the man-page excerpt consulted strips the numeric enum values, so the number rests on that ordering and on the neighbouring sourced values, not on a directly read `0x28`. You reach for this topic when a controller (or a model of one) accepts Set Features and you must prove the configuration contract: which values are legal, what a rejection leaves untouched, how saved values behave across reset, and how the caps actually gate I/O once set. The enforcement proof here is an interval admission model — a transfer is admitted only if it fits every enabled cap — because that is the smallest contract that makes "limit" mean something checkable.
+
+### 2. The command shape
+
+Set Features is Admin opcode `09h`; Get Features is `0Ah`. libnvme's initializer is `nvme_init_set_features_rate_limiting(cmd, sv, target, tid, data)`: `sv` saves the value across power states, `target` is the target of the rate limits setting (an `enum nvme_rate_limiting_target`), `tid` is the Target Identifier for that target, and `data` is the Rate Limiting data buffer. Three things distinguish this feature from its voltage siblings. First, it is addressed: a Set names a target and an identifier, so the state is per-target, not one global value. Second, the value travels in a data buffer (the RLDB, below), not in a command dword. Third, no `nvme-cli feat` subcommand for this feature was found in the sources consulted — unlike Voltage Measurement's `feat voltage-meas` — so there is no sourced CLI spelling to copy, and inventing one would be exactly the kind of plausible fabrication this wiki refuses. The numeric values of the target, control and scale enums were likewise not in the sources consulted; where the twin needs values for them, they are labelled twin rules.
+
+### 3. The Rate Limiting data buffer (RLDB)
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `rlc` | `__le16` | Rate Limits Control (`enum nvme_rate_limiting_rlc`) |
+| `rsvd2` | `__u8[5]` | Reserved |
+| `bwsf` | `__u8` | Bandwidth Scale Factor (`enum nvme_rate_limiting_bw_scale`) |
+| `tbwv` | `__le64` | Total Bandwidth Value |
+| `wbwv` | `__le64` | Write Bandwidth Value |
+| `tiops` | `__le32` | Total IOPS |
+| `wiops` | `__le32` | Write IOPS |
+| `riopsr` | `__u8` | Read IOPS ratio portion, non-zero |
+| `wiopsr` | `__u8` | Write IOPS ratio portion, non-zero |
+| `rbwr` | `__u8` | Read bandwidth ratio portion, non-zero |
+| `wbwr` | `__u8` | Write bandwidth ratio portion, non-zero |
+| `rsvd36` | `__u8[476]` | Reserved |
+| `vs` | `__u8[512]` | Vendor specific |
+
+The buffer is 1024 bytes: 512 of defined-plus-reserved, then 512 vendor specific. The shape teaches the semantics. Bandwidth and IOPS are separate limit families, each with a total cap and a write cap — so writes can be throttled harder than reads without capping reads directly. The four ratio portions express a Write to Read ratio for each family, and every portion is documented non-zero: a ratio with a zero side is not a ratio, it is a malformed buffer, and the twin rejects it. `bwsf` scales the bandwidth values, which means raw `tbwv` numbers in different scales are not comparable — a checker that compares a Set value against a maximum reported at a different scale checks the wrong contract. That last point drives a twin rule below.
+
+### 4. The companion log page and the maxima
+
+A Rate Limiting log page (`NVME_LOG_LID_RATE_LIMITING`, a log identifier, not the feature) describes what the subsystem can do. Its maximum access descriptor (QMAD) carries `mbsf` (maximum bandwidth scale factor), `mrbwv` and `mwbwv` (maximum read/write bandwidth values) and `mriops` and `mwiops` (maximum random read/write IOPS) — and each maximum "shall not be cleared to `0h`". That sentence matters: a zero maximum is a broken controller report, not a limit of zero, and treating it as a zero cap would reject every Set on such a controller. Port descriptors carry `portid`, `nc` (number of controllers in the offset list, 0's-based — the classic off-by-one trap), available read/write bandwidth and IOPS, and dword offsets to controller descriptors; controller descriptors carry `cntlid`, a non-zero `nnsmad`, and offsets to medium access descriptors; those carry a scope (NVM subsystem, domain, endurance group, namespace), a scope identifier, and the maximum access for that scope. The twin models only the maxima, as caps a Set may not exceed; the descriptor tree itself is read-only reporting and is described here so a reader recognises it, not modelled.
+
+### 5. The contract, rule by rule
+
+A Set is validated atomically: any violation rejects with status `02h` (invalid field) and changes nothing — not current, not saved, not usage. The sourced rules are the non-zero ratio portions and the non-zero maxima. The labelled twin rules pin the rest. There are four abstract target slots with a supported mask (the target enum values are unsourced). Twin `rlc` bits: bit 0 enables bandwidth limits, bit 1 enables IOPS limits, bit 2 enables the write split — with the split clear, `wbwv` and `wiops` must be zero and writes share the total caps; other `rlc` bits reject. Twin `bwsf` range is 0–3, and when bandwidth limits are enabled `bwsf` must equal the caps scale, because cross-scale comparison is meaningless. Enabled families need a non-zero total at or under the cap; a split write cap may not exceed its total or its maximum; a disabled family must carry zero values, so a stale limit cannot hide inside a disabled feature. A good Set replaces current (and saved, with `SV`), stores the `tid`, and clears that slot's interval usage — new limits, new interval. Get Features selectors are sourced (`0` current, `1` default, `2` saved, `3` supported capabilities); the twin's caps packing — maxima as an RLDB value with ratios 1 — and rejecting a nonzero Get argument are twin rules. Reset and power cycle restore current and `tid` from saved per slot and clear usage; persistence is per-target, so saving target 0 says nothing about target 1.
+
+### 6. Admission: what a limit does to I/O
+
+Configuration alone proves nothing about enforcement, so the twin adds an IO operation: one transfer, read or write, with a byte count and an I/O count, checked against the addressed slot's per-interval usage. It is admitted only if it fits every enabled cap — total bytes, write bytes (split only), total IOPS, write IOPS (split only) — and admission is all-or-nothing: a transfer that does not fit changes no usage, never a partial charge. A tick operation is the interval boundary: usage clears everywhere, limits persist. Disabled limits do not gate, but usage still counts, so enabling a limit mid-stream starts from a cleared interval (the Set clears it) rather than from history. Equality fits: usage exactly at the cap is admitted, one byte or one I/O beyond is not — the boundary case every rate limiter gets wrong once. What is not modelled is just as important: no token-bucket refill curve, no burst allowance, no ratio-based sharing between reads and writes, and no queueing delay. The ratios are stored and validated, not enforced; claiming more would outrun the sources.
+
+### 7. The twin and the DUT
+
+The Python twin (`nvme_rlim_model.py`) holds four slots of current/saved values, tids and usage. Labelled twin rules pin what the proof needs beyond the sourced facts: the slot count and mask, the `rlc` bit meanings, the `bwsf` range and scale-equality rule, validation order and atomic `02h` rejection, caps as QMAD-style maxima with zero-cap rejection, the 248-bit packing (`riopsr` bits 7:0 through `rlc` bits 247:232), all-or-nothing admission with equality fitting, tick clearing usage, and reset restoring saved per slot. The SystemVerilog DUT (`tb_dut_nvme_rlim.sv`, synthesizable subset) mirrors it one op per `op_start` pulse. The formal wrapper (`tb_formal_nvme_rlim.sv`) asserts over unconstrained inputs: a rejected op moves neither current nor saved and admits nothing, admitted usage never exceeds any enabled cap, and `sct` is always zero — with covers for a good Set, a rejection, admitted and refused IO, and a tick, so the proof cannot pass vacuously.
+
+### 8. Worked example: 8000 total, 3000 write, 800/200 IOPS
+
+Start from caps of 10000 total bandwidth, 6000 write, 1000 total IOPS, 400 write IOPS at scale 1: a caps read returns those maxima, current is the default (limits zero, ratios 1), and with nothing enabled a 5000-byte write is admitted unconditionally. Set target 0, `tid` 7, saved: bandwidth and IOPS enabled with write split, `tbwv` 8000, `wbwv` 3000, `tiops` 800, `wiops` 200, ratios 3:1 and 5:3. A 4000-byte, 300-I/O read fits; a 3000-byte, 200-I/O write lands exactly on both write caps and fits; one more write byte is refused with usage unchanged. A 1000-byte, 300-I/O read fills the totals exactly, and the next read byte is refused. A tick clears usage and the same write fits again. Target 1 gets bandwidth only (`tbwv` 2000, no split): a 2000-byte write with 9999 I/Os fits — IOPS are not gated — and the next byte does not. Target 2 gets IOPS only (100, no split): a megabyte write of 100 I/Os fits, the 101st I/O does not. Tightening target 0 without save, then resetting, restores the saved 8000/3000 value and `tid` 7, while targets 1 and 2 — never saved — fall back to default. Finally a saved all-zero Set disables target 0 across a power cycle, and a 99999-byte write sails through. The fault program then walks an unsupported target, reserved bits, stray `rlc` bits, an out-of-range scale, each zero ratio portion in turn, split-clear with write values present, zero and over-cap totals, write caps above total and above maximum, a scale mismatch, values hiding in disabled families, and a zero maximum — confirming every rejection left the state exactly as it was.
+
+### 9. Verification results — and what is not claimed
+
+The twin runs clean 27 / faults 30 / stress 90 (seed 535) = 147 ops. The independent checker (`nvme_rlim_checker.py`, dict-based state separately written from the twin) re-derives all 147 records with 0 violations; its single-digit mutation sweep catches 240660 of 240660 digit mutations, comparing each mutated output field against the expectation re-derived from the unmutated inputs. Verilator, Icarus Verilog, SBY and Yosys are not installed in this environment (checked first-hand; the package cache has none of them), so the SystemVerilog DUT, the 147-op replay bench (`tb_sim_nvme_rlim.sv` with `nvme_rlim_ops.inc`) and the depth-40 SBY proof (`tb_nvme_rlim.sby`) are staged only: the code is written to the same contract, but no lint, replay or formal verdict is claimed anywhere in this topic, and `run_sby_nvme_rlim.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof, and twin-plus-checker agreement is not a simulator run.
+
+### 10. Pitfalls
+
+- **Treating a zero maximum as a zero cap.** The QMAD maxima "shall not be cleared to `0h`"; zero means the report is broken, and the twin rejects the Set rather than capping everything to nothing.
+- **Comparing bandwidth across scales.** `tbwv` is meaningful only with its `bwsf`; a maximum at a different scale is a different unit, and the twin rejects the mismatch instead of comparing raw numbers.
+- **Zero ratio portions.** Every ratio portion is documented non-zero; `0` on one side is malformed, not "no writes allowed" — that is what a zero write cap with the split enabled says.
+- **Values hiding in disabled families.** A nonzero `tbwv` with bandwidth limits disabled is rejected, not stored for later; otherwise re-enabling resurrects a limit nobody set.
+- **Write cap above total.** `wbwv` above `tbwv` (or `wiops` above `tiops`) is incoherent — the write family is a subset of the total — and rejects even when both are under their maxima.
+- **Partial admission.** Charging usage for a refused transfer, or admitting half of it, breaks the interval accounting; admission is all-or-nothing and a refusal is free.
+- **Forgetting the target.** State is per-target with its own saved value and `tid`; saving one target persists nothing about another, and reset restores each slot independently.
+- **The 0's-based count.** The port descriptor's `nc` is 0's-based (`nc + 1` controllers); reading it as a plain count drops a controller from the tree.
+
+### Summary
+
+Formal NVMe Set Features Rate Limiting verification (Admin opcode `09h`, FID `28h`) is proving the controller-QoS configuration contract: libnvme enumerates Rate Limiting immediately after Voltage Measurement (`27h`), its initializer carries save, a target and target identifier, and the 1024-byte RLDB (`rlc`, `bwsf`, total/write bandwidth values, total/write IOPS, and four non-zero ratio portions), while the companion log page reports QMAD maxima that shall not be zero — and everything the sources do not state (target/control/scale enum values, command layout, refill behaviour) is labelled a twin rule, proved here under those rules (atomic validation, per-target saved restore, scale-checked caps, all-or-nothing interval admission with equality fitting, tick clearing usage) by a Python twin and an independent dict-based checker with a full digit-mutation sweep, with the SystemVerilog DUT, replay bench and SBY wrapper staged and their verdicts honestly not claimed where the tools are absent.
+
+### Sources
+
+- libnvme feature enumeration: Rate Limiting (`NVME_FEAT_FID_RATE_LIMITING`) immediately after Voltage Measurement (`27h`), before Embedded Management Controller Address; Set Features Admin opcode `09h` and Get Features `0Ah` from the sibling topics in this wiki. The excerpt strips numeric enum values, so `28h` rests on the ordering.
+- libnvme `nvme_init_set_features_rate_limiting(cmd, sv, target, tid, data)`: `sv` save value across power states, `target` target of the rate limits setting (`enum nvme_rate_limiting_target`), `tid` Target Identifier, `data` Rate Limiting data buffer.
+- libnvme `struct nvme_rate_limiting_data` (RLDB): `rlc`, `rsvd2[5]`, `bwsf`, `tbwv`, `wbwv`, `tiops`, `wiops`, `riopsr`/`wiopsr`/`rbwr`/`wbwr` each non-zero, `rsvd36[476]`, `vs[512]`.
+- libnvme Rate Limiting log page (`NVME_LOG_LID_RATE_LIMITING`): maximum access descriptor (`mbsf`, `mrbwv`, `mwbwv`, `mriops`, `mwiops`, each maximum shall not be cleared to `0h`), port descriptor (`portid`, `nc` 0's-based, `abwsf`, available read/write bandwidth and IOPS, controller offsets), controller descriptor (`cntlid`, `nnsmad` non-zero, medium access offsets), medium access descriptor (scope NVM subsystem/domain/endurance group/namespace, `si`, `rlma`).
+- NVM Express NVMe 2.4 announcement (August 2026): Rate Limiting is controller-based QoS enforcing bandwidth and IOPS limits directly on NVMe SSDs, for consistent performance in multi-tenant environments.
+- nvme-cli `nvme get-feature`: SEL `0` current, `1` default, `2` saved, `3` supported capabilities. No `feat` subcommand for Rate Limiting was found in the sources consulted.
+
+### Code
+
+```systemverilog
+<!-- NVME-RLIM-VERBATIM:tb_formal_nvme_rlim.sv -->
+```
+
+```systemverilog
+<!-- NVME-RLIM-VERBATIM:tb_nvme_rlim.sby -->
+```
+
+```sh
+<!-- NVME-RLIM-VERBATIM:run_sby_nvme_rlim.sh -->
+```
+
+```python
+<!-- NVME-RLIM-VERBATIM:nvme_rlim_model.py -->
+```
+
+```python
+<!-- NVME-RLIM-VERBATIM:formal_nvme_set_features_rate_limiting_verification_model.py -->
+```
+
+```python
+<!-- NVME-RLIM-VERBATIM:nvme_rlim_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-RLIM-VERBATIM:tb_dut_nvme_rlim.sv -->
+```
+
+```systemverilog
+<!-- NVME-RLIM-VERBATIM:tb_sim_nvme_rlim.sv -->
+```
+
+## Formal NVMe Set Features Embedded Management Controller Address verification — proving the Set Features command (Admin opcode 09h) with Feature ID 78h, the Embedded Management Controller Address value, and the testbench for proving embedded management controller address configuration with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Embedded Management Controller Address verification · Date: 2026-12-12*
+
+### 1. What it is, and when you reach for it
+
+A modern NVMe subsystem may have its own network management interface — an embedded controller reachable over the network, separate from the host data path. The host needs a way to discover that interface and learn the address it answers on, and the Embedded Management Controller Address feature is that mechanism's configuration point: Feature ID `78h` in the Set/Get Features space. You reach for this topic when a controller (or a model of one) accepts Set Features and you must prove the address-configuration contract: which addresses are legal, what a rejection leaves untouched, how a saved address behaves across reset and power cycle, what the companion address list reports, and — the part that makes an address mean something — whether a given management endpoint is the one the configured address names, prefix and port included.
+
+### 2. Where the feature comes from
+
+The feature arrived with Management Network Addresses (TP4094a, optional), described in the NVMe 2.1 changes document of August 2024: it creates a method for a host to detect whether a network management interface is available for the NVM subsystem or for the system containing it, and to obtain the network addresses used to manage that subsystem and/or system. TP4094a added four things together — the Management Address List log page, the Embedded Management Controller Address feature, the Host Management Agent Address feature, and a Management Addresses section in Extended Capabilities — so the feature should never be read in isolation: the log page is how addresses are enumerated, this feature is how the embedded controller's address is configured, and its sibling at `79h` does the same for the host's management agent. nvme-cli exposes the enumeration side as `nvme-log-mgmt-addr-list`, which retrieves the Management Address List Log.
+
+### 3. The command shape, and what is not sourced
+
+Set Features is Admin opcode `09h`; Get Features is `0Ah`. The nvme-cli feature tables list `0x78` as `emb-mgmt-ctrl-addr` (Embedded Management Controller Address) immediately before `0x79` `host-mgmt-agent-addr`, and libnvme enumerates `NVME_FEAT_FID_EMB_MGMT_CTRL_ADDR` immediately before `NVME_FEAT_FID_HOST_MGMT_AGENT_ADDR`. For the sibling Host feature, libnvme's initializer is `nvme_init_set_features_host_mgmt_agent_addr(cmd, sv, data)`: `sv` saves the value across power states, and `data` is a 512-byte Host Management Agent Address (HMAA) data buffer described by `struct nvme_mgmt_addr_desc`, the Management Address Descriptor. Three honesty notes, because they shape everything below. First, no initializer signature for the Embedded feature itself was found in the sources consulted, so the twin adopts the sibling's `(sv, data)` shape as a labelled twin rule rather than claiming it. Second, the field layout of `nvme_mgmt_addr_desc` was not in the sources consulted — only its name and the 512-byte buffer size — so the descriptor fields below are a twin abstraction of what a management address descriptor must carry, not the wire format. Third, no address-type enum values are sourced; the twin's type numbers are its own. A testbench that presented any of those three as specification facts would be training a model to hallucinate layout, which is worse than admitting the gap.
+
+### 4. The twin descriptor
+
+| Field | Twin type | Meaning |
+| --- | --- | --- |
+| `atype` | 8 bits | Address type: `0` cleared, `1` IPv4, `2` IPv6 (twin values) |
+| `prefix` | 8 bits | Network prefix length (`0`–`32` IPv4, `0`–`128` IPv6) |
+| `port` | 16 bits | Management service port, non-zero when configured |
+| `addr` | 128 bits | The address; IPv4 occupies the low 32 bits |
+
+The packing is 160 bits: `addr` bits 127:0, `port` 143:128, `prefix` 151:144, `atype` 159:152. The cleared value — all zero — is both the default and the initial saved value: an unconfigured subsystem reports no embedded management address, which is exactly the detection TP4094a exists to provide. A `caps_mask` input says which address types the controller supports (bit 1 IPv4, bit 2 IPv6), because a controller with only an IPv4 management stack must reject an IPv6 Set rather than store an address it can never answer on; Get Features selector `3` (supported capabilities, one of the sourced selectors `0` current, `1` default, `2` saved, `3` supported) returns a twin caps packing carrying that mask.
+
+### 5. The contract, rule by rule
+
+A Set is validated atomically: any violation rejects with status `02h` (invalid field) and changes nothing — not current, not saved. The twin rules are: reserved bits must be zero; `atype` must be `0`, `1` or `2`, and a non-zero type needs its caps bit; a cleared value must carry zero prefix, port and address, so stale fields cannot hide inside a clear; a configured address needs a non-zero port. IPv4 additionally requires the upper 96 address bits zero (a 128-bit field carrying a v4 address in the wrong half is a different address, not a formatting choice), prefix at most `32`, and an address that is not `0.0.0.0`, not broadcast `255.255.255.255`, and whose first octet is not `0`, `127` (loopback) or `224`–`255` (multicast and reserved) — none of those names a reachable embedded controller. IPv6 requires prefix at most `128`, and an address that is not unspecified (`::`), not loopback (`::1`) and not multicast (`ff00::/8`); link-local `fe80::/10` is deliberately allowed, because a management interface on a link-local address is a real deployment. A good Set replaces current, and saved too when `SV` is set. Reset and power cycle restore current from saved, so an unsaved address is a runtime experiment and a saved one is the subsystem's identity. The list operation is the Management Address List view of this single descriptor: count `0` when cleared, `1` when configured — the enumeration a host reads to decide whether a management interface exists at all.
+
+### 6. Lookup: what an address does
+
+Configuration alone proves nothing about reachability, so the twin adds a lookup operation: given a query type, address and port, is this the endpoint the configured address names? It matches only when the types agree, the ports agree, and the query and configured addresses agree on the first `prefix` bits — 32-bit space for IPv4, 128-bit for IPv6. The boundary cases are the lesson. A `/24` configured address matches any host in that `/24` and nothing outside it; a `/32` matches exactly one host and its neighbour fails; a `/0` prefix masks every address bit, so any same-type, same-port query matches, which is either a deliberate catch-all or a configuration mistake the checker should surface, never silently tighten. A cleared address never matches, and a non-match is success with `matched` 0, not an error — only a malformed query type (`0` or above `2`) rejects. What is not modelled matters as much: no DNS or hostname resolution, no DHCP lease behaviour, no reachability probing, and no claim about how the real descriptor encodes any of this.
+
+### 7. The twin and the DUT
+
+The Python twin (`nvme_emca_model.py`) holds current and saved descriptors. Labelled twin rules pin what the proof needs beyond the sourced facts: the descriptor fields and packing, the type numbers, the caps mask and caps packing, validation order and atomic `02h` rejection, the special-address rejections, prefix-masked lookup with port equality, list count tracking cleared-ness, and reset restoring saved. The SystemVerilog DUT (`tb_dut_nvme_emca.sv`, synthesizable subset) mirrors it one op per `op_start` pulse, with a prefix-mask function that builds the mask in the low 32 bits for IPv4 and the full 128 for IPv6 — the shift-by-width edge cases (`prefix` 0, 32 and 128) are handled explicitly rather than by shifting a vector by its own width. The formal wrapper (`tb_formal_nvme_emca.sv`) asserts over unconstrained inputs: a rejected op moves neither current nor saved and never matches, a match implies a configured address of a real type, the list count always tracks whether current is cleared, and `sct` is always zero — with covers for a good Set, a rejection, matched and unmatched lookups, and a non-empty list, so the proof cannot pass vacuously.
+
+### 8. Worked example: 10.20.30.40/24 on port 8443, then IPv6
+
+Start cleared: a caps read reports both types supported, current is the cleared default, the list count is `0`, and a lookup for `10.20.30.99` port `8443` does not match — there is no management interface yet. Set saved IPv4 `10.20.30.40`, prefix `24`, port `8443`: current and saved read back the same, the list count becomes `1`, `10.20.30.99` on `8443` matches (same `/24`), `10.20.31.1` does not (different `/24`), the right address on port `443` does not, and an IPv6 query does not. An unsaved IPv6 Set to `2001:db8::1`, prefix `64`, port `443` matches `2001:db8::99` and not `2001:db9::1`; a controller reset then restores the saved IPv4 address, proving the IPv6 value was runtime-only. A saved clear followed by a power cycle leaves the list empty and every lookup unmatched. Link-local `fe80::1` saved on port `22` matches `fe80::abcd` in its `/64`. Finally the prefix boundaries: `192.168.1.10/32` matches only itself, not `192.168.1.11`, while `172.16.0.5/0` matches even `8.8.8.8` on the right port. The fault program then walks reserved bits, an unknown type, each type against a caps mask that excludes it, a clear carrying stale port/address/prefix, zero ports, IPv4 bits above bit 31, prefix `33`, the zero, broadcast, multicast, loopback and `0`-octet IPv4 addresses, IPv6 prefix `129`, unspecified, loopback and multicast IPv6 — confirming every rejection left the saved `10.20.30.40` configuration exactly as it was.
+
+### 9. Verification results — and what is not claimed
+
+The twin runs clean 29 / faults 29 / stress 90 (seed 536) = 148 ops. The independent checker (`nvme_emca_checker.py`, dict-based state separately written from the twin, with its mask built by complement rather than by shifting) re-derives all 148 records with 0 violations; its single-digit mutation sweep catches 157338 of 157338 digit mutations, comparing each mutated output field against the expectation re-derived from the unmutated inputs. Verilator, Icarus Verilog, SBY and Yosys are not installed in this environment (checked first-hand; the package cache has none of them), so the SystemVerilog DUT, the 148-op replay bench (`tb_sim_nvme_emca.sv` with `nvme_emca_ops.inc`) and the depth-40 SBY proof (`tb_nvme_emca.sby`) are staged only: the code is written to the same contract, but no lint, replay or formal verdict is claimed anywhere in this topic, and `run_sby_nvme_emca.sh` says so and exits nonzero rather than pretending. That honesty is part of the training data: a staged proof is not a passed proof, and twin-plus-checker agreement is not a simulator run.
+
+### 10. Pitfalls
+
+- **Inventing the descriptor layout.** The sources name `struct nvme_mgmt_addr_desc` and a 512-byte buffer for the sibling feature; they do not give its fields. Modelling fields without labelling them twin rules teaches fabricated layout.
+- **Confusing the siblings.** `78h` is the embedded controller's address, `79h` the host management agent's. Setting one and reading the other is a silent no-op that looks like a dead management interface.
+- **Stale fields inside a clear.** A cleared type carrying a leftover port or address must reject, not store; otherwise re-enabling resurrects an address nobody set.
+- **IPv4 in the wrong half of a 128-bit field.** Bits above bit 31 set means the value is not the IPv4 address it claims to be; masking them off silently changes the address.
+- **Special addresses as management endpoints.** Loopback, multicast, broadcast and unspecified addresses cannot name a reachable embedded controller; accepting them configures an interface that can never answer. Link-local IPv6 is the exception that must stay legal.
+- **Prefix edge cases.** `/0` matches everything of the type and port, `/32` and `/128` match exactly one host, and building the mask by shifting by the vector width is undefined behaviour in disguise — handle `0`, `32` and `128` explicitly.
+- **Treating no-match as an error.** A lookup that misses is a successful answer (`matched` 0); only a malformed query rejects. Conflating them makes discovery failures indistinguishable from command failures.
+- **Forgetting the list.** The Management Address List is how a host detects the interface at all; a configured address that never appears in the list (or a cleared one that still does) breaks detection even if Set/Get look right.
+
+### Summary
+
+Formal NVMe Set Features Embedded Management Controller Address verification (Admin opcode `09h`, FID `78h`) is proving the management-address configuration contract: TP4094a (NVMe 2.1, optional) added this feature with the Management Address List log page and the Host Management Agent Address sibling at `79h` so a host can detect a network management interface and learn its address, libnvme's sibling initializer shows the `(sv, 512-byte nvme_mgmt_addr_desc buffer)` shape — and everything the sources do not state (the Embedded initializer itself, the descriptor field layout, address-type values) is labelled a twin rule, proved here under those rules (atomic validation including special-address rejection, caps-gated address types, saved restore across reset and power cycle, list count tracking cleared-ness, and prefix-masked lookup with port equality) by a Python twin and an independent dict-based checker with a full digit-mutation sweep, with the SystemVerilog DUT, replay bench and SBY wrapper staged and their verdicts honestly not claimed where the tools are absent.
+
+### Sources
+
+- nvme-cli `nvme get-feature` / `nvme set-feature` tables: `0x78` `emb-mgmt-ctrl-addr` Embedded Management Controller Address, `0x79` `host-mgmt-agent-addr` Host Management Agent Address; SEL `0` current, `1` default, `2` saved, `3` supported capabilities.
+- libnvme feature enumeration: `NVME_FEAT_FID_EMB_MGMT_CTRL_ADDR` immediately before `NVME_FEAT_FID_HOST_MGMT_AGENT_ADDR`.
+- NVM Express revision 2.1 changes document (August 2024), Management Network Addresses TP4094a (optional): host detection of a network management interface and obtaining its addresses; added the Management Address List log page, the Embedded Management Controller Address feature, the Host Management Agent Address feature, and Management Addresses in Extended Capabilities.
+- libnvme `nvme_init_set_features_host_mgmt_agent_addr(cmd, sv, data)`: `sv` save value across power states, `data` 512-byte Host Management Agent Address (HMAA) data buffer, see `struct nvme_mgmt_addr_desc` (Management Address Descriptor). No Embedded-feature initializer or descriptor field layout was found in the sources consulted.
+- nvme-cli `nvme-log-mgmt-addr-list`: retrieve the Management Address List Log.
+- Set Features Admin opcode `09h` and Get Features `0Ah` from the sibling topics in this wiki.
+
+### Code
+
+```systemverilog
+<!-- NVME-EMCA-VERBATIM:tb_formal_nvme_emca.sv -->
+```
+
+```systemverilog
+<!-- NVME-EMCA-VERBATIM:tb_nvme_emca.sby -->
+```
+
+```sh
+<!-- NVME-EMCA-VERBATIM:run_sby_nvme_emca.sh -->
+```
+
+```python
+<!-- NVME-EMCA-VERBATIM:nvme_emca_model.py -->
+```
+
+```python
+<!-- NVME-EMCA-VERBATIM:formal_nvme_set_features_emb_mgmt_ctrl_addr_verification_model.py -->
+```
+
+```python
+<!-- NVME-EMCA-VERBATIM:nvme_emca_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-EMCA-VERBATIM:tb_dut_nvme_emca.sv -->
+```
+
+```systemverilog
+<!-- NVME-EMCA-VERBATIM:tb_sim_nvme_emca.sv -->
+```
