@@ -501952,3 +501952,3498 @@ The planning rules follow directly. Plant spares where late fixes are likely: ne
 ### Summary
 
 A post-route timing ECO is a priced trade, never a free fix: setup and hold pull in opposite directions, the same cell costs different picoseconds in the slow and fast corners, and every changed cell belongs to a cone of paths, not one report line — so triage constraints first, choose the smallest change whose setup gain, hold cost, upstream load, leakage, and routing price all land on slacks that can pay them, then re-route, re-extract, and re-time every signoff view before calling it closed.
+
+## Timing: SRAM and memory interface timing — access time, cycle time, setup/hold at the macro boundary
+*Area: Timing closure / SRAM & memory interfaces · Date: 2026-12-13*
+
+### 1. What it is, and when you reach for it
+
+An SRAM macro is the largest black box most blocks contain: a compiled memory array with a Liberty timing model, a LEF outline with pins on fixed sides, and no internal logic the tools may optimise. Everything timing-related about it happens **at the macro boundary** — the setup and hold arcs on its address, data, and control inputs, the clock-to-Q arc on its read-data outputs, and the minimum cycle time and pulse widths on its clock pin. You cannot resize a gate inside it, retime across it, or buffer its internal wordlines. Your only levers are what you place next to it, how much logic you put before and after it, which macro option you compile (size, aspect ratio, output register, voltage), and how its clock is delivered.
+
+You reach for this topic whenever a memory sits on or near a critical path, which is most of the time: caches, FIFOs built from SRAM, register files, line buffers, and lookup tables all launch or capture data at a macro boundary every cycle. It is also where a specific family of constraint bugs lives — multicycle and false-path exceptions written by engineers who confused read *latency* with a multicycle *path*, input/output delays copied onto macro pins as if it were a chip boundary, and clock trees that treat the macro clock pin as an afterthought and hand the interface a few hundred picoseconds of avoidable skew.
+
+The discipline of this topic is one sentence: **price the three boundary paths separately — inputs into the macro, outputs out of the macro for setup, outputs out of the macro for hold — and never let the macro's headline cycle time substitute for any of them.**
+
+### 2. The vocabulary: access time, cycle time, latency, throughput
+
+Datasheet parameter names vary by vendor and compiler, so treat the names below as the common spellings, not a standard. The concepts, however, are universal, and confusing them is the root of most SRAM timing errors.
+
+| Parameter | Common names | Meaning |
+| --- | --- | --- |
+| Minimum cycle time | `tCK`, `tCYC`, `tRC` | Shortest clock period (or, for asynchronous SRAM, shortest time between accesses) at which the macro is guaranteed to work at all |
+| Access time | `tAA` (async), clock-to-Q `tCO` / `tCKQ` (sync) | Time from the event that starts a read (address change, or the sampling clock edge) until read data is valid at Q |
+| Input setup / hold | `tAS`/`tAH`, `tDS`/`tDH`, `tCES`/`tCEH` | How long address, write data, and enables must be stable before / after the sampling edge |
+| Output hold | `tOH`, `tCO` minimum | How long Q keeps showing the old data after the next access begins — the number the capture flop's hold check consumes |
+| Minimum pulse width | `tCH`, `tCL`, `tPWH`, `tPWL` | Shortest legal clock high and low times; a period can pass while a skewed duty cycle fails these |
+| Read latency | cycles | Whole clock cycles from address presented to data usable downstream — an architectural number, set by pipeline registers inside or outside the macro |
+| Throughput | accesses per cycle | How often a new access may start; one per cycle for a single-port synchronous macro, regardless of latency |
+
+Two distinctions do most of the work. First, **access time versus cycle time**. In an asynchronous SRAM, access time can be most of the cycle: present an address, wait `tAA`, data appears, and the next address may only be presented after the cycle time `tRC` so the array can precharge. In a synchronous macro the same physics is split across the clock edge: inputs are sampled at an edge (setup/hold arcs), data emerges one clock-to-Q later, and the minimum cycle time is set by the internal sequence — decode, wordline, bitline discharge, sense amplifier, output mux and driver, then precharge and equalise the bitlines ready for the next access. A macro whose clock-to-Q is 620 ps can still have an 850 ps minimum cycle time, because the array needs the rest of the cycle to recover even though the data left early. Neither number implies the other; both must be checked.
+
+Second, **latency versus throughput**. A pipelined macro (or a macro plus your output register) may take two or three cycles from address to usable data while still accepting a new address every cycle. Latency is paid once per dependent read; throughput is paid on every access. Timing closure cares about the per-cycle paths; architecture cares about latency; and writing a multicycle exception because "the read takes two cycles" confuses the two and silently un-times a real single-cycle path (section 7).
+
+### 3. Inside the macro, briefly — why the boundary numbers look the way they do
+
+You do not design the array, but knowing its sequence explains the boundary behaviour you must budget for. On a read, the sampled address is decoded, one wordline rises, the selected cells discharge the precharged bitline pair by a small differential, sense amplifiers resolve that differential to full swing, and a column mux plus output driver present the word at Q. On a write, the write drivers force the bitlines and flip the selected cells; the cycle must also cover write recovery before the next access. Between accesses the bitlines are precharged and equalised — dead time from the interface's point of view, but the reason minimum cycle time exceeds clock-to-Q.
+
+Three consequences follow. **Bigger is slower, non-uniformly.** A deeper macro has longer bitlines (more capacitance to discharge, slower sensing); a wider macro has longer wordlines and more output loading. The same capacity compiled as 4096×32 versus 1024×128 has different clock-to-Q, different setup arcs, and different pin geometry — macro selection is a timing decision, made with the compiler's characterisation tables, not after floorplanning. **Banking trades mux delay for array delay.** Splitting one large macro into four smaller banks makes each array faster but inserts a bank-select mux (and its decode) after Q or before the address; whether that wins is arithmetic, not folklore. **The output driver is sized for a specified load.** Clock-to-Q in Liberty is a table over output capacitance and input slew; exceed the characterised load range — a long route to a distant capture flop, a wide fanout — and STA is extrapolating, or the max-capacitance check fails outright. Q pins want their capture flops nearby, which is a floorplan constraint the macro's pin side dictates.
+
+### 4. The three boundary paths
+
+Every synchronous SRAM interface has exactly three timed paths, and they fail for different reasons.
+
+**Path 1 — launch flop to macro inputs (setup and hold).** Address, write data, byte enables, chip enable, and write enable are sampled by the macro clock, so each has a setup and a hold arc against that clock in Liberty, exactly like a flop's D pin but usually larger: the address must be decoded and the wordline selected, so address setup times of 100 ps or more are unremarkable where a flop asks for 30 ps. The launching side is ordinary logic, so this path is closed the ordinary way — register the address close to the macro, keep the decode/mux logic before that register, and beware the enable pins: a chip-enable generated by a long combinational cone (arbitration, hazard checks, ECC syndrome) is a classic worst path that nobody looks at because it is "just an enable". Hold on this path is rarely critical — macro hold arcs plus the launching flop's minimum clock-to-Q usually leave slack — but a macro clock delivered *late* by the clock tree eats it directly, which is one reason macro clock latency is balanced, not ignored.
+
+**Path 2 — macro Q to capture flop (setup, slow corner).** The macro clock edge launches Q after its maximum clock-to-Q; whatever logic follows — bank mux, ECC correction, byte steering, a bypass mux — plus wire delay must arrive before the capture edge minus flop setup and uncertainty. This is normally the critical path of the whole interface, because clock-to-Q is the single largest arc in the block and it is not negotiable. The fixes are structural: less logic after Q (move ECC correction or steering to the next cycle, or precompute it), capture flops placed at the Q pins, a smaller or banked macro, an output register (section 6), or a longer period. What does not fix it is a constraint exception; the data really is needed at that edge if a new read issues next cycle.
+
+**Path 3 — macro Q to capture flop (hold, fast corner).** The same Q pins have a *minimum* clock-to-Q: after the next sampling edge, Q may start changing that soon. If the capture flop sits close to the macro with little logic between, and the capture clock arrives late relative to the macro clock, hold can fail even though setup has slack to spare. This surprises engineers who think of SRAM outputs as "slow, therefore hold-safe": minimum clock-to-Q in the fast corner can be a few hundred picoseconds or less, and a direct Q-to-flop connection with skewed clocks is a genuine hold risk. The fix is the usual one — delay buffers on the short path, or clock-latency balancing — priced against path 2's setup slack, exactly as in the post-route ECO topic.
+
+### 5. Worked example: a 1 GHz interface, priced end to end
+
+Take a synchronous macro on a 1.000 ns core clock with these illustrative numbers: macro minimum cycle time 850 ps, maximum clock-to-Q 620 ps, minimum clock-to-Q 180 ps, address setup 120 ps, address hold 60 ps. The address is launched by a flop (clock-to-Q 90 ps max, 40 ps min) through 480 ps max / 150 ps min of mux and wire. After Q there is 210 ps max / 70 ps min of bank-mux and ECC logic into a capture flop with 40 ps setup and 25 ps hold. Setup uncertainty is 30 ps, hold uncertainty 20 ps. The clock tree delivers the macro clock 10 ps *early* relative to the address flop, and the capture clock 20 ps *late* relative to the macro clock — skews of −10 ps on path 1 and +20 ps on paths 2 and 3, where positive skew (capture clock late) helps setup and hurts hold.
+
+Path 1, input setup: arrival is 90 + 480 = 570 ps; required is 1000 − 10 − 120 − 30 = 840 ps; slack **+270 ps**. Input hold: earliest address change is 40 + 150 = 190 ps after the edge; it must not change before −10 + 60 + 20 = 70 ps; slack **+120 ps**. Comfortable, as designed — the address was registered near the macro.
+
+Path 2, output setup: arrival is 620 + 210 = 830 ps; required is 1000 + 20 − 40 − 30 = 950 ps; slack **+120 ps**. Path 3, output hold: earliest Q change reaches the capture flop at 180 + 70 = 250 ps; data must stay stable until 20 + 25 + 20 = 65 ps; slack **+185 ps**.
+
+Now ask the frequency question properly. Each path implies a minimum period: path 1 allows 570 + 120 + 30 + 10 = 730 ps; path 2 allows 830 + 40 + 30 − 20 = 880 ps; the macro itself demands 850 ps. The interface limit is therefore 880 ps, about **1.136 GHz** — and the limiter is not the macro, it is the logic after Q. An engineer who read only the datasheet headline ("850 ps cycle time, we are at 1000 ps, plenty of margin") would have missed that two-thirds of the real margin is already spent downstream of the Q pins. The model below makes the three-path pricing explicit, including what an output register buys.
+
+```python
+#!/usr/bin/env python3
+"""SRAM macro-boundary timing budget.
+
+Three paths meet at a synchronous SRAM macro, and each is priced
+separately: (1) launch flop -> macro address/data inputs (setup and
+hold against the macro clock), (2) macro clock-to-Q -> capture flop
+(setup, slow corner), (3) macro minimum clock-to-Q -> capture flop
+(hold, fast corner).  Skew is capture-clock arrival minus
+launch-clock arrival; a positive skew helps setup and hurts hold.
+All numbers are illustrative picoseconds.
+"""
+
+PERIOD = 1000.0          # 1.0 GHz core clock
+MACRO_TCK_MIN = 850.0    # macro minimum cycle time from its datasheet
+UNCERTAINTY = 30.0       # setup uncertainty (jitter + margin)
+HOLD_UNCERTAINTY = 20.0  # hold uncertainty
+
+
+def input_path():
+    """Flop -> address logic -> macro A pin.  The macro clock arrives
+    10 ps EARLY relative to the launching flop (skew = -10), which
+    costs setup time and buys hold time."""
+    skew = -10.0
+    arrival_max = 90.0 + 480.0     # flop clock-to-Q + logic/wire
+    required = PERIOD + skew - 120.0 - UNCERTAINTY  # macro setup 120
+    arrival_min = 40.0 + 150.0     # earliest the address can change
+    hold_required = skew + 60.0 + HOLD_UNCERTAINTY  # macro hold 60
+    print(f"input  setup slack {required - arrival_max:+.0f} ps, "
+          f"hold slack {arrival_min - hold_required:+.0f} ps")
+    # Minimum period this path alone would allow:
+    return arrival_max + 120.0 + UNCERTAINTY - skew
+
+
+def output_path():
+    """Macro Q -> mux/ECC logic -> capture flop.  The capture clock
+    arrives 20 ps LATE relative to the macro clock (skew = +20),
+    which buys setup time and costs hold time."""
+    skew = 20.0
+    arrival_max = 620.0 + 210.0    # macro clock-to-Q max + logic
+    required = PERIOD + skew - 40.0 - UNCERTAINTY   # flop setup 40
+    arrival_min = 180.0 + 70.0     # macro clock-to-Q min + logic min
+    hold_required = skew + 25.0 + HOLD_UNCERTAINTY  # flop hold 25
+    print(f"output setup slack {required - arrival_max:+.0f} ps, "
+          f"hold slack {arrival_min - hold_required:+.0f} ps")
+    return arrival_max + 40.0 + UNCERTAINTY - skew
+
+
+if __name__ == "__main__":
+    t_in = input_path()
+    t_out = output_path()
+    t_min = max(t_in, t_out, MACRO_TCK_MIN)
+    print(f"minimum period: input path {t_in:.0f} ps, output path "
+          f"{t_out:.0f} ps, macro tCKmin {MACRO_TCK_MIN:.0f} ps")
+    print(f"overall Tmin {t_min:.0f} ps -> fmax {1000.0 / t_min:.3f} GHz "
+          f"(output path is the limiter, not the macro itself)")
+    # Registering the macro output (one extra cycle of read latency)
+    # replaces the 620 ps clock-to-Q + 210 ps logic path with a flop
+    # clock-to-Q of 90 ps feeding the same logic:
+    t_reg = 90.0 + 210.0 + 40.0 + UNCERTAINTY - 20.0
+    print(f"with output register: output-path Tmin {t_reg:.0f} ps, "
+          f"so the macro tCKmin {MACRO_TCK_MIN:.0f} ps becomes the "
+          f"limiter -> fmax {1000.0 / MACRO_TCK_MIN:.3f} GHz")
+```
+
+Two more checks hide behind the period. **Pulse width:** if the macro requires 350 ps minimum clock high and 350 ps minimum low, then at the 880 ps limiting period a 40/60 duty cycle gives a 352 ps high time — legal by 2 ps, and illegal the moment clock-tree duty-cycle distortion shaves it. Period closure is not pulse-width closure; both arcs are in Liberty (`min_pulse_width`) and both must be reported. **Clock gating:** if the macro clock is gated by an integrated clock gate, the enable must meet the gating setup check against that clock, and a gated macro clock also shifts the effective skew on all three paths in the cycles where it toggles. Using the macro's own chip-enable pin instead keeps the clock tree clean and is usually the right choice; the enable then becomes a path-1 input with its own setup arc, which is where it belonged all along.
+
+### 6. The output register: buying frequency with latency
+
+The single most effective structural fix for path 2 is a register at the macro output — either the macro compiler's pipelined-output option or your own flop bank at the Q pins. It replaces "620 ps clock-to-Q plus 210 ps logic" with "90 ps flop clock-to-Q plus 210 ps logic" in the capture cycle: in the worked example the output-path minimum period falls from 880 ps to 350 ps, the macro's own 850 ps cycle time becomes the limiter, and fmax rises from 1.136 GHz to 1.176 GHz. The price is exactly one cycle of read latency, plus the flop bank's area and clock load, plus a valid pipeline that must track the extra cycle so downstream logic never consumes stale data.
+
+Whether that price is worth paying is an architecture question — a cache that feeds a dependent ALU operation feels every cycle of load-to-use latency, while a streaming line buffer does not care — but it must be asked with the numbers on the table, early, because retrofitting an output register after the pipeline is frozen is a redesign. The wrapper below shows the RTL shape: request registered next to the macro (path 1 kept short), optional output register, and a valid signal that tracks whichever latency was chosen. Note that `rd_valid` never asserts for a write, so the design does not depend on the macro's read-during-write Q behaviour — which is a datasheet property that varies (Q holds old data, follows write data, or shows the pre-write contents) and must never be assumed.
+
+```systemverilog
+// sram_wrapper.sv -- synthesizable wrapper around a synchronous
+// SRAM macro.  The macro itself is a vendor black box (sram_macro);
+// this wrapper shows the two timing decisions RTL owns:
+//   1. address/data/enables are registered close to the macro, so
+//      the input setup path is flop -> short wire -> macro pin;
+//   2. an optional output register (REGISTER_OUTPUT) trades one
+//      cycle of read latency for removing the macro clock-to-Q
+//      from the capture path.  rd_valid tracks the latency either
+//      way, so downstream logic never guesses when Q is meaningful.
+module sram_wrapper #(
+    parameter int unsigned DEPTH           = 1024,
+    parameter int unsigned WIDTH           = 32,
+    parameter bit          REGISTER_OUTPUT = 1'b1,
+    localparam int unsigned AW = $clog2(DEPTH)
+) (
+    input  logic             clk,
+    input  logic             rst_n,
+    input  logic             req_valid,
+    input  logic             req_write,
+    input  logic [AW-1:0]    req_addr,
+    input  logic [WIDTH-1:0] req_wdata,
+    input  logic [WIDTH/8-1:0] req_wstrb,
+    output logic             rd_valid,
+    output logic [WIDTH-1:0] rd_data
+);
+    // Stage 1: register the request next to the macro.  The macro
+    // samples these on the following edge; its address/data setup
+    // and hold arcs are checked against this flop, not against
+    // whatever logic produced the request.
+    logic             m_ce, m_we;
+    logic [AW-1:0]    m_addr;
+    logic [WIDTH-1:0] m_wdata;
+    logic [WIDTH/8-1:0] m_wstrb;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            m_ce    <= 1'b0;
+            m_we    <= 1'b0;
+            m_addr  <= '0;
+            m_wdata <= '0;
+            m_wstrb <= '0;
+        end else begin
+            m_ce    <= req_valid;
+            m_we    <= req_valid & req_write;
+            m_addr  <= req_addr;
+            m_wdata <= req_wdata;
+            m_wstrb <= req_wstrb;
+        end
+    end
+
+    // The vendor macro: synchronous read.  It samples m_addr at
+    // an edge and Q becomes valid one clock-to-Q after that same
+    // edge, so read data is usable in the cycle that follows the
+    // sampling edge.  Behaviour on a write cycle (Q
+    // holds, follows the write data, or shows old data) is a
+    // datasheet property -- rd_valid below never asserts for a
+    // write, so the design does not depend on it.
+    logic [WIDTH-1:0] macro_q;
+
+    sram_macro #(.DEPTH(DEPTH), .WIDTH(WIDTH)) u_macro (
+        .CLK (clk),
+        .CE  (m_ce),
+        .WE  (m_we),
+        .A   (m_addr),
+        .D   (m_wdata),
+        .WEM (m_wstrb),
+        .Q   (macro_q)
+    );
+
+    // Valid pipeline: the macro samples a read at edge N and Q is
+    // valid during the cycle after edge N, which is exactly when
+    // rd_pending is high.  The output register moves both data
+    // and valid one cycle later.  Writes never produce rd_valid.
+    logic             rd_pending;
+    logic             rd_valid_r;
+    logic [WIDTH-1:0] rd_data_r;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            rd_pending <= 1'b0;
+            rd_valid_r <= 1'b0;
+            rd_data_r  <= '0;
+        end else begin
+            rd_pending <= m_ce & ~m_we;
+            rd_valid_r <= rd_pending;
+            if (rd_pending)
+                rd_data_r <= macro_q;
+        end
+    end
+
+    // Unregistered: rd_data is the macro Q itself, so the capture
+    // flop downstream pays macro clock-to-Q + logic in one cycle.
+    // Registered: rd_data is a flop output and that path vanishes,
+    // at the cost of one cycle of read latency.
+    assign rd_valid = REGISTER_OUTPUT ? rd_valid_r : rd_pending;
+    assign rd_data  = REGISTER_OUTPUT ? rd_data_r  : macro_q;
+endmodule
+```
+
+The same latency-versus-throughput logic governs **banking and interleaving**: two macros accessed on alternate cycles each see a two-cycle budget for their internal recovery, which can rescue a macro whose minimum cycle time exceeds the core period, at the cost of steering logic on both sides of the boundary. And it governs **ECC placement**: correction logic after Q is path-2 delay on every read, while detection-only on the fast path with correction replayed on the rare error cycle moves that delay off the critical path entirely — a timing decision disguised as an architecture decision.
+
+### 7. Constraints: what SDC owns and what Liberty owns
+
+The macro's boundary arcs — input setup/hold, clock-to-Q, minimum period, minimum pulse width — come from its Liberty file, characterised per corner and per voltage. SDC does not restate them. In particular, `set_input_delay` and `set_output_delay` describe chip pins relative to an external clock; putting them on macro pins double-counts the interface and produces slack numbers that mean nothing. What SDC owns at this boundary is the clock definition, uncertainty, latency targets, and optimisation guidance — and, just as importantly, the *absence* of exceptions that would un-time real paths.
+
+```tcl
+# sram_interface.sdc -- constraints around a synchronous SRAM macro.
+# The macro's own setup/hold/clock-to-Q arcs come from its Liberty
+# file; SDC does NOT restate them with set_input_delay /
+# set_output_delay (those are for chip pins).  What SDC owns here:
+# the clock, its uncertainty, and explicit non-exceptions.
+
+create_clock -name core_clk -period 1.000 [get_ports clk]
+set_clock_uncertainty -setup 0.030 [get_clocks core_clk]
+set_clock_uncertainty -hold  0.020 [get_clocks core_clk]
+
+# The macro clock pin is a real clock sink: it belongs in the
+# clock tree with balanced latency, not on a gated/data net.
+# (Clock-gating the macro is done with its CE pin or an ICG whose
+# enable meets the gating check -- see the clock-tree topic.)
+set_clock_latency -source 0.000 [get_clocks core_clk]
+
+# Read latency is NOT a multicycle path.  Even when Q data is
+# consumed two cycles after the address was presented, a new read
+# can issue every cycle, so Q -> capture flop is a single-cycle
+# path from the edge that launches Q.  Do not write:
+#   set_multicycle_path 2 -from [get_pins u_macro/Q*]   # WRONG
+# and do not false-path the macro outputs to "fix" the violation:
+#   set_false_path -from [get_pins u_macro/Q*]          # WRONG
+# The honest fixes are an output register, less logic after Q,
+# a faster macro option, or a longer period.
+
+# Give the Q -> capture paths extra optimizer weight during
+# placement so capture flops stay near the macro Q pins.  A
+# group_path weight guides optimization; unlike set_max_delay it
+# does not replace the clocked setup check, which remains the
+# signoff constraint.
+group_path -name sram_read_out -weight 2.0 \
+    -from [get_pins u_macro/Q*]
+```
+
+The two wrong lines commented in that file deserve emphasis because they are the most common SRAM constraint bugs in practice. A **multicycle path** from Q is legitimate only if the capture flop genuinely samples two cycles after Q launches *and* Q is guaranteed stable for both cycles — which requires that no new access overwrites Q in between, i.e. throughput has been given up. If reads issue back-to-back, Q changes every cycle and the path is single-cycle, full stop; the multicycle exception then hides a real violation that silicon will find. A **false path** from Q is never legitimate for functional read data. Both bugs pass STA review because the reports go green; both fail in the lab at frequency. The related legitimate exception is narrow: if a configuration or debug read port is sampled by a slow control clock with a proper handshake or synchroniser, that crossing is constrained as the CDC it is — not by false-pathing the macro.
+
+Corner discipline matters as much as exceptions. The macro Liberty must exist for every signoff view the logic is timed in — slow corner for path 2 setup, fast corner for path 3 hold, and each operating voltage if the block is voltage-scaled, because SRAM delay scales with voltage differently from logic delay and a macro characterised only at nominal voltage cannot be signed off at the low-voltage corner by derating. Scan and MBIST views are separate again: the BIST controller's address/data muxes sit in path 1, its capture flops sit in path 2, and a macro that closes functionally can fail at-speed BIST if those muxes were never timed — or fail hold in scan shift if the macro clock is part of the shift path.
+
+### 8. Floorplan, power, and the physical boundary
+
+Macros are floorplan objects first and timing objects second, and the two meet at the pins. The LEF outline fixes which side address, data-in, data-out, and clock pins sit on, with a routing blockage and usually a halo (keep-out) around the array. Capture flops belong on the Q-pin side, address registers on the address-pin side; a floorplan that puts the consuming logic on the wrong side of a 500 µm macro has spent path 2's budget on wire before logic is even placed. Long Q routes also load the output drivers beyond their characterised capacitance range, so the wire is not merely slow, it invalidates the delay table. Clock delivery is part of the same picture: the macro clock pin is a large, fixed load that the clock tree must balance against the launch and capture flops, and its insertion delay directly becomes skew on all three paths — budget it explicitly rather than discovering it in the post-CTS report.
+
+Power states add boundary timing of a different kind. Retention and light-sleep modes have wake-up times (cycles or nanoseconds from wake request to first legal access) that are protocol obligations, not STA arcs; the controller must not issue an access during wake-up, and verification must check that it does not. Power-gated macros need isolation on Q so a powered-down array does not float X into live logic, and the isolation enable sequencing is a power-intent (UPF) obligation with its own checks. At low voltage, SRAM read margin and write margin degrade faster than logic timing, which is why compilers offer assist circuits and why the low-voltage corner, not the nominal one, often selects the macro option. None of these appear in a slack report; all of them break silicon if ignored.
+
+### 9. Verification: proving the boundary, not just the contents
+
+Functional testbenches check what the memory contains; boundary timing needs its own evidence. In simulation, the vendor's behavioural model usually carries `$setuphold` and pulse-width checks on the macro pins — keep them enabled in gate-level simulation with SDF back-annotation, because a setup violation at the address pin in GLS is exactly the failure STA promised would not happen, and an X propagating from Q after a violated check is the model telling the truth. In the RTL testbench, the obligations are the protocol ones: no access during wake-up or reset recovery, chip-enable and write-enable never asserted in illegal combinations, byte enables consistent with the write data, read-during-write to the same address either avoided by construction or checked against the datasheet's stated behaviour, and `rd_valid` asserted exactly the configured latency after a read — never for a write, never during a gated or sleeping cycle. Formal verification earns its place on the valid pipeline and the power-state controller, where "valid exactly N cycles after issue, for all issue patterns" is a property a proof settles and random simulation only samples.
+
+### 10. Common pitfalls
+
+- **Quoting cycle time as the interface speed.** The macro's minimum cycle time is one of four limits (three paths plus pulse width); the worked example closed at 880 ps with an 850 ps macro because of logic after Q.
+- **Multicycle or false-path exceptions from Q** justified by read latency while reads issue every cycle. Latency is not a multicycle path.
+- **`set_input_delay` / `set_output_delay` on macro pins**, double-counting arcs Liberty already owns.
+- **Ignoring minimum clock-to-Q.** A direct Q-to-flop connection with a late capture clock is a real hold path, not a safe one.
+- **Forgetting pulse width.** Period, high time, and low time are three separate arcs; duty-cycle distortion eats the margin silently.
+- **Treating chip-enable as free.** The enable cone (arbitration, hazard, ECC) is a path-1 input with a setup arc, often the worst in the block.
+- **Assuming read-during-write Q behaviour.** Holds, write-through, and read-first are all shipped; design so `rd_valid` makes the question moot, or check the datasheet and verify it.
+- **Placing consumers on the wrong side of the macro**, spending the Q budget on wire and overloading the output drivers past their characterised range.
+- **Timing only the functional view.** MBIST muxes, scan, low-voltage corners, and wake-up protocol obligations each fail independently of functional slack.
+- **Choosing the macro after floorplanning.** Depth, width, banking, and the output-register option are timing decisions; the compiler's tables are the input, not an afterthought.
+
+### Summary
+
+An SRAM macro is timed at its boundary, not by its headline: price the input setup/hold path, the clock-to-Q setup path, and the minimum-clock-to-Q hold path separately, check minimum cycle time and pulse widths as their own arcs, keep latency and throughput distinct so no exception un-times a single-cycle path, and spend structural fixes — registered inputs, an output register, banking, ECC placement, pin-side floorplanning — where the arithmetic says the limiter actually is.
+
+## Timing: source-synchronous and DDR I/O timing budgets — capturing data at the pins
+*Area: Timing closure / Source-synchronous & DDR I/O · Date: 2026-12-13*
+
+### 1. What it is, and when you reach for it
+
+A source-synchronous interface is one where the transmitter sends a clock (or strobe) alongside the data, and the receiver captures the data with that forwarded clock instead of with a clock of its own. DDR memory interfaces are the famous case — the DRAM sends the DQS strobe with read data, the controller sends DQS with write data — but the same structure appears in ADC and DAC interfaces, image sensors, display links, high-speed parallel buses between two FPGAs or ASICs, and every SerDes-adjacent parallel interface that has not yet given up and gone serial. Double data rate (DDR) signalling, transferring on both edges of the forwarded clock, is usually layered on top, which is why the two topics share one budget.
+
+You reach for this topic the moment data crosses a chip boundary faster than a shared system clock can capture it, and the defining difficulty is that **the timing reference travels with the data**. Inside one chip, STA prices launch flop, logic, wire, and capture flop against one clock network. At the pins, the budget is a negotiation between two chips and a board: the transmitter's clock-to-out spread, the board flight times of data and clock separately, the receiver's setup/hold aperture, and whatever phase shift or delay the receiver inserts to place its capture edges inside the data eye. Get any term's sign wrong and the constraints still produce slack numbers — they just describe an interface that does not exist.
+
+The discipline of this topic is one sentence: **only the data-minus-clock difference reaches the budget, so price that difference at both extremes, place the capture edge in the middle of what is left, and constrain both clock edges or you have constrained half an interface.**
+
+### 2. System-synchronous versus source-synchronous, edge- versus centre-aligned
+
+In a **system-synchronous** interface both chips capture and launch against a common clock distributed to each of them. The budget then contains everything that makes the two clock copies differ: distribution skew, PLL phase error, jitter that does not correlate between the two branches, and the full clock-to-out of the transmitter. As the period shrinks, those clock terms — none of which carry information — consume the cycle, and the interface speed is set by clock distribution rather than by data. That is the wall source-synchronous design removes: by forwarding a clock that was generated next to the launch flops and routed next to the data, the transmitter's clock uncertainty and most board delay become common-mode. If the board delays clock and data by the same amount, capture is unaffected; only the **difference** in flight times, the skew between the two paths, survives. Jitter from the common source largely cancels for the same reason, provided the clock and data paths have matched delay — jitter that arrives at the receiver on both, at the same time, moves the capture edge and the data together.
+
+Two alignments matter. In an **edge-aligned** interface the forwarded clock edge coincides (nominally) with the data transition: the clock tells you when data changes, and the receiver must delay the clock — classically by a quarter period for DDR, half a unit interval — before using it to capture. DRAM read data is edge-aligned at the controller pins for exactly this reason. In a **centre-aligned** interface the transmitter has already shifted the forwarded clock so its edges sit in the middle of the data eye, and the receiver captures directly. DRAM writes are centre-aligned: the controller delays DQS relative to DQ so the DRAM can capture on the strobe edge as received. Neither is better in the abstract; what matters is knowing which one your datasheet specifies, at which pins, because the required capture delay differs by half a unit interval and confusing them puts every capture edge on a data transition.
+
+Terminology for the rest of the topic: the **unit interval (UI)** is the time one data value occupies — half the clock period for DDR, so an 800 MT/s interface has a 400 MHz forwarded clock and a 1.250 ns UI. **tCO** is the transmitter's clock-to-out delay, specified as a min/max pair relative to its clock edge. The receiver's **aperture** is its setup-plus-hold window around the capture edge inside which data must not move. The **data eye** (or valid window) is what remains of the UI after every spread term has taken its share.
+
+### 3. The budget terms and the four formulas
+
+Every source-synchronous budget, input or output, SDR or DDR, is built from the same four quantities: transmitter tCO spread, board flight-time difference between data and clock, receiver aperture, and the uncertainty that does not track (receiver PLL jitter, delay-line granularity, duty-cycle distortion on the falling edge). Board flight time itself is not small — a rule of thumb for FR4 is roughly 6 ps per millimetre of trace, so a 25 mm length mismatch between clock and data is about 150 ps of skew, which at 800 MT/s is 12% of the UI spent on routing. Length matching is a timing constraint expressed in millimetres, and the budget is where it gets priced.
+
+For an **input**, STA needs the data arrival window at our pins relative to the forwarded clock edge at our pins. The latest data can arrive, relative to that edge, is when tCO is slowest, the data trace is slowest, and the clock trace is fastest (an early clock edge makes the data look later): `input_delay_max = tCO_max + board_data_max - board_clk_min`. The earliest arrival is the opposite corner: `input_delay_min = tCO_min + board_data_min - board_clk_max`. Note what is absent: the absolute board delay. A board that delays everything by 2 ns changes neither number, which is the entire point of forwarding the clock.
+
+For an **output**, STA needs the mirror image: how long before the forwarded clock edge (as it leaves our pins) the data must already be stable at our pins, and how long after that edge it must remain stable, so that at the external receiver the data meets its setup and hold around the clock edge as received there. Setup gives `output_delay_max = t_su_ext + board_data_max - board_clk_min`: data must leave early enough to cross the slowest data trace and still precede the earliest-arriving clock edge by the receiver's setup time. Hold gives `output_delay_min = board_data_min - board_clk_max - t_hold_ext`, which is normally negative: a negative min output delay means data at our pin must stay put until that long **after** the forwarded edge, because the clock may arrive late at the receiver while the next data value arrives early. Engineers who expect both output delays to be positive routinely flip this sign, and the resulting hold check passes on an interface that corrupts data in the lab.
+
+| Quantity | Formula | Meaning at our pins |
+| --- | --- | --- |
+| input_delay_max | tCO_max + data_max - clk_min | latest data arrival after the forwarded edge |
+| input_delay_min | tCO_min + data_min - clk_max | earliest data arrival after the forwarded edge |
+| output_delay_max | t_su_ext + data_max - clk_min | data stable this long before the forwarded edge |
+| output_delay_min | data_min - clk_max - t_hold_ext | data stable until this long after the edge (negative value) |
+
+### 4. Worked example A: SDR input at 200 MHz, edge-aligned
+
+Take a 200 MHz SDR source-synchronous input: period 5.000 ns, transmitter tCO between 0.800 and 2.000 ns, board flight 0.500–0.700 ns for data and 0.400–0.600 ns for the forwarded clock, receiver setup 0.400 ns and hold 0.300 ns, and 0.200/0.100 ns of setup/hold uncertainty for the jitter that does not track. The input delays are `max = 2.000 + 0.700 - 0.400 = 2.300 ns` and `min = 0.800 + 0.500 - 0.600 = 0.700 ns`. So at our pins, relative to a launching forwarded-clock edge, the new data value is guaranteed valid only from 2.300 ns, and the next value can begin changing as early as 5.000 + 0.700 = 5.700 ns. The valid window is [2.300, 5.700], 3.400 ns wide, centred at 4.000 ns — not at the half-period point, because the transmitter's tCO has shifted the whole eye late.
+
+Now the capture-edge decision, which is where source-synchronous design actually happens. Capturing on the next rising edge of the forwarded clock (at 5.000 ns) gives setup slack `5.000 - 2.300 - 0.400 - 0.200 = 2.100 ns` but hold slack of only `5.700 - 5.000 - 0.300 - 0.100 = 0.300 ns`: the capture edge sits 1.000 ns late of the window centre, and hold is the binding constraint. Delaying the capture clock to the window centre (4.000 ns, by delay line or PLL phase shift) balances the budget: setup slack 1.100 ns, hold slack 1.300 ns. Same silicon, same board — the difference between a marginal interface and a comfortable one is purely where the capture edge is placed, and the budget, not habit, says where that is. This is also why "capture on the falling edge" folklore fails when tCO is large: the falling edge at 2.500 ns would sit inside the transition region here, with negative setup slack.
+
+### 5. Worked example B: DDR input at 800 MT/s, and why 90 degrees is not a law
+
+Scale up to DDR at 800 MT/s: forwarded clock 400 MHz, period 2.500 ns, UI 1.250 ns. Transmitter tCO is now 0.300–0.450 ns, board flight 0.500–0.600 ns for data against 0.480–0.580 ns for clock (length-matched to within about 15 mm), receiver aperture 0.150 ns setup and 0.100 ns hold, uncertainty 0.050 ns each side. Input delays: `max = 0.450 + 0.600 - 0.480 = 0.570 ns`, `min = 0.300 + 0.500 - 0.580 = 0.220 ns`. Each UI of data is therefore guaranteed valid at our pins over the window [0.570, 1.470] relative to its launching edge — 0.900 ns of the 1.250 ns UI survives, centred at 1.020 ns after the launching edge. Capturing with a trained delay of 1.020 ns gives setup slack `1.020 - 0.570 - 0.150 - 0.050 = 0.250 ns` and hold slack `1.470 - 1.020 - 0.100 - 0.050 = 0.300 ns`. Healthy, and roughly balanced, as a centred capture should be.
+
+The instructive failure is the textbook shortcut: delay the forwarded clock by 90 degrees, a quarter of the 2.500 ns period, 0.625 ns, and capture. Setup slack becomes `0.625 - 0.570 - 0.150 - 0.050 = -0.145 ns` — the interface fails. Ninety degrees is the right capture delay only when data transitions are aligned with the forwarded clock edges **at the receiver pins**. Here tCO and board skew have shifted the eye 0.395 ns late of that ideal, and the shortcut spends margin the budget does not have. Real PHYs therefore **train** the capture delay: sweep the delay line, find the passing window with a known pattern, and park in the middle. Training is not a luxury feature; it is the mechanism that absorbs exactly the tCO and skew terms this budget prices, including their drift over voltage and temperature.
+
+The same numbers in eye-closure form show where the UI went: tCO spread 0.150 ns, board data/clock skew spread 0.200 ns, receiver aperture 0.250 ns, uncertainty 0.100 ns — total 0.700 ns of deductions from the 1.250 ns UI, leaving 0.550 ns, which is precisely the sum of the setup and hold slacks at the centred capture point. If a proposed speed grade does not close, this table says which term to attack: a faster transmitter (tCO spread), tighter length matching (skew), a better receiver or I/O cell (aperture), or a cleaner clock (uncertainty). Guessing is optional; arithmetic is not.
+
+```python
+#!/usr/bin/env python3
+"""Source-synchronous / DDR I/O timing budgets, in nanoseconds.
+
+Three worked budgets:
+  A. SDR source-synchronous input at 200 MHz (edge-aligned launch).
+  B. DDR input at 800 MT/s (400 MHz forwarded clock, UI = 1.25 ns):
+     input-delay numbers, data-eye window, capture-clock delay.
+  C. DDR output at 800 MT/s: output-delay numbers from the external
+     receiver's setup/hold plus board flight times.
+
+Sign conventions (SDC):
+  input_delay_max  = tCO_max + board_data_max - board_clk_min
+  input_delay_min  = tCO_min + board_data_min - board_clk_max
+  output_delay_max = t_su_ext + board_data_max - board_clk_min
+  output_delay_min = board_data_min - board_clk_max - t_hold_ext
+All board terms are flight times from pin to pin; only the
+data-minus-clock difference reaches the budget, which is the whole
+point of forwarding the clock with the data.
+"""
+
+# ---- A. SDR input, 200 MHz, edge-aligned launch -------------------
+period_a = 5.000
+tco_max_a, tco_min_a = 2.000, 0.800      # transmitter clock-to-out
+data_a = (0.500, 0.700)                  # board flight, data (min, max)
+clk_a = (0.400, 0.600)                   # board flight, forwarded clock
+su_a, hold_a = 0.400, 0.300              # receiver aperture
+unc_su_a, unc_hold_a = 0.200, 0.100      # jitter / uncertainty
+
+in_max_a = tco_max_a + data_a[1] - clk_a[0]
+in_min_a = tco_min_a + data_a[0] - clk_a[1]
+# Data valid window at the receiver pins, relative to the launching
+# forwarded-clock edge: latest start, earliest end (next launch).
+win_a = (in_max_a, period_a + in_min_a)
+centre_a = sum(win_a) / 2.0
+
+def slacks(capture, win, su, hold, unc_su, unc_hold):
+    return (capture - win[0] - su - unc_su,
+            win[1] - capture - hold - unc_hold)
+
+su_next, hold_next = slacks(period_a, win_a, su_a, hold_a,
+                            unc_su_a, unc_hold_a)
+su_ctr, hold_ctr = slacks(centre_a, win_a, su_a, hold_a,
+                          unc_su_a, unc_hold_a)
+print("A SDR 200 MHz input")
+print(f"  set_input_delay -max {in_max_a:.3f}  -min {in_min_a:.3f}")
+print(f"  valid window at pins [{win_a[0]:.3f}, {win_a[1]:.3f}] "
+      f"width {win_a[1]-win_a[0]:.3f} centre {centre_a:.3f}")
+print(f"  capture on next rising edge ({period_a:.3f}): "
+      f"setup slack {su_next:.3f}, hold slack {hold_next:.3f}")
+print(f"  capture at window centre    ({centre_a:.3f}): "
+      f"setup slack {su_ctr:.3f}, hold slack {hold_ctr:.3f}")
+assert abs(in_max_a - 2.300) < 1e-9 and abs(in_min_a - 0.700) < 1e-9
+assert abs(su_next - 2.100) < 1e-9 and abs(hold_next - 0.300) < 1e-9
+assert abs(su_ctr - 1.100) < 1e-9 and abs(hold_ctr - 1.300) < 1e-9
+
+# ---- B. DDR input, 800 MT/s ---------------------------------------
+ui_b = 1.250                             # unit interval
+tco_max_b, tco_min_b = 0.450, 0.300
+data_b = (0.500, 0.600)
+clk_b = (0.480, 0.580)
+su_b, hold_b = 0.150, 0.100
+unc_b = 0.050
+
+in_max_b = tco_max_b + data_b[1] - clk_b[0]
+in_min_b = tco_min_b + data_b[0] - clk_b[1]
+win_b = (in_max_b, ui_b + in_min_b)      # one UI of data
+centre_b = sum(win_b) / 2.0
+su_b_slack, hold_b_slack = slacks(centre_b, win_b, su_b, hold_b,
+                                  unc_b, unc_b)
+# The naive 90-degree capture point (quarter of the 2.5 ns clock):
+cap_90 = 2.500 / 4.0
+su_90, _ = slacks(cap_90, win_b, su_b, hold_b, unc_b, unc_b)
+print("B DDR 800 MT/s input (UI 1.250)")
+print(f"  set_input_delay -max {in_max_b:.3f}  -min {in_min_b:.3f} "
+      f"(same values with -clock_fall -add_delay)")
+print(f"  valid window per UI [{win_b[0]:.3f}, {win_b[1]:.3f}] "
+      f"width {win_b[1]-win_b[0]:.3f} centre {centre_b:.3f}")
+print(f"  capture delay {centre_b:.3f} (trained): "
+      f"setup slack {su_b_slack:.3f}, hold slack {hold_b_slack:.3f}")
+print(f"  capture at naive 90 deg ({cap_90:.3f}): "
+      f"setup slack {su_90:.3f}  <- fails; tCO shifted the eye")
+assert abs(in_max_b - 0.570) < 1e-9 and abs(in_min_b - 0.220) < 1e-9
+assert abs(centre_b - 1.020) < 1e-9
+assert abs(su_b_slack - 0.250) < 1e-9
+assert abs(hold_b_slack - 0.300) < 1e-9
+assert su_90 < 0.0
+
+# Eye-closure view of the same interface: what eats the UI.
+eye_terms = {
+    "tCO spread (max-min)": tco_max_b - tco_min_b,
+    "board data/clock skew spread": (data_b[1] - clk_b[0])
+                                    - (data_b[0] - clk_b[1]),
+    "receiver aperture (su+hold)": su_b + hold_b,
+    "uncertainty x2": 2 * unc_b,
+}
+remaining = ui_b - sum(eye_terms.values())
+print("  eye closure:", {k: round(v, 3) for k, v in eye_terms.items()},
+      "remaining margin", round(remaining, 3))
+assert abs(remaining - (su_b_slack + hold_b_slack)) < 1e-9
+
+# ---- C. DDR output, 800 MT/s --------------------------------------
+su_ext, hold_ext = 0.350, 0.250          # external receiver
+data_c = (0.450, 0.650)
+clk_c = (0.400, 0.600)
+out_max_c = su_ext + data_c[1] - clk_c[0]
+out_min_c = data_c[0] - clk_c[1] - hold_ext
+print("C DDR 800 MT/s output (UI 1.250)")
+print(f"  set_output_delay -max {out_max_c:.3f}  -min {out_min_c:.3f} "
+      f"(same values with -clock_fall -add_delay)")
+print(f"  data must be stable at the pin from {out_max_c:.3f} before "
+      f"the capturing forwarded edge until {-out_min_c:.3f} after it; "
+      f"that is {out_max_c - out_min_c:.3f} of the 1.250 UI, leaving "
+      f"{ui_b - (out_max_c - out_min_c):.3f} for launch spread")
+assert abs(out_max_c - 0.600) < 1e-9 and abs(out_min_c - (-0.400)) < 1e-9
+print("all budget assertions passed")
+```
+
+### 6. Capture and launch hardware: both edges, one word
+
+Logically, DDR capture is two SDR captures sharing a bus: rising-edge flops take the even half-words, falling-edge flops take the odd half-words, and a gearbox assembles `{odd, even}` into one word per clock cycle for the core. Launch is the mirror: register both half-words on the rising edge, then multiplex them onto the pin with the clock itself as the select. The SystemVerilog below is synthesizable IEEE 1800 and shows exactly that structure — with the caveat, stated in the code, that production designs instantiate the I/O ring's dedicated DDR cells (IDDR/ODDR-style primitives in FPGAs, PHY macro cells in ASICs) because only there are the clock and data paths delay-matched well enough for picosecond budgets to survive. Generic fabric flops have unmatched clock insertion delays that the budget never priced.
+
+Two details in the capture module repay attention. First, the assembled word is the **previous** pair: at a rising edge, the odd half captured half a cycle ago and the even half captured a full cycle ago are combined, while the even half arriving on this edge is stored for the next assembly. Nonblocking assignment is what makes `word_out <= {odd_r, even_r}` read the old `even_r`; rewriting it with blocking assignments, or "optimising" it to sample `data_in` directly, silently pairs halves from different words. Second, the capture clock is an input to the module, not the raw forwarded clock: the delay or phase shift that centres the capture edges in the eye (1.020 ns in the worked example) happens before this module, in a delay line or PLL, and its trained value is part of the timing model, not an implementation detail STA may ignore.
+
+On the launch side, the clock-as-mux-select structure exposes the DDR duty-cycle problem in its purest form: the even half occupies the clock's high phase and the odd half the low phase, so a 55/45 duty cycle makes one UI 10% wider than the other and steals that much eye from the receiver on alternate bits. Duty-cycle distortion is therefore a first-class budget term on the falling edge — many datasheets specify it separately, and STA models it as uncertainty or as a shifted falling edge in the generated clock, never as zero. The forwarded clock itself should be generated by an output cell identical to the data cells, toggling 1/0, phase-shifted half a UI for centre alignment: identical cells give matched output delays, so the clock the receiver sees bears the budgeted relationship to the data. Forwarding a clock through a general-purpose output buffer, or worse through fabric routing, inserts an unpriced delay difference directly into the skew term.
+
+```systemverilog
+// ddr_source_sync.sv -- DDR capture and launch at the pins.
+//
+// Synthesizable IEEE 1800, with one honest caveat: in a real FPGA or
+// ASIC I/O ring the capture flops and the launch mux live inside
+// dedicated I/O cells (IDDR/ODDR-style primitives, or the PHY macro),
+// because only there do clock and data delays match well enough for
+// the budget to close.  This RTL shows the logical structure those
+// cells implement; it is not a substitute for instantiating them.
+//
+// Convention: the rising edge of the forwarded clock carries the
+// first (even) half-word, the falling edge carries the second (odd)
+// half-word.  The assembled word is {odd, even}.
+
+module ddr_capture #(
+    parameter int WIDTH = 8
+) (
+    input  logic               cap_clk,   // forwarded clock, delayed
+                                          // or phase-shifted so its
+                                          // edges sit in the data eye
+    input  logic               rst_n,     // async assert, sync release
+                                          // is the integrator's job
+    input  logic [WIDTH-1:0]   data_in,   // DDR data at the pins
+    output logic [2*WIDTH-1:0] word_out,  // assembled SDR word
+    output logic               word_valid // one pulse per cap_clk cycle
+);
+    logic [WIDTH-1:0] even_r;  // captured on the rising edge
+    logic [WIDTH-1:0] odd_r;   // captured on the falling edge
+
+    always_ff @(posedge cap_clk or negedge rst_n) begin
+        if (!rst_n) begin
+            even_r     <= '0;
+            word_out   <= '0;
+            word_valid <= 1'b0;
+        end else begin
+            even_r     <= data_in;
+            // Assemble the PREVIOUS pair: odd_r holds the falling-edge
+            // half captured half a cycle ago, even_r (old value) the
+            // rising-edge half from a full cycle ago.  Nonblocking
+            // assignment makes this read the old even_r, not the
+            // half-word being captured on this edge.
+            word_out   <= {odd_r, even_r};
+            word_valid <= 1'b1;
+        end
+    end
+
+    always_ff @(negedge cap_clk or negedge rst_n) begin
+        if (!rst_n) odd_r <= '0;
+        else        odd_r <= data_in;
+    end
+endmodule
+
+module ddr_launch #(
+    parameter int WIDTH = 8
+) (
+    input  logic               clk,       // core/launch clock
+    input  logic               rst_n,
+    input  logic [2*WIDTH-1:0] word_in,   // {odd, even} per cycle
+    output logic [WIDTH-1:0]   data_out   // DDR data to the pins
+);
+    logic [WIDTH-1:0] even_r;
+    logic [WIDTH-1:0] odd_r;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            even_r <= '0;
+            odd_r  <= '0;
+        end else begin
+            even_r <= word_in[WIDTH-1:0];
+            odd_r  <= word_in[2*WIDTH-1:WIDTH];
+        end
+    end
+
+    // The clock itself is the mux select: even half while clk is
+    // high, odd half while clk is low.  This is exactly why DDR
+    // launch is duty-cycle sensitive -- a 55/45 clock makes one UI
+    // 10% wider than the other -- and why real designs use the I/O
+    // cell's ODDR, whose two flops and mux are delay-matched, and
+    // forward a copy of the clock through an identical ODDR (toggling
+    // 1/0) so clock and data see the same output path.
+    assign data_out = clk ? even_r : odd_r;
+endmodule
+```
+
+### 7. Worked example C: DDR output at 800 MT/s
+
+For the output direction at the same 800 MT/s rate, suppose the external receiver needs 0.350 ns setup and 0.250 ns hold around the forwarded clock edge as received, board flight is 0.450–0.650 ns for data and 0.400–0.600 ns for the forwarded clock. Then `output_delay_max = 0.350 + 0.650 - 0.400 = 0.600 ns` and `output_delay_min = 0.450 - 0.600 - 0.250 = -0.400 ns`. Read at our pins, against the forwarded clock edge leaving our pins: each data value must be stable from 0.600 ns before the edge that captures it at the receiver until 0.400 ns after that edge. That stable requirement is 1.000 ns of the 1.250 ns UI, leaving 0.250 ns for our own launch spread — the tCO variation of our output cells across pins, voltage, and temperature, plus duty-cycle distortion between the two half-words. If the output cells' spread exceeds that, no constraint cleverness helps; the fixes are physical: tighter board matching, a receiver with a smaller aperture, centre-aligning the forwarded clock more precisely, or a lower data rate.
+
+Note the asymmetry the negative min delay encodes. Because the board can deliver the clock late (0.600 ns) while delivering the next data value early (0.450 ns), data at our pin must outlast our own forwarded edge by 0.400 ns to guarantee the receiver's 0.250 ns hold. An engineer who constrains `set_output_delay -min 0.400` with the sign flipped has told STA the data may change 0.400 ns **before** the edge — an 0.800 ns error in the hold check, larger than half the UI, in the optimistic direction. Sign errors in output-delay min are the single most common source-synchronous constraint bug, and they are invisible in slack reports because the wrong constraint is easier to meet.
+
+### 8. Constraints: both edges, the forwarded clock as reference, no exceptions
+
+The SDC below constrains the worked DDR input and output. Three structural choices carry the correctness. First, input and output delays are referenced to the **forwarded clock** (`-clock fwd_clk`, `-clock fwd_clk_out`), a real clock on a real pin — not to a virtual clock. A virtual clock is the right reference for system-synchronous interfaces where the external launch clock never enters the chip; here the forwarded clock does enter, its arrival at the capture flops is a real clock path STA must price, and referencing a virtual clock would discard exactly the tracking behaviour the interface was designed around. Second, the capture clock and the forwarded output clock are modelled as **generated clocks with shifted edges**, carrying the trained capture delay (1.020 ns) and the centre-aligning output phase shift (0.625 ns, half a UI) into the timing model. A delay line whose value exists only in a register write, and never in SDC, is a capture edge STA places at the wrong time. Because training can land anywhere in a range, signoff should re-check at the extremes of the trained range, not only at nominal. Third, every DDR constraint appears **twice**, once for the rising edge and once with `-clock_fall -add_delay` for the falling edge. The `-add_delay` is load-bearing: without it the falling-edge constraint overwrites the rising-edge one, half the interface is unconstrained, and STA still reports green — the constraint-file equivalent of testing only the even bits.
+
+Just as important is what the file does not contain: no multicycle paths, no false paths. Every UI is a genuine launch/capture pair. If STA reports a same-edge setup relationship with zero time budget on the input side, the launch/capture edge pairing or the capture-clock phase is modelled wrong, and the fix is in the clock model. Exceptioning it away converts a modelling bug into silicon that samples data transitions. Uncertainty, meanwhile, is charged only for jitter that does not track between forwarded clock and data — receiver PLL jitter, delay-line step granularity — because the common-source jitter that moves both together has already cancelled in the budget derivation; charging it again double-counts and can push a closable interface into unnecessary redesign.
+
+```tcl
+# source_sync_io.sdc -- DDR source-synchronous I/O constraints.
+# Numbers are the worked budgets from source_sync_budget.py (ns):
+#   input  (800 MT/s): set_input_delay  -max 0.570  -min 0.220
+#   output (800 MT/s): set_output_delay -max 0.600  -min -0.400
+# Input/output delays are relative to the FORWARDED clock, not to a
+# virtual clock: the forwarded clock is a real pin, and only the
+# data-minus-clock flight-time difference belongs in the numbers.
+
+# --- Input side: forwarded clock enters on fwd_clk_in -------------
+create_clock -name fwd_clk -period 2.500 [get_ports fwd_clk_in]
+
+# Capture flops are clocked by a delayed copy of the forwarded clock
+# (delay line or PLL phase shift, set by training).  Model the trained
+# delay as a generated clock with shifted edges; re-check STA at the
+# extremes of the trained range, not only at the nominal value.
+# The 1.020 ns here centres the capture edges in the data eye for
+# this budget -- it is NOT 90 degrees (0.625 ns), because transmitter
+# tCO shifted the eye.  Edge-shift modelling is tool-specific SDC;
+# some flows instead put the delay in set_clock_latency on cap_clk.
+create_generated_clock -name cap_clk \
+    -source [get_ports fwd_clk_in] \
+    -edges {1 2 3} -edge_shift {1.020 1.020 1.020} \
+    [get_pins u_capture_delay/clk_out]
+
+# Rising-edge half-words, then falling-edge half-words.  The second
+# pair NEEDS -add_delay: without it, the -clock_fall constraints
+# overwrite the rising-edge ones and half the interface goes
+# unconstrained while STA still reports green.
+set_input_delay -clock fwd_clk -max 0.570 [get_ports {data_in[*]}]
+set_input_delay -clock fwd_clk -min 0.220 [get_ports {data_in[*]}]
+set_input_delay -clock fwd_clk -clock_fall -add_delay \
+    -max 0.570 [get_ports {data_in[*]}]
+set_input_delay -clock fwd_clk -clock_fall -add_delay \
+    -min 0.220 [get_ports {data_in[*]}]
+
+# Jitter that does NOT track between forwarded clock and data
+# (receiver PLL, delay-line granularity) is uncertainty; jitter from
+# the common source largely cancels and must not be double-counted.
+set_clock_uncertainty -setup 0.050 [get_clocks cap_clk]
+set_clock_uncertainty -hold  0.050 [get_clocks cap_clk]
+
+# --- Output side: we forward the clock with the data --------------
+create_clock -name core_clk -period 2.500 [get_ports clk]
+
+# The forwarded clock leaves through an ODDR identical to the data
+# ODDRs, phase-shifted half a UI (0.625 ns, a quarter of the 2.500 ns
+# clock period) so its edges land in the centre of the data eye at
+# the external receiver (centre-aligned).  Model it as a generated
+# clock at the pin; output delays below are then relative to that
+# pin waveform, which is what the receiver sees.
+create_generated_clock -name fwd_clk_out \
+    -source [get_ports clk] \
+    -edges {1 2 3} -edge_shift {0.625 0.625 0.625} \
+    [get_ports fwd_clk_out]
+
+set_output_delay -clock fwd_clk_out -max 0.600 [get_ports {data_out[*]}]
+set_output_delay -clock fwd_clk_out -min -0.400 [get_ports {data_out[*]}]
+set_output_delay -clock fwd_clk_out -clock_fall -add_delay \
+    -max 0.600 [get_ports {data_out[*]}]
+set_output_delay -clock fwd_clk_out -clock_fall -add_delay \
+    -min -0.400 [get_ports {data_out[*]}]
+
+# No multicycle, no false path anywhere in this file: every UI is a
+# real launch/capture pair.  If STA reports a same-edge (zero-cycle)
+# setup relationship on the input side, the capture-clock phase or
+# the launch/capture edge pairing is modelled wrong -- fix the clock
+# model, do not exception the path away.
+```
+
+### 9. Training, per-bit deskew, and crossing into the core clock
+
+The budgets above treat the bus as one eye, but real interfaces close per bit. Bit-to-bit skew — from package, board routing, and output-cell variation — means each data pin has its own valid window, offset from its neighbours, and a single capture delay must satisfy the intersection of all of them. When that intersection is too small, PHYs add **per-bit deskew**: a small programmable delay on each data pin (or each capture flop), trained individually so every bit's eye is centred on the common capture edge. The budget view is that per-bit deskew converts bit-to-bit skew from an eye-closure term into a delay-range requirement: the deskew range must cover the worst bit offset, and its step size becomes a residual uncertainty term. DDR memory PHYs go further — write levelling aligns the forwarded strobe to the memory clock per byte lane, read training centres the capture delay per lane, and periodic re-training tracks drift as temperature moves the board and silicon delays. The principle never changes: measure the actual window, park in its centre, and keep the measured value inside the timing model.
+
+Captured data still has to enter the core clock domain, and the forwarded clock is not the core clock even when they share a nominal frequency: phase is arbitrary (it was trained), and the source may gate or stop it between bursts, as DRAM strobes do. The standard crossing is a small FIFO written in the capture-clock domain and read in the core domain — an asynchronous FIFO if the clocks are unrelated, a phase FIFO with known phase relationship if they are derived from one PLL. What must not happen is a direct flop-to-flop transfer justified by "same frequency": same frequency with untrained, drifting phase is a CDC crossing with setup and hold violations scheduled by temperature. Burst behaviour needs the same care at the protocol level: the first and last beats of a burst, preamble and postamble on the strobe, and the idle state of the bus between bursts are where capture logic most often assembles a word from halves of two different transfers. Verification should drive bursts with worst-case skew and duty-cycle distortion applied per bit, sweep the trained delay across its range, and check word assembly across burst boundaries — a testbench that drives data transitions exactly on forwarded-clock edges with zero skew has verified the one alignment silicon will never present.
+
+Signal integrity sets the floor under all of this arithmetic. The budget assumes data transitions are events at definite times; at high rates the eye at the receiver is shaped by inter-symbol interference, reflections from termination mismatches, simultaneous-switching noise when the whole bus toggles, and crosstalk from neighbouring lanes. Those effects appear in the budget as additional eye closure — datasheets fold some of them into tCO spread and valid-window specifications (JEDEC DDR specifications, for example, specify data-valid windows relative to the strobe rather than a bare tCO) — and the discipline is to use the datasheet's window numbers as given, under their stated conditions, rather than reconstructing an optimistic window from typical tCO. When the arithmetic says the eye is closed, the remaining levers are physical: termination, drive strength, slew control, equalisation, or a lower rate.
+
+### 10. Common pitfalls
+
+- **Constraining only the rising edge.** DDR constraints without the `-clock_fall -add_delay` pair leave every odd half-word unconstrained while STA reports green.
+- **Flipping the sign of min output delay.** It is normally negative; the wrong sign is an optimistic error of twice its magnitude in the hold check.
+- **Assuming 90 degrees centres the eye.** That holds only for edge-aligned data at the receiver pins; tCO and board skew shift the eye, and training exists to find its real centre.
+- **Referencing a virtual clock** for an interface whose forwarded clock enters the chip, discarding the tracking the design relies on.
+- **Charging common-source jitter as uncertainty**, double-counting what source-synchronous forwarding already cancelled — or charging none, forgetting receiver PLL jitter and delay granularity.
+- **Forwarding the clock through unmatched circuitry** instead of an output cell identical to the data cells, inserting unpriced skew.
+- **Ignoring duty-cycle distortion** on the falling edge; a 55/45 clock makes alternate UIs unequal by 10% of the UI.
+- **Capturing in fabric flops** whose clock insertion delay was never in the budget, instead of the I/O ring's DDR cells.
+- **Treating same-frequency as same-domain** when crossing captured data into the core; trained phase and gated strobes make it a CDC crossing that needs a FIFO.
+- **Exceptioning away a zero-budget relationship** with multicycle or false-path constraints instead of fixing the capture-clock model.
+- **Budgeting from typical tCO** or a single bit's window instead of min/max spreads and the intersection of all bits' eyes.
+
+### Summary
+
+Source-synchronous timing is the art of pricing a difference: transmitter tCO spread plus board data-minus-clock skew plus receiver aperture plus untracked uncertainty is deducted from the unit interval, the capture edge is trained into the centre of what remains, both clock edges are constrained against the forwarded clock itself, and the captured words cross into the core through a FIFO — and every shortcut that skips a term, a sign, or an edge produces green slack on an interface that fails at the pins.
+
+## Timing: DVFS and low-voltage timing closure — why the slow corner moves and what breaks first
+*Area: Timing closure / DVFS & low-voltage closure · Date: 2026-12-13*
+
+### 1. What it is, and when you reach for it
+
+Dynamic voltage and frequency scaling (DVFS) is running a block at one of several operating points (OPPs) — pairs of supply voltage and clock frequency — and switching between them as workload demands: high voltage and high frequency for a burst, low voltage and low frequency for the long tail of light work. The reason it exists is one equation: dynamic power is `P = activity x C x V^2 x f`, so energy per operation scales with `V^2` alone. Halving the voltage quarters the dynamic energy of every operation, and no other knob in digital design pays out quadratically. The catch is the other equation: gate delay rises steeply as voltage falls toward the transistor threshold voltage `Vth`, so frequency must fall with voltage, and every timing margin that was comfortable at nominal voltage gets re-priced at the low-voltage point.
+
+You reach for this topic when a design has more than one OPP, when a low-power mode runs the same logic at a reduced rail, or when timing closes at nominal voltage and fails — or worse, passes on paper and fails on silicon — at the low-voltage point. Low-voltage closure is not nominal closure with a slower clock. The slow corner moves (cold can become slower than hot), variation grows as a fraction of delay, fixed picosecond terms like jitter and wire delay stop shrinking, SRAM and other macros hit their own voltage floors above the logic floor, and the transition between OPPs becomes a timing event in its own right. This topic prices each of those effects with worked numbers.
+
+The discipline of this topic is one sentence: **close timing separately at every operating point, with libraries characterized at that voltage, margins that grow as voltage falls, and a transition sequence that never runs a frequency its voltage cannot support.**
+
+### 2. The mechanism: why delay steepens and energy falls
+
+A CMOS gate's delay is set by how fast its transistors can charge the load capacitance, and the drive current collapses as the gate overdrive `V - Vth` shrinks. The standard teaching model is the alpha-power law (Sakurai–Newton form): delay is proportional to `V / (V - Vth)^alpha`, with `alpha` between about 1 and 2 depending on velocity saturation and the process. Two consequences follow immediately. First, delay is convex in voltage: each 100 mV step down costs more delay than the previous one, and the curve turns nearly vertical as `V` approaches `Vth`. Second, everything that perturbs the effective overdrive — supply droop, threshold-voltage variation, temperature — is amplified by the same steepness: the sensitivity of delay to a millivolt of droop or a millivolt of `Vth` shift grows roughly like `alpha / (V - Vth)`.
+
+Against that, dynamic energy per operation falls as `V^2` with no threshold term, so the energy-optimal point is always "as low as possible" until something else stops you. What stops you, in order of appearance as voltage falls, is typically: the frequency the workload still needs; leakage energy, which is paid per unit time and therefore per operation grows as the operation stretches out (below the energy-optimal voltage, total energy per operation rises again because leakage integrates over a longer cycle); SRAM minimum operating voltage; and finally logic `Vmin`, the lowest voltage at which the logic functions at the required frequency across process and temperature. Near-threshold and sub-threshold design deliberately operate in the steep part of the curve and pay for it with massive variation margins, which is why mainstream DVFS usually stops well above `Vth`.
+
+The worked numbers below use `Vth = 0.35 V` and `alpha = 1.3` as teaching values. They are not a foundry model — real signoff uses characterized libraries at each voltage — but the shape, and therefore every qualitative conclusion, is what real silicon does.
+
+### 3. Worked example A: delay, fmax, energy, and sensitivity versus voltage
+
+Evaluating the alpha-power model relative to 0.90 V:
+
+| V (V) | Delay (rel) | fmax (rel) | Energy/op (rel) | Pdyn at fmax (rel) | Delay cost of 10 mV droop | Delay cost of Vth +15 mV |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0.90 | 1.000 | 1.000 | 1.000 | 1.000 | 1.28% | 3.66% |
+| 0.80 | 1.154 | 0.867 | 0.790 | 0.685 | 1.68% | 4.51% |
+| 0.70 | 1.400 | 0.714 | 0.605 | 0.432 | 2.36% | 5.86% |
+| 0.60 | 1.858 | 0.538 | 0.444 | 0.239 | 3.69% | 8.38% |
+| 0.55 | 2.276 | 0.439 | 0.373 | 0.164 | 4.95% | 10.67% |
+| 0.50 | 3.008 | 0.332 | 0.309 | 0.103 | 7.20% | 14.68% |
+
+Read the table in both directions. Going down from 0.90 V to 0.60 V: frequency falls to 54% but dynamic power at that reduced fmax falls to 24%, and energy per operation to 44% — that asymmetry is the entire business case for DVFS. Going further, 0.60 V to 0.50 V buys energy per operation from 0.444 to 0.309 (another 30% saving) but costs frequency from 0.538 to 0.332 (38% slower) and, critically, the last two columns explode: a 10 mV supply droop that cost 1.28% of delay at 0.90 V costs 7.20% at 0.50 V, and a 15 mV threshold shift — one sigma of local variation in a mature process is the right order of magnitude to picture — costs 3.66% at 0.90 V but 14.68% at 0.50 V.
+
+That sensitivity growth is why low-voltage timing closure is a variation problem before it is a nominal-delay problem. At nominal voltage, random variation is a derating term; at low voltage it is the budget. Statistical STA (POCV and its successors) must use sigma data characterized at the low voltage, because sigma-over-mean for cell delay grows as voltage falls. Copying the nominal-voltage derate into the low-voltage view systematically under-margins exactly the point that needed more margin. The same applies to supply integrity: IR drop and transient droop budgets expressed in millivolts must be re-expressed in percent-of-delay at each OPP, and a power-delivery network that is adequate at 0.90 V can be the timing limiter at 0.55 V even though the current is far smaller.
+
+### 4. Why the slow corner moves: temperature inversion
+
+At nominal voltage, the slow corner is hot: carrier mobility falls with temperature faster than `Vth` falls, so gates get slower as the die heats, and setup signoff runs at maximum temperature. As voltage falls toward threshold, the balance flips. The threshold voltage decreases with temperature (roughly a millivolt or so per degree, process-dependent), and near threshold the overdrive `V - Vth` is so small that the `Vth` term dominates the mobility term: hotter now means larger overdrive and **faster** gates. This is temperature inversion, and its consequence is that at a low-voltage OPP the slow corner can be the cold corner — minimum temperature, not maximum. The crossover voltage depends on the process, the cell, and the load, so it cannot be assumed; it must be checked.
+
+Practically: every low-voltage setup view must be run at both temperature extremes, and the worse one signed off. A flow that only runs hot-slow because "that was the slow corner at nominal" will pass a design that fails cold at low voltage — the classic DVFS silicon surprise, often first seen as a part that works on a hot bench and fails in a cold chamber or at cold boot. The same inversion affects hold and minimum-delay checks in the opposite direction, and it affects SRAM, retention flops, and level shifters differently from standard logic, because each has its own crossover. There is no single "the slow corner" for a multi-voltage design; there is a slow corner per OPP, per structure type, and the MMMC view list has to say so.
+
+### 5. Worked example B: closing one path at four operating points
+
+Take one path that at 0.90 V consists of 700 ps of logic delay, 150 ps of wire delay, 40 ps of capture-flop setup, and 60 ps of clock uncertainty plus skew — a 950 ps total against a 1000 ps period at 1 GHz, 50 ps of slack. Now scale it to lower OPPs. The logic delay scales with the alpha-power model. The wire delay, to first order, does not: interconnect resistance and capacitance are set by geometry and metal, not by `Vdd` (the driver resistance component does rise at low voltage, so holding wire delay constant is if anything optimistic). Clock uncertainty in picoseconds — PLL jitter, skew — likewise does not shrink just because the period grew. Setup time of the capture flop does scale with voltage in reality; holding it constant here is a simplification that slightly overstates the low-voltage total, and it is labelled as such in the model.
+
+| V (V) | f (MHz) | Period (ps) | Logic (ps) | Total (ps) | Slack (ps) | Slack / period |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0.90 | 1000 | 1000 | 700 | 950 | +50 | 5.0% |
+| 0.80 | 850 | 1176 | 808 | 1058 | +119 | 10.1% |
+| 0.70 | 700 | 1429 | 980 | 1230 | +199 | 13.9% |
+| 0.60 | 520 | 1923 | 1301 | 1551 | +372 | 19.4% |
+
+Two lessons. First, frequency must fall with voltage, and by more than intuition suggests once fixed terms are included: trying to run this path at 0.60 V but keep the 0.70 V frequency of 700 MHz gives slack of **-122 ps** — a hard failure, not a marginal one. An OPP table is a set of (voltage, frequency) pairs that were closed together; mixing the voltage of one row with the frequency of another is never legal. Second, in this example slack as a fraction of period grows at lower OPPs, for two compounding reasons: the chosen frequencies fall faster than this path's delay grows, and the fixed 250 ps of wire, setup, and uncertainty is a shrinking share of a growing period (25% of the 1000 ps period at 0.90 V, 13% of the 1923 ps period at 0.60 V). That growing slack fraction is typical of real OPP tables — the low points are deliberately given margin because variation, droop sensitivity, and temperature inversion all eat margin there, as sections 3 and 4 priced — but it is a choice the table makes, not a law, and it is bought with frequency. Note also what the fixed terms do to path ranking: a wire-dominated path's total delay grows more slowly with falling voltage than a logic-dominated path's, so the identity of the critical path changes between OPPs. The path that limits the 0.90 V point is not necessarily the path that limits the 0.60 V point, which is why each OPP needs its own closure pass rather than a scaled copy of the nominal one.
+
+### 6. What breaks first as voltage falls
+
+- **SRAM and compiled memories.** A 6T SRAM cell's read stability and write ability degrade faster with voltage than logic delay does, so the array `Vmin` usually sits above the logic `Vmin` — by tens to over a hundred millivolts in typical designs. Consequences: the memory rail may need to stay higher than the logic rail (separate supply, or a header/footer arrangement), read/write assist circuits (wordline underdrive, cell-rail boost, negative bitline) buy back margin, and the memory compiler's characterized voltage range is a hard floor for the OPP table, not a suggestion. Retention voltage for state-retaining memories and flops is lower than operating `Vmin`, but it is a separate characterized number with its own margin stack.
+- **Variation and mismatch.** As priced in section 3, sigma-over-mean grows; paths with many stages average some of it out, short paths and single-cell checks (clock gating checks, pulse-width checks, min-period checks) do not. Minimum pulse width and clock-gating setup/hold at low voltage are frequent first failures because they involve few devices and no averaging.
+- **Level shifters and domain crossings.** A signal crossing from the DVFS domain to an always-on domain passes through a level shifter whose delay is worst at the lowest sending voltage, and whose own setup-like behaviour must be in the CDC budget. Hold checks on crossings into a fast, high-voltage domain do not relax at low DVFS frequency, because hold is a same-edge race: the capture clock in the always-on domain has not slowed down.
+- **Clock network.** Clock buffers at low voltage have larger delay and larger variation, so skew and insertion delay grow in picoseconds even as the period grows; duty-cycle distortion worsens because rise and fall delays diverge; PLLs and DLLs have their own minimum supply and may need to stay on a fixed rail while the logic rail scales, with the frequency change done by dividers instead.
+- **Synchronizers.** Metastability resolution time constant `tau` grows as voltage falls (the latch regeneration gain drops), so synchronizer MTBF at a given resolution time degrades at low voltage. A two-flop synchronizer that is adequate at nominal voltage may need a third flop, or more resolution time, at the lowest OPP — and the crossing rate and clock frequencies in the MTBF equation also change per OPP.
+- **Analog and I/O.** Anything with a fixed reference — bandgaps, ADCs, SerDes, crystal oscillators — generally does not scale with the logic rail at all and lives on its own supply; the DVFS domain boundary must be drawn around them, with isolation and level shifting on every crossing.
+
+### 7. Worked example C: the Vmin guardband stack, and what AVS recovers
+
+The voltage in the OPP table is not the voltage at which typical silicon just barely works; it is that voltage plus every margin needed to guarantee the frequency across all shipped parts and conditions. A representative stack for one OPP whose nominal (typical process, nominal temperature) logic `Vmin` is 0.620 V:
+
+| Term | Margin |
+| --- | --- |
+| Nominal logic Vmin | 0.620 V |
+| Process (slow die) | +30 mV |
+| Temperature extreme (including cold, per section 4) | +20 mV |
+| IR drop and transient droop | +25 mV |
+| Aging (NBTI / HCI threshold shift over life) | +15 mV |
+| Regulator accuracy and ripple | +10 mV |
+| Signoff voltage | 0.720 V |
+
+The stack is 100 mV, and because energy scales with `V^2`, signing off at 0.720 V instead of 0.620 V costs a factor of `(0.720/0.620)^2 = 1.349` — **35% more dynamic energy** than the nominal silicon needs. That is the prize adaptive techniques chase. Adaptive voltage scaling (AVS) measures the actual silicon — per-die speed binning at test, on-die critical-path monitors or canary flops in operation, temperature sensors — and trims the voltage to what this die at this temperature actually requires. If AVS can remove the process and temperature terms it genuinely measures (50 mV of this stack), the operating voltage becomes 0.670 V: energy 1.168x nominal instead of 1.349x, a 13.4% saving against the fixed guardband. What AVS cannot remove is what it does not measure: transient droop faster than its control loop, aging after the measurement, regulator error. Body biasing (forward body bias to lower effective `Vth` on slow dies or at low voltage, reverse bias to cut leakage) is the complementary knob, trading leakage for delay; error-detection-and-correction schemes (Razor-style shadow latches, canary flops that flag near-misses) push further by allowing occasional timing errors to be caught and replayed, at the cost of design complexity everywhere the technique is applied.
+
+The timing-closure consequence: the guardband stack and the STA margins must be the same stack, counted once. If STA signs off at 0.720 V libraries with full OCV/POCV derating **and** the regulator is set to 0.720 V on top of a `Vmin` that already included process margin, process variation has been charged twice and the part is slower or hotter than it needed to be. Conversely, if AVS will trim voltage in the field, STA must sign off at the lowest voltage AVS can command for each condition, with the monitor's measurement error in the stack. Who owns each millivolt — library corner, derate, guardband, AVS trim range — is a signoff document, not tribal knowledge.
+
+### 8. Transitions: the sequence is a timing constraint
+
+Moving between OPPs is itself a timed operation with one inviolable rule: **never run a frequency the current voltage cannot support.** Raising performance therefore means raise voltage first, wait for the regulator to report the rail is at target (and for droop/ringing to settle), then raise frequency (PLL relock or divider switch, glitchlessly). Lowering performance is the mirror: lower frequency first, then lower voltage. The intermediate states are legal operating points — high voltage at low frequency wastes power briefly and is safe; low voltage at high frequency is a timing violation that corrupts state.
+
+Transitions are slow compared to the clock. With an illustrative regulator slew of 5 mV per microsecond, raising the rail from 0.70 V to 0.90 V takes 40 microseconds, plus PLL relock (10 microseconds in the model) — 50 microseconds before the higher frequency is legal, i.e. 50,000 cycles at 1 GHz. That latency is why DVFS is a workload-level knob (milliseconds and up), why the sequencer is hardware or firmware with handshakes rather than a software register write and a hope, and why multi-step jumps step through intermediate OPPs: every intermediate (voltage, frequency) pair must itself be a closed operating point, and the regulator and PLL handshakes are per-step. Clock switching during a transition must be glitchless (a runt pulse is a min-period violation delivered to every flop in the domain), and anything crossing into or out of the domain during the transition sees a clock whose frequency is changing — one more reason crossings use asynchronous FIFOs or handshakes, never synchronous assumptions.
+
+The synthesizable sequencer below enforces the ordering with two handshakes (regulator `volt_good`, clock generator `freq_locked`), steps one OPP at a time, and commits the new OPP only after the full sequence for that step completes. The assertions, simulation/formal only, state the two ordering rules and the single-step rule directly.
+
+### 9. Constraints and signoff views per operating point
+
+MMMC signoff for a DVFS domain is the Cartesian product that matters: for each OPP, a setup view (slow libraries characterized at that OPP's voltage, at both temperature extremes for low OPPs, with that voltage's derating/POCV data, clock period of that OPP) and a hold view (fast libraries at that voltage). The two classic constraint errors are pairing a low-voltage library with a high-OPP clock period (which manufactures violations that do not exist and sends the team chasing ghosts), and the reverse pairing (which hides real ones). Library characterization voltage is part of the corner: interpolating delay between characterized voltages is supported by some flows within limits, extrapolating below the lowest characterized voltage is not signoff, it is guessing — if the OPP table wants a voltage the libraries were not characterized at, the choices are characterize, or move the OPP.
+
+Uncertainty, skew, and derating are per-OPP numbers, not global constants: jitter in picoseconds is roughly constant, so as a fraction of period it shrinks at low OPPs, while clock-network skew in picoseconds grows at low voltage. Input/output delays to other domains, level-shifter delays, and memory macro timing arcs must all be taken at the voltage of the OPP being signed off — a macro characterized at 0.90 V does not have a 0.60 V timing model because the period is longer. Power intent (UPF) must declare the voltage domains, level shifters, isolation, and retention so that power-aware simulation and physical implementation agree with the STA view list; a DVFS domain that exists in the OPP table but not in the UPF will be implemented as something else.
+
+### 10. Worked model: the numbers behind sections 3, 5, and 7
+
+The Python model below is the source of every number quoted above; its assertions pin the table values so the text and the model cannot drift apart. It is a teaching model — the alpha-power law with stated constants — not a substitute for characterized libraries.
+
+```python
+#!/usr/bin/env python3
+"""DVFS / low-voltage timing budgets.
+
+Illustrative alpha-power delay model (Sakurai-Newton form):
+
+    delay(V)  proportional to  V / (V - Vth) ** alpha
+    P_dynamic  =  activity * C * V**2 * f
+    E_dynamic per operation  proportional to  V**2
+
+The constants (Vth = 0.35 V, alpha = 1.3) are teaching values, not a
+foundry model: real signoff uses characterized libraries at each
+voltage. The point is the shape -- delay, sensitivity and variation
+all steepen as V approaches Vth, while energy per operation keeps
+falling as V**2.
+
+Three worked budgets:
+  A. Delay / fmax / energy versus voltage, and delay sensitivity
+     to a 10 mV droop and to a Vth shift, at several voltages.
+  B. Operating-point (OPP) closure: one path checked at four
+     voltage/frequency pairs, with wire delay and clock uncertainty
+     held constant in picoseconds while logic delay scales.
+  C. Vmin guardband stack: what each margin term costs in energy,
+     and how much of it adaptive voltage scaling can recover.
+"""
+
+VTH = 0.35
+ALPHA = 1.3
+V_REF = 0.90
+
+
+def delay_rel(v, vth=VTH):
+    """Gate delay relative to delay at V_REF, alpha-power model."""
+    return (v / (v - vth) ** ALPHA) / (V_REF / (V_REF - VTH) ** ALPHA)
+
+
+# ---- A. Delay, fmax, energy, sensitivity versus voltage -----------
+print("A. Alpha-power model, Vth = 0.35 V, alpha = 1.3, ref 0.90 V")
+print("   V      delay   fmax   E/op   Pdyn@fmax  +10mV droop  Vth+15mV")
+for v in (0.90, 0.80, 0.70, 0.60, 0.55, 0.50):
+    d = delay_rel(v)
+    fmax = 1.0 / d
+    e_op = (v / V_REF) ** 2
+    p_dyn = e_op * fmax
+    droop = delay_rel(v - 0.010) / d - 1.0
+    vth_shift = delay_rel(v, VTH + 0.015) / d - 1.0
+    print(f"   {v:.2f}   {d:6.3f}  {fmax:5.3f}  {e_op:5.3f}     {p_dyn:5.3f}"
+          f"       {droop * 100:5.2f}%     {vth_shift * 100:5.2f}%")
+
+# Spot checks quoted in the text.
+assert abs(delay_rel(0.70) - 1.400) < 0.001
+assert abs(delay_rel(0.60) - 1.858) < 0.001
+assert abs(delay_rel(0.50) - 3.008) < 0.001
+assert abs((0.60 / 0.90) ** 2 - 0.444) < 0.001
+# A 10 mV droop costs ~1.3% delay at 0.90 V but ~7.2% at 0.50 V.
+assert abs(delay_rel(0.89) / delay_rel(0.90) - 1.0128) < 0.001
+assert abs(delay_rel(0.49) / delay_rel(0.50) - 1.0720) < 0.001
+# A +15 mV Vth shift costs ~3.7% at 0.90 V but ~10.7% at 0.55 V.
+assert abs(delay_rel(0.90, 0.365) / delay_rel(0.90) - 1.0366) < 0.001
+assert abs(delay_rel(0.55, 0.365) / delay_rel(0.55) - 1.1067) < 0.001
+
+# ---- B. OPP closure for one path ----------------------------------
+# Path at 0.90 V: 700 ps logic (scales with the model), 150 ps wire
+# (held constant here -- interconnect RC does not scale with Vdd the
+# way gate delay does), 40 ps setup, 60 ps clock uncertainty + skew
+# (jitter in picoseconds does not shrink just because f fell).
+LOGIC_090, WIRE_PS, SETUP_PS, UNC_PS = 700.0, 150.0, 40.0, 60.0
+OPPS = [(0.90, 1000), (0.80, 850), (0.70, 700), (0.60, 520)]  # V, MHz
+
+print("\nB. OPP closure, one path (logic 700 ps @0.90 V, wire 150 ps,")
+print("   setup 40 ps, uncertainty+skew 60 ps, both held constant)")
+print("   V      f(MHz)  period  logic   total   slack  slack/period")
+slacks = {}
+for v, f_mhz in OPPS:
+    period = 1.0e6 / f_mhz                     # ps
+    logic = LOGIC_090 * delay_rel(v)
+    total = logic + WIRE_PS + SETUP_PS + UNC_PS
+    slack = period - total
+    slacks[v] = slack
+    print(f"   {v:.2f}   {f_mhz:5d}   {period:6.0f}  {logic:6.0f}"
+          f"  {total:6.0f}  {slack:+6.0f}     {slack / period * 100:5.1f}%")
+
+assert abs(slacks[0.90] - 50) < 1
+assert abs(slacks[0.80] - 118) < 2
+assert abs(slacks[0.70] - 198) < 2
+assert abs(slacks[0.60] - 373) < 2
+# The same path at 0.60 V / 700 MHz (the 0.70 V frequency) fails:
+period_700 = 1.0e6 / 700
+total_060 = LOGIC_090 * delay_rel(0.60) + WIRE_PS + SETUP_PS + UNC_PS
+print(f"   check 0.60 V at 700 MHz: slack {period_700 - total_060:+.0f} ps"
+      "  (frequency must fall with voltage)")
+assert period_700 - total_060 < -100
+
+# ---- C. Vmin guardband stack --------------------------------------
+# Nominal (typical silicon, nominal temperature) logic Vmin for the
+# target frequency, then the margins stacked on top for signoff.
+VMIN_NOMINAL = 0.620
+GUARDBANDS = [("process (slow die)", 0.030),
+              ("temperature extreme", 0.020),
+              ("IR drop + transient droop", 0.025),
+              ("aging (NBTI/HCI)", 0.015),
+              ("regulator accuracy + ripple", 0.010)]
+v_signoff = VMIN_NOMINAL + sum(g for _, g in GUARDBANDS)
+print(f"\nC. Vmin stack: nominal {VMIN_NOMINAL:.3f} V")
+for name, g in GUARDBANDS:
+    print(f"   + {g * 1000:4.0f} mV  {name}")
+print(f"   = signoff {v_signoff:.3f} V; dynamic energy vs nominal "
+      f"x{(v_signoff / VMIN_NOMINAL) ** 2:.3f}")
+assert abs(v_signoff - 0.720) < 1e-9
+assert abs((v_signoff / VMIN_NOMINAL) ** 2 - 1.349) < 0.001
+
+# Adaptive voltage scaling (per-die / per-condition trim) can remove
+# the process and temperature terms it actually measures -- here
+# 50 mV of the 100 mV stack -- but not droop, aging or regulator error.
+v_avs = v_signoff - 0.050
+print(f"   AVS recovers 50 mV -> {v_avs:.3f} V; energy x"
+      f"{(v_avs / VMIN_NOMINAL) ** 2:.3f} vs nominal, "
+      f"{(1 - (v_avs / v_signoff) ** 2) * 100:.1f}% below fixed guardband")
+assert abs(v_avs - 0.670) < 1e-9
+assert abs((1 - (v_avs / v_signoff) ** 2) * 100 - 13.4) < 0.1
+
+# ---- D. DVFS transition time --------------------------------------
+# Illustrative regulator slew 5 mV/us and PLL relock 10 us.
+slew_mv_per_us, pll_lock_us = 5.0, 10.0
+t_up = 200.0 / slew_mv_per_us + pll_lock_us     # 0.70 -> 0.90 V
+print(f"\nD. Transition 0.70 -> 0.90 V at {slew_mv_per_us:.0f} mV/us "
+      f"plus {pll_lock_us:.0f} us PLL lock: {t_up:.0f} us before the "
+      "higher frequency is legal")
+assert t_up == 50.0
+
+print("\nAll DVFS budget checks passed.")
+```
+
+```systemverilog
+// dvfs_controller.sv -- DVFS operating-point sequencer (synthesizable
+// FSM) plus simulation/formal assertions.
+//
+// The one rule the sequencer exists to enforce:
+//   * Raising performance: raise voltage FIRST, wait for the
+//     regulator to report the new rail is good, then raise frequency.
+//   * Lowering performance: lower frequency FIRST, then lower voltage.
+// Running the higher frequency at the lower voltage -- even for a few
+// cycles during a transition -- is a timing violation on real silicon.
+//
+// opp_req / opp_cur are indices into a table of (voltage, frequency)
+// operating points, ordered from lowest to highest performance. The
+// table itself (voltages, PLL dividers) lives outside this module;
+// this FSM only sequences the two handshakes. One OPP step at a time:
+// multi-step jumps repeat the sequence, so every intermediate
+// (voltage, frequency) pair is itself a legal operating point.
+
+`timescale 1ns / 1ps
+
+module dvfs_controller #(
+    parameter int NUM_OPP = 4
+) (
+    input  logic clk,
+    input  logic rst_n,
+    // Requested operating point (0 = lowest performance).
+    input  logic [$clog2(NUM_OPP)-1:0] opp_req,
+    // Handshakes to the voltage regulator and the clock generator.
+    output logic                        volt_req_valid,
+    output logic [$clog2(NUM_OPP)-1:0]  volt_req_opp,
+    input  logic                        volt_good,   // rail at target
+    output logic                        freq_req_valid,
+    output logic [$clog2(NUM_OPP)-1:0]  freq_req_opp,
+    input  logic                        freq_locked, // PLL/divider done
+    // Status.
+    output logic [$clog2(NUM_OPP)-1:0]  opp_cur,
+    output logic                        busy
+);
+
+    typedef enum logic [2:0] {
+        IDLE,
+        RAISE_VOLT,   // waiting for volt_good at the higher OPP
+        RAISE_FREQ,   // waiting for freq_locked at the higher OPP
+        LOWER_FREQ,   // waiting for freq_locked at the lower OPP
+        LOWER_VOLT    // waiting for volt_good at the lower OPP
+    } state_e;
+
+    state_e state_q, state_d;
+    logic [$clog2(NUM_OPP)-1:0] opp_cur_q, opp_step_d;
+
+    // The next single step toward the request (never a multi-OPP jump).
+    always_comb begin
+        if (opp_req > opp_cur_q)
+            opp_step_d = opp_cur_q + 1'b1;
+        else if (opp_req < opp_cur_q)
+            opp_step_d = opp_cur_q - 1'b1;
+        else
+            opp_step_d = opp_cur_q;
+    end
+
+    always_comb begin
+        state_d        = state_q;
+        volt_req_valid = 1'b0;
+        volt_req_opp   = opp_step_d;
+        freq_req_valid = 1'b0;
+        freq_req_opp   = opp_step_d;
+        busy           = (state_q != IDLE) || (opp_req != opp_cur_q);
+
+        unique case (state_q)
+            IDLE: begin
+                if (opp_req > opp_cur_q)
+                    state_d = RAISE_VOLT;      // voltage first, up
+                else if (opp_req < opp_cur_q)
+                    state_d = LOWER_FREQ;      // frequency first, down
+            end
+            RAISE_VOLT: begin
+                volt_req_valid = 1'b1;
+                if (volt_good)
+                    state_d = RAISE_FREQ;
+            end
+            RAISE_FREQ: begin
+                freq_req_valid = 1'b1;
+                if (freq_locked)
+                    state_d = IDLE;            // opp_cur_q steps in seq
+            end
+            LOWER_FREQ: begin
+                freq_req_valid = 1'b1;
+                if (freq_locked)
+                    state_d = LOWER_VOLT;
+            end
+            LOWER_VOLT: begin
+                volt_req_valid = 1'b1;
+                if (volt_good)
+                    state_d = IDLE;            // opp_cur_q steps in seq
+            end
+            default: state_d = IDLE;
+        endcase
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state_q   <= IDLE;
+            opp_cur_q <= '0;                   // boot at lowest OPP
+        end else begin
+            state_q <= state_d;
+            // Commit the new OPP only when its full sequence finished:
+            // after RAISE_FREQ (voltage already up) or LOWER_VOLT
+            // (frequency already down).
+            if ((state_q == RAISE_FREQ && freq_locked) ||
+                (state_q == LOWER_VOLT && volt_good))
+                opp_cur_q <= opp_step_d;
+        end
+    end
+
+    assign opp_cur = opp_cur_q;
+
+`ifdef DVFS_ASSERTIONS
+    // Simulation/formal only -- not synthesizable.
+    // Frequency may only be raised after voltage reported good at
+    // that same OPP; equivalently, RAISE_FREQ is reachable only
+    // from RAISE_VOLT with volt_good.
+    a_freq_after_volt : assert property (
+        @(posedge clk) disable iff (!rst_n)
+        (state_q == RAISE_FREQ) |->
+            $past(state_q == RAISE_VOLT && volt_good) ||
+            $past(state_q == RAISE_FREQ))
+        else $error("frequency raised before voltage was good");
+
+    // Voltage may only be lowered after frequency reported locked
+    // at the lower OPP.
+    a_volt_after_freq : assert property (
+        @(posedge clk) disable iff (!rst_n)
+        (state_q == LOWER_VOLT) |->
+            $past(state_q == LOWER_FREQ && freq_locked) ||
+            $past(state_q == LOWER_VOLT))
+        else $error("voltage lowered before frequency was down");
+
+    // The committed OPP never jumps by more than one step.
+    a_single_step : assert property (
+        @(posedge clk) disable iff (!rst_n)
+        (opp_cur_q != $past(opp_cur_q)) |->
+            (opp_cur_q == $past(opp_cur_q) + 1'b1) ||
+            (opp_cur_q + 1'b1 == $past(opp_cur_q)))
+        else $error("OPP jumped by more than one step");
+`endif
+
+endmodule
+```
+
+```tcl
+# dvfs_views.tcl -- MMMC / scenario views for a DVFS domain.
+#
+# Tool flavour: Synopsys PrimeTime / Fusion Compiler style SDC + Tcl.
+# Command names (create_scenario, set_operating_conditions,
+# set_voltage) are real in that flow; exact option spelling varies
+# by tool and version, so treat this as the shape of the setup, not
+# a drop-in signoff script. The non-negotiable points:
+#   1. One timing view per operating point (OPP): the clock period
+#      and the library voltage must be the pair the silicon will
+#      actually run -- never 0.60 V libraries with a 1 GHz clock.
+#   2. Setup at the slow corner OF THAT VOLTAGE, including the cold
+#      corner at low voltage (temperature inversion can make cold
+#      the slow corner near threshold).
+#   3. Hold at the fast corner of that voltage; hold does not
+#      disappear at low frequency when the domain crosses into an
+#      always-on, higher-voltage domain through level shifters.
+#   4. Derating / POCV sigma from the low-voltage characterization,
+#      not copied from the nominal-voltage view.
+
+# ---- OPP table: {name voltage period_ns} --------------------------
+set opps {
+    {opp0 0.60 1.923}
+    {opp1 0.70 1.429}
+    {opp2 0.80 1.176}
+    {opp3 0.90 1.000}
+}
+
+foreach opp $opps {
+    lassign $opp name volt period
+
+    # Setup view: slow process, voltage of this OPP, BOTH temperature
+    # extremes at low voltage (hot-slow at nominal V, possibly
+    # cold-slow near threshold -- sign off whichever is worse).
+    foreach temp {125 -40} {
+        create_scenario ${name}_setup_${temp}c
+        set_operating_conditions \
+            -library ss_${volt}v_${temp}c   ;# characterized AT this V
+        set_voltage $volt -object_list [get_supply_nets VDD_CORE]
+        create_clock -name core_clk -period $period [get_ports clk]
+        set_clock_uncertainty -setup 0.060 [get_clocks core_clk]
+        # Voltage-specific derate/POCV data loaded here, per OPP.
+    }
+
+    # Hold view: fast process at this OPP's voltage. The period is
+    # (almost) irrelevant to hold; the min-delay libraries are not.
+    create_scenario ${name}_hold
+    set_operating_conditions -library ff_${volt}v_m40c
+    set_voltage $volt -object_list [get_supply_nets VDD_CORE]
+    create_clock -name core_clk -period $period [get_ports clk]
+    set_clock_uncertainty -hold 0.040 [get_clocks core_clk]
+}
+
+# Cross-domain paths (DVFS domain <-> always-on domain) are NOT
+# false paths just because the DVFS clock changes frequency: they
+# cross through an asynchronous FIFO or a handshake, constrained as
+# CDC (async clock groups + max-delay datapath-only on the crossing),
+# and the level-shifter delay belongs in that budget at the LOWEST
+# voltage the sending side can run at.
+set_clock_groups -asynchronous \
+    -group [get_clocks core_clk] \
+    -group [get_clocks aon_clk]
+```
+
+### 11. Common pitfalls
+
+- **Signing off only the nominal OPP** and assuming the low point follows because the clock is slower — variation, temperature inversion, SRAM `Vmin`, and fixed picosecond terms all say otherwise.
+- **Hot-only slow corner at low voltage**, missing temperature inversion and shipping a part that fails cold.
+- **Copying nominal-voltage derating/POCV sigma** into the low-voltage view, under-margining the point where sigma-over-mean is largest.
+- **Mixing OPP rows**: low voltage with a higher row's frequency, in constraints or in the sequencer, even briefly during a transition.
+- **Lowering voltage before frequency** (or raising frequency before voltage) in the transition sequence — the intermediate state is a timing violation, not a detail.
+- **Extrapolating libraries** below their characterized voltage, or using a macro's nominal-voltage timing model at a low OPP.
+- **Forgetting the memory floor**: logic closes at 0.60 V, the SRAM array needs 0.72 V, and the OPP table was written from the logic number.
+- **Double-counting guardband** — process margin in both the STA corner and the regulator setpoint — or the opposite, AVS trimming below the voltage STA signed off.
+- **Treating droop in millivolts as voltage-independent**: the same 10 mV costs roughly six times more delay at 0.50 V than at 0.90 V in the worked model.
+- **Synchronous crossings** out of a DVFS domain, whose clock frequency and phase change by design; crossings need async FIFOs or handshakes, level-shifter delay in the budget, and synchronizer MTBF re-checked at the lowest voltage.
+- **Hold complacency at low frequency**: hold is a same-edge race, and crossings into an always-on fast domain keep their hold checks at full strength.
+- **Glitchy clock switching** during transitions, delivering runt pulses that violate min-period and pulse-width checks domain-wide.
+
+### Summary
+
+DVFS trades frequency for quadratic energy savings, and low-voltage closure is where that trade is priced honestly: delay steepens and variation, droop sensitivity, and temperature inversion all grow as voltage approaches threshold, SRAM and macros impose their own voltage floors, fixed picosecond terms stop shrinking, every operating point is closed separately with libraries characterized at its voltage and margins counted exactly once, and the transition sequence never runs a frequency its voltage cannot support.
+
+## Timing: timing signoff triage — reading the worst paths, grouping violations, and deciding RTL vs constraints vs physical fixes
+*Area: Timing closure / Signoff triage · Date: 2026-12-13*
+
+### 1. What it is, and when you reach for it
+
+Timing signoff triage is the discipline of turning a static timing analysis (STA) report — thousands of violating paths across dozens of corners — into a short, owned list of fixes. The report itself is not the work. The work is deciding, for each cluster of violations, whether the cause lives in the **constraints** (the timing intent was written down wrong), the **RTL** (the logic is genuinely too deep or too serial for the clock period), or the **physical implementation** (placement, routing, buffering, clock tree, or cell selection made a feasible path infeasible). Those three causes have three different owners, three different fix costs, and three different risks, and applying the wrong one is how teams burn weeks: pipelining RTL to satisfy a false path, hand-placing cells to compensate for a priority chain, or waiving a real violation as a constraint error and shipping silicon that fails at speed.
+
+You reach for this topic at every signoff milestone: first synthesis results, post-placement, post-route, and the final multi-corner signoff run. The earlier the stage, the more the answer skews toward constraints and RTL, because wire delays are still estimates; the later the stage, the more it skews toward physical fixes and ECOs, because the RTL is frozen and only small, local changes are safe. The method does not change with the stage — only the menu of affordable fixes does.
+
+The discipline of this topic is one sentence: **never fix a path you have not grouped, and never group violations you have not first checked for constraint errors — because one wrong constraint manufactures a thousand fake paths, and one real RTL structure hides behind a thousand endpoints.**
+
+### 2. The mechanism: the four numbers that describe a violation set
+
+A signoff run is summarized, per scenario (one combination of corner, mode, and check type — setup or hold), by four numbers. **WNS** (worst negative slack) is the slack of the single worst path: how late the latest signal is. **TNS** (total negative slack) is the sum of negative slacks over all violating endpoints, counting only the worst path to each endpoint: how much total lateness the design carries. **NVP** (number of violating paths, or violating endpoints) is the count: how widespread the problem is. And the **slack histogram** — how the violating endpoints distribute by slack magnitude — is the shape: whether the design has a long tail of near-misses or a cliff of catastrophic paths.
+
+Each number answers a different triage question, and reading only one of them misleads. WNS alone tells you the size of the single hardest fix but nothing about effort: a design with WNS of −214 ps and 12 violating endpoints is an afternoon of ECOs, while a design with WNS of −40 ps and 40,000 violating endpoints has a structural problem — a clock period the architecture cannot meet, a floorplan that puts communicating blocks at opposite corners, or a constraint error taxing every path. TNS measures total work but conflates one deep problem repeated at many endpoints with many independent problems. NVP measures breadth. The histogram distinguishes a design that is *almost* closed (most violations within 25 ps, fixable by sizing, buffering, and useful skew) from one that is *architecturally* short (a fat tail beyond 100 ps that no amount of cell sizing will recover).
+
+Here is a worked signoff summary for a hypothetical 1.25 GHz block (800 ps period), setup check, worst corner. The numbers are invented for teaching, but internally consistent — check them as you read:
+
+| Path group | Violating endpoints | Share of endpoints | TNS (ns) | Share of TNS | WNS (ns) | Mean violation (ps) |
+| --- | --- | --- | --- | --- | --- | --- |
+| core->core | 612 | 47.7% | −9.86 | 53.5% | −0.214 | 16.1 |
+| sram->core | 388 | 30.2% | −5.41 | 29.4% | −0.167 | 13.9 |
+| core->io | 171 | 13.3% | −2.03 | 11.0% | −0.118 | 11.9 |
+| aon->core | 113 | 8.8% | −1.12 | 6.1% | −0.096 | 9.9 |
+| **Total** | **1,284** | **100%** | **−18.42** | **100%** | **−0.214** | **14.3** |
+
+Before acting on any summarized report, spend two minutes on consistency checks like these: endpoint shares and TNS shares each sum to 100%, mean violation times endpoint count reproduces each group's TNS (612 × 16.1 ps ≈ 9.86 ns), the group owning the chip-level WNS is the group whose WNS column shows it, and group counts sum to the headline NVP. Reports get copied, merged, and re-summarized by scripts; catching transcription damage here is far cheaper than sending a team after the wrong block.
+
+The histogram for the same run:
+
+| Slack range (ps) | Endpoints | Reading |
+| --- | --- | --- |
+| 0 to −25 | 412 | Near-misses: sizing, buffering, skew territory |
+| −25 to −50 | 356 | Local fixes, some structural help |
+| −50 to −100 | 298 | Structural: placement, logic depth, or constraints |
+| −100 to −150 | 141 | Architectural or constraint-error territory |
+| below −150 | 77 | Almost certainly structural or a wrong constraint |
+| **Total** | **1,284** | **All violating endpoints** |
+
+Two facts jump out before a single path is opened. First, the mean violation is only 14.3 ps against a WNS of 214 ps, so the bulk of the design is close and a small number of paths are catastrophically late — the classic signature of a few bad structures or one bad constraint, not a globally-too-fast clock. Second, 218 endpoints (17%) violate by more than 100 ps, which is 12.5% of the clock period; cell sizing typically buys single-digit picoseconds per stage, so those paths will not close by upsizing. They need a cause-level fix. Triage now has its marching orders: find what the deep tail has in common.
+
+### 3. Reading one path properly
+
+Grouping comes before fixing, but grouping is meaningless if you cannot read a single path report. A full path report has two halves: the **data path** (launch flop clock-to-Q, then alternating cell and wire delays to the capture flop's D pin) and the **clock paths** (launch and capture clock latencies, from which skew is derived), plus the bookkeeping terms: clock period, setup time, and clock uncertainty. Slack is required time minus arrival time, and every picosecond of it is accounted for by one of those terms. If you cannot point at the term that ate the slack, you do not yet have a diagnosis.
+
+Worked example, the worst `core->core` path's smaller cousin — a CSR readback path that loops from a register back to itself, period 800 ps:
+
+| Stage | Delay (ps) | Cumulative arrival (ps) |
+| --- | --- | --- |
+| Launch clock edge | — | 0 |
+| Clock-to-Q of `csr_q` | 58 | 58 |
+| NAND2 (decode) | 44 | 102 |
+| Wire | 96 | 198 |
+| XOR2 (parity) | 71 | 269 |
+| Wire | 38 | 307 |
+| AOI21 (qualify) | 63 | 370 |
+| Wire | 121 | 491 |
+| MUX2 (readback select) | 78 | 569 |
+| Wire | 52 | 621 |
+| INV (buffer) | 39 | 660 |
+| Wire | 87 | 747 |
+| **Data arrival at D** | **747 total** | **747** |
+
+Required time is built from the capture side: the next clock edge at 800 ps, plus capture clock latency advantage (the capture clock arrives 10 ps later than the launch clock — helpful skew for setup), minus clock uncertainty 60 ps, minus the capture flop's setup time 42 ps. Required = 800 + 10 − 60 − 42 = **708 ps**. Slack = 708 − 747 = **−39 ps**.
+
+Now the path can be *read*, not just mourned. Wire delay is 96 + 38 + 121 + 52 + 87 = 394 ps, which is 53% of the 747 ps arrival; logic plus clock-to-Q is 353 ps across 6 levels. Six levels is not deep logic for an 800 ps period — the RTL is not the problem here. Two wires (121 ps and 87 ps) contribute 208 ps between them; those are long, probably congested or detoured routes, and buffering or re-placement that brought them to 78 ps and 61 ps would save 69 ps and close the path with 30 ps to spare, without touching RTL. Alternatively, audit the 60 ps uncertainty: if 25 ps of it is PLL jitter that is already included in the clock source specification used elsewhere, removing the double count recovers slack to −14 ps — better, but still failing, which tells you the constraint audit alone is not the fix and the physical fix is still owed. That is the whole method in miniature: decompose slack into terms, price each candidate fix against the term it attacks, and check whether the arithmetic actually closes the path before committing anyone's time.
+
+Three reading habits separate diagnosis from guessing. First, always expand the clock paths (`full_clock_expanded` in PrimeTime-style reporting): a path that looks datapath-late may actually be clock-early, with capture latency far shorter than launch latency eating the budget. Second, compare cell delay against wire delay stage by stage; a single stage with huge cell delay usually means a high-fanout net or a weak driver, while huge wire delay means distance or congestion. Third, check the transition times (slews) in the report: a stage with degraded input slew inflates the next cell's delay, so the root cause is often one stage earlier than the stage that looks slow.
+
+### 4. Grouping: from 1,284 paths to a handful of causes
+
+No one fixes 1,284 paths. You fix the handful of causes that generate them, and grouping is how causes become visible. Group the violating endpoints by, in order of diagnostic value: **path group** (launch clock to capture clock pair, as in the table above), **startpoint block and endpoint block** (which two modules are talking), **corner/scenario** (does the violation exist in all corners or only one), and **structural signature** (logic levels, wire fraction, fanout of the worst net). A cause announces itself as concentration: if 300 of 388 `sram->core` violations start at one SRAM macro's output pins, the cause is that macro's placement or output loading, not 300 independent paths.
+
+Applied to the worked example, suppose the grouping pass finds: the 77 endpoints below −150 ps are nearly all `core->core` paths through one priority-encode structure (21 logic levels, wire fraction 44%); the `sram->core` group is dominated by two macros placed far from the load-data registers (8 levels, wire fraction 68%); the `aon->core` group has only 3 logic levels yet violates by up to 96 ps, which is arithmetically suspicious — 3 levels cannot eat 800 ps, so something in the clock relationship or an exception is wrong; and `core->io` violations cluster on one bus whose output delay constraint was copied from a slower interface. Four groups, four different causes, four different owners. That is a triage result. The raw report was not.
+
+The corner dimension deserves emphasis because it is the cheapest diagnostic in STA. A path that violates in exactly one corner — say, only the low-voltage corner, or only the cold corner — points at corner-specific physics (temperature inversion, a macro's voltage floor, a derating table) or a corner-specific constraint error (wrong library paired with the clock period). A path that violates everywhere by a similar amount points at structure. And a path that violates setup in the slow corner while its endpoints also violate hold in the fast corner is telling you the path is both too long and too short across process spread, which rules out naive fixes like uniform buffering and argues for restructuring or useful skew.
+
+### 5. The decision: constraints, RTL, or physical
+
+**Check constraints first, always, because they are the only cause that can manufacture violations wholesale and the only fix that costs nothing in area, power, or schedule.** The constraint-error signatures are recognizable: paths with trivial logic depth violating badly (the `aon->core` group above — a wake-up synchronizer path that should be constrained as a clock-domain crossing with a max-delay datapath-only bound, or false-pathed if the handshake guarantees multicycle behavior, but instead is being timed as a single-cycle synchronous path between unrelated clocks); violations that appeared exactly when a constraint file changed; I/O paths whose budget was copied from another interface; generated clocks with the wrong divide ratio or edge relationship; clock uncertainty that double-counts jitter already in the source specification; multicycle paths missing their exception, so a path the architecture allows two cycles is timed in one. The test is always the same: *is the timing requirement the tool is enforcing the requirement the architecture actually imposes?* If not, fix the constraint, document why in the constraint file next to the exception, and re-run. Every exception added during triage must carry its architectural justification as a comment, because an undocumented false path is indistinguishable from a waived bug at the next signoff.
+
+**RTL fixes are for genuinely deep or serial logic**: high logic-level counts (as a rule of thumb, if levels × typical stage delay already exceeds the period, no physical fix saves you), priority chains, long arithmetic carry paths, wide muxes fed by late select signals, and control signals that fan out to datapath endpoints across the block. The fixes are structural: pipeline (add a register stage, if latency budget allows), retime (move existing registers across combinational logic to balance stage depths), parallelize (replace serial priority with tree structures), precompute (move decode or comparison a cycle earlier, register the result), or replicate (duplicate a late control register near its loads). RTL fixes are the most powerful and the most expensive: they change function-adjacent structure, need re-verification, and late in the schedule may be simply unavailable — which is why finding the deep-logic cluster at synthesis time, not post-route, is worth so much.
+
+**Physical fixes are for wire-dominated, distance-dominated, or loading-dominated paths**: re-placement or floorplan adjustment to shorten the route, buffering/repeater insertion on long wires, cell upsizing or lower-threshold-voltage cell swaps on the critical stages, fanout splitting, routing-layer promotion or shielding for critical nets, and useful clock skew (deliberately delaying the capture clock, or advancing the launch clock, to borrow slack from a neighboring stage that has it to spare). Physical fixes are local and ECO-friendly, which makes them the default late-stage tool, but they have hard limits: they cannot fix 21 levels of logic in an 800 ps period, and each one spends area, power, or hold margin. Useful skew in particular is a loan, not a gift — every picosecond borrowed for setup on one path is taken from hold or from the adjacent stage, and the triage must name the lender.
+
+The decision table, compressed:
+
+| Signature in the report | Likely cause | First fix to price |
+| --- | --- | --- |
+| Few logic levels, large violation | Constraint error | Audit clock relationship, exceptions, I/O delays |
+| Violation in one corner only | Corner physics or corner constraint | Check library/period pairing, derating, macro floors |
+| Many levels, moderate wire fraction | RTL structure | Pipeline, retime, parallelize, precompute |
+| Few levels, wire fraction above ~55% | Placement/routing | Buffer, re-place, floorplan, layer promotion |
+| One stage with huge cell delay | Fanout / weak driver | Upsize, split fanout, replicate source register |
+| Setup fail + hold fail on same endpoints | Process-spread squeeze | Restructure or useful skew; not uniform buffering |
+| Violations appeared with a constraint change | Constraint regression | Diff the constraint files before anything else |
+
+### 6. Worked triage: four groups, four verdicts
+
+Returning to the worked signoff, here is the triage each group receives, with the arithmetic that justifies it.
+
+**`core->core`, WNS −214 ps, 612 endpoints, TNS −9.86 ns.** The deep tail (below −150 ps) traces to a 21-level priority-encode chain: 402 ps of logic, 318 ps of wire on the worst path. Even perfect physical implementation — zero wire delay, an impossibility — leaves 402 ps of logic plus clock-to-Q and setup against an 800 ps period already taxed 60 ps by uncertainty; and realistic wire savings of 20% recover only ~64 ps of the 214 ps deficit. Verdict: **RTL**. Replace the serial priority chain with a parallel lowest-set-bit structure (Section 8), which collapses depth from linear in width to logarithmic, and re-verify equivalence. The remaining shallow `core->core` violations (the histogram's near-miss bulk) are expected to fall to sizing and buffering once the structural cluster is gone — re-triage after the RTL fix rather than pre-committing ECOs against paths whose ranking will change.
+
+**`sram->core`, WNS −167 ps, 388 endpoints, TNS −5.41 ns.** Eight logic levels, wire fraction 68%: the macros are simply far from the registers that capture their data, or their output nets are heavily loaded. Verdict: **physical**. Price floorplan movement of the two offending macros (or the capture register bank) first, buffering second; an RTL pipeline register at the macro output is the fallback if the floorplan is frozen, and it costs a cycle of load latency the architecture may not have. Note the interaction: moving macros changes wire lengths for every other group that touches them, so the fix is evaluated on the full report, not the group in isolation.
+
+**`aon->core`, WNS −96 ps, 113 endpoints, TNS −1.12 ns.** Three logic levels cannot consume an 800 ps period; the requirement itself is wrong. These are wake-up handshake paths from the always-on domain, timed as single-cycle synchronous paths. Verdict: **constraints** — constrain as a proper CDC crossing (asynchronous clock groups plus a max-delay datapath-only bound sized to the handshake, per the CDC-constraints topic), with the justification commented in the constraint file. Expected result: the group disappears from the violation list entirely, and — the real point — the remaining report now shows only real problems. If instead the audit finds these paths truly are synchronous and single-cycle, the verdict flips and the shallow logic makes it a cheap physical fix; the audit is what decides, not the hope.
+
+**`core->io`, WNS −118 ps, 171 endpoints, TNS −2.03 ns.** Mixed signature: 6 levels, wire fraction 40%, clustered on one bus. Audit finds the output-delay constraint was copied from a slower interface and overstates the external budget by 90 ps. Verdict: **constraints first** (correct the I/O delay to the interface specification, recovering 90 ps), then **physical** for the residual −28 ps on the worst endpoint (output buffer upsizing and route shortening). This group is the reminder that verdicts are often sequential: fix the free thing, re-measure, then price the expensive thing against the true residual.
+
+Total triage outcome: one RTL change, one floorplan/buffering effort, two constraint corrections, and a re-run. Nobody was asked to fix 1,284 paths.
+
+### 7. Automating the grouping
+
+The grouping step is mechanical and should be scripted, so it runs identically at every milestone and the output is comparable week to week. The script below takes the worst path per violating endpoint — the fields any STA tool can export — and produces the per-group WNS/TNS/count table plus a per-path first-look classification using the signatures from Section 5: shallow-but-late means constraints first, wire-dominated means physical first, deep logic means RTL first. It is a sorting heuristic for human review, not an oracle; its job is to make the four-verdict conversation start from grouped facts instead of anecdotes. The `logic_ps` field includes launch clock-to-Q, matching the worked path in Section 3, whose CSR path appears as the last row.
+
+```python
+#!/usr/bin/env python3
+"""Group signoff timing violations and classify the likely fix owner.
+
+Input rows are the fields you would export from a static timing
+report for the worst path to each violating endpoint: startpoint,
+endpoint, path group, slack, logic delay, wire delay, and logic
+levels.  Delays and slack are in picoseconds.  The classifier is a
+triage heuristic, not a signoff decision: it sorts paths into
+"look at constraints first", "look at RTL first", and "look at
+physical implementation first" buckets for a human to confirm.
+"""
+from collections import defaultdict
+
+# start, end, group, slack_ps, logic_ps, wire_ps, levels
+PATHS = [
+    ("u_core/alu_q[7]",  "u_core/wb_q[3]",   "core->core", -214, 402, 318, 21),
+    ("u_core/alu_q[9]",  "u_core/wb_q[5]",   "core->core", -198, 388, 301, 20),
+    ("u_core/issue_q",   "u_core/exec_q[0]", "core->core", -121, 296, 164, 17),
+    ("u_sram/dout[12]",  "u_core/ld_q[12]",  "sram->core", -167, 188, 402,  8),
+    ("u_sram/dout[13]",  "u_core/ld_q[13]",  "sram->core", -159, 181, 395,  8),
+    ("u_core/tx_q[4]",   "tx_data_pad",      "core->io",   -118, 142,  96,  6),
+    ("u_aon/wake_q",     "u_core/wake_sync", "aon->core",   -96,  58,  74,  3),
+    ("u_core/csr_q[1]",  "u_core/csr_q[1]",  "core->core",  -39, 353, 394,  6),
+]
+
+
+def classify(slack_ps, logic_ps, wire_ps, levels):
+    """Return the first place to look for one violating path."""
+    total = logic_ps + wire_ps
+    wire_frac = wire_ps / total if total else 0.0
+    if levels <= 4 and slack_ps < -50:
+        # Almost no logic, yet badly late: suspect the constraint
+        # (clock relationship, I/O delay, missing exception) before
+        # touching RTL or placement.
+        return "constraints first"
+    if wire_frac >= 0.55:
+        return "physical first (wire-dominated)"
+    if levels >= 16:
+        return "RTL first (deep logic)"
+    return "mixed: inspect path detail"
+
+
+def main():
+    groups = defaultdict(list)
+    for row in PATHS:
+        groups[row[2]].append(row)
+
+    print(f"{'group':<12} {'n':>3} {'WNS(ps)':>8} {'TNS(ps)':>8}")
+    for name in sorted(groups, key=lambda g: min(r[3] for r in groups[g])):
+        rows = groups[name]
+        wns = min(r[3] for r in rows)
+        tns = sum(r[3] for r in rows if r[3] < 0)
+        print(f"{name:<12} {len(rows):>3} {wns:>8} {tns:>8}")
+
+    print()
+    for start, end, group, slack, logic, wire, levels in sorted(
+            PATHS, key=lambda r: r[3]):
+        print(f"{slack:>5} ps  {group:<12} levels={levels:<3} "
+              f"wire={wire / (logic + wire):.0%}  "
+              f"{classify(slack, logic, wire, levels):<32} "
+              f"{start} -> {end}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Running it on the sample rows prints:
+
+```text
+group          n  WNS(ps)  TNS(ps)
+core->core     4     -214     -572
+sram->core     2     -167     -326
+core->io       1     -118     -118
+aon->core      1      -96      -96
+
+ -214 ps  core->core   levels=21  wire=44%  RTL first (deep logic)           u_core/alu_q[7] -> u_core/wb_q[3]
+ -198 ps  core->core   levels=20  wire=44%  RTL first (deep logic)           u_core/alu_q[9] -> u_core/wb_q[5]
+ -167 ps  sram->core   levels=8   wire=68%  physical first (wire-dominated)  u_sram/dout[12] -> u_core/ld_q[12]
+ -159 ps  sram->core   levels=8   wire=69%  physical first (wire-dominated)  u_sram/dout[13] -> u_core/ld_q[13]
+ -121 ps  core->core   levels=17  wire=36%  RTL first (deep logic)           u_core/issue_q -> u_core/exec_q[0]
+ -118 ps  core->io     levels=6   wire=40%  mixed: inspect path detail       u_core/tx_q[4] -> tx_data_pad
+  -96 ps  aon->core    levels=3   wire=56%  constraints first                u_aon/wake_q -> u_core/wake_sync
+  -39 ps  core->core   levels=6   wire=53%  mixed: inspect path detail       u_core/csr_q[1] -> u_core/csr_q[1]
+```
+
+Read the output the way Section 4 prescribes: `core->core` owns the WNS and the deep-logic classification, `sram->core` is wire-dominated at 68–69%, `aon->core` is flagged constraints-first because 3 levels violating by 96 ps is arithmetically implausible as a datapath problem, and the CSR path lands in "mixed" at 53% wire — correctly, since Section 3 showed it needs the stage-by-stage reading (two long wires) rather than a bucket verdict. Heuristic thresholds (55% wire, 16 levels, 50 ps) are starting points to tune per technology and period, not constants of nature; what matters is that the same thresholds are applied every run so trends are real.
+
+The report set that feeds this script — headline QoR, full-clock-expanded setup and hold paths, all other violator classes, and a per-group summary — is itself worth scripting once. The Tcl below is PrimeTime-style; other STA tools have equivalents under different option names, so treat it as a checklist of *what to ask for* rather than portable syntax.
+
+```tcl
+# signoff_reports.tcl -- report set for first-pass triage.
+# Syntax below is Synopsys PrimeTime style; Cadence Tempus and
+# other STA tools have equivalents with different option names
+# (for example -late / -early in Tempus).  Confirm option names
+# against your tool version before scripting around them.
+
+# 1. The headline numbers, per scenario/view: WNS, TNS, and the
+#    count of violating endpoints.  Triage starts here, never
+#    from a single worst path.
+report_qor
+
+# 2. Worst setup paths with full clock-path expansion, so launch
+#    and capture latencies, skew, and uncertainty are visible --
+#    a path report without the clock paths cannot distinguish a
+#    datapath problem from a clock problem.
+report_timing -delay_type max \
+              -path_type full_clock_expanded \
+              -slack_lesser_than 0 \
+              -max_paths 200 \
+              -nworst 1 \
+              -input_pins -nets
+
+# 3. The same for hold.  Setup and hold are triaged separately:
+#    a fix that helps one (useful skew, slower cells) can hurt
+#    the other, so both reports belong in the same review.
+report_timing -delay_type min \
+              -path_type full_clock_expanded \
+              -slack_lesser_than 0 \
+              -max_paths 200 \
+              -nworst 1
+
+# 4. Every other check class that can fail signoff while setup
+#    looks clean: max transition/capacitance/fanout, min pulse
+#    width, recovery/removal, clock gating, unconstrained ends.
+report_constraint -all_violators
+check_timing -verbose
+
+# 5. Per-group summary to feed the grouping step: one line per
+#    path group with its own WNS/TNS/count, so a single bad
+#    clock pair cannot hide inside a chip-level total.
+foreach grp [get_path_groups *] {
+    set paths [get_timing_paths -group $grp -slack_lesser_than 0 \
+                                -max_paths 100000 -nworst 1]
+    if {[sizeof_collection $paths] > 0} {
+        set wns [get_attribute [index_collection $paths 0] slack]
+        echo [format "%-24s endpoints=%-6d WNS=%.3f ns" \
+              [get_attribute $grp full_name] \
+              [sizeof_collection $paths] $wns]
+    }
+}
+```
+
+### 8. The RTL fix, concretely
+
+The `core->core` verdict was to replace a serial priority chain with a parallel structure. This is the shape of that fix in synthesizable SystemVerilog — same lowest-index-wins semantics, depth that grows like log2(width) instead of width. The equivalence between the two modules was checked exhaustively over all 65,536 combinations of the 8-bit `req` and `mask` inputs before the swap; an RTL timing fix without an equivalence check is a functional change that happens to be faster.
+
+```systemverilog
+// priority_decode.sv -- synthesizable IEEE 1800.
+// The triage finding: the worst core->core paths ran through a
+// 21-level priority chain.  The fix is not a faster cell; it is
+// removing the serial dependency so synthesis builds a tree.
+
+// BEFORE: each else-if waits on every comparison above it.
+// Synthesis faithfully builds that chain, and the last input
+// pays for all of them.
+module grant_chain (
+    input  logic [7:0] req,
+    input  logic [7:0] mask,
+    output logic [7:0] grant
+);
+    always_comb begin
+        grant = '0;
+        if      (req[0] & mask[0]) grant[0] = 1'b1;
+        else if (req[1] & mask[1]) grant[1] = 1'b1;
+        else if (req[2] & mask[2]) grant[2] = 1'b1;
+        else if (req[3] & mask[3]) grant[3] = 1'b1;
+        else if (req[4] & mask[4]) grant[4] = 1'b1;
+        else if (req[5] & mask[5]) grant[5] = 1'b1;
+        else if (req[6] & mask[6]) grant[6] = 1'b1;
+        else if (req[7] & mask[7]) grant[7] = 1'b1;
+    end
+endmodule
+
+// AFTER: same lowest-index-wins semantics, expressed as parallel
+// arithmetic.  req & -req isolates the lowest set bit; masking
+// first keeps the priority rule identical.  The subtractor is a
+// balanced carry tree in any modern synthesis library, so depth
+// grows like log2(width), not like width.  Verify equivalence
+// against grant_chain in simulation/formal before swapping --
+// an RTL timing fix that changes priority is a functional bug
+// wearing a timing costume.
+module grant_tree (
+    input  logic [7:0] req,
+    input  logic [7:0] mask,
+    output logic [7:0] grant
+);
+    logic [7:0] masked;
+    assign masked = req & mask;
+    assign grant  = masked & (~masked + 8'd1);  // lowest set bit
+endmodule
+```
+
+Two cautions generalize beyond this example. First, synthesis tools are good at restructuring *within* the structure you wrote and poor at replacing the structure itself: a priority chain written as nested `else if` will be built as a chain, because the tool must preserve the priority semantics it cannot prove are parallelizable. Writing the parallel form is the designer's job. Second, price the fix in the currency it spends: the tree form spends area (a subtractor) and changes switching activity, and a pipelined form would spend latency. Triage that names the fix without naming its cost has done half the job.
+
+### 9. Signoff is more than setup slack
+
+A triage that only reads setup violations will declare victory over a design that still cannot tape out. The full signoff checklist that the violation review must sweep, per scenario set: setup and hold in every corner/mode view; design-rule violations (maximum transition, maximum capacitance, maximum fanout) — a path can meet slack while violating max transition, and the slew violation is a reliability and correlation problem, not a style issue; minimum pulse width and clock-gating checks; recovery and removal on asynchronous reset and set pins; unconstrained endpoints (any endpoint the tool did not time is a hole in the proof, and `check_timing` output is part of signoff, not a warning to scroll past); CDC and reset-domain-crossing structural checks; and equivalence/consistency between the STA model and the physical database (extracted parasitics, coupling, and the correct operating conditions per view). The triage habit is to ask, for each class, the same three questions: how many, how bad, and which cause bucket — because a max-transition cluster on one clock buffer is a physical fix, while unconstrained endpoints after a constraint refactor are a constraints fix, and the grouping method is identical.
+
+Exit criteria should be stated before the fixes start, not negotiated after: typically zero setup and hold violations in all signoff views, zero design-rule violations (or explicitly waived with rationale), zero unconstrained endpoints, and margins — not just non-negative slack — where the methodology requires guardband for effects STA does not model. A design that closes with WNS of exactly 0.000 ns in the nominal view has closed on paper; whether that is signoff depends on the margin policy, and triage should report the slack distribution near zero, not just the sign of the worst path.
+
+### 10. Common pitfalls
+
+- **Fixing the worst path first.** The worst path is one endpoint; the cause that generates 300 endpoints at −80 ps is usually worth more than the single path at −214 ps, and fixing causes re-ranks everything anyway.
+- **Skipping the constraint audit** because constraints feel like paperwork. One wrong clock relationship manufactures more fake violations than a month of ECOs can chase, and every hour spent fixing them is wasted.
+- **Waiving real violations as constraint errors.** The audit test is architectural — *does the architecture actually impose this requirement?* — and the justification belongs in the constraint file as a comment, reviewable by someone who was not in the room.
+- **Upsizing cells against a structural deficit.** Sizing buys picoseconds per stage; a 150 ps deficit across 21 levels is a structure problem wearing a sizing costume, and the area/power bill arrives without the slack.
+- **Borrowing skew without naming the lender.** Useful skew moves slack between stages and between setup and hold; unaccounted borrowing converts a setup violation into a hold violation one stage over.
+- **Triaging setup and hold in separate meetings.** Fixes interact; both reports belong in the same review, with the same grouping.
+- **Trusting a summarized report without consistency checks.** Shares that do not sum, TNS that mean × count cannot reproduce, a WNS owned by the wrong group — transcription damage is common and cheap to catch.
+- **Declaring signoff on setup alone**, while max-transition, recovery/removal, clock-gating, or unconstrained-endpoint violations sit in a report nobody opened.
+- **Re-triaging from scratch after every fix.** Keep the grouping script and thresholds fixed so each run is comparable; the trend of TNS and the histogram shape is the progress metric, not any single run's WNS.
+
+### Summary
+
+Timing signoff triage converts a violation report into owned fixes by grouping before fixing: read WNS, TNS, violating-endpoint count, and the slack histogram together to learn whether the design is almost closed or structurally short; decompose individual paths into arrival, required, wire fraction, and logic depth so slack is accounted for term by term; group violations by path group, blocks, corner, and structural signature until causes concentrate; then assign each cluster to constraints (checked first, because wrong intent manufactures fake paths for free), RTL (deep or serial logic, fixed by pipelining, retiming, or parallel structure), or physical implementation (wire- and loading-dominated paths, fixed by placement, buffering, sizing, and accounted skew) — pricing every candidate fix against the deficit it must actually repay, and sweeping hold, design-rule, recovery/removal, and unconstrained-endpoint checks before calling it signoff.
+
+## Formal NVMe Set Features Volatile Write Cache verification — proving the Set Features command (Admin opcode 09h) with Feature ID 06h, the Volatile Write Cache value, and the testbench for proving volatile write cache configuration with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Set Features Volatile Write Cache verification · Date: 2026-12-13*
+
+### 1. What it is, and when you reach for it
+
+Volatile Write Cache at Feature ID `06h` is the Set Features control that decides whether writes may be acknowledged from a volatile cache before they reach non-volatile media. It carries exactly one meaningful bit: Write Cache Enable (WCE). It sits early in the feature enumeration: `05h` Error Recovery, then `06h` Volatile Write Cache, then `07h` Number of Queues. The bit exists because the two readers of a write acknowledgement want opposite things. A performance reader wants the acknowledgement as soon as the data is safely in cache, and accepts that a power loss may take the most recent writes with it; a durability reader — a database committing a transaction, a filesystem closing a journal — wants the acknowledgement to mean the data survives power loss, and either disables the cache or forces individual writes through it. The feature is also where a whole class of silent durability bugs lives: a host that assumes a present cache is an enabled cache, a flush issued against a cache that was never enabled and therefore does nothing, or a disable that is accepted but leaves dirty data stranded. You reach for this topic when a controller (or a model of one) accepts Set Features for `06h` and you must prove the whole configuration machine, not just the register: that presence and enablement are different facts and both gate the cache, that WCE is packed and read back exactly with every reserved bit refused whole, that writes dirty the cache only when it is enabled and not forced, that Flush drains exactly what is dirty and is a no-op otherwise, that disabling drains rather than discards, and that a saved configuration is the one a reset or power cycle restores. A testbench that sets WCE and reads it back passes the easy case and misses every case the feature exists for — the flush that returned success while draining nothing, or the saved disable that a reset forgot, are exactly the failures this verification prevents.
+
+### 2. The command shape, and what is sourced
+
+Set Features is Admin opcode `09h`; Get Features is `0Ah`, with selectors `0` current, `1` default, `2` saved, `3` supported capabilities. The nvme-cli feature tables list `0x05` as `err-recovery`, then `0x06` as `volatile-wc` (Volatile Write Cache), then `0x07` as `num-queues`. The Command Dword 11 layout is sourced: WCE in bit `0` is the only meaningful bit — the kernel names it `NVME_FEAT_VWC_ENABLE = 1 << 0` — and the rest of the dword is reserved. Presence is a separate sourced fact from enablement: Identify Controller reports a Volatile Write Cache field at byte `525`, whose bit `0` is Volatile Write Cache Present and whose bits `2:1` relate to Flush support with namespace identifier `FFFFFFFFh` (a value of `3` in those bits is seen in the wild as indicating that support). The cache is enabled only when it is both present and WCE is set. Two sourced consequences follow. First, Flush has no effect if the volatile write cache is not enabled — stated in NVMe 1.4c sections 5.21.1.6 and 6.8, carried into Base 2.4 sections 5.2.30.1.4 and 7.2, as quoted by a kernel patch. Second, user data shall be persistent if the volatile write cache is disabled (Base 2.3 and 2.4), and a write with the Force Unit Access (FUA) bit forces that write to non-volatile media regardless of the cache. The OCP datacenter specification adds the absent-cache shape: drives with power-loss protection have no volatile write cache, and a Set Feature `06h` attempt to disable it shall be failed, because there is no volatile write cache to disable. The Save bit is Command Dword 10 bit `31`; a saved value persists through power states and resets, and setting Save on a feature that is not saveable is aborted as Feature Identifier Not Saveable (`0x10d`). One sourced caution is worth flagging: the Linux driver historically assumed that a present cache was an enabled cache, and a patch changed it to read WCE — presence alone says nothing about enablement. Note what the sources here do not state: the default WCE for a given controller, whether this feature is saveable on a given controller, and the exact status code for each rejection. The twin therefore fixes a concrete controller and labels that choice, the absent-cache refusal status, the drain-on-disable behaviour and every other unsourced decision as twin rules, never as specification facts.
+
+### 3. The twin state
+
+| Field | Twin type | Meaning |
+| --- | --- | --- |
+| `present` | 1 bit | Identify VWC Present, toggleable by a twin op |
+| `cur` / `saved` | 1 bit each | Current and saved WCE; default `1`, saved starts at default |
+| `dirty` | 16-bit counter | Writes acknowledged in cache, not yet persistent |
+| `writes` / `fua` / `flushes` / `drained` | 16-bit counters | Twin WRITE and FLUSH operations and their outcomes |
+| `digest` | 32-bit mix | Present, current, saved, dirty and the counters |
+
+The twin controller is controller-scoped: Set and Get require namespace identifier `0`, and any other identifier — including the broadcast `FFFFFFFFh` its namespace-scoped neighbour Error Recovery accepts — is invalid here. The present flag starts set and can be toggled by a twin PRESENT operation simulating a different Identify result, which is how the absent-cache (power-loss-protected) shape is proved in the same run as the present shape. The default WCE is `1` and the saved value starts at the default; both are labelled twin choices, since the retrieved sources do not state a default. The twin is saveable, following the sourced Save-bit shape: a Set with the save flag updates both the current and the saved value, a Set without it moves only the current value, selector `2` reads the saved value back, and both a controller RESET and a POWER cycle restore the current value from the saved one. The supported-capabilities word (selector `3`) is the twin encoding `0x7`: saveable, flush-all and FUA bits — a twin abstraction in the shape of the sibling topics, not a sourced bit layout. The twin WRITE operation stands in for a host write with an FUA bit, and the twin FLUSH operation for a Flush command; together they make dirty accumulation, draining and persistence observable as counters rather than as prose.
+
+### 4. The contract, rule by rule
+
+- **Enabled is a conjunction.** The cache is enabled if and only if `present` is set and WCE is set. Presence alone (the historical Linux assumption) and WCE alone (a retained setting on a cache that is no longer present) both leave writes persistent and Flush a no-op.
+- **Set, atomically.** One Set names namespace identifier `0`, a WCE bit and a save flag together. If the identifier is not `0`, if the save flag field is above `1`, or if any reserved bit `31:1` of Command Dword 11 is set, the whole Set is Invalid Field (twin status `2`) and nothing changes — in particular a rejected save must not overwrite the saved value. Field validation is checked before presence, so a malformed Set to an absent cache is still status `2`, not the absent-cache status.
+- **Absent cache refuses configuration.** With `present` clear, a well-formed Set or Get fails with twin status `3` and changes nothing — the twin's concrete form of the OCP rule that disabling a non-existent volatile write cache shall be failed. Writes and Flush still complete in that state: there is simply no cache, so writes are persistent immediately and Flush returns `0`.
+- **Disabling drains.** A Set that takes WCE from `1` to `0` with dirty data outstanding drains that data first (twin rule, counted in `drained`): after the Set, `dirty` is `0`. A disable that discarded dirty writes would silently break the persistence promise the disable was issued to obtain.
+- **WRITE.** A twin WRITE with FUA clear dirties the cache (dirty count up by one) if and only if the cache is enabled; with FUA set, or with the cache disabled or absent, the write is persistent immediately and the dirty count does not move. The operation returns the dirty count after the write. Stray fields are Invalid Field and count nothing.
+- **FLUSH.** With the cache enabled, Flush drains exactly the dirty count, returns it, and leaves `dirty` at `0`; with the cache disabled or absent it is a no-op returning `0`, matching the sourced rule that Flush has no effect if the volatile write cache is not enabled. Flush attempts are counted either way (twin rule), so a host flushing a disabled cache is observable rather than invisible.
+- **Save, reset and power.** A Set with the save flag writes the saved value as well as the current one; without it, the saved value is untouched. RESET and POWER both restore the current value from the saved one and clear the dirty count (twin rule), returning the restored WCE — so an unsaved disable ends at the next reset, while a saved disable is where the controller comes back. This is the twin's concrete reading of save persisting through power states and resets, labelled as such.
+- **Get.** Selector `0` returns the current WCE, `1` the default, `2` the saved value, `3` the caps word `0x7`. The Get carries no value in Command Dword 11 (twin rule); selectors `4` to `7`, a non-zero identifier and a non-zero Command Dword 11 are all Invalid Field. Get never changes state.
+- **PRESENT** (twin operation, simulating Identify) sets or clears the present flag; clearing it drains any dirty data (twin rule, counted). The retained WCE value is not cleared — it simply has no effect while the cache is absent, and takes effect again if presence returns.
+- **Unknown operations** are Invalid Field and change nothing.
+
+### 5. The twin and the DUT
+
+The Python twin (`nvme_vwc_model.py`) implements the contract directly: the present flag, current and saved WCE, the dirty counter, the write/FUA/flush/drained counters, and the digest mix over all of them so that rejection atomicity — including the absent-cache form — is checkable on every operation. It emits a trace of directed clean operations, fault operations, and a seeded stress sequence, plus a SystemVerilog include file replaying the same operations. The synthesizable DUT (`tb_dut_nvme_vwc.sv`) is the same contract in RTL: one request per clock, combinational validation of identifier, reserved bits and save flag before any register moves, the enabled conjunction gating dirty accumulation and Flush, registered status and value, reset and power restoring the saved value, and the identical digest so a simulation replay compares status, value and digest on every operation. The formal harness (`tb_formal_nvme_vwc.sv`, simulation-only assertions staged for SymbiYosys) asserts the invariants that define the feature: an illegal Set — bad identifier, bad save flag, reserved bits — moves nothing, digest included; a well-formed Set or Get with no cache present fails with the absent-cache status and keeps state; a legal Set lands exactly, updates the saved value if and only if the save flag was set, and a disabling Set leaves no dirty data; a write dirties the cache if and only if it is enabled and not FUA; Flush drains and returns the count when enabled and is a no-op returning `0` otherwise; reset and power restore the saved WCE exactly; Get never moves state; and unknown operations are refused whole. Cover points require an enabled cache holding dirty data, a draining disable, an absent-cache refusal, a saved `0` restored by reset or power, and an FUA write against an enabled cache, so a vacuous proof over an unreachable corner cannot pass silently.
+
+### 6. Worked example: dirty, drain, disable, absent
+
+Start present with WCE at its twin default: Get returns `1` for current, default and saved alike, and the caps read returns `7`. Two plain writes dirty the cache to `2`; an FUA write leaves it at `2`, forced to non-volatile media past the cache; Flush returns `2` and drains it, and a second Flush returns `0`. Three more writes dirty it to `3`, then Set WCE `0` without saving: the disable drains all `3` (the drained counter moves from `2` to `5`), Get current returns `0` while Get saved still returns `1`. Two writes now complete persistent with the dirty count unmoved, and Flush returns `0` — no effect, exactly as sourced, because the cache is not enabled. RESET ends the unsaved excursion: Get current returns `1` again. Now save the disable: two writes dirty the cache, Set WCE `0` with the save flag drains both (drained `7`), Get saved returns `0`, and POWER leaves the controller disabled — the saved configuration is where it comes back. A write and a Flush both leave the dirty count at `0`. Re-enable with save, then write, FUA-write and write again: dirty reaches `2` (the FUA write again bypassing), Flush returns `2` (drained `9`). Finally the absent-cache shape: the twin PRESENT operation clears presence, a write completes persistent, Flush returns `0`, and both a Set to disable and a Get fail with the absent-cache status `3` — there is no volatile write cache to configure, the OCP power-loss-protected case. Presence returns, Get current reads back the retained WCE `1`, a write dirties the cache, RESET restores the saved `1` and clears the dirty count, and caps still read `7`. Each step is in the clean sequence, and the fault sequence adds the mirror image: identifiers `1` and `FFFFFFFFh` on Set, reserved bits `1` and `31` and a save flag of `2` — including a reserved-bit saved Set rejected whole with the saved value unchanged — identifier `1`, a non-zero Command Dword 11 and selectors `4` and `7` on Get, stray fields on WRITE, FLUSH, RESET, POWER and PRESENT, unknown operations, and the ordering pair — with the cache absent, a reserved-bit Set is still Invalid Field while a well-formed saved Set and a saved-selector Get fail with the absent-cache status and the saved value survives, confirmed after presence returns.
+
+### 7. Verification results — and what is not claimed
+
+The Python twin ran 44 clean, 33 fault and 90 stress (seed 565) operations, 167 in total. An independent checker (`nvme_vwc_checker.py`, a list-based replay sharing no code with the twin) replayed all 167 records with 0 violations, and a digit-mutation sweep over status, value, present, current and saved WCE, dirty count, the four counters and digest caught 30955 of 30955 mutations. The synthesizable DUT, simulation replay (`tb_sim_nvme_vwc.sv` with the generated `nvme_vwc_ops.inc`) and formal harness are staged alongside the twin, but Icarus Verilog, Verilator, SBY and Yosys are all absent in this environment, so no RTL replay, lint or formal verdict is claimed for this topic — the SymbiYosys harness is staged at depth 40 (`tb_nvme_vwc.sby`, `run_sby_nvme_vwc.sh`) as the proof obligation, honestly labelled as unrun here, and the verified evidence is the twin against its independent checker.
+
+### 8. Pitfalls
+
+- **Assuming present means enabled.** Identify byte `525` bit `0` says a volatile write cache exists; WCE says whether it is on. The Linux driver made exactly this assumption and needed a patch to read WCE. A model with one bit where the specification has two passes every present-and-enabled test and misreports durability on every present-but-disabled drive.
+- **Flushing a cache that is not enabled.** Flush has no effect if the volatile write cache is not enabled, and it still completes. A host (or a model) that treats a completed Flush as proof of persistence without first proving enablement has proved nothing — the twin counts such flushes precisely so the pattern is visible.
+- **Masking reserved bits instead of refusing them.** Bits `31:1` are reserved; a Set carrying them is refused whole in the twin. Masking and applying turns a host bug — or a future field the firmware does not understand — into a silently half-applied durability configuration.
+- **Disabling without draining.** Taking WCE to `0` while dirty data is outstanding must not strand or discard that data: the twin drains it and counts the drain. The whole point of disabling is the sourced promise that user data shall be persistent with the cache disabled.
+- **Treating this feature as namespace-scoped.** Its neighbour at `05h` belongs to a namespace, but Volatile Write Cache belongs to the controller: identifier `0` is the target, and the broadcast `FFFFFFFFh` that Error Recovery accepts is invalid here. (Flush support with `FFFFFFFFh` is a separate Identify-reported capability, not a Set target.)
+- **Configuring a cache that does not exist.** On a power-loss-protected drive there is no volatile write cache, and the OCP datacenter specification says a Set Feature `06h` disable shall be failed. Accepting it silently teaches the host a durability model the drive does not have.
+- **Inventing the default, saveability or status codes.** The sources state the feature, its place between Error Recovery at `05h` and Number of Queues at `07h`, WCE as the only meaningful CDW11 bit with the rest reserved, Identify byte `525` presence and Flush-support bits, the enabled conjunction, Flush having no effect when not enabled, persistence when disabled, FUA forcing non-volatile media, the OCP absent-cache failure, and the Save bit with its not-saveable abort; the twin's default WCE `1`, saveable choice, controller scope, absent-cache status `3`, drain-on-disable, dirty/write/flush counters, caps word and twin status codes are labelled abstractions, not specification facts.
+
+### Summary
+
+Formal NVMe Set Features Volatile Write Cache verification (Admin opcode `09h`, FID `06h`) is proving the volatile-write-cache configuration machine: sourced as `0x06 volatile-wc` between Error Recovery at `05h` and Number of Queues at `07h` (nvme-cli), packed in Command Dword 11 as WCE in bit `0` (`NVME_FEAT_VWC_ENABLE`) with bits `31:1` reserved, presence reported separately at Identify Controller byte `525` bit `0` with bits `2:1` relating to Flush support with `FFFFFFFFh`, enabled only when present and WCE are both set, Flush without effect when not enabled, user data persistent when disabled, FUA forcing a write to non-volatile media, the OCP datacenter rule failing a disable where no cache exists, and the Save bit (CDW10 bit `31`) persisting through power and reset with a not-saveable abort (`0x10d`), proved here under labelled twin rules (controller-scoped identifier `0`, toggleable presence, default and saved WCE `1`, saveable saved value restored by reset and power, illegal Sets atomic including the absent-cache form, disabling draining dirty data, writes dirtying only when enabled and not FUA, Flush draining exactly or no-opping, a digest over presence, WCE state, dirty count and outcome counters making acceptance, refusal and atomicity observable) by a Python twin and an independent list-based checker with a full digit-mutation sweep over 167 operations, with the synthesizable DUT, simulation replay and depth-40 SBY harness staged and their verdicts honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVMe Volatile Write Cache feature (FID `06h`): Command Dword 11 WCE bit `0` is the only meaningful bit (`NVME_FEAT_VWC_ENABLE = 1 << 0` in the kernel), the rest reserved; cache enabled only when present and WCE set.
+- Identify Controller VWC field, byte `525`: bit `0` Volatile Write Cache Present; bits `2:1` relate to Flush support with namespace identifier `FFFFFFFFh` (value `3` seen indicating support).
+- Flush has no effect if the volatile write cache is not enabled (NVMe 1.4c 5.21.1.6 and 6.8; Base 2.4 5.2.30.1.4 and 7.2, per a kernel patch); user data shall be persistent if the volatile write cache is disabled (Base 2.3 and 2.4); an FUA write forces that write to non-volatile media.
+- OCP datacenter specification: power-loss-protected drives have no volatile write cache, and Set Feature `06h` to disable it shall be failed as there is no volatile write cache.
+- Save bit Command Dword 10 bit `31` persists through power states and resets; Save on a not-saveable feature is aborted as Feature Identifier Not Saveable (`0x10d`).
+- nvme-cli `nvme get-feature` / `nvme set-feature` tables: `0x05` `err-recovery`, `0x06` `volatile-wc` Volatile Write Cache, `0x07` `num-queues`.
+- Linux driver history: presence was historically assumed to mean enabled; a patch reads WCE instead.
+- Set Features Admin opcode `09h` and Get Features `0Ah` with selectors `0` current, `1` default, `2` saved, `3` supported capabilities, from the sibling topics in this wiki.
+
+### Code
+
+```systemverilog
+<!-- NVME-VWC-VERBATIM:tb_formal_nvme_vwc.sv -->
+```
+
+```systemverilog
+<!-- NVME-VWC-VERBATIM:tb_nvme_vwc.sby -->
+```
+
+```sh
+<!-- NVME-VWC-VERBATIM:run_sby_nvme_vwc.sh -->
+```
+
+```python
+<!-- NVME-VWC-VERBATIM:nvme_vwc_model.py -->
+```
+
+```python
+<!-- NVME-VWC-VERBATIM:nvme_vwc_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-VWC-VERBATIM:tb_dut_nvme_vwc.sv -->
+```
+
+```systemverilog
+<!-- NVME-VWC-VERBATIM:tb_sim_nvme_vwc.sv -->
+```
+
+## Formal NVMe Get Features verification — proving the Get Features command (Admin opcode 0Ah), the SEL current/default/saved/supported-capabilities machine, and the testbench for proving feature readback with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Get Features verification · Date: 2026-12-13*
+
+### 1. What it is, and when you reach for it
+
+Every Set Features topic in this wiki — Arbitration at `01h` through Volatile Write Cache at `06h`, Number of Queues at `07h`, and on to the metadata and write-protection features at `7Dh`–`85h` — writes a value and then reads it back. Get Features, Admin opcode `0Ah`, is that readback, and it is not one read but four: the Select field (SEL) chooses which of four different values of the same feature the controller returns — the current value, the default value, the saved value that survives power and reset, or the supported-capabilities description of the feature itself. That four-way choice is where a whole class of configuration bugs lives. A host that reads SEL `0` after a reset and finds the default concludes its saved setting was lost, when it never asked for the saved value. A model that stores one value per feature passes every current-value test and misreports default, saved and capabilities on every feature it touches. A controller that returns the current value for every SEL looks correct until the first saved-versus-current divergence, which is exactly the moment — after a power cycle, in a field failure — when the distinction matters. You reach for this topic when a controller (or a model of one) answers Get Features and you must prove the whole value machine, not just one register: that the four selectors return four genuinely different stored facts, that a saved read with nothing saved falls back to the default rather than inventing a value, that the ONCS Save/Select support bit gates the whole mechanism, that namespace-scoped and controller-scoped features refuse each other's namespace identifiers, that a vendor feature is reachable only through its UUID Index, and that no Get — successful or refused — ever moves state. The Set Features series proved each feature's write side one FID at a time; this topic proves the read side they all share.
+
+### 2. The command shape, and what is sourced
+
+Get Features is Admin opcode `0Ah`; its partner Set Features is `09h`. Command Dword 10 carries the Feature Identifier (FID) in bits `7:0` and the Select field (SEL) in bits `10:8` — three bits, of which four values are defined: `0` current, `1` default, `2` saved, `3` supported capabilities, with `4`–`7` reserved. The nvme-cli `nvme get-feature` table lists exactly those four selectors, and Microsoft's `NVME_CDW10_GET_FEATURES` structure encodes the same layout as `FID:8, SEL:3, Reserved:21`. Two sourced rules give the machine its shape. First, support is itself reported: bit `4` of the Optional NVM Command Support (ONCS) field in Identify Controller data says whether the Save field in Set Features and the Select field in Get Features are supported — if it is clear, the controller supports only a current and a default value for each feature. Second, the saved selector has a defined fallback: a Get Features with SEL set to saved (`010b`) for a feature that is not saveable, or that currently has no saved value, is treated as though SEL were set to default (`001b`) — it returns the default, it does not fail and it does not return the current value. The write side is sourced from the sibling topics: the Save bit is Command Dword 10 bit `31` of Set Features, a saved value persists through all power states and resets, and setting Save on a feature that is not saveable is aborted as Feature Identifier Not Saveable. The FID space is sourced from the nvme-cli tables: `01h` arbitration, `02h` power management, `03h` LBA range type, `06h` volatile write cache, `07h` number of queues, `09h` interrupt vector configuration, `81h` host identifier, and vendor-specific identifiers such as `C0h`, which nvme-cli accesses with a UUID Index (`-U`) so that two vendors' `C0h` features do not collide. One feature breaks the otherwise-clean rule that Get Features carries nothing in Command Dword 11: interrupt vector configuration (`09h`) uses CDW11 to name the vector being read (Interrupt Vector, bits `15:0`, with Coalescing Disable at bit `16` in the Set form, topic #504). Note what the sources here do not state: any given controller's default values, which features it makes saveable or changeable, the exact supported-capabilities encoding, and the exact status code for each refusal. The twin therefore fixes a concrete eight-feature controller and labels that table, its caps encoding, its status codes and every other unsourced decision as twin rules, never as specification facts.
+
+### 3. The twin state
+
+| Field | Twin type | Meaning |
+| --- | --- | --- |
+| `oncs` | 1 bit | ONCS bit 4 (Save/Select supported), toggleable by a twin op |
+| `cur[8]` / `saved[8]` | 32-bit each | Current and saved value per feature in the twin table |
+| `saved_valid[8]` | 1 bit each | Whether a saved Set has ever landed for that feature |
+| `digest` | 32-bit mix | ONCS plus every current, saved and valid bit |
+
+The twin table holds eight features chosen to cover every shape the machine must distinguish: Arbitration (`01h`, saveable), Power Management (`02h`, saveable), LBA Range Type (`03h`, namespace-scoped — its identifier must be `1`, not `0`), Volatile Write Cache (`06h`, saveable), Number of Queues (`07h`, changeable but not saveable in the twin table), Interrupt Vector Configuration (`09h`, per-vector — its stored value is a four-vector Coalescing Disable mask, read one vector at a time through CDW11), Host Identifier (`81h`, neither saveable nor changeable), and a vendor feature at `C0h` reachable only with UUID Index `1`. Defaults are twin choices (for example Volatile Write Cache defaults to `1` and Number of Queues to `0x00070007`, a 0-based allocation shape). The saved value starts invalid for every feature — deliberately not equal to the default by construction, so that the sourced saved-falls-back-to-default rule is observable as a distinct state rather than a coincidence of equal numbers. The supported-capabilities word (SEL `3`) is the twin encoding bit `0` saveable, bit `1` changeable, bit `2` namespace-scoped, bit `3` per-vector, bit `4` vendor — an abstraction in the shape of the sibling topics, not a sourced bit layout. A twin ONCS operation simulates a different Identify Controller result, which is how the Select-not-supported controller is proved in the same run as the supporting one.
+
+### 4. The contract, rule by rule
+
+- **Four selectors, four facts.** SEL `0` returns the current value, `1` the default, `2` the saved value, `3` the caps word. The four are stored independently: a Set moves the current value only, a saved Set moves current and saved together, and neither ever moves the default or the caps.
+- **Saved falls back to default.** If no saved Set has landed for the feature (`saved_valid` clear) — including the not-saveable case, where none ever can — SEL `2` returns the default value, exactly the sourced treatment of SEL=saved as SEL=default. It never returns the current value and never fails for this reason.
+- **Reserved selectors are refused whole.** SEL `4`–`7` is Invalid Field (twin status `2`) and changes nothing, checked before feature support so a reserved selector on an unknown FID is still status `2`.
+- **Unknown FID, wrong UUID.** An FID outside the twin table (for example the reserved `29h`), a vendor FID without its UUID Index or with the wrong one, and a UUID Index presented for a standard FID are all Unsupported (twin status `3`) and change nothing. The UUID Index is part of the feature's identity, not decoration.
+- **Scope is part of the address.** The namespace-scoped feature (`03h`) requires namespace identifier `1`; every controller-scoped feature requires `0`, and the broadcast `FFFFFFFFh` is invalid for both in this twin. A scope mismatch is Invalid Field.
+- **CDW11 is refused except where it means something.** For every feature except `09h`, a non-zero CDW11 on Get is Invalid Field. For `09h`, CDW11 bits `15:0` name the vector (twin range `0`–`3`) and bits `31:16` must be zero; the read returns that vector's Coalescing Disable bit from whichever of current/default/saved was selected, while SEL `3` returns the whole caps word.
+- **ONCS gates the mechanism.** With the twin ONCS bit clear — the sourced Select-not-supported controller — a Get with SEL non-zero is Invalid Field and a Set with the Save flag is Not Saveable (twin status `4`), both atomic; SEL `0` reads and unsaved Sets still work, because current and default are what such a controller supports. This refusal shape is a labelled twin rule: the sources state that Select is not supported, not the exact status.
+- **Set, atomically.** A Set names FID, value and save flag together. Save flag above `1`, bad scope, or a malformed `09h` value (vector above `3`, bits above `16` set) is Invalid Field; Save on a not-saveable feature is status `4`, checked before changeability; a Set on the not-changeable Host Identifier is status `5`. Every refusal leaves current, saved and valid bits untouched — in particular a refused saved Set must not create a saved value.
+- **Reset and power restore saved-or-default.** RESET and POWER set every feature's current value to its saved value where one is valid and to its default otherwise, returning the Volatile Write Cache current value as a twin probe. Saved values and valid bits survive; unsaved excursions end.
+- **Get never moves state.** Successful or refused, a Get leaves the digest bit-identical. A read that configures is a write in disguise.
+- **Unknown operations** are Invalid Field and change nothing.
+
+### 5. The twin and the DUT
+
+The Python twin (`nvme_getfeat_model.py`) implements the contract directly: the ONCS bit, the eight-feature table with current/saved/valid per feature, and the digest mix over all of it so that refusal atomicity and Get-never-moves-state are checkable on every operation. It emits a trace of directed clean operations, fault operations, and a seeded stress sequence, plus a SystemVerilog include file replaying the same operations. The synthesizable DUT (`tb_dut_nvme_getfeat.sv`) is the same contract in RTL: one request per clock, combinational FID decode with UUID identity, validation of selector, scope, CDW11 and ONCS before any register moves, the saved-valid fallback mux on SEL `2`, per-vector extraction for `09h`, registered status and value, reset and power restoring saved-or-default per feature, and the identical digest so a simulation replay compares status, value and digest on every operation. The formal harness (`tb_formal_nvme_getfeat.sv`, simulation-only assertions staged for SymbiYosys) asserts the invariants that define the command: a reserved SEL is refused with state kept; an unknown FID or wrong UUID Index is unsupported and atomic; Get never moves the digest; ONCS-off refuses SEL non-zero; a saved Set on the not-saveable feature and a Set on the not-changeable feature are atomic refusals; unknown operations are refused whole. Cover points require a saved-selector read, a caps read, an ONCS-off refusal, a vendor UUID read and a reset, so a vacuous proof over an unreachable corner cannot pass silently.
+
+### 6. Worked example: four values, one feature, then the table
+
+Start with Volatile Write Cache (`06h`) untouched: SEL `0`, `1` and `2` all return `1` — current, default, and saved-falling-back-to-default, three selectors agreeing for three different reasons — and SEL `3` returns caps `3` (saveable, changeable). Set WCE `0` without saving: SEL `0` now returns `0` while SEL `2` still returns `1`, the fallback default, because nothing was ever saved. RESET ends the unsaved excursion and SEL `0` returns `1` again. Now set `0` with the Save flag: SEL `2` returns `0` for real this time, POWER leaves the controller disabled, and SEL `0` returns `0` — the saved configuration is where it comes back. Power Management (`02h`) shows the same machine with numbers instead of a bit: set `3` unsaved, SEL `0` returns `3`, SEL `1` and SEL `2` return `0`. Number of Queues (`07h`) is the not-saveable shape: set `0x00030003`, SEL `0` returns it, SEL `2` returns the default `0x00070007` — the sourced fallback, since no saved value can exist — and SEL `3` returns caps `2`, changeable but not saveable. LBA Range Type (`03h`) is addressed through namespace `1`: a saved Set of `0x11` there reads back `0x11` on both SEL `0` and SEL `2`. Interrupt Vector Configuration (`09h`) reads per vector: a saved Set of Coalescing Disable on vector `2` makes SEL `0` with CDW11 `2` return `1`, CDW11 `1` return `0`, SEL `2` with CDW11 `2` return `1`, and SEL `3` return caps `11` (saveable, changeable, per-vector). Host Identifier (`81h`) returns its twin value `0x484f5354` and caps `0` — neither saveable nor changeable. The vendor feature answers only with UUID Index `1`: SEL `0` returns `0xc0`, a saved Set of `0x55` makes SEL `2` return `0x55`. Arbitration (`01h`) returns its twin default `0x01010100` on SEL `0` and `1` alike. A final RESET separates the saved from the unsaved across the whole table at once: Power Management and Number of Queues return to their defaults (`0` and `0x00070007`), while LBA Range Type, the vector mask and the vendor feature keep their saved values. Then the ONCS shape: clear the twin ONCS bit and SEL `0` still reads the current `0`, but the mechanism around it is gated; restore ONCS and SEL `2` returns the saved `0` again. The fault sequence adds the mirror image: SEL `4` and `7`, reserved FID `29h`, FID `00h`, the vendor FID with UUID Index `0` and `2`, a UUID Index on a standard FID, scope mismatches in both directions including broadcast `FFFFFFFFh`, stray CDW11, vector `4` and CDW11 bit `16` on a Get, save flag `2`, a saved Set on Number of Queues refused as not saveable, Sets on Host Identifier refused as not changeable (and as not saveable first when the Save flag is set), malformed `09h` Sets, and the ONCS-off block — SEL `1`, `2` and `3` refused, a saved Set refused atomically with the saved value confirmed intact after ONCS returns.
+
+### 7. Verification results — and what is not claimed
+
+The Python twin ran 46 clean, 34 fault and 90 stress (seed 566) operations, 170 in total. An independent checker (`nvme_getfeat_checker.py`, a list-based replay sharing no code with the twin) replayed all 170 records with 0 violations, and a digit-mutation sweep over status, value, ONCS bit and digest caught 19575 of 19575 mutations. The synthesizable DUT, simulation replay (`tb_sim_nvme_getfeat.sv` with the generated `nvme_getfeat_ops.inc`) and formal harness are staged alongside the twin, but Icarus Verilog, Verilator, SBY and Yosys are all absent in this environment, so no RTL replay, lint or formal verdict is claimed for this topic — the SymbiYosys harness is staged at depth 40 (`tb_nvme_getfeat.sby`, `run_sby_nvme_getfeat.sh`) as the proof obligation, honestly labelled as unrun here, and the verified evidence is the twin against its independent checker.
+
+### 8. Pitfalls
+
+- **Storing one value per feature.** Current, default, saved and caps are four facts. A model with one register returns the current value for every selector, passes until the first unsaved Set or reset, and then misreports exactly the divergence a field investigation is trying to read.
+- **Treating SEL=saved with nothing saved as an error — or as current.** The sourced behaviour is a fallback to default. Failing the command breaks hosts that probe saved state on a fresh controller; returning current silently invents a saved configuration that was never saved.
+- **Ignoring the ONCS bit.** Bit `4` of ONCS says whether Save/Select exist at all. A host (or model) that uses SEL `2` without checking it reads meaning into a field the controller never claimed to support; a controller model without the bit cannot represent the Select-not-supported shape.
+- **Masking reserved selectors.** SEL is three bits with four defined values. Masking `4`–`7` down to two bits turns a host bug — or a future selector the firmware does not understand — into a plausible-looking read of the wrong value.
+- **Forgetting CDW11 means something for exactly one feature.** Interrupt vector configuration reads through CDW11; every other feature in the twin refuses a non-zero CDW11. Accepting stray CDW11 everywhere hides host bugs, and refusing it for `09h` makes per-vector readback impossible.
+- **Treating the UUID Index as decoration.** Vendor FIDs collide by design; the UUID Index is what disambiguates them. Answering `C0h` without it — or accepting it on a standard FID — configures or reports some other vendor's feature.
+- **Letting a refused saved Set create state.** A not-saveable or ONCS-off saved Set must leave the saved-valid bit clear, or the next SEL `2` read returns a value that was never successfully saved, defeating the fallback rule.
+- **Inventing defaults, saveability or caps.** The sources state the opcode `0Ah`, FID at CDW10 bits `7:0`, SEL at bits `10:8` with values `0` current, `1` default, `2` saved, `3` supported capabilities and `4`–`7` reserved, ONCS bit `4` gating Save/Select with only current and default otherwise, the saved-to-default fallback, the Save bit at CDW10 bit `31` persisting through power and reset with its not-saveable abort, the nvme-cli FID table, CDW11 applying to interrupt vector configuration, and vendor FIDs accessed with a UUID Index; the twin's eight-feature table, defaults, saveable/changeable/scope assignments, caps encoding, status codes, ONCS-off refusal shape and per-vector mask are labelled abstractions, not specification facts.
+
+### Summary
+
+Formal NVMe Get Features verification (Admin opcode `0Ah`) is proving the four-value readback machine every Set Features topic depends on: sourced as FID in CDW10 bits `7:0` and SEL in bits `10:8` (Microsoft `NVME_CDW10_GET_FEATURES`: `FID:8, SEL:3, Reserved:21`), SEL `0` current, `1` default, `2` saved, `3` supported capabilities with `4`–`7` reserved (nvme-cli selector table), ONCS bit `4` in Identify Controller reporting whether Save/Select are supported and only current and default existing otherwise, SEL=saved treated as SEL=default where the feature is not saveable or has no saved value, the Save bit (Set Features CDW10 bit `31`) persisting through power states and resets with a not-saveable abort, the nvme-cli FID table (`01h` arbitration, `02h` power-mgmt, `03h` lba-range, `06h` volatile-wc, `07h` num-queues, `09h` irq-config, `81h` host-id) with vendor FIDs such as `C0h` accessed through a UUID Index, and CDW11 applying to interrupt vector configuration (IV bits `15:0`, CD bit `16`), proved here under labelled twin rules (an eight-feature table spanning saveable, not-saveable, not-changeable, namespace-scoped, per-vector and vendor shapes, saved starting invalid so the fallback is observable, caps encoding, status codes, ONCS-off refusals, reset/power restoring saved-or-default, a digest over ONCS and every current/saved/valid bit making acceptance, refusal and Get-never-moves-state observable) by a Python twin and an independent list-based checker with a full digit-mutation sweep over 170 operations, with the synthesizable DUT, simulation replay and depth-40 SBY harness staged and their verdicts honestly not claimed where the tools are absent.
+
+### Sources
+
+- Get Features Admin opcode `0Ah`, Set Features `09h`; CDW10 FID bits `7:0`, SEL bits `10:8` — Microsoft `NVME_CDW10_GET_FEATURES` (`FID:8, SEL:3, Reserved:21`).
+- SEL values `0` current, `1` default, `2` saved, `3` supported capabilities, `4`–`7` reserved — nvme-cli `nvme get-feature` selector table.
+- ONCS bit `4` in Identify Controller data: Save field (Set Features) and Select field (Get Features) supported; if clear, only current and default values exist — NVMe Identify Controller ONCS definition, nvme-cli `nvme_id_ctrl_oncs` (`NVME_CTRL_ONCS_SAVE_FEATURES`).
+- SEL=saved for a not-saveable feature or one with no saved value is treated as SEL=default — Microsoft `NVME_CDW10_GET_FEATURES` SEL description.
+- Save bit CDW10 bit `31` persists through all power states and resets; Save on a not-saveable feature aborted as Feature Identifier Not Saveable — sibling Set Features topics in this wiki.
+- nvme-cli FID table: `01h` arbitration, `02h` power-mgmt, `03h` lba-range, `06h` volatile-wc, `07h` num-queues, `09h` irq-config, `81h` host-id; vendor FIDs (e.g. `C0h`) accessed with `--uuid-index`.
+- CDW11 applicable to Get Features for interrupt vector configuration; IV bits `15:0`, CD bit `16` — nvme-cli `nvme get-feature --cdw11`, topic #504 in this wiki.
+
+### Code
+
+```systemverilog
+<!-- NVME-GETFEAT-VERBATIM:tb_formal_nvme_getfeat.sv -->
+```
+
+```systemverilog
+<!-- NVME-GETFEAT-VERBATIM:tb_nvme_getfeat.sby -->
+```
+
+```sh
+<!-- NVME-GETFEAT-VERBATIM:run_sby_nvme_getfeat.sh -->
+```
+
+```python
+<!-- NVME-GETFEAT-VERBATIM:nvme_getfeat_model.py -->
+```
+
+```python
+<!-- NVME-GETFEAT-VERBATIM:nvme_getfeat_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-GETFEAT-VERBATIM:tb_dut_nvme_getfeat.sv -->
+```
+
+```systemverilog
+<!-- NVME-GETFEAT-VERBATIM:tb_sim_nvme_getfeat.sv -->
+```
+
+## Formal NVMe Identify verification — proving the Identify command (Admin opcode 06h), CNS values, and the testbench for proving controller/namespace identification with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Identify verification · Date: 2026-12-13*
+
+### 1. What it is, and when you reach for it
+
+Identify is the first Admin command a host issues after enabling an NVMe controller, and the one every other topic in this wiki silently depends on: the ONCS bit that gated Get Features, the NN and MNAN fields that bound namespace identifiers, the OACS bit that advertises Namespace Management — all of them are read out of an Identify data structure. The command is Admin opcode `06h`, and it is not one structure but a family of them, selected by the Controller or Namespace Structure (CNS) field: Identify Namespace, Identify Controller, the active and allocated namespace ID lists, the controller lists, the command-set-specific structures, and more, each a 4096-byte buffer with its own rules for which of NSID, CNTID and CSI address it. That addressing is where the bugs live. A host that confuses the active list (`02h`) with the allocated list (`10h`) concludes a detached namespace was deleted. A model that returns an error for an inactive namespace instead of the sourced zero-filled structure breaks enumeration on every multi-controller subsystem. A controller that answers CNS `10h`–`13h` without Namespace Management, or refuses them with it, misreports its own capabilities. And the command-set dimension multiplies everything: the same namespace has a command-set-independent structure (`08h`), a command-set-specific one (`05h` with a CSI), and appears in a command-set-filtered active list (`07h`). You reach for this topic when a controller (or a model of one) answers Identify and you must prove the whole CNS machine: which structures exist, which fields address each one, what zero-filled means versus an abort, how the lists page, and that Identify — a pure read — never moves state. The sibling topics proved commands that consume identification; this one proves identification itself.
+
+### 2. The command shape, and what is sourced
+
+Identify is Admin opcode `06h`. The UNH-IOL conformance description states the shape: the command returns a data buffer describing the NVM subsystem, the controller or the namespace(s); the data structure is 4096 bytes; the structure returned is based on the CNS field; if there are fewer namespace or controller identifiers to return for a list, the unused portion is zero filled; and controllers that support Namespace Management shall support CNS values `10h`–`13h`. Microsoft's `NVME_IDENTIFY_CNS_CODES` enum names the family in order — specific namespace, controller, active namespaces, descriptor namespace, NVM set, command-set-specific namespace, command-set-specific controller, command-set active list, then the allocated and controller lists, primary controller capabilities, secondary controller list, namespace granularity list, UUID list, and on to the I/O Command Set structure — and documents three behaviours exactly: for CNS `00h` the Identify Namespace structure is returned for the NSID given if that namespace is attached to this controller, an inactive namespace ID returns a zero-filled data structure (success, not an abort), and if the controller supports Namespace Management and NSID is `FFFFFFFFh` it returns the structure specifying capabilities common across namespaces; for CNS `02h` a list of up to 1024 active namespace IDs is returned, containing active namespaces with an identifier greater than the NSID given — the list pages by starting NSID, it does not start at it. The command-set values are sourced from the command set specifications themselves: the Key Value command set is assigned CSI `01h` and Subsystem Local Memory CSI `03h`, their Identify tables use the CDW10.CNTID and CDW11.CSI fields, and CNS `05h`/`06h` are the command-set-specific namespace and controller structures for the CSI given. Two zero-filled rules come with them: the Key Value specification states it has no command-set-specific Identify Controller structure, so CNS `06h` with CSI `01h` returns a zero-filled data structure, and the Linux nvmet history quotes the general rule — a supported command set with no Identify Controller structure returns zero-filled, while a CSI the controller does not support aborts with Invalid Field in Command. CNS `08h` is the I/O Command Set Independent Identify Namespace structure, the one hosts use when they cannot or should not assume a command set. The controller lists are sourced from nvme-cli: `nvme id ctrl-list` uses mode `12h` or `13h` depending on the namespace identifier — controllers attached to a specified namespace, or the whole subsystem — the starting controller defaults to `0` and can be overridden with a CNTID, and libnvme returns up to 2047 controller identifiers greater than or equal to the CNTID given (note the asymmetry with the namespace list, which is strictly greater than the NSID). CNS `1Ch`, the Identify I/O Command Set structure, takes a controller ID that nvme-cli defaults to `FFFFh`. Note what the sources here do not state: a given controller's namespace count, which command sets it supports, the contents of any structure, or the exact status for every malformed combination. The twin therefore fixes a concrete six-namespace, three-controller subsystem and labels that topology, its payload encoding, its status codes and every other unsourced decision as twin rules, never as specification facts.
+
+### 3. The twin state
+
+| Field | Twin type | Meaning |
+| --- | --- | --- |
+| `nsmgmt` | 1 bit | Namespace Management supported, toggleable by a twin op |
+| `alloc` | 6-bit mask | Allocated namespaces (exist in the subsystem) |
+| `attach[6]` | 3-bit mask each | Controllers each namespace is attached to; active means attached to controller `0` |
+| `digest` | 32-bit mix | Namespace Management bit, allocated mask, every attach mask |
+
+The twin subsystem holds six namespaces chosen to cover every shape the CNS machine must distinguish: namespace `1` (NVM command set, attached to controllers `0` and `1`), namespace `2` (NVM, controller `0` only), namespace `3` (Key Value, CSI `01h`, controller `0`), namespace `4` (Subsystem Local Memory, CSI `03h`, allocated but attached nowhere — the allocated-but-inactive shape), namespace `5` (unallocated — it does not exist), and namespace `6` (NVM, allocated and attached to controller `1` only — active in the subsystem, inactive on the controller being asked, the exact case the zero-filled rule exists for). Three controllers (`0`, `1`, `2`) make the controller lists page. Because the real structures are 4096 bytes, the twin returns a 32-bit payload summary instead — a kind byte, the namespace or CSI it describes, and for lists a count plus 3-bit packed entries — which is a labelled abstraction: what is proved is which structure is returned, for which address, with which entries, and whether it is zero-filled, not the byte layout inside it. Twin operations allocate, deallocate, attach and detach namespaces and toggle Namespace Management, so the lists are proved against a topology that actually changes; reset and power leave the topology unchanged and return the active mask as a probe. Status `0` is success (including every zero-filled return), `2` is Invalid Field, `3` is unsupported CNS or a Namespace-Management CNS on a controller without it.
+
+### 4. The contract, rule by rule
+
+- **CNS selects the structure; the other fields address it.** Each CNS value has its own addressing: namespace structures take an NSID, controller lists take a starting CNTID, command-set structures take a CSI. In the twin a stray CSI on a non-command-set CNS, or a stray CNTID where CNTID does not address the structure, is Invalid Field — a field that means nothing for this CNS must not be silently ignored, because on real hardware it usually means the host built the wrong command.
+- **Inactive is zero-filled, not an error.** CNS `00h` (and `08h`) for a namespace not attached to this controller — detached, attached elsewhere, or unallocated within the twin's range — succeeds with a zero-filled structure. This is the sourced Microsoft behaviour, and it is what lets a host probe. NSID `0` or beyond the twin's namespace range is Invalid Field, a different thing entirely.
+- **Broadcast means common capabilities, with Namespace Management.** NSID `FFFFFFFFh` on CNS `00h` returns the common-capabilities structure only when Namespace Management is supported; without it, the twin refuses Invalid Field. The same broadcast on a list CNS is never a paging start.
+- **Active and allocated are different lists.** CNS `02h` lists namespaces attached to this controller; CNS `10h` lists namespaces that exist, attached or not. Namespace `4` and `6` are in the allocated list and absent from the active list, and that difference is the whole point of having both. Both lists page strictly greater than the NSID given, so a host walks them by feeding back the last identifier returned; the tail page is an empty, zero-filled list, not an error.
+- **Allocated data is readable while detached.** CNS `11h` returns the structure for an allocated namespace even when no controller has it attached — namespace `4` answers `11h` while answering `00h` with zeros — and zero-filled for an unallocated one. Confusing `00h` with `11h` is how a host concludes a detached namespace's data is gone.
+- **Controller lists page greater-or-equal.** CNS `12h` lists controllers attached to the NSID given, CNS `13h` lists all controllers in the subsystem, both starting at the CNTID given inclusive — the sourced libnvme rule, asymmetric with the namespace lists on purpose. A starting CNTID past the last controller returns an empty list.
+- **Namespace Management gates `10h`–`13h`.** With the twin toggle clear, the allocated list, allocated namespace and both controller lists are unsupported (twin status `3`), while the core CNS values `00h`–`08h` keep working — a controller without Namespace Management still identifies itself and its active namespaces. The sourced rule is that supporting Namespace Management obliges `10h`–`13h`; the refusal shape without it is the twin's.
+- **CSI is part of the address.** CNS `05h` returns the command-set-specific namespace structure only when the namespace is active and its command set matches the CSI given — namespace `3` answers CSI `01h`, and the same request with CSI `00h` is zero-filled, not the NVM structure. CNS `07h` filters the active list by CSI. An unsupported CSI on any of `05h`/`06h`/`07h` is Invalid Field, the sourced abort.
+- **No structure is zero-filled; no command set is an abort.** CNS `06h` for a supported command set with no controller structure — NVM (`00h`) and Key Value (`01h`, sourced) in the twin — succeeds zero-filled. Only an unsupported CSI aborts. Treating the zero-filled success as an error, or the abort as an empty structure, both misreport the controller.
+- **Topology changes are atomic and visible.** Allocate, deallocate, attach and detach refuse whole on any inconsistency — allocating twice, deallocating while attached, attaching an unallocated namespace or attaching twice — and every successful change is immediately visible in the next list. Identify itself, successful or refused, never moves the digest: a read that reconfigures is a write in disguise.
+- **Unknown CNS and unknown operations** are refused whole — unsupported CNS is status `3` in the twin's implemented subset, and CNS values outside that subset are not claimed to be reserved in the specification, only unimplemented here.
+
+### 5. The twin and the DUT
+
+The Python twin (`nvme_identify_model.py`) implements the contract directly: the Namespace Management bit, allocated mask and per-namespace attach masks, the CNS dispatch with its per-CNS addressing validation, list paging in both directions (strictly-greater for namespaces, greater-or-equal for controllers), and the digest mix over all of it so refusal atomicity and Identify-never-moves-state are checkable on every operation. It emits a trace of directed clean operations, fault operations, and a seeded stress sequence, plus a SystemVerilog include file replaying the same operations. The synthesizable DUT (`tb_dut_nvme_identify.sv`) is the same contract in RTL: one request per clock, combinational CNS decode, stray-field and Namespace-Management validation before any register moves, combinational list builders packing entries in identifier order, registered status and payload summary, and the identical digest so a simulation replay compares status, value and digest on every operation. The formal harness (`tb_formal_nvme_identify.sv`, simulation-only assertions staged for SymbiYosys) asserts the invariants that define the command: an unsupported CNS is refused with state kept; Identify never moves the digest; CNS `10h`–`13h` without Namespace Management are unsupported; an unsupported CSI is Invalid Field; broadcast common capabilities succeed exactly when Namespace Management is supported; unknown operations are refused whole. Cover points require an active-list read, an allocated-list read, a Namespace-Management-off refusal, a successful attach and a reset, so a vacuous proof over an unreachable corner cannot pass silently.
+
+### 6. Worked example: one subsystem, every CNS
+
+Start with the twin subsystem untouched. CNS `01h` returns the controller structure; CNS `00h` returns namespace `1` and namespace `3` (the latter tagged CSI `01h`), but namespace `4` — allocated, attached nowhere — and namespace `6` — attached to controller `1`, not to the controller being asked — both return zero-filled success, and NSID `FFFFFFFFh` returns the common-capabilities structure because Namespace Management is on. The active list CNS `02h` from NSID `0` returns namespaces `1`, `2`, `3`; from NSID `2` it pages to just `3`; from NSID `3` it returns the empty tail. The allocated list CNS `10h` from `0` returns `1`, `2`, `3`, `4`, `6` — the two namespaces the active list hid are right there — and CNS `11h` returns namespace `4`'s structure while it is detached, and zero-filled for unallocated namespace `5`. The command-set dimension: CNS `05h` on namespace `3` with CSI `01h` returns its Key Value structure, CNS `06h` with CSI `00h` and CSI `01h` both return zero-filled (supported sets, no controller structure), CNS `06h` with CSI `03h` returns the twin's SLM controller summary, and CNS `07h` filters the active list to `1`, `2` for CSI `00h` and just `3` for CSI `01h`. Controller lists: CNS `12h` on namespace `1` returns controllers `0`, `1`, paging from CNTID `1` to just `1`; CNS `13h` returns `0`, `1`, `2`, paging from CNTID `2` to just `2`. CNS `14h`–`17h` return the primary capabilities, secondary list, granularity and UUID summaries, and CNS `1Ch` answers with CNTID `FFFFh` (the nvme-cli default) and with CNTID `1`. Then the topology moves: attach namespace `4` to controller `0` and CNS `00h` suddenly returns its structure and the active list from `3` returns `4`; allocate namespace `5`, attach it, and the active list is `1` through `5`; detach and deallocate it and CNS `11h` is zero-filled again. Reset and power return the active mask `1111b` and the lists are unchanged. Finally the Namespace Management toggle: clear it and CNS `01h` and `00h` still answer — identification does not depend on Namespace Management — while the fault sequence shows CNS `10h`–`13h` refused unsupported and broadcast common capabilities refused Invalid Field until the toggle is restored. The rest of the fault sequence is the mirror image: unsupported CNS `09h`, `18h` and `FFh`; NSID `0` and `7` for a namespace structure; a controller structure addressed with an NSID, a stray CNTID and a stray CSI; unsupported CSI `7Fh`, `02h` and `09h` on the command-set CNS values; broadcast as a list paging start; a controller list with no NSID, an all-controllers list with one, and a CNTID too wide for the field; CNS `1Ch` for a controller that does not exist; and the topology faults — allocate twice, deallocate while attached, deallocate unallocated, attach unallocated, attach twice, detach what was never attached — each refused with the digest bit-identical, confirmed by a final active-list read returning exactly what it returned before the faults.
+
+### 7. Verification results — and what is not claimed
+
+The Python twin ran 51 clean, 41 fault and 90 stress (seed 567) operations, 182 in total. An independent checker (`nvme_identify_checker.py`, a set-based replay sharing no code with the twin) replayed all 182 records with 0 violations, and a digit-mutation sweep over status, value, Namespace Management bit and digest caught 22006 of 22006 mutations. The checker earned its keep on its first run: it caught a payload-packing overlap in the twin's list encoding (the entry count collided with the fifth packed entry), which was fixed by narrowing entries to 3 bits before any of these numbers were recorded. The synthesizable DUT, simulation replay (`tb_sim_nvme_identify.sv` with the generated `nvme_identify_ops.inc`) and formal harness are staged alongside the twin, but Icarus Verilog, Verilator, SBY and Yosys are all absent in this environment, so no RTL replay, lint or formal verdict is claimed for this topic — the SymbiYosys harness is staged at depth 40 (`tb_nvme_identify.sby`, `run_sby_nvme_identify.sh`) as the proof obligation, honestly labelled as unrun here, and the verified evidence is the twin against its independent checker.
+
+### 8. Pitfalls
+
+- **Treating inactive as an error.** The sourced CNS `00h` behaviour for an inactive NSID is a zero-filled structure with success status. Aborting instead breaks hosts that probe namespaces across controllers, and returning the structure anyway leaks a namespace this controller does not own.
+- **Confusing active with allocated.** CNS `02h` and `10h` differ exactly by the detached namespaces. A host (or model) with one list either resurrects deleted namespaces or reports detached ones as destroyed — and CNS `11h` versus `00h` is the same confusion one namespace at a time.
+- **Paging the lists the wrong way.** Namespace lists are strictly greater than the NSID given; controller lists are greater than or equal to the CNTID given. Applying one rule to both either repeats the last entry forever or skips a controller, and both look like hardware bugs from the host side.
+- **Ignoring Namespace Management.** CNS `10h`–`13h` and broadcast common capabilities exist only with it. Answering them without it invents a capability; refusing the core CNS values without it breaks basic enumeration on controllers that never claimed Namespace Management.
+- **Treating CSI as decoration.** CNS `05h`/`06h`/`07h` are addressed by command set: the wrong CSI is a zero-filled structure or a filtered-out namespace, and an unsupported CSI is an Invalid Field abort. Answering every CSI with the NVM structure misidentifies Key Value and SLM namespaces as block namespaces.
+- **Confusing zero-filled with abort.** Supported command set, no controller structure: zero-filled success (Key Value CNS `06h` is the sourced case). Unsupported command set: abort. Collapsing the two either hides a missing command set or fails a present one.
+- **Letting stray fields slide.** A CSI on CNS `01h` or a CNTID on CNS `00h` means the host built a different command than it thinks. Ignoring the stray field answers a question nobody asked; the twin refuses it whole.
+- **Inventing the topology.** The sources state opcode `06h`, the 4096-byte structure, CNS `00h` inactive zero-filled and broadcast common capabilities under Namespace Management, CNS `02h` up to 1024 active IDs greater than the NSID given, CNS `10h`–`13h` under Namespace Management, CSI `01h` for Key Value and `03h` for Subsystem Local Memory with CDW10.CNTID and CDW11.CSI addressing, CNS `06h` zero-filled for a supported set with no controller structure and Invalid Field for an unsupported CSI, CNS `08h` command-set independent, controller lists `12h`/`13h` paging greater-or-equal from a starting CNTID, and CNS `1Ch` with CNTID defaulting to `FFFFh` in nvme-cli; the twin's six namespaces, three controllers, payload summary encoding, status codes, stray-field refusals and topology operations are labelled abstractions, not specification facts.
+
+### Summary
+
+Formal NVMe Identify verification (Admin opcode `06h`) is proving the CNS-addressed structure family every other command's capabilities are read from: sourced as a 4096-byte structure selected by CNS (UNH-IOL conformance), CNS `00h` specific namespace with inactive NSIDs returning zero-filled success and NSID `FFFFFFFFh` returning common capabilities under Namespace Management, CNS `01h` controller, CNS `02h` active namespace list of up to 1024 IDs strictly greater than the NSID given (Microsoft `NVME_IDENTIFY_CNS_CODES`), CNS `03h` descriptor and `04h` NVM set list, CNS `05h`/`06h`/`07h` command-set-specific namespace, controller and active list addressed by CDW11.CSI (CSI `01h` Key Value, `03h` Subsystem Local Memory) with CNS `06h` zero-filled for a supported set with no controller structure and Invalid Field for an unsupported CSI, CNS `08h` command-set independent namespace, CNS `10h` allocated list, `11h` allocated namespace, `12h` controllers attached to a namespace and `13h` all controllers under Namespace Management, paging greater-or-equal from a starting CNTID (nvme-cli `id ctrl-list`), CNS `14h`–`17h` primary, secondary, granularity and UUID structures, and CNS `1Ch` I/O Command Set with CNTID defaulting to `FFFFh`, proved here under labelled twin rules (six namespaces spanning NVM, Key Value, SLM, allocated-detached, unallocated and attached-elsewhere shapes, three controllers, payload summary encoding, status codes, stray-field refusals, allocate/attach topology operations, a digest over the whole topology making acceptance, refusal and Identify-never-moves-state observable) by a Python twin and an independent set-based checker with a full digit-mutation sweep over 182 operations, with the synthesizable DUT, simulation replay and depth-40 SBY harness staged and their verdicts honestly not claimed where the tools are absent.
+
+### Sources
+
+- Identify Admin opcode `06h`, 4096-byte structure selected by CNS, unused list entries zero filled, Namespace Management controllers support CNS `10h`–`13h` — UNH-IOL NVM Command Set Conformance test plan, Identify Command test.
+- CNS `00h` attached namespace structure, inactive NSID zero-filled, NSID `FFFFFFFFh` common capabilities under Namespace Management; CNS `01h` controller; CNS `02h` up to 1024 active IDs greater than the NSID given; CNS enum order through descriptor, NVM set, command-set and list values — Microsoft `NVME_IDENTIFY_CNS_CODES`.
+- CSI `01h` Key Value, CNS `05h`/`06h` command-set-specific structures, CDW10.CNTID and CDW11.CSI fields, CNS `06h` zero-filled where the command set has no controller structure — NVM Express Key Value Command Set Specification 1.0e.
+- CSI `03h` Subsystem Local Memory, CNS `05h`/`06h` tables — NVM Express Subsystem Local Memory Specification.
+- CNS `06h` zero-filled for a supported command set with no Identify Controller structure, Invalid Field abort for an unsupported CSI — Linux nvmet identify handling history quoting the NVMe 2.0 rule.
+- CNS `08h` I/O Command Set Independent Identify Namespace — nvme-cli `nvme id ns-ind`.
+- CNS `12h` controllers attached to a namespace, `13h` all controllers, starting CNTID override — nvme-cli `nvme id ctrl-list`; up to 2047 controller IDs greater than or equal to CNTID — libnvme `nvme_identify_ctrl_list`.
+- CNS `1Ch` I/O Command Set structure, CNTID defaults to `FFFFh` — nvme-cli `nvme id iocs`.
+
+### Code
+
+```systemverilog
+<!-- NVME-IDENTIFY-VERBATIM:tb_formal_nvme_identify.sv -->
+```
+
+```systemverilog
+<!-- NVME-IDENTIFY-VERBATIM:tb_nvme_identify.sby -->
+```
+
+```sh
+<!-- NVME-IDENTIFY-VERBATIM:run_sby_nvme_identify.sh -->
+```
+
+```python
+<!-- NVME-IDENTIFY-VERBATIM:nvme_identify_model.py -->
+```
+
+```python
+<!-- NVME-IDENTIFY-VERBATIM:nvme_identify_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-IDENTIFY-VERBATIM:tb_dut_nvme_identify.sv -->
+```
+
+```systemverilog
+<!-- NVME-IDENTIFY-VERBATIM:tb_sim_nvme_identify.sv -->
+```
+
+## Formal NVMe Get Log Page verification — proving the Get Log Page command (Admin opcode 02h), LID values, NUMD/offset paging, and the testbench for proving log page readback with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Get Log Page verification · Date: 2026-12-13*
+
+### 1. What it is, and when you reach for it
+
+Get Log Page is how a host reads everything a controller knows about itself that Identify does not cover: the error history, SMART/health counters, firmware slot state, the list of supported commands and their effects, self-test results, telemetry, the persistent event log. It is Admin opcode `02h`, and it is one command with three independent addressing dimensions, which is exactly where the bugs live. The Log Page Identifier (LID) selects which log. The Number of Dwords (NUMD) plus the Log Page Offset (LPO) select which slice of it, because logs range from a few hundred bytes to megabytes and hosts page through them in chunks. And the Retain Asynchronous Event (RAE) bit decides whether reading the log also clears the asynchronous event notification that told the host to read it. A host that encodes NUMD as a byte count reads a quarter of the SMART log and concludes the rest is zero. A controller that ignores the offset returns the first chunk forever, so a host paging a discovery or telemetry log loops on the same bytes — the Linux nvmet history records exactly that bug. A model that clears the pending event on a refused read loses the notification without delivering the data. You reach for this topic when a controller (or a model of one) answers Get Log Page and you must prove the whole machine: which LIDs exist, how NUMD and offset compose into a byte window, what the offset type means, which fields must be zero for a given log, and that a read — even one that clears an event — never corrupts state. The sibling topics proved individual logs (SMART, telemetry, persistent event, ANA); this one proves the command that carries all of them.
+
+### 2. The command shape, and what is sourced
+
+Get Log Page is Admin opcode `02h`. The field layout is sourced from several independent descriptions that agree: the SNIA Swordfish NVMe mapping guide gives LID in CDW10 bits 7:0, the Log Specific Parameter (LSP) in CDW10 bits 14:8, the Log Specific Identifier (LSI) in CDW11 bits 31:16, and the length encoding — a byte count is encoded as `(bytes / 4) - 1` split across NUMDL and NUMDU, which is the zero-based-dwords rule: NUMD `0` means 4 bytes, NUMD `127` means 512 bytes. QEMU's NVMe model decodes the same CDW10 as LID bits 7:0, LSP bits 11:8 in its older mask, RAE bit 15, and takes the Command Set Identifier (CSI) from CDW14 bits 31:24. The offset fields are CDW12 (LPOL) and CDW13 (LPOU), a 64-bit value, and nvme-cli documents the two offset types: with Offset Type (OT) clear, LPOL/LPOU is the byte offset into the log page, dword-aligned; with OT set, it is an index into the list of data structures in the log page — the mode a host uses to walk fixed-size entries such as Error Information records without doing byte arithmetic. The LID space is sourced from nvme-cli's `get-log` table: `00h` Supported Log Pages, `01h` Error Information, `02h` SMART / Health Information, `03h` Firmware Slot Information, `04h` Changed Namespace List, `05h` Commands Supported and Effects, `06h` Device Self-test, `07h`/`08h` Telemetry Host-/Controller-Initiated, `0Dh` Persistent Event Log, `0Eh` LBA Status Information, `0Fh` Endurance Group Event Aggregate, `10h` Media Unit Status, `11h` Supported Capacity Configuration List, `12h` Feature Identifiers Supported and Effects, `13h` NVMe-MI Commands Supported and Effects, `70h` Discovery for NVMe over Fabrics, and `BFh` Changed Zone List for ZNS. OCP's Datacenter NVMe SSD specification makes `01h`, `02h`, `03h`, `05h`, `07h` and `0Dh` mandatory for datacenter drives. The Invalid Log Page status code is `09h` in the generic command status space (FreeBSD's nvme.h names `NVME_SC_INVALID_LOG_PAGE = 0x09`). The Swordfish guide also states the NSID scoping rule of thumb: NSID `0h` or `FFFFFFFFh` for NVM-subsystem-scoped pages. Note what the sources here do not state: a given controller's exact log sizes, which optional LIDs it implements, or the precise status for every malformed combination. The twin therefore fixes a concrete six-log controller and labels its sizes, status codes and every other unsourced decision as twin rules, never as specification facts.
+
+### 3. The twin state
+
+| Field | Twin type | Meaning |
+| --- | --- | --- |
+| `pending` | 6-bit mask | Asynchronous event pending, one bit per implemented log |
+| `gen[6]` | 8-bit counter each | Generation per log, bumped by a twin EVENT op |
+| `digest` | 32-bit mix | Pending mask and every generation counter |
+
+The twin controller implements six logs chosen to cover every shape the command must distinguish: Supported Log Pages (`00h`, 1024 bytes), Error Information (`01h`, 256 bytes — four 64-byte entries, the list-structured log that exercises OT index mode), SMART / Health (`02h`, 512 bytes, the log that accepts a per-namespace NSID as well as the global forms), Firmware Slot Information (`03h`, 512 bytes), Commands Supported and Effects (`05h`, 4096 bytes, the log that needs NUMDU-scale lengths and multi-chunk paging), and Device Self-test (`06h`, 564 bytes — deliberately not a multiple of 512, so tail truncation is observable). Because the real command returns a data buffer, the twin returns a 32-bit payload summary instead — the LID tagged in the top byte, the byte count actually returned, and the log's generation — which is a labelled abstraction: what is proved is which window of which log is returned and whether the pending event survives, not the bytes inside the window. Twin operations raise an event on a log (setting its pending bit and bumping its generation, so a stale read is distinguishable from a fresh one), and reset/power clear pending events while preserving generations. Status `0` is success, `2` is Invalid Field, `9` is Invalid Log Page.
+
+### 4. The contract, rule by rule
+
+- **LID selects the log; unknown LIDs are Invalid Log Page.** A LID outside the implemented set — including sourced-but-unimplemented values such as Changed Namespace List `04h`, Telemetry `07h`, Persistent Event Log `0Dh`, Discovery `70h` and Changed Zone List `BFh` — is refused with status `9` and state kept. Unimplemented in this twin is not a claim that the value is reserved in the specification.
+- **NUMD is zero-based dwords.** Bytes requested is `(NUMD + 1) * 4`, composed from NUMDL (CDW10[31:16]) and NUMDU (CDW11[15:0]). NUMD `0` returns 4 bytes, `127` returns 512, `1023` returns 4096. Encoding a byte count directly into NUMD over-reads by a factor of four — the classic host bug this rule exists to catch.
+- **Offset and length compose into a window, truncated at the log's end.** With OT clear the offset is a dword-aligned byte offset; the bytes returned are the smaller of the NUMD request and what remains from the offset to the end of the log. Reading SMART at offset 384 with NUMD 127 returns 128 bytes, not 512 and not an error. An offset exactly at the end returns zero bytes successfully — the empty tail page a paging host terminates on.
+- **OT selects byte offset versus entry index.** With OT set, the offset is an index into the log's list of data structures; in the twin only the Error Information log is list-structured, with 64-byte entries, so index 2 is byte 128 and index 4 is the empty tail. OT set on a non-list log, or an index past the list, is Invalid Field. Confusing the two modes reads entry 512 of a four-entry list, or byte 2 of the error log.
+- **Scope fields must match the log.** SMART accepts NSID `0`, a namespace, or broadcast `FFFFFFFFh`; the other twin logs accept only `0` or broadcast. A namespace-scoped read of a controller log is Invalid Field, not a silent global read.
+- **Stray selector fields are refused.** LSP, LSI, CSI and the UUID index mean something for particular logs (telemetry actions, endurance-group and NVM-set identifiers, command-set-specific logs); for the twin's six logs they must be zero, and a nonzero value is Invalid Field rather than silently ignored, because on real hardware it usually means the host built the wrong command.
+- **RAE decides whether the read clears the event.** A successful read with RAE clear clears that log's pending asynchronous event; with RAE set the event is retained, so a host can peek without consuming the notification. The clearing is per-log: reading SMART never clears the Error log's event.
+- **A refused read clears nothing.** Validation completes before any register moves, so a faulted read with RAE clear — unaligned offset, bad NSID, stray LSP — leaves the pending mask bit-identical. Losing an event notification to a malformed command is the failure this rule names.
+- **Events are visible and generations move.** A twin EVENT sets the pending bit and bumps the generation, and the next successful read's summary carries the new generation, so a host (or checker) can tell fresh data from a replay. Reset and power clear pending events but preserve generations.
+- **Oversized transfers are refused whole.** A NUMD request beyond the twin's 16 KiB transfer cap is Invalid Field with state kept, rather than a partial transfer the host did not ask for. The cap is a twin rule; the refusal shape is the point.
+- **Unknown operations** are refused whole with state kept.
+
+### 5. The twin and the DUT
+
+The Python twin (`nvme_getlog_model.py`) implements the contract directly: the six-log size table, NUMD/offset window composition with tail truncation, OT byte-versus-index decoding, NSID scoping, stray-field validation, RAE clearing, and the digest mix over pending mask and generations so refusal atomicity is checkable on every operation. It emits a trace of directed clean operations, fault operations, and a seeded stress sequence, plus a SystemVerilog include file replaying the same operations. The synthesizable DUT (`tb_dut_nvme_getlog.sv`) is the same contract in RTL: one request per clock, combinational LID decode and window arithmetic, validation before any register moves, registered status and payload summary, and the identical digest so a simulation replay compares status, value and digest on every operation. The formal harness (`tb_formal_nvme_getlog.sv`, simulation-only assertions staged for SymbiYosys) asserts the invariants that define the command: an unsupported LID is refused with status `9` and state kept; any refused read keeps state whole, so RAE clear cannot consume an event on a fault; a successful RAE-set read retains every pending bit; bytes returned never exceed the largest log; unknown operations are refused whole. Cover points require a retained read, a clearing read over a pending event, an Error-log read, an unsupported LID and a reset, so a vacuous proof over an unreachable corner cannot pass silently.
+
+### 6. Worked example: paging SMART, walking the error list, consuming an event
+
+Start with the twin controller untouched. Each implemented log is read at full size with its exact NUMD: Supported Log Pages NUMD 255 (1024 bytes), Error Information NUMD 63 (256), SMART NUMD 127 (512), Firmware Slot NUMD 127, Commands Supported and Effects NUMD 1023 (4096 — the read that needs the NUMDU half of the field), Device Self-test NUMD 140 (564). SMART is then read in its three NSID forms — broadcast, `0`, namespace 1, namespace 2 — all succeeding, and in NUMD chunks of 4, 64 and 512 bytes, showing NUMD `0` is a real 4-byte read and not a zero-length no-op. Paging: SMART in four 128-byte windows at offsets 0, 128, 256, 384 tiles the log exactly; offset 384 with a 512-byte request truncates to the 128 bytes that remain; offset 512, exactly at the end, returns zero bytes successfully. The self-test log at offset 560 returns its final 4 bytes. The Error log is walked in OT index mode: indices 0 through 3 return the four 64-byte entries, index 4 is the empty tail. Then the event lifecycle: an EVENT on SMART sets its pending bit and bumps its generation; two RAE-set reads return the data and retain the event; an RAE-clear read returns the data and consumes it. An EVENT on the Error log is consumed by its clearing read; an EVENT on Firmware Slot is visible as a bumped generation in the next read's summary. Reset clears a pending Commands-and-Effects event while its generation survives; power does the same for Device Self-test. The fault sequence is the mirror image: unimplemented LIDs `04h`, `07h`, `0Dh`, `70h`, `BFh`, `FFh` refused Invalid Log Page; stray LSP, LSI, CSI and UUID index refused Invalid Field; SMART with NSID 3 and controller logs with NSID 1 refused; unaligned offset 2, past-end offset 516 and a 2^40 offset refused; OT index mode on SMART and error index 5 refused; NUMD beyond the transfer cap refused; an event for an unimplemented log and unknown operations refused. Finally the atomicity proof in miniature: an EVENT on SMART, a faulted RAE-clear read (unaligned offset) that must not consume it, an RAE-set read proving the event is still pending, and a clean RAE-clear read consuming it — the digest after the fault is bit-identical to the digest before it.
+
+### 7. Verification results — and what is not claimed
+
+The Python twin ran 40 clean, 27 fault and 90 stress (seed 568) operations, 157 in total. An independent checker (`nvme_getlog_checker.py`, a dict/set replay sharing no code with the twin) replayed all 157 records with 0 violations, and a digit-mutation sweep over status, value, pending mask and digest caught 22473 of 22473 mutations. The synthesizable DUT, simulation replay (`tb_sim_nvme_getlog.sv` with the generated `nvme_getlog_ops.inc`) and formal harness are staged alongside the twin, but Icarus Verilog, Verilator, SBY and Yosys are all absent in this environment, so no RTL replay, lint or formal verdict is claimed for this topic — the SymbiYosys harness is staged at depth 40 (`tb_nvme_getlog.sby`, `run_sby_nvme_getlog.sh`) as the proof obligation, honestly labelled as unrun here, and the verified evidence is the twin against its independent checker.
+
+### 8. Pitfalls
+
+- **Encoding NUMD as bytes.** NUMD is zero-based dwords: bytes is `(NUMD + 1) * 4`. Writing 512 into NUMD to read the SMART log requests 2052 bytes; writing 127 is the 512-byte read. Every log-page bug report that says "the tail is zeros" or "the buffer overran" starts here.
+- **Ignoring the offset.** A controller or model that always returns from byte 0 makes every paging host loop on the first chunk — the recorded nvmet discovery-log bug. Offset handling is not optional garnish; it is half the command.
+- **Confusing OT modes.** OT clear is a byte offset, OT set is an entry index. Applying byte arithmetic in index mode (or the reverse) reads the wrong entry or faults past the end of the list, and the two modes differ by the entry size, so the error is silent until the data is inspected.
+- **Treating the empty tail as an error.** Offset exactly at the end of the log returning zero bytes is how a paging host knows it is done. Aborting instead forces hosts to know every log's exact size in advance, which is what paging exists to avoid.
+- **Clearing the event on a refused read.** RAE clear means "this read consumes the notification" — if the read faults, nothing was consumed. Clearing pending state before validation loses asynchronous events to malformed commands.
+- **Peeking with RAE clear.** A diagnostic read that leaves RAE clear consumes the event the real handler was waiting for. Hosts that poll logs must set RAE unless they are the consumer.
+- **Letting stray fields slide.** A nonzero LSP, LSI, CSI or UUID index on a log that does not use it means the host addressed a different log variant than it thinks. Ignoring the field answers a question nobody asked; the twin refuses it whole.
+- **Inventing the controller.** The sources state opcode `02h`; LID CDW10[7:0], LSP CDW10[14:8], RAE CDW10[15], NUMDL/NUMDU as zero-based dwords with bytes `(NUMD + 1) * 4`, LSI CDW11[31:16], LPOL/LPOU as a dword-aligned 64-bit offset, CSI CDW14[31:24]; OT clear as byte offset and OT set as entry index; the LID assignments `00h`–`13h`, `70h` and `BFh`; datacenter-mandatory `01h`/`02h`/`03h`/`05h`/`07h`/`0Dh`; Invalid Log Page status `09h`; and NSID `0h`/`FFFFFFFFh` for subsystem-scoped pages; the twin's six implemented logs and their sizes, NSID acceptance set, stray-field refusals, RAE clearing scope, transfer cap, payload summary encoding, status codes and EVENT/RESET/POWER operations are labelled abstractions, not specification facts.
+
+### Summary
+
+Formal NVMe Get Log Page verification (Admin opcode `02h`) is proving the command that carries every log a controller keeps: sourced as LID in CDW10[7:0] with LSP CDW10[14:8], RAE CDW10[15] and NUMDL CDW10[31:16], NUMDU CDW11[15:0] and LSI CDW11[31:16], LPOL/LPOU in CDW12/CDW13 as a dword-aligned 64-bit offset, CSI in CDW14[31:24], NUMD zero-based dwords so bytes requested is `(NUMD + 1) * 4` (SNIA Swordfish mapping, QEMU decode), OT clear meaning byte offset and OT set meaning an index into the log's list of data structures (nvme-cli `get-log`), LIDs `00h` Supported Log Pages, `01h` Error Information, `02h` SMART/Health, `03h` Firmware Slot, `04h` Changed Namespace List, `05h` Commands Supported and Effects, `06h` Device Self-test through `13h`, `70h` Discovery and `BFh` Changed Zone List, datacenter-mandatory `01h`/`02h`/`03h`/`05h`/`07h`/`0Dh` (OCP Datacenter NVMe SSD), Invalid Log Page status `09h`, and NSID `0h`/`FFFFFFFFh` for subsystem-scoped pages, proved here under labelled twin rules (six implemented logs with fixed sizes including the list-structured Error log and the non-512-multiple self-test log, window truncation and empty-tail reads, OT index walking, NSID scoping, stray LSP/LSI/CSI/UUID refusals, RAE retain-versus-clear with refused reads clearing nothing, generation counters and a digest over pending mask and generations making acceptance, refusal and event consumption observable) by a Python twin and an independent dict/set checker with a full digit-mutation sweep over 157 operations, with the synthesizable DUT, simulation replay and depth-40 SBY harness staged and their verdicts honestly not claimed where the tools are absent.
+
+### Sources
+
+- Get Log Page Admin opcode `02h`; LID CDW10[7:0], LSP CDW10[14:8], LSI CDW11[31:16], length encoded `(bytes / 4) - 1` in NUMDL/NUMDU, LPOL/LPOU byte offset with OT clear, NSID `0h`/`FFFFFFFFh` for subsystem-scoped pages — SNIA Swordfish NVMe mapping guide, GetRawLogPage mapping (NVMe Base 2.4 section 5.2.13).
+- CDW10 decode LID[7:0], LSP, RAE bit 15; CSI from CDW14[31:24] — QEMU `nvme_get_log` model.
+- OT clear: LPOL/LPOU is the dword-aligned 64-bit byte offset; OT set: index into the list of data structures; LID table `00h` Supported Log Pages through `13h`, `70h` Discovery, `BFh` Changed Zone List — nvme-cli `nvme-get-log(1)`.
+- Error Information `01h`, SMART/Health `02h`, Firmware Slot `03h`, Commands Supported and Effects `05h`, Telemetry Host-Initiated `07h`, Persistent Event Log `0Dh` mandatory for datacenter drives — OCP Datacenter NVMe SSD Specification v2.5.
+- Invalid Log Page status code `09h` — FreeBSD `sys/dev/nvme/nvme.h`, `NVME_SC_INVALID_LOG_PAGE`.
+- Offset-ignoring Get Log Page returning corrupted paged logs — Linux nvmet discovery log offset fix history.
+
+### Code
+
+```systemverilog
+<!-- NVME-GETLOG-VERBATIM:tb_formal_nvme_getlog.sv -->
+```
+
+```systemverilog
+<!-- NVME-GETLOG-VERBATIM:tb_nvme_getlog.sby -->
+```
+
+```sh
+<!-- NVME-GETLOG-VERBATIM:run_sby_nvme_getlog.sh -->
+```
+
+```python
+<!-- NVME-GETLOG-VERBATIM:nvme_getlog_model.py -->
+```
+
+```python
+<!-- NVME-GETLOG-VERBATIM:nvme_getlog_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-GETLOG-VERBATIM:tb_dut_nvme_getlog.sv -->
+```
+
+```systemverilog
+<!-- NVME-GETLOG-VERBATIM:tb_sim_nvme_getlog.sv -->
+```
+
+## Formal NVMe Security Send/Receive verification — proving Security Send (Admin opcode 81h) and Security Receive (Admin opcode 82h), SECP/SPSP protocol selection, transfer length, and the testbench for proving security protocol data exchange with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Security Send/Receive verification · Date: 2026-12-13*
+
+### 1. What it is, and when you reach for it
+
+Security Send and Security Receive are the Admin-command doorway through which a host talks security protocols to a controller: TCG Opal-style locking, the NVMe-assigned security protocol, an ATA device server password, and other SPC-4-defined protocols all share the same two opcodes, distinguished only by the Security Protocol (SECP) and Security Protocol Specific (SPSP) fields. Security Send (Admin opcode `81h`) transfers security protocol data and commands to the controller; Security Receive (Admin opcode `82h`) returns the status and data of prior Sends. That pairing is where the bugs live. A host that sends under one SECP and receives under another reads another protocol's reply, or none. A controller that keeps one shared reply buffer lets an NVMe-protocol exchange overwrite a TCG reply that was never consumed. A model that retains receive data across a controller reset hands the host a stale reply to a command issued before the reset, when the sourced rule is that receive data may not be retained after communication loss or controller reset. And because both commands are optional, a host that issues them without checking the Optional Admin Command Support (OACS) bit, or a controller that half-implements them, fails in ways that look like protocol errors rather than absence. You reach for this topic when a controller (or a model of one) answers Security Send/Receive and you must prove the whole machine: which SECP values exist, which SPSP and NVMe Security Specific Field (NSSF) values each protocol accepts, how transfer and allocation lengths bound the exchange, which reply a Receive consumes, and that a refused command never disturbs a pending reply.
+
+### 2. The command shape, and what is sourced
+
+Security Send is Admin opcode `81h` and Security Receive is Admin opcode `82h`; both are optional Admin commands, and OACS bit 0 set means Security Send/Receive is supported. The CDW10 layout is sourced from Microsoft's `NVME_CDW10_SECURITY_SEND_RECEIVE` structure: reserved in bits 7:0, SPSP in bits 23:8, and SECP in bits 31:24. CDW11 carries the Transfer Length (TL) for Send and the Allocation Length (AL) for Receive, plus NSSF; nvme-cli exposes the fields as `nssf` u8, `spsp` u16, `secp` u8 and `al` u32. The semantics of SECP, SPSP, TL and AL are defined by SPC-4 and are protocol-specific — the same field positions mean different things under different security protocols, which is why a verification model must fix which protocols it implements rather than pretend to a universal meaning. A reserved SECP fails with Invalid Parameter. Send transfers security protocol data and commands to the controller; Receive returns status and data of prior Sends; the association between a Send and the Receive that answers it is SECP-dependent per SPC-4; and receive data may not be retained after communication loss or controller reset. SECP `EAh` is assigned for NVMe, and for that protocol NSSF indicates the reply memory buffer target — the field that lets more than one NVMe-protocol reply be outstanding. The SPC-4 SECP assignments used here are `00h` security protocol information, which is IN only and reserved for OUT, `01h`–`06h` TCG-defined, `20h` tape data encryption, `EEh` IEEE P1667, `EFh` ATA device server password, and `F0h`–`FFh` vendor specific. Note what the sources here do not state: a given controller's reply sizes, which optional SECP values it implements beyond the assignments above, the exact SPSP values a TCG exchange uses, or the precise status for every malformed combination. The twin therefore fixes a concrete four-slot controller and labels its implemented subset, status codes, length bounds and every other unsourced decision as twin rules, never as specification facts.
+
+### 3. The twin state
+
+| Field | Twin type | Meaning |
+| --- | --- | --- |
+| `oacs` | 1 bit, default 1 | OACS bit 0 twin state, set by a twin config op |
+| `valid[4]` | 1 bit each | Pending reply per slot: `01h`, `EAh`/NSSF 0, `EAh`/NSSF 1, `EFh` |
+| `rlen[4]` | 10-bit each | Reply length per slot, at most 512 |
+| `tag[4]` | 8-bit each | Reply tag per slot, payload tag XOR SECP |
+| `gen[4]` | 8-bit counter each | Generation per slot, bumped by each accepted Send |
+| `digest` | 32-bit mix | OACS bit, valid mask, and every slot length, tag and generation |
+
+The twin controller implements four reply slots chosen to cover every shape the command pair must distinguish: SECP `01h` (a TCG-defined protocol, SPSP 0 or 1 in the twin, one shared slot), SECP `EAh` with NSSF 0 and NSSF 1 (the NVMe-assigned protocol, where NSSF selects the reply memory buffer target, so the two buffers are independent slots), and SECP `EFh` (ATA device server password). SECP `00h` has no slot: it is security protocol information, IN only, answered immediately by Receive and refused on Send. Because the real commands move a data buffer, the twin returns a 32-bit payload summary instead — the SECP tagged in the top byte, the byte count, and a tag derived from the payload — which is a labelled abstraction: what is proved is which slot a Send fills, which reply a Receive returns and consumes, and whether a refusal or reset disturbs pending state, not the protocol bytes inside the buffer. Twin operations reset and power-cycle the controller (clearing every pending reply while preserving generations and the OACS bit) and set the OACS bit, so the optional-command gate is itself testable. Status `0` is success, `1` is the twin's invalid-opcode form for OACS bit 0 clear, and `2` is Invalid Field in the twin, covering the sourced Invalid Parameter outcome for a reserved SECP.
+
+### 4. The contract, rule by rule
+
+- **OACS bit 0 gates both commands.** With OACS bit 0 clear, Security Send and Security Receive — including a SECP `00h` information Receive — are refused with twin status `1` and state kept. The commands are optional; absence must be a clean refusal, not a half-executed protocol exchange.
+- **SECP selects the protocol; unimplemented SECP values are refused.** The twin implements `00h`, `01h`, `EAh` and `EFh`. Any other SECP is refused with status `2` and state kept, matching the sourced rule that a reserved SECP fails Invalid Parameter. Sourced assignments the twin does not implement — `20h` tape data encryption, `EEh` IEEE P1667, `F0h` vendor specific — are refused the same way in the twin; unimplemented here is not a claim that the value is reserved in SPC-4.
+- **SECP `00h` is information, IN only.** A Receive with SECP `00h`, SPSP 0 and NSSF 0 returns `min(AL, 8)` bytes of security protocol information in the twin summary and changes no state; a Send with SECP `00h` is refused, because `00h` is reserved for OUT. Asking for information must never consume a pending protocol reply.
+- **SPSP and NSSF must match the protocol.** In the twin, SECP `01h` accepts SPSP 0 or 1 with NSSF 0; SECP `EAh` accepts SPSP 0 with NSSF 0 or 1, the NSSF value selecting the reply buffer slot; SECP `EFh` accepts SPSP 0 and NSSF 0. A bad SPSP, a bad NSSF, or an NSSF on a non-`EAh` protocol is refused whole, because on real hardware it usually means the host addressed a different protocol exchange than it thinks.
+- **Transfer and allocation lengths are bounded.** TL on Send and AL on Receive must be in 1..4096 in the twin; length 0 and length 4097 are refused with state kept. An accepted Send stages a reply of `min(TL, 512)` bytes in the twin, so the reply a later Receive can return is capped even when the Send transfer was larger.
+- **Send fills exactly one slot, overwriting its pending reply.** An accepted Send marks its slot valid with the capped reply length and a tag of payload-tag XOR SECP, and bumps the slot generation. A second Send to the same slot before any Receive overwrites the pending reply — the newest exchange wins — while Sends to other slots, including the other `EAh` NSSF buffer, leave it untouched.
+- **Receive answers from its own slot, and consumes only on a full allocation.** A Receive with no pending reply in its slot is refused with state kept. Otherwise it returns `min(AL, reply length)` bytes with the slot tag; if AL covers the whole reply the slot is consumed, and if AL is short the twin retains the whole reply for a later Receive — the labelled partial-receive rule, so a host that under-allocates can retry with a larger AL and still get the complete reply.
+- **Scope and reserved fields are refused.** NSID must be `0` or broadcast `FFFFFFFFh` in the twin, and the reserved high bits of the twin aux field must be zero on Send and Receive; a stray value is Invalid Field rather than silently ignored.
+- **Reset and power drop every pending reply.** The twin RESET and POWER operations clear all four valid bits while preserving generations and the OACS bit, the twin's form of the sourced rule that receive data may not be retained after communication loss or controller reset. A Receive after reset finds no pending reply, never a stale one.
+- **A refused command disturbs nothing.** Validation completes before any register moves, so a refused Send cannot overwrite a pending reply and a refused Receive cannot consume one; the digest after a refusal is bit-identical to the digest before it.
+- **Unknown operations** are refused whole with state kept.
+
+### 5. The twin and the DUT
+
+The Python twin (`nvme_security_model.py`) implements the contract directly: the OACS gate, SECP/SPSP/NSSF slot decoding, length bounds and reply cap, overwrite and partial-receive retention, reset/power clearing, and the digest mix over OACS bit, valid mask and every slot length, tag and generation so refusal atomicity is checkable on every operation. It emits a trace of directed clean operations, fault operations, and a seeded stress sequence, plus a SystemVerilog include file replaying the same operations. The synthesizable DUT (`tb_dut_nvme_security.sv`) is the same contract in RTL: one request per clock, combinational SECP slot decode and length arithmetic, validation before any register moves, registered status and payload summary, and the identical digest so a simulation replay compares status, value and digest on every operation. The formal harness (`tb_formal_nvme_security.sv`, simulation-only assertions staged for SymbiYosys) asserts the invariants that define the command pair: any refused command keeps the digest whole, so a pending reply survives a malformed Send or Receive; with OACS bit 0 clear, Send and Receive are refused status `1`; a SECP `00h` Send is refused, with status `2` when the commands are enabled; a successful Receive never returns more than 512 bytes; unknown operations are refused whole. Cover points require a successful Send, a consuming Receive, a partial Receive that retains the reply, a SECP `00h` information Receive and a reset, so a vacuous proof over an unreachable corner cannot pass silently.
+
+### 6. Worked example: information, two NSSF buffers, a partial Receive, reset
+
+Start with the twin controller untouched, OACS bit 0 set. A SECP `00h` Receive with AL 8 returns the full 8-byte information summary; AL 4 returns 4 bytes; AL 4096 with broadcast NSID still returns 8, capped, and no slot state moves. TCG SECP `01h`: a Send with SPSP 0 and TL 100 stages a 100-byte reply, consumed by a Receive with AL 512; a Send with SPSP 1 and TL 512 is consumed exactly; a Send with TL 4096 stages only the capped 512-byte reply. The NVMe protocol shows why NSSF exists: a Send to SECP `EAh` NSSF 0 (200 bytes) and a Send to `EAh` NSSF 1 (300 bytes) leave both buffers pending at once; receiving NSSF 0 consumes only buffer 0, and buffer 1 is still there to receive afterwards — one shared buffer would have lost the first reply. SECP `EFh` sends and receives 64 bytes, then two Sends of 128 and 32 bytes before any Receive leave only the newest 32-byte reply pending, which the Receive returns. Partial allocation: a 256-byte SECP `01h` reply received with AL 100 returns 100 bytes and is retained whole, a second AL 100 Receive returns the same 100 bytes and retains it again, and an AL 256 Receive returns all 256 and consumes it. Reset clears both `EAh` buffers at once; a fresh SECP `01h` exchange works immediately after. Power clears a pending `EFh` reply the same way. The OACS bit is toggled off and back on by the twin config op. Minimum length: a 1-byte Send is received with AL 1. An `EFh` Send of TL 4096 stages 512 bytes; AL 511 returns 511 and retains, AL 512 consumes. A SECP `00h` Receive with AL 1 returns 1 byte, and an `EAh` reply received with AL 4096 is consumed whole. The fault sequence is the mirror image: a SECP `00h` Send refused; SECP `07h`, `08h`, `20h`, `EEh` and `F0h` refused; SPSP 2 on SECP `01h`, SPSP 1 on `EAh`, and SPSP 1 on a SECP `00h` Receive refused; NSSF 2 on `EAh` and NSSF 1 on SECP `01h` refused; length 0 and length 4097 refused; NSID 1 and NSID 2 refused; reserved aux bits on Send and on Receive refused; a Receive with no pending `EFh` reply refused; an unknown operation refused. With the OACS bit cleared, Send, Receive and the SECP `00h` information Receive are all refused status `1`, then the bit is restored. Finally the atomicity proof in miniature: a 128-byte SECP `01h` reply is staged, a refused Send (SPSP 9) must not overwrite it, a refused Receive (length 0) must not consume it, and a clean Receive returns the original 128-byte reply with its original tag — the digest after each refusal is bit-identical to the digest before it.
+
+### 7. Verification results — and what is not claimed
+
+The Python twin ran 41 clean, 28 fault and 90 stress (seed 569) operations, 159 in total. An independent checker (`nvme_security_checker.py`, a dict/set replay sharing no code with the twin) replayed all 159 records with 0 violations, and a digit-mutation sweep over status, value, valid mask, OACS bit and digest caught 23580 of 23580 mutations. The synthesizable DUT, simulation replay (`tb_sim_nvme_security.sv` with the generated `nvme_security_ops.inc`) and formal harness are staged alongside the twin, but Icarus Verilog, Verilator, SBY and Yosys are all absent in this environment, so no RTL replay, lint or formal verdict is claimed for this topic — the SymbiYosys harness is staged at depth 40 (`tb_nvme_security.sby`, `run_sby_nvme_security.sh`) as the proof obligation, honestly labelled as unrun here, and the verified evidence is the twin against its independent checker.
+
+### 8. Pitfalls
+
+- **Issuing the commands without checking OACS bit 0.** Security Send/Receive are optional Admin commands. A host that assumes them, or a model that implements them unconditionally, turns a clean absence into a protocol-looking failure. Check the gate first; refuse cleanly when it is clear.
+- **Sending to SECP `00h`.** `00h` is security protocol information, IN only and reserved for OUT. It answers a Receive immediately and holds no slot; treating it as just another protocol with a reply buffer corrupts the exchange state.
+- **One shared reply buffer for every protocol.** The Send/Receive association is SECP-dependent, and for SECP `EAh` the NSSF field selects the reply memory buffer target. Collapsing slots lets one protocol's Send overwrite another's unconsumed reply — the two-buffer `EAh` case in the worked example is the regression test.
+- **Retaining receive data across reset.** Receive data may not be retained after communication loss or controller reset. A model that keeps pending replies across reset returns stale protocol data to a post-reset Receive; clear every slot, keep only what the twin labels as preserved.
+- **Consuming on a short allocation.** If AL is smaller than the reply, what happens to the remainder is a protocol decision the model must make explicitly; the twin retains the whole reply so a retry with a larger AL succeeds. Silently truncating and consuming loses the tail of the reply with no way to re-read it.
+- **Letting stray SPSP/NSSF fields slide.** SPSP and NSSF mean something per protocol; a value the selected SECP does not accept means the host addressed a different exchange than it thinks. Ignoring the field answers a question nobody asked; the twin refuses it whole.
+- **Refusing after state has moved.** A refused Send that overwrites the pending reply, or a refused Receive that consumes it, destroys a good exchange with a malformed command. Validate first, move registers only on acceptance, and prove it with the digest.
+- **Inventing the controller.** The sources state Security Send opcode `81h` and Security Receive opcode `82h` as optional Admin commands with OACS bit 0 indicating support; CDW10 reserved[7:0], SPSP[23:8], SECP[31:24] (Microsoft `NVME_CDW10_SECURITY_SEND_RECEIVE`); CDW11 carrying TL/AL plus NSSF, with nvme-cli field types `nssf` u8, `spsp` u16, `secp` u8, `al` u32; SECP/SPSP/TL/AL semantics defined by SPC-4 and protocol-specific; a reserved SECP failing Invalid Parameter; Send transferring security protocol data/commands to the controller and Receive returning status/data of prior Sends with a SECP-dependent association and no retention guarantee after communication loss or controller reset; SECP `EAh` assigned for NVMe with NSSF indicating the reply memory buffer target; and SPC-4 SECP `00h` information IN only, `01h`–`06h` TCG-defined, `20h` tape data encryption, `EEh` IEEE P1667, `EFh` ATA device server password, `F0h`–`FFh` vendor specific; the twin's four implemented slots and SECP subset, SPSP/NSSF acceptance sets, length bounds and reply cap, NSID and reserved-field refusals, overwrite and partial-receive retention rules, payload summary encoding, status codes and RESET/POWER/SET_OACS operations are labelled abstractions, not specification facts.
+
+### Summary
+
+Formal NVMe Security Send/Receive verification (Admin opcodes `81h`/`82h`) is proving the optional command pair that carries every security protocol a controller speaks: sourced as optional Admin commands gated by OACS bit 0, CDW10 reserved[7:0] with SPSP[23:8] and SECP[31:24] (Microsoft `NVME_CDW10_SECURITY_SEND_RECEIVE`), CDW11 carrying TL for Send and AL for Receive plus NSSF (nvme-cli `nssf` u8, `spsp` u16, `secp` u8, `al` u32), SECP/SPSP/TL/AL semantics defined by SPC-4 and protocol-specific, a reserved SECP failing Invalid Parameter, Send transferring security protocol data/commands to the controller and Receive returning status/data of prior Sends with a SECP-dependent association per SPC-4 and receive data that may not be retained after communication loss or controller reset, SECP `EAh` assigned for NVMe with NSSF indicating the reply memory buffer target, and SPC-4 SECP assignments `00h` security protocol information IN only and reserved for OUT, `01h`–`06h` TCG-defined, `20h` tape data encryption, `EEh` IEEE P1667, `EFh` ATA device server password and `F0h`–`FFh` vendor specific, proved here under labelled twin rules (four reply slots for SECP `01h`, `EAh` NSSF 0/1 and `EFh` with SECP `00h` answered immediately, OACS gating, SPSP/NSSF matching, length bounds with a capped reply, overwrite of a pending reply, partial-AL retention versus full-AL consumption, reset/power clearing every slot, and a digest over OACS bit, valid mask, lengths, tags and generations making acceptance, refusal and consumption observable) by a Python twin and an independent dict/set checker with a full digit-mutation sweep over 159 operations, with the synthesizable DUT, simulation replay and depth-40 SBY harness staged and their verdicts honestly not claimed where the tools are absent.
+
+### Sources
+
+- CDW10 layout reserved[7:0], SPSP[23:8], SECP[31:24] — Microsoft `NVME_CDW10_SECURITY_SEND_RECEIVE` structure.
+- CDW11 carries TL (Send) / AL (Receive) plus NSSF; field types `nssf` u8, `spsp` u16, `secp` u8, `al` u32 — nvme-cli security send/receive fields.
+- SECP/SPSP/TL/AL semantics defined by SPC-4 and protocol-specific; Send/Receive association SECP-dependent; SECP `00h` security protocol information IN only and reserved for OUT, `01h`–`06h` TCG-defined, `20h` tape data encryption, `EEh` IEEE P1667, `EFh` ATA device server password, `F0h`–`FFh` vendor specific — SPC-4 security protocol assignments.
+- Security Send Admin opcode `81h`, Security Receive Admin opcode `82h`, both optional, OACS bit 0 indicating support; reserved SECP failing Invalid Parameter; Send transferring security protocol data/commands to the controller, Receive returning status/data of prior Sends, receive data possibly not retained after communication loss or controller reset; SECP `EAh` assigned for NVMe with NSSF indicating the reply memory buffer target — sourced NVMe command shape for this topic, with no further citation claimed here.
+
+### Code
+
+```systemverilog
+<!-- NVME-SECURITY-VERBATIM:tb_formal_nvme_security.sv -->
+```
+
+```systemverilog
+<!-- NVME-SECURITY-VERBATIM:tb_nvme_security.sby -->
+```
+
+```sh
+<!-- NVME-SECURITY-VERBATIM:run_sby_nvme_security.sh -->
+```
+
+```python
+<!-- NVME-SECURITY-VERBATIM:nvme_security_model.py -->
+```
+
+```python
+<!-- NVME-SECURITY-VERBATIM:nvme_security_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-SECURITY-VERBATIM:tb_dut_nvme_security.sv -->
+```
+
+```systemverilog
+<!-- NVME-SECURITY-VERBATIM:tb_sim_nvme_security.sv -->
+```
+
+## Formal NVMe-MI Send/Receive verification — proving NVMe-MI Send (Admin opcode 1Dh) and NVMe-MI Receive (Admin opcode 1Eh), NMIMT/NMD0/NMD1 message selection, transfer length, and the testbench for proving in-band management transport with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe-MI Send/Receive verification · Date: 2026-12-13*
+
+### 1. What it is, and when you reach for it
+
+NVMe-MI Send and NVMe-MI Receive are the in-band doorway through which a host tunnels NVMe Management Interface commands through ordinary Admin commands: NVMe-MI Send (Admin opcode `1Dh`) carries a management command whose data flows to the controller, and NVMe-MI Receive (Admin opcode `1Eh`) carries one whose data flows back. Each Admin command executes one complete NVMe-MI command — Send does not stage a reply that a later Receive collects, which is the single most common modelling error with this pair, imported from Security Send/Receive where that staging picture is closer to true. The direction is therefore part of the command identity: a VPD Read belongs on Receive and a VPD Write belongs on Send, and swapping them is not a harmless alias but a different, wrong command. Three fields select what actually runs: the NVMe-MI opcode, the NVMe-MI Message Type (NMIMT), and the two NVMe management request dwords NMD0 and NMD1, with a data length bounding the buffer. A host that gets NMIMT wrong addresses a different command set entirely; a controller that ignores NMD0/NMD1 executes a management command the host never asked for; and because the pair is optional, a host that issues it without checking the Optional Admin Command Support (OACS) bit, or a controller that half-implements it, fails in ways that look like management-protocol errors rather than absence. You reach for this topic when a controller (or a model of one) answers NVMe-MI Send/Receive and you must prove the whole machine: which NMIMT values exist, which MI opcodes run in which direction, how NMD0/NMD1 and data length bound each command, what state a Configuration Set or VPD Write leaves behind, and that a refused command never disturbs that state.
+
+### 2. The command shape, and what is sourced
+
+NVMe-MI Send is Admin opcode `1Dh` and NVMe-MI Receive is Admin opcode `1Eh`; OACS bit 6 set means NVMe-MI Send and Receive is supported. The host-side field shape is sourced from nvme-cli: `--opcode` is the NVMe-MI opcode to send to the device and is mandatory, `--namespace-id` is the NSID, `--data-len` is the data length for the buffer used for the command, `--nmimt` is the NVMe-MI message type, `--nmd0` and `--nmd1` are the NVMe management request dwords 0 and 1, and Send additionally takes `--input-file`. Its worked examples fix the direction picture: a VPD read is issued as Receive with MI opcode 5, NMIMT 1, NMD0 0, NMD1 `0x100` and data length 256, while a VPD write is issued as Send with MI opcode 6, NMIMT 1, NMD0 0, NMD1 `0x100`, data length 256 and an input file. NMIMT values are `0h` Control Primitive, `1h` NVMe-MI Command, `2h` NVMe Admin Command, `3h` Reserved, `4h` PCIe Command and `5h` to `Fh` Reserved. The standard NVMe-MI command opcodes used here are `00h` Read NVMe-MI Data Structure, `01h` NVM Subsystem Health Status Poll, `02h` Controller Health Status Poll, `03h` Configuration Set, `04h` Configuration Get, `05h` VPD Read and `06h` VPD Write, and configuration identifiers `01h` to `04h` are SMBus/I2C Frequency, Health Status Change, MCTP Transmission Unit Size and Asynchronous Event. Note what the sources here do not state: a field named NMISP for this command pair (none is sourced, so none is modelled — the sourced selection fields are the MI opcode, NMIMT, NMD0 and NMD1), the exact NMD0/NMD1 subfield layouts for each MI opcode, which NMIMT values a given controller accepts over the in-band mechanism beyond the assignments above, reply sizes, or the precise status for every malformed combination. The twin therefore fixes a concrete controller and labels its implemented subset, direction table, NMD validation, length bounds, status codes and every other unsourced decision as twin rules, never as specification facts.
+
+### 3. The twin state
+
+| Field | Twin type | Meaning |
+| --- | --- | --- |
+| `oacs` | 1 bit, default 1 | OACS bit 6 twin state, set by a twin config op |
+| `config[4]` | 8-bit each | Configuration values for identifiers `01h` to `04h` |
+| `cfg_valid` | 4 bits | Which configuration identifiers have been set |
+| `vpd_valid` / `vpd_len` / `vpd_tag` / `vpd_gen` | 1 bit / 10-bit / 8-bit / 8-bit | VPD page summary: present, length at most 512, tag, write generation |
+| `poll` | 8-bit counter | Volatile health-poll count, cleared by reset/power |
+| `digest` | 32-bit mix | OACS bit, config values and valid mask, VPD summary, poll count |
+
+The twin controller implements seven MI opcodes chosen to cover every shape the command pair must distinguish: three read-only Receive commands with no lasting state beyond the poll counter (`00h` data structure, `01h`/`02h` health polls), a Send/Receive configuration pair (`03h` Set writes one of four configuration values, `04h` Get reads it back), and a Send/Receive VPD pair (`06h` Write stores a page summary, `05h` Read returns it without consuming it). Because the real commands move a data buffer, the twin returns a 32-bit summary instead — the MI opcode in the top byte, the byte count, and a tag or value byte — which is a labelled abstraction: what is proved is which command runs, in which direction, under which NMIMT and NMD fields, and whether a refusal, reset or power cycle disturbs stored configuration or VPD, not the management bytes inside the buffer. Twin operations reset and power-cycle the controller (clearing only the volatile poll count while preserving configuration, VPD and the OACS bit) and set the OACS bit, so the optional-command gate is itself testable. Status `0` is success, `1` is the twin's invalid-opcode form for OACS bit 6 clear, and `2` is Invalid Field in the twin.
+
+### 4. The contract, rule by rule
+
+- **OACS bit 6 gates both commands.** With OACS bit 6 clear, NVMe-MI Send and NVMe-MI Receive are refused with twin status `1` and state kept, whatever MI opcode they carry. The pair is optional; absence must be a clean refusal, not a half-executed management command.
+- **NMIMT selects the command set; the twin implements `1h` only.** NMIMT `1h` (NVMe-MI Command) runs. NMIMT `0h` Control Primitive, `2h` NVMe Admin Command and `4h` PCIe Command are sourced message types the twin does not implement and refuses with status `2`; NMIMT `3h` and `5h` to `Fh` are reserved and refused the same way. Unimplemented here is not a claim that a sourced type is reserved, and reserved is not a claim about what a real controller returns — the twin keeps the two reasons distinct in its comments even though both map to status `2`.
+- **Direction is part of the command.** In the twin, Send (`1Dh`) accepts only MI opcodes `03h` Configuration Set and `06h` VPD Write, whose data flows to the controller; Receive (`1Eh`) accepts only `00h`, `01h`, `02h`, `04h` and `05h`, whose data flows back. A data-returning MI opcode on Send, or a data-sending MI opcode on Receive, is refused whole. Each accepted Admin command executes its MI command completely; no reply is staged for a later command.
+- **Unimplemented MI opcodes are refused.** Any MI opcode outside the twin's seven — the fault sequence uses `07h`, `0Dh` and `FFh` — is refused with status `2` and state kept, in either direction. That is a statement about the twin's subset, not about which MI opcodes the specification assigns.
+- **NMD0 and NMD1 must match the MI opcode.** Twin validation: `00h` takes a selector 0 to 2 in NMD0 with NMD1 zero; health polls `01h`/`02h` take both dwords zero; Configuration Set `03h` takes a configuration identifier `01h` to `04h` in NMD0 and a byte value in NMD1; Configuration Get `04h` takes the identifier in NMD0 with NMD1 zero; VPD Read/Write `05h`/`06h` take NMD0 zero and NMD1 equal to the data length, the shape of the sourced nvme-cli VPD examples. A stray NMD value is refused whole, because on real hardware it usually means the host addressed a different management operation than it thinks.
+- **Data length is bounded, and replies are capped.** Data length must be in 1..4096 in the twin; length 0 and length 4097 are refused with state kept. Accepted commands return at most a twin cap: 64 bytes for `00h`, 32 for health polls, 1 value byte for configuration commands, and a VPD page of at most 512 bytes even when the write transfer was larger.
+- **Configuration Set writes exactly one identifier.** An accepted `03h` stores the NMD1 byte under the NMD0 identifier and marks it valid; overwriting one identifier leaves the other three untouched, and Configuration Get returns the stored byte for its identifier (zero before any Set, with the valid mask in the digest distinguishing unset from set-to-zero).
+- **VPD Write replaces the page; VPD Read does not consume it.** An accepted `06h` stores the capped page length and a tag of payload-tag XOR MI opcode, and bumps the write generation; a second Write before any Read overwrites the page, newest wins. A `05h` Read with no page written is refused; otherwise it returns `min(data length, page length)` bytes with the page tag and leaves the page in place, so a short read returns a prefix that can be re-read in full — VPD is persistent data, not a one-shot reply.
+- **Health polls count, and only reset clears the count.** Accepted `01h`/`02h` polls bump the volatile poll counter. Twin RESET and POWER clear the counter while preserving configuration, VPD and the OACS bit — the twin's labelled persistence split between volatile poll state and stored management data.
+- **Scope and reserved fields are refused.** NSID must be `0` or broadcast `FFFFFFFFh` in the twin, and the reserved high bits of the twin aux field must be zero on Send and Receive; a stray value is Invalid Field rather than silently ignored.
+- **A refused command disturbs nothing.** Validation completes before any register moves, so a refused Configuration Set cannot overwrite a stored value and a refused VPD command cannot replace or lose the page; the digest after a refusal is bit-identical to the digest before it.
+- **Unknown operations** are refused whole with state kept.
+
+### 5. The twin and the DUT
+
+The Python twin (`nvme_mi_model.py`) implements the contract directly: the OACS gate, NMIMT and direction decoding, per-opcode NMD validation, length bounds and reply caps, configuration and VPD state, the poll counter, and the digest mix over OACS bit, configuration values and valid mask, VPD summary and poll count so refusal atomicity is checkable on every operation. It emits a trace of directed clean operations, fault operations, and a seeded stress sequence, plus a SystemVerilog include file replaying the same operations. The synthesizable DUT (`tb_dut_nvme_mi.sv`) is the same contract in RTL: one request per clock, combinational NMIMT/direction/NMD decode and length arithmetic, validation before any register moves, registered status and summary value, and the identical digest so a simulation replay compares status, value and digest on every operation. The formal harness (`tb_formal_nvme_mi.sv`, simulation-only assertions staged for SymbiYosys) asserts the invariants that define the command pair: any refused command keeps the digest whole, so stored configuration and VPD survive a malformed Send or Receive; with OACS bit 6 clear, Send and Receive are refused status `1`; NMIMT other than `1h` is refused; a direction mismatch is refused; a successful command never returns more than 512 bytes; unknown operations are refused whole. Cover points require a Configuration Set, a Configuration Get, a VPD Write, a VPD Read, a health poll and a reset, so a vacuous proof over an unreachable corner cannot pass silently.
+
+### 6. Worked example: data structure, health, configuration, VPD, reset
+
+Start with the twin controller untouched, OACS bit 6 set. Read NVMe-MI Data Structure (`00h`, Receive) with selectors 0, 1 and 2 returns 64, 16 and a capped 64 bytes, the last with broadcast NSID and data length 4096. Subsystem and Controller Health Status Polls (`01h`, `02h`) return 32 bytes each and bump the poll counter, as does a second subsystem poll at data length 8 returning 8 bytes. Configuration identifiers `01h` to `04h` are set to `11h`, `22h`, `33h` and `44h` by Configuration Set on Send and read back by Configuration Get on Receive; identifier `02h` is then overwritten with `99h`, and a Get of identifier `01h` still returns `11h` — one identifier's Set never disturbs another. VPD shows the direction pair working as complete commands: a 256-byte VPD Write on Send (NMD1 256, matching the sourced example shape) is read back in full by VPD Read on Receive, read again at 100 bytes returning a 100-byte prefix, and read a third time at 512 returning the whole 256-byte page, because reading does not consume VPD. A 4096-byte VPD Write overwrites the page with the capped 512-byte summary, which the next Read returns. Reset clears the poll counter after another health poll, and Configuration Get and VPD Read afterwards return the same stored values — persistence across reset is the twin's labelled rule. Power does the same. The OACS bit is toggled off and back on by the twin config op. Minimum length: a 1-byte VPD Write is read back at 1 byte, and a data-structure read at data length 1 returns 1 byte. The fault sequence is the mirror image: NMIMT `0h`, `2h`, `3h`, `4h`, `5h` and `Fh` refused; direction mismatches (Send carrying `00h` or `05h`, Receive carrying `03h` or `06h`) refused; unimplemented MI opcodes `07h`, `0Dh` and `FFh` refused; bad NMD fields (selector 3, nonzero NMD1 on a data-structure read or health poll, configuration identifier 0 or 5, a configuration value above a byte, VPD NMD0 nonzero, VPD NMD1 not equal to data length on Write or Read) refused; data length 0 and 4097 refused; NSID 1 and NSID 2 refused; reserved aux bits on Send and on Receive refused; an unknown operation refused. With the OACS bit cleared, a Configuration Set Send and a VPD Read Receive are both refused status `1`, then the bit is restored. Finally the atomicity proof in miniature: configuration identifier `03h` is set to `5Ch` and a 128-byte VPD page is written, a refused Configuration Set (identifier 9) must not overwrite the stored value, a refused VPD Write carried on Receive must not replace the page, and clean Get and Read commands return the original `5Ch` and the original 128-byte page with its original tag — the digest after each refusal is bit-identical to the digest before it.
+
+### 7. Verification results — and what is not claimed
+
+The Python twin ran 35 clean, 40 fault and 90 stress (seed 570) operations, 165 in total. An independent checker (`nvme_mi_checker.py`, a dict/set replay sharing no code with the twin) replayed all 165 records with 0 violations, and a digit-mutation sweep over status, value, valid mask, OACS bit and digest caught 24480 of 24480 mutations. The synthesizable DUT, simulation replay (`tb_sim_nvme_mi.sv` with the generated `nvme_mi_ops.inc`) and formal harness are staged alongside the twin, but Icarus Verilog, Verilator, SBY and Yosys are all absent in this environment, so no RTL replay, lint or formal verdict is claimed for this topic — the SymbiYosys harness is staged at depth 40 (`tb_nvme_mi.sby`, `run_sby_nvme_mi.sh`) as the proof obligation, honestly labelled as unrun here, and the verified evidence is the twin against its independent checker.
+
+### 8. Pitfalls
+
+- **Issuing the commands without checking OACS bit 6.** NVMe-MI Send/Receive support is advertised, not universal. A host that assumes the pair, or a model that implements it unconditionally, turns a clean absence into a management-protocol-looking failure. Check the gate first; refuse cleanly when it is clear.
+- **Treating Send as staging a reply for Receive.** Each NVMe-MI Send or Receive executes one complete management command in its own direction; there is no pending reply for the other Admin opcode to collect. A model with a staged-reply buffer will accept direction-swapped commands and lose persistent data such as VPD after one read.
+- **Swapping the direction.** VPD Read and Configuration Get return data and belong on Receive; VPD Write and Configuration Set send data and belong on Send, exactly as the nvme-cli examples show. Accepting either MI opcode on either Admin opcode hides host bugs and executes writes the host framed as reads.
+- **Ignoring NMIMT.** NMIMT selects the command set — Control Primitive, NVMe-MI Command, NVMe Admin Command, PCIe Command, with reserved values between them. A model that runs MI opcodes under any NMIMT answers management commands that were addressed to a different command set; the twin implements `1h` and refuses the rest, keeping sourced-but-unimplemented distinct from reserved.
+- **Inventing fields the sources do not name.** The sourced selection fields are the MI opcode, NMIMT, NMD0 and NMD1; no NMISP field is sourced for this pair. Modelling an unsourced field teaches the next reader — or the next model trained on this corpus — a command shape that does not exist. Leave it out and say so.
+- **Letting stray NMD0/NMD1 values slide.** The management request dwords mean something per MI opcode; a value the selected opcode does not accept means the host addressed a different operation than it thinks. Ignoring the dwords executes a management command nobody asked for; the twin refuses them whole.
+- **Consuming VPD on read.** VPD is persistent product data, not a one-shot reply. A model that clears the page after a Read, or after a short read, loses data the host can legitimately re-read; the twin returns prefixes and keeps the page until the next Write.
+- **Refusing after state has moved.** A refused Configuration Set that overwrites the stored value, or a refused VPD Write that replaces the page, destroys good management state with a malformed command. Validate first, move registers only on acceptance, and prove it with the digest.
+- **Inventing the controller.** The sources state NVMe-MI Send Admin opcode `1Dh` and NVMe-MI Receive Admin opcode `1Eh` with OACS bit 6 indicating NVMe-MI Send and Receive support; nvme-cli fields `--opcode` (mandatory MI opcode), `--namespace-id`, `--data-len`, `--nmimt`, `--nmd0`, `--nmd1` and `--input-file` on Send, with VPD read as Receive MI opcode 5 and VPD write as Send MI opcode 6, both at NMIMT 1, NMD0 0, NMD1 `0x100`, data length 256; NMIMT `0h` Control Primitive, `1h` NVMe-MI Command, `2h` NVMe Admin Command, `3h` Reserved, `4h` PCIe Command, `5h` to `Fh` Reserved; MI opcodes `00h` Read NVMe-MI Data Structure, `01h` NVM Subsystem Health Status Poll, `02h` Controller Health Status Poll, `03h` Configuration Set, `04h` Configuration Get, `05h` VPD Read, `06h` VPD Write; and configuration identifiers `01h` SMBus/I2C Frequency, `02h` Health Status Change, `03h` MCTP Transmission Unit Size, `04h` Asynchronous Event; the twin's NMIMT-`1h`-only subset, seven-opcode direction table, NMD validation, length bounds and reply caps, NSID and reserved-field refusals, configuration/VPD/poll state and persistence split, summary encoding, status codes and RESET/POWER/SET_OACS operations are labelled abstractions, not specification facts.
+
+### Summary
+
+Formal NVMe-MI Send/Receive verification (Admin opcodes `1Dh`/`1Eh`) is proving the in-band tunnel that carries NVMe management commands through ordinary Admin commands: sourced as NVMe-MI Send opcode `1Dh` and NVMe-MI Receive opcode `1Eh` gated by OACS bit 6, with nvme-cli fields `--opcode` (mandatory MI opcode), `--namespace-id`, `--data-len`, `--nmimt`, `--nmd0`, `--nmd1` and `--input-file` on Send, VPD read issued as Receive MI opcode 5 and VPD write as Send MI opcode 6 (both NMIMT 1, NMD0 0, NMD1 `0x100`, data length 256), NMIMT assignments `0h` Control Primitive, `1h` NVMe-MI Command, `2h` NVMe Admin Command, `3h` Reserved, `4h` PCIe Command and `5h` to `Fh` Reserved, MI opcodes `00h` Read NVMe-MI Data Structure, `01h`/`02h` health status polls, `03h` Configuration Set, `04h` Configuration Get, `05h` VPD Read and `06h` VPD Write, and configuration identifiers `01h` to `04h`, with no NMISP field sourced or modelled, proved here under labelled twin rules (NMIMT `1h` only, fixed Send/Receive direction per MI opcode with each Admin command executing one complete MI command, per-opcode NMD0/NMD1 validation, length bounds with capped replies, configuration values written per identifier, a VPD page replaced by Write and never consumed by Read, a volatile poll counter cleared by reset/power while configuration and VPD persist, and a digest over OACS bit, configuration state, VPD summary and poll count making acceptance, refusal and persistence observable) by a Python twin and an independent dict/set checker with a full digit-mutation sweep over 165 operations, with the synthesizable DUT, simulation replay and depth-40 SBY harness staged and their verdicts honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVMe-MI Send Admin opcode `1Dh`, NVMe-MI Receive Admin opcode `1Eh` — Admin command opcode assignments.
+- OACS bit 6 indicating NVMe-MI Send and Receive support — Identify Controller OACS field as decoded by nvme-cli.
+- Fields `--opcode` (mandatory NVMe-MI opcode), `--namespace-id`, `--data-len`, `--nmimt`, `--nmd0`, `--nmd1`, `--input-file` on Send; VPD read example Receive MI opcode 5, NMIMT 1, NMD0 0, NMD1 `0x100`, data length 256; VPD write example Send MI opcode 6, NMIMT 1, NMD0 0, NMD1 `0x100`, data length 256, input file — nvme-cli `nvme-mi send` / `nvme-mi recv` documentation.
+- NMIMT `0h` Control Primitive, `1h` NVMe-MI Command, `2h` NVMe Admin Command, `3h` Reserved, `4h` PCIe Command, `5h` to `Fh` Reserved — NVMe-MI message header definition.
+- MI opcodes `00h` Read NVMe-MI Data Structure, `01h` NVM Subsystem Health Status Poll, `02h` Controller Health Status Poll, `03h` Configuration Set, `04h` Configuration Get, `05h` VPD Read, `06h` VPD Write — standard NVMe-MI command opcodes.
+- Configuration identifiers `01h` SMBus/I2C Frequency, `02h` Health Status Change, `03h` MCTP Transmission Unit Size, `04h` Asynchronous Event — NVMe-MI Configuration Get/Set definitions.
+
+### Code
+
+```systemverilog
+<!-- NVME-MI-VERBATIM:tb_formal_nvme_mi.sv -->
+```
+
+```systemverilog
+<!-- NVME-MI-VERBATIM:tb_nvme_mi.sby -->
+```
+
+```sh
+<!-- NVME-MI-VERBATIM:run_sby_nvme_mi.sh -->
+```
+
+```python
+<!-- NVME-MI-VERBATIM:nvme_mi_model.py -->
+```
+
+```python
+<!-- NVME-MI-VERBATIM:nvme_mi_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-MI-VERBATIM:tb_dut_nvme_mi.sv -->
+```
+
+```systemverilog
+<!-- NVME-MI-VERBATIM:tb_sim_nvme_mi.sv -->
+```
+
+## Formal NVMe Virtualization Management verification — proving the Virtualization Management command (Admin opcode 1Ch), controller resource assignment, and the testbench for proving virtualization resource control with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Virtualization Management verification · Date: 2026-12-13*
+
+### 1. What it is, and when you reach for it
+
+Virtualization Management (Admin opcode `1Ch`) is how a primary controller carves its queue and interrupt hardware between itself and its secondary controllers — the controllers a hypervisor hands to guests, typically as SR-IOV Virtual Functions. The command does three things: it sets how many Flexible Resources the primary keeps for itself, it assigns Flexible Resources to a secondary controller, and it moves a secondary controller between the Online state, where a host may use it, and the Offline state, where it may not. Two resource types move: a Virtual Queue (VQ) Resource manages one Submission Queue and one Completion Queue pair, and a Virtual Interrupt (VI) Resource manages one interrupt vector. Everything else — Private Resources — is permanently assigned and never moves. The failure modes are all accounting failures with security flavour: assign a queue pair twice and two guests share hardware queues; let a secondary go Online without an Admin queue pair and an interrupt vector and the guest driver finds a controller that cannot be driven; apply a primary reallocation immediately instead of at the next qualifying reset and the primary's own queue count changes under a running host; or accept an assignment to an Online secondary and rewire a live guest. You reach for this topic when a controller (or a model of one) supports the Virtualization Enhancements capability and you must prove the whole machine: which actions and resource types exist, which controller each action may name, how the flexible pool is conserved across primary and secondaries, what Offline destroys and Online requires, when a primary allocation takes effect, and that a refused command never disturbs any of it.
+
+### 2. The command shape, and what is sourced
+
+Virtualization Management is Admin opcode `1Ch`, supported by primary controllers that support the Virtualization Enhancements capability; OACS bit 7 set in Identify Controller means the controller supports the Virtualization Management command. The command uses Command Dword 10 and Command Dword 11; all other command-specific fields are reserved. CDW10 carries CNTLID in bits 31:16 (the controller whose resources are to be modified), RT in bits 10:08 (`000b` VQ Resources, `001b` VI Resources, `010b` to `111b` Reserved) and ACT in bits 03:00. CDW11 carries NR in bits 15:00, the number of controller resources to allocate or assign. Completion Dword 0 carries NRM in bits 15:00 for the Primary Controller Flexible Allocation and Secondary Controller Assign actions — the number of resources actually allocated or assigned, which may be smaller or larger than NR, so a host must read NRM rather than assume NR landed. Discovery is through Identify: Primary Controller Capabilities (CNS `14h`) reports CNTLID, PORTID, CRT (bit 0 VQ supported, bit 1 VI supported), and per resource type the flexible total, flexible assigned to secondaries, flexible allocated to primary, private total, flexible secondary maximum and preferred granularity — VQFRT, VQRFA, VQRFAP, VQPRT, VQFRSM, VQGRAN and VIFRT, VIRFA, VIRFAP, VIPRT, VIFRSM, VIGRAN. The Secondary Controller List (CNS `15h`) reports up to 127 entries with SCID, PCID, SCS (bit 0 set means Online), VFN, NVQ and NVI. Host tooling mirrors the fields directly: nvme-cli `virt-mgmt` takes `--cntlid`, `--rt`, `--nr` and `--act`, and the usual bring-up assigns VQ then VI with ACT `8h` and onlines with ACT `9h`, offlining with ACT `7h`.
+
+| ACT | Name | CNTLID must name | Effect |
+| --- | --- | --- | --- |
+| `0h` | Reserved | — | — |
+| `1h` | Primary Controller Flexible Allocation | This primary controller | Set flexible allocation effective after the next Controller Level Reset other than a Controller Reset; persistent across power cycles and resets |
+| `2h` to `6h` | Reserved | — | — |
+| `7h` | Secondary Controller Offline | A secondary of this primary | Place Offline and remove all Flexible Resources |
+| `8h` | Secondary Controller Assign | A secondary of this primary | Assign NR resources of type RT; secondary must be Offline |
+| `9h` | Secondary Controller Online | A secondary of this primary | Place Online if configured appropriately and the primary is enabled |
+| `Ah` to `Fh` | Reserved | — | — |
+
+| Status | Name | Raised when |
+| --- | --- | --- |
+| `1Fh` | Invalid Controller Identifier | CNTLID does not correspond to the controller the action requires |
+| `20h` | Invalid Secondary Controller State | The action is invalid for the secondary's current state (assign while not Offline; Online when not configured appropriately or primary not enabled) |
+| `21h` | Invalid Number of Controller Resources | NR exceeds a bound such as the flexible total or the secondary maximum |
+| `22h` | Invalid Resource Identifier | The requested range does not exist, is a Private Resource, or is currently in use (NR beyond the remaining available flexible resources) |
+
+### 3. The twin state
+
+The twin is a labelled abstraction with one primary controller (CNTLID 0) and three secondary controllers (CNTLID 1, 2 and 3). The flexible pools are VQFRT 16 VQ Resources and VIFRT 8 VI Resources; the secondary maxima are VQFRSM 8 and VIFRSM 4; preferred granularity is 1, so NRM always equals NR in the twin even though the specification allows NRM to differ. The primary starts with a current flexible allocation of 4 VQ and 2 VI and a pending allocation of the same, so 12 VQ and 6 VI are initially assignable to secondaries. Each secondary holds an assigned VQ count, an assigned VI count and an Online bit, all starting at zero and Offline. Two configuration bits complete the state: the OACS bit 7 support flag and a primary-enabled flag, both starting set. A digest mixes the OACS and enabled bits, the Online mask, primary current and pending allocations for both resource types, and each secondary's NVQ, NVI and Online bit, so acceptance, refusal and reset behaviour are all observable on every operation. Twin operations beside the command itself model the events the specification describes: CLR_OTHER (a Controller Level Reset other than a Controller Reset), CTRL_RESET (a Controller Reset), POWER (a power cycle), SET_OACS and SET_ENABLED. Assign sets the absolute assigned count for that secondary and resource type in the twin — reassigning replaces, it does not add — and ACT `7h` and `9h` ignore NR and return completion Dword 0 of 0, since NRM is defined only for ACT `1h` and `8h`.
+
+### 4. The contract, rule by rule
+
+- **Support gate first.** With OACS bit 7 clear the command is refused whole (twin status `1`, the invalid-opcode form) before any field is examined. Virtualization Management support is advertised, not universal, and only a primary controller with the Virtualization Enhancements capability supports it.
+- **Reserved encodings refuse.** ACT `0h`, `2h` to `6h` and `Ah` to `Fh` are Reserved, and RT `010b` to `111b` is Reserved; the twin refuses them with status `2` (its invalid-field form), as it does a nonzero NSID other than broadcast and nonzero reserved aux bits. A reserved ACT is not a no-op and a reserved RT is not VQ.
+- **CNTLID is action-scoped.** ACT `1h` must name this primary controller; ACT `7h`, `8h` and `9h` must name a secondary controller associated with this primary. Anything else — a secondary named by ACT `1h`, the primary named by ACT `8h`, an unknown identifier — is `1Fh` Invalid Controller Identifier, with no state change.
+- **Primary allocation is pending, then persistent.** ACT `1h` sets the number of Flexible Resources allocated to the primary following the next Controller Level Reset other than a Controller Reset, and the value persists across power cycles and resets. In the twin, CLR_OTHER and POWER apply the pending allocation as current, while CTRL_RESET deliberately does not — the distinction the specification draws. Until it applies, secondary assignment room is computed against the current primary allocation, not the pending one.
+- **Pool conservation.** For each resource type, primary current allocation plus the sum assigned to secondaries never exceeds the flexible total. ACT `1h` with NR above the flexible total is `21h`; ACT `1h` whose NR plus what secondaries already hold exceeds the total is `22h`, the currently-in-use case. ACT `8h` with NR above the secondary maximum is `21h`; ACT `8h` beyond the remaining available flexible resources — total minus primary current minus other secondaries' assignments — is `22h`. Private Resources are never part of this arithmetic.
+- **Assign only while Offline.** A secondary controller only supports having Flexible Resources assigned or removed in the Offline state. ACT `8h` to an Online secondary is `20h` Invalid Secondary Controller State, however reasonable NR looks.
+- **Offline strips everything.** ACT `7h` places the secondary Offline and removes all Flexible Resources — both VQ and VI counts return to zero. In the twin it is idempotent on an already-Offline secondary. Namespace attach and detach operations, by contrast, persist across an Offline transition; only Flexible Resources are removed.
+- **Online has a floor.** A secondary cannot transition Online until VQ Resources for an Admin Queue and one or more I/O Queues are assigned (minimum two VQ) and, where VI Resources are supported, a VI Resource for interrupt vector 0 is assigned (minimum one VI). Online with less, Online while the primary is not enabled, and in the twin Online while already Online, are all `20h`. The recommended host procedure is Offline, assign VQ and VI, Controller Level Reset the secondary, then Online.
+- **Resets offline the secondaries.** If the primary is disabled or undergoes a Controller Level Reset, its secondaries implicitly transition Offline and lose their Flexible Resources; the twin applies that to CLR_OTHER, CTRL_RESET and POWER alike, differing only in whether the pending primary allocation takes effect.
+- **NRM is the truth.** For ACT `1h` and `8h`, completion Dword 0 NRM reports what was actually allocated or assigned and may be smaller or larger than NR (granularity is the usual reason). The twin's granularity of 1 makes NRM equal NR, and the formal harness asserts exactly that twin equality — a real controller must be checked against its reported granularity instead.
+- **Refusal atomicity.** Every refusal — gate, reserved field, wrong CNTLID, wrong state, bad number, exhausted pool — leaves primary allocations, secondary assignments, Online bits and configuration bit-identical. Validation completes before any register moves, and the digest proves it operation by operation.
+
+### 5. The twin and the DUT
+
+The Python twin (`nvme_virt_model.py`) implements the contract directly: the OACS gate, ACT/RT decoding, CNTLID scoping, pool arithmetic per resource type, Offline/Online state rules, pending-versus-current primary allocation across the three reset flavours, and the digest over configuration, Online mask, primary allocations and secondary assignments. It emits a trace of directed clean operations, fault operations and a seeded stress sequence, plus a SystemVerilog include file replaying the same operations. The synthesizable DUT (`tb_dut_nvme_virt.sv`) is the same contract in RTL: one request per clock, combinational ACT/RT/CNTLID decode and pool-room arithmetic, validation before any register moves, registered status and completion value, and the identical digest so a simulation replay compares status, value and digest on every operation. The formal harness (`tb_formal_nvme_virt.sv`, simulation-only assertions staged for SymbiYosys) asserts the invariants that define the command: any refusal keeps the digest whole; OACS bit 7 clear refuses status `1`; reserved ACT or RT refuses status `2`; a CNTLID that does not match the action refuses `1Fh`; assign to an Online secondary is refused; successful ACT `1h`/`8h` returns NRM equal to NR under the twin granularity; a successful Offline clears that secondary's Online bit; unknown twin operations refuse whole.
+
+### 6. Worked example: carve, online, reallocate, reset
+
+Start with the twin primary holding 4 VQ and 2 VI flexible, secondaries 1 to 3 Offline with nothing. Secondary 1 is assigned 8 VQ and 4 VI (ACT `8h`, RT `000b` then `001b`) and brought Online (ACT `9h`). Secondary 2 takes what remains of the pool — 4 VQ and 2 VI — and goes Online; the pool is now exactly conserved at 16 VQ and 8 VI across primary and secondaries. ACT `1h` restates the primary allocation at 4 VQ and 2 VI. Secondary 2 is taken Offline, which strips its 4 VQ and 2 VI, then reassigned a minimal 2 VQ and 1 VI and brought back Online; secondary 1 gets the same Offline, minimal assign, Online treatment. Now the primary pending allocation grows to 8 VQ and 4 VI, and a Controller Reset follows: secondaries go Offline and lose their resources, but the pending allocation does not apply, so secondary 3 can still be assigned 8 VQ and 4 VI against the current 4/2 primary holding and brought Online. A Controller Level Reset other than a Controller Reset then applies the pending 8/4 as current and offlines secondary 3; secondary 1 is assigned the remaining 8 VQ and 4 VI, brought Online, then taken Offline again. The primary pending allocation shrinks to zero for both types and a power cycle applies it — persistence across power — after which secondaries 1 and 2 split the whole pool at 8 VQ and 4 VI each and both go Online. The fault sequence mirrors it: reserved ACT `0h`, `2h`, `6h`, `Ah`, `Fh` and reserved RT `010b`, `111b` refused; ACT `1h` naming secondary 1, ACT `8h` naming the primary, ACT `7h` naming CNTLID 99 and ACT `9h` naming the primary all `1Fh`; assign to Online secondary 1, Online again on secondary 1, and Online on resourceless secondary 3 all `20h`; assign 9 VQ or 5 VI to secondary 3 (above the secondary maxima) and primary allocation of 17 VQ or 9 VI (above the flexible totals) all `21h`; assign to secondary 3 while the pool is fully in use, and a primary allocation of 1 VQ on top of a fully assigned pool, both `22h`; bad NSID and reserved aux refused; with OACS bit 7 cleared an Offline command is refused status `1` and secondary 1 stays Online; with the primary disabled, secondary 2 can be offlined and assigned but its Online is `20h` until the primary is re-enabled; the Online floor is probed step by step (1 VQ and 0 VI refused, 2 VQ and 0 VI refused, 2 VQ and 1 VI accepted); ACT `7h` and `9h` with NR 999 show NR ignored for those actions; an unknown operation is refused. Finally secondary 1 is offlined, reassigned its full 8 VQ and 4 VI and brought Online, proving the long refusal run never disturbed the pool.
+
+### 7. Verification results — and what is not claimed
+
+The Python twin ran 36 clean, 47 fault and 90 stress (seed 571) operations, 173 in total. An independent checker (`nvme_virt_checker.py`, a dict replay sharing no code with the twin) replayed all 173 records with 0 violations, and a digit-mutation sweep over status, value, mask and digest caught 22068 of 22068 mutations. The synthesizable DUT, simulation replay (`tb_sim_nvme_virt.sv` with the generated `nvme_virt_ops.inc`) and formal harness are staged alongside the twin, but Icarus Verilog, Verilator, SBY and Yosys are all absent in this environment, so no RTL replay, lint or formal verdict is claimed for this topic — the SymbiYosys harness is staged at depth 40 (`tb_nvme_virt.sby`, `run_sby_nvme_virt.sh`) as the proof obligation, honestly labelled as unrun here, and the verified evidence is the twin against its independent checker.
+
+### 8. Pitfalls
+
+- **Issuing the command without checking OACS bit 7.** Virtualization Management is an optional capability of primary controllers with Virtualization Enhancements. A host that assumes it, or a model that implements it unconditionally, turns clean absence into a resource-accounting failure. Check the gate; refuse cleanly when it is clear.
+- **Assigning to an Online secondary.** Flexible Resources are assigned and removed only in the Offline state. Accepting ACT `8h` on a live secondary rewires a running guest's queues and interrupt vectors; the correct answer is `20h`, and the host procedure is Offline, assign, reset the secondary, Online.
+- **Onlining below the floor.** Two VQ Resources (Admin plus at least one I/O queue pair) and one VI Resource (interrupt vector 0) are the minimum for Online where those types are supported. Onlining with less hands the guest a controller it cannot drive; refuse with `20h`.
+- **Applying primary allocation immediately.** ACT `1h` takes effect after the next Controller Level Reset other than a Controller Reset, and persists across power. A model that moves the primary's current allocation at command time — or applies it on a Controller Reset — changes queue counts under a running host and miscomputes assignment room in between.
+- **Trusting NR instead of NRM.** Completion Dword 0 NRM may be smaller or larger than the NR requested, typically at the preferred granularity. A host (or checker) that assumes NR landed will over- or under-count the pool from that command onward.
+- **Breaking pool conservation.** Primary current plus all secondaries assigned must never exceed the flexible total per type, and Private Resources are not in the pool at all. Double-assignment is two guests sharing hardware; the `21h` bound checks and `22h` in-use checks are what stand in the way.
+- **Forgetting what Offline destroys — and what it does not.** Offline removes all Flexible Resources, so a secondary brought back Online needs fresh assignments; but namespace attachment persists across Offline, so detaching namespaces in the model breaks a different contract.
+- **Confusing the status codes.** `1Fh` is the wrong controller, `20h` the wrong state, `21h` a number beyond a bound, `22h` a range that does not exist, is private, or is in use. Collapsing them into one error hides which host bug occurred and fails conformance cases that probe them separately.
+- **Inventing the controller.** The sources state Virtualization Management Admin opcode `1Ch` supported by primary controllers with the Virtualization Enhancements capability, OACS bit 7 indicating support, CDW10 CNTLID bits 31:16, RT bits 10:08 (`000b` VQ, `001b` VI, `010b` to `111b` Reserved) and ACT bits 03:00 (`1h` primary flexible allocation, `7h` secondary Offline, `8h` secondary Assign, `9h` secondary Online, the rest Reserved), CDW11 NR bits 15:00, completion Dword 0 NRM bits 15:00 possibly differing from NR, status `1Fh`, `20h`, `21h` and `22h`, VQ Resources managing one SQ/CQ pair and VI Resources one interrupt vector, Flexible versus Private Resources, assign only while Offline, Offline removing all Flexible Resources, the two-VQ and one-VI Online floor, primary allocation effective after a Controller Level Reset other than a Controller Reset and persistent across power, Identify CNS `14h` Primary Controller Capabilities and CNS `15h` Secondary Controller List with their named fields, and nvme-cli `virt-mgmt` fields `--cntlid`, `--rt`, `--nr`, `--act`; the twin's three secondaries, pool sizes and secondary maxima, granularity-1 NRM equality, absolute assign, ACT `7h`/`9h` NR handling, already-Online refusal, status `1`/`2` twin forms, NSID and reserved-field refusals, and CLR_OTHER, CTRL_RESET, POWER, SET_OACS and SET_ENABLED operations are labelled abstractions, not specification facts.
+
+### Summary
+
+Formal NVMe Virtualization Management verification (Admin opcode `1Ch`) is proving how a primary controller divides its Flexible Resources — VQ Resources (one SQ/CQ pair each, RT `000b`) and VI Resources (one interrupt vector each, RT `001b`) — between itself and its secondary controllers: sourced as opcode `1Ch` gated by OACS bit 7 on primary controllers with the Virtualization Enhancements capability, CDW10 CNTLID/RT/ACT with ACT `1h` primary flexible allocation, `7h` secondary Offline, `8h` secondary Assign and `9h` secondary Online, CDW11 NR, completion NRM that may differ from NR, command-specific status `1Fh` Invalid Controller Identifier, `20h` Invalid Secondary Controller State, `21h` Invalid Number of Controller Resources and `22h` Invalid Resource Identifier, discovery through Identify CNS `14h` Primary Controller Capabilities and CNS `15h` Secondary Controller List, assign only while Offline, Offline removing all Flexible Resources, an Online floor of two VQ and one VI, and primary allocation effective after a Controller Level Reset other than a Controller Reset and persistent across power, proved here under labelled twin rules (primary CNTLID 0 with secondaries 1 to 3, flexible totals 16 VQ and 8 VI, secondary maxima 8 and 4, granularity 1 so NRM equals NR, absolute assign, pool conservation against the primary's current allocation, and a digest over configuration, Online mask, primary current and pending allocations and secondary assignments making acceptance, refusal and reset flavour observable) by a Python twin and an independent dict checker with a full digit-mutation sweep over 173 operations, with the synthesizable DUT, simulation replay and depth-40 SBY harness staged and their verdicts honestly not claimed where the tools are absent.
+
+### Sources
+
+- Virtualization Management Admin opcode `1Ch`; supported by primary controllers with the Virtualization Enhancements capability; functions (primary flexible allocation, secondary assign, Online/Offline); CDW10 CNTLID 31:16, RT 10:08 (`000b` VQ, `001b` VI, `010b` to `111b` Reserved), ACT 03:00 (`1h`, `7h`, `8h`, `9h`, rest Reserved); CDW11 NR 15:00; completion Dword 0 NRM 15:00 possibly differing from NR; status `1Fh`, `20h`, `21h`, `22h` — NVMe Base Specification 2.0d section 5.28.
+- OACS bit 7 indicating Virtualization Management support — NVMe Base Specification 2.0d Identify Controller OACS field.
+- VQ Resource (one SQ and one CQ), VI Resource (one interrupt vector, MSI-X in this revision), Flexible versus Private Resources, assign only while Offline, Offline removes all Flexible Resources, Online floor of two VQ and one VI, primary allocation after a Controller Level Reset other than a Controller Reset and persistent across power, implicit Offline on primary disable/reset/shutdown, recommended Offline-assign-reset-Online procedure — NVMe Base Specification 2.0d section 8.26.
+- Primary Controller Capabilities (CNS `14h`): CNTLID, PORTID, CRT, VQFRT, VQRFA, VQRFAP, VQPRT, VQFRSM, VQGRAN, VIFRT, VIRFA, VIRFAP, VIPRT, VIFRSM, VIGRAN; Secondary Controller List (CNS `15h`): SCID, PCID, SCS, VFN, NVQ, NVI, up to 127 entries — NVMe Base Specification 2.0d Figure 282 and Figure 283/284.
+- Fields `--cntlid`, `--rt`, `--nr`, `--act` and the assign-then-online usage shape — nvme-cli `virt-mgmt` documentation; libnvme `nvme_virtual_mgmt` description of the three command functions.
+
+### Code
+
+```systemverilog
+<!-- NVME-VIRT-VERBATIM:tb_formal_nvme_virt.sv -->
+```
+
+```systemverilog
+<!-- NVME-VIRT-VERBATIM:tb_nvme_virt.sby -->
+```
+
+```sh
+<!-- NVME-VIRT-VERBATIM:run_sby_nvme_virt.sh -->
+```
+
+```python
+<!-- NVME-VIRT-VERBATIM:nvme_virt_model.py -->
+```
+
+```python
+<!-- NVME-VIRT-VERBATIM:nvme_virt_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-VIRT-VERBATIM:tb_dut_nvme_virt.sv -->
+```
+
+```systemverilog
+<!-- NVME-VIRT-VERBATIM:tb_sim_nvme_virt.sv -->
+```
+
+## Formal NVMe Namespace Management verification — proving the Namespace Management command (Admin opcode 0Dh), SEL create/delete, NSZE/NCAP/FLBAS/NSFEAT fields, and the testbench for proving namespace lifecycle with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Namespace Management verification · Date: 2026-12-13*
+
+### 1. What it is, and when you reach for it
+
+Namespace Management (Admin opcode `0Dh`) is the command that brings a namespace into existence and takes it away again: SEL `0h` creates a namespace from a host-specified data structure, SEL `1h` deletes the namespace named by the NSID field. It is deliberately narrower than the whole namespace lifecycle — attachment to controllers is Namespace Attachment (Admin opcode `15h`), formatting an existing namespace is Format NVM (Admin opcode `80h`), and shaping Endurance Groups and NVM Sets is Capacity Management — and this topic proves the command itself: which SEL values exist, which fields the host may specify and which it may not, how size and capacity are charged against the subsystem pool, which LBA format a create may name, what thin provisioning is requested with, and that every refusal leaves the inventory and the capacity ledger exactly as they were. The failure modes are identity and accounting failures: let the host choose the NSID and two provisioning flows collide; charge NSZE instead of NCAP for a thin namespace and the pool drains on paper; accept an unsupported FLBAS and the namespace is born in a format nothing can read; delete an attached namespace out from under a controller, or half-delete it on a refused command, and every later Identify list is a lie. You reach for this topic when a controller advertises Namespace Management and you must prove create and delete as a closed machine, before attachment, format and capacity-management topics build on top of it. An earlier, broader topic in this wiki already proves the full lifecycle including attachment and capacity management; this topic isolates the `0Dh` command shape — SEL, the Create data structure fields, and the NSFEAT readback — so a model learns the command contract without the surrounding machinery.
+
+### 2. The command shape, and what is sourced
+
+Namespace Management is Admin opcode `0Dh`; Identify Controller OACS bit 3 set means Namespace Management and Namespace Attachment are supported. CDW10 SEL in bits 3:0 selects the operation: `0h` Create, `1h` Delete, `2h` to `Fh` Reserved. The NSID field flips meaning with SEL: on Create it is reserved and the host sets it to `0h`, because the controller selects the next available Namespace Identifier and returns it in completion Dword 0; on Delete it names the namespace to delete, which must currently be inactive. A freshly created namespace is allocated but inactive — creation does not attach it to any controller. The Create data structure is 4096 bytes; the host-specified fields are NSZE at bytes 7:0 (total size in logical blocks, based on the formatted LBA size), NCAP at bytes 15:8 (maximum logical blocks that may be allocated at any time, likewise in formatted LBAs), FLBAS at byte 26 (Formatted LBA Size: bits 3:0 are the low LBA format index, bit 4 is metadata in an extended data LBA, bits 6:5 are the high format index bits), DPS at byte 29 (end-to-end data protection settings) and NMIC at byte 30 (multi-path I/O and namespace sharing capabilities, bit 0 set means the namespace may be shared). Later revisions add fields such as ANAGRPID, NVMSETID, ENDGID, LBSTM and NPHNDLS to the same structure; the twin does not model them. Thin provisioning is requested with NCAP, not with a bit: NCAP below NSZE asks for a thin-provisioned namespace, and a controller that does not support thin provisioning refuses with Thin Provisioning Not Supported. NSFEAT is the trap in the title of this topic: it is not a host-specified Create field at all. NSFEAT is byte 24 of the Identify Namespace data structure, reported by the controller — bit 0 thin provisioning supported for the namespace, bit 1 namespace atomic write unit defined, bit 2 deallocated or unwritten logical block error — while byte 24 of the Create structure is reserved. A testbench that writes NSFEAT into a Create structure is writing a reserved byte, and a checker that expects the created namespace to echo a host-written NSFEAT has the direction of the field backwards: NSFEAT is readback, verified after creation through Identify. Host tooling mirrors the shape: `nvme ns create` takes `--nsze`, `--ncap`, `--flbas`, `--dps` and `--nmic`, and `nvme ns delete` takes the namespace ID.
+
+| SEL | Operation | NSID field | Data structure | Completion Dword 0 |
+| --- | --- | --- | --- | --- |
+| `0h` | Create | Reserved, host sets `0h` | 4096-byte host-specified fields | Allocated NSID |
+| `1h` | Delete | Namespace to delete (inactive) | None | Reserved |
+| `2h` to `Fh` | Reserved | — | — | — |
+
+| Status (SCT `1h`) | Name | Raised when |
+| --- | --- | --- |
+| `0Ah` | Invalid Format | The LBA format named by FLBAS is not supported |
+| `15h` | Namespace Insufficient Capacity | Creating the namespace requires more free space than is available; the Error Information Log Command Specific Information field gives the total NVM capacity required in bytes |
+| `16h` | Namespace Identifier Unavailable | The number of namespaces supported has been exceeded |
+| `1Bh` | Thin Provisioning Not Supported | NCAP below NSZE on a controller without thin provisioning |
+
+### 3. The twin state
+
+The twin is a labelled abstraction with four NSID slots (NSID 1 to 4), a 32 MiB capacity pool, and two LBA formats: FLBAS format index 0 is 512-byte LBAs and index 1 is 4096-byte LBAs. Each slot holds an attached bit (for the single twin controller), NSZE, NCAP, FLBAS, DPS, NMIC, the derived NSFEAT readback byte, and the capacity charged. Capacity is charged as NCAP multiplied by the formatted LBA size — the thin-provisioning accounting rule, so a namespace with NSZE above NCAP is charged for what may be allocated, not for its full logical size. NSFEAT is derived at creation: bit 0 set exactly when NCAP is below NSZE, bit 2 always set in the twin. Two configuration bits complete the state: the OACS bit 3 support flag and a thin-provisioning-supported flag, both starting set. A digest mixes both configuration bits, the free pool, and every slot's existence, attached bit, NSZE, NCAP, FLBAS, DPS, NMIC and NSFEAT, so acceptance, refusal and readback are all observable on every operation. Twin operations beside the command itself model the surrounding lifecycle in miniature: SET_OACS and SET_THIN flip the configuration bits, ATTACH and DETACH move the single-controller attached bit, and IDENTIFY returns a packed readback word (NSFEAT in bits 7:0, FLBAS in bits 15:8, DPS in bits 23:16, NMIC in bits 31:24 with the attached bit at bit 31) so the NSFEAT direction is checked, not just described. Status is reported as a word, SC in bits 7:0 and SCT in bits 15:8, because `15h` with SCT `1h` and a generic code with the same byte are different errors and a scoreboard that compares only the low byte tests neither.
+
+### 4. The contract, rule by rule
+
+- **Support gate first.** With OACS bit 3 clear the command is refused whole (twin status `1`, the invalid-opcode form) before SEL or any field is examined. Namespace Management is advertised, not universal; a host that assumes it turns clean absence into a provisioning failure.
+- **Reserved SEL refuses.** SEL `2h` to `Fh` is Reserved and the twin refuses it with status `2` (its invalid-field form), as it does nonzero reserved aux bits. A reserved SEL is not a no-op and is certainly not a delete.
+- **The controller selects the NSID.** Create with a nonzero NSID field is refused: the host sets `0h` and reads the allocated NSID from completion Dword 0. In the twin allocation is lowest-free, so a deleted NSID is the next one reused; the specification guarantees the controller picks and reports it, so a checker compares against the returned value and the inventory, never against a hardcoded expectation alone.
+- **Size and capacity sanity.** NSZE `0h`, NCAP `0h`, and NCAP above NSZE are refused as invalid fields in the twin, as is an NSZE above the twin cap of 2^20 blocks. NCAP equal to NSZE is a fully provisioned namespace; NCAP below NSZE is the thin-provisioning request.
+- **FLBAS names a real format.** The format index is FLBAS bits 3:0 with bits 6:5 as its high bits, so FLBAS `20h` names format 16, not format 0 with a stray bit. An index the controller does not support is `0Ah` Invalid Format with SCT `1h`. Bit 4, metadata in an extended data LBA, is stored and read back, not folded into the index.
+- **DPS and NMIC are bounded fields.** In the twin DPS above 7 and NMIC bits other than bit 0 are invalid fields. NMIC bit 0 is the sharing capability: it decides later, at attachment time, whether a second controller may attach, so it must round-trip exactly from Create to Identify.
+- **Thin provisioning is NCAP below NSZE.** There is no thin bit to set in the Create structure. With thin provisioning unsupported, NCAP below NSZE is `1Bh` Thin Provisioning Not Supported; with it supported, the namespace is charged NCAP times the LBA size and its NSFEAT bit 0 reads back set.
+- **Capacity is charged, then returned.** A create whose charge exceeds the free pool is `15h` Namespace Insufficient Capacity, and the twin returns the required bytes as the value, mirroring the Error Information Log Command Specific Information field. Delete returns exactly the charged bytes to the pool — no more, no less — so create-delete-create cycles are pool-neutral.
+- **Identifier exhaustion is its own error.** With all four twin slots occupied, a further create is `16h` Namespace Identifier Unavailable, distinct from `15h`: the subsystem may have capacity and still have no identifier to give. The twin checks identifier availability before capacity, and labels that ordering as its own.
+- **Delete names an inactive namespace.** Delete of NSID `0h`, an unallocated NSID, an out-of-range NSID, or the broadcast value is refused (twin status `0Bh`, the invalid-namespace form). Delete of an attached namespace is refused in the twin — detach first — because the namespace must currently be inactive; the slot, its fields and its charge all survive the refusal.
+- **Create does not attach.** A successful create leaves the attached bit clear; only the twin ATTACH operation (standing in for Namespace Attachment, opcode `15h`) sets it, and IDENTIFY readback shows the distinction. I/O to a merely allocated namespace is a different command's error, not this command's success.
+- **NSFEAT is readback.** NSFEAT bit 0 follows the NCAP-versus-NSZE relationship the controller accepted, and the packed IDENTIFY word proves FLBAS, DPS and NMIC round-trip while NSFEAT is derived. Writing byte 24 of the Create structure changes nothing the twin accepts as a field.
+- **Refusal atomicity.** Every refusal — gate, reserved SEL, host-chosen NSID, bad size, bad format, thin unsupported, no identifier, insufficient capacity, bad delete target — leaves slots, fields, attached bits, configuration and the free pool bit-identical. Validation completes before any register moves, and the digest proves it operation by operation.
+
+### 5. The twin and the DUT
+
+The Python twin (`nvme_nsmgmt_model.py`) implements the contract directly: the OACS gate, SEL decoding, Create field validation in a fixed order, FLBAS index extraction, thin-provisioning and capacity accounting, lowest-free NSID allocation, delete with capacity return, the derived NSFEAT byte, and the digest over configuration, free pool and all four slots. It emits a trace of directed clean operations, fault operations and a seeded stress sequence, plus a SystemVerilog include file replaying the same operations. The synthesizable DUT (`tb_dut_nvme_nsmgmt.sv`) is the same contract in RTL: one request per clock, combinational SEL and FLBAS decode and charge arithmetic, validation before any register moves, registered status word and completion value, and the identical digest so a simulation replay compares status, value and digest on every operation. The formal harness (`tb_formal_nvme_nsmgmt.sv`, simulation-only assertions staged for SymbiYosys) asserts the invariants that define the command: any refusal keeps the digest whole; OACS bit 3 clear refuses status `1`; reserved SEL refuses status `2`; Create with a nonzero NSID refuses; an unsupported FLBAS index refuses; a successful Create returns an NSID in 1 to 4 and strictly decreases free capacity; a successful Delete strictly increases it; the free pool never exceeds its size; unknown twin operations refuse whole.
+
+### 6. Worked example: create, thin-create, reuse, exhaust
+
+Start with the twin pool at 32 MiB and no namespaces. A create with NSZE and NCAP both 4096 blocks at FLBAS 1 (4096-byte LBAs) and NMIC 1 charges 16 MiB and returns NSID 1. A second create with NSZE 16384 and NCAP 8192 at FLBAS 0 (512-byte LBAs) is thin — charged 8192 times 512, 4 MiB, not the 8 MiB its NSZE suggests — and returns NSID 2; IDENTIFY on NSID 2 reads NSFEAT `05h` (thin bit and the twin deallocated-error bit), while NSID 1 reads NSFEAT `04h` with FLBAS 1 and NMIC 1 packed above it. NSID 1 is attached, identified again with the attached bit showing, and two more creates fill NSID 3 (2048 blocks at FLBAS 1 with DPS 1, 8 MiB) and NSID 4 (4096 blocks at FLBAS 0, 2 MiB). NSID 1 is detached, NSID 2 deleted, and the next create — 8192 blocks at FLBAS 0 — reuses NSID 2 and charges the same 4 MiB the delete returned. All four namespaces are deleted, the pool is whole again, and a single create of 65536 blocks at FLBAS 0 charges the entire 32 MiB as NSID 1 before attach, detach and delete close the clean sequence. The fault sequence mirrors it: SEL `2h` and `Fh` refused; create with NSID 1, NSZE 0, NCAP 0, NCAP above NSZE and NSZE above the twin cap refused; FLBAS 2 and FLBAS `20h` both `0Ah`; DPS 8, NMIC 2 and reserved aux refused; delete of NSID 0, an unallocated NSID, NSID 99 and the broadcast value all `0Bh`; attach and identify of missing namespaces `0Bh`. Then NSID 1 is created and attached, a second attach refused, delete while attached refused with the namespace intact, detach accepted and a second detach refused. Thin provisioning is switched off and a thin create is `1Bh` while a fully provisioned create succeeds as NSID 2; thin is switched back on, a thin create takes NSID 3, a fourth create fills NSID 4, and a fifth is `16h` Namespace Identifier Unavailable. Deleting NSID 4 frees a slot but not enough capacity, so a 65536-block create is `15h` with 33554432 required bytes reported. OACS bit 3 is cleared and both delete and create are refused at the gate with NSID 1 still allocated; the gate is restored, the three namespaces are deleted, a fresh create returns NSID 1 again, an unknown twin operation is refused, and a final delete leaves the pool exactly whole — proving the long refusal run never disturbed the inventory.
+
+### 7. Verification results — and what is not claimed
+
+The Python twin ran 20 clean, 43 fault and 90 stress (seed 572) operations, 153 in total. An independent checker (`nvme_nsmgmt_checker.py`, a dict replay sharing no code with the twin) replayed all 153 records with 0 violations, and a digit-mutation sweep over status, value and digest caught 17037 of 17037 mutations. The synthesizable DUT, simulation replay (`tb_sim_nvme_nsmgmt.sv` with the generated `nvme_nsmgmt_ops.inc`) and formal harness are staged alongside the twin, but Icarus Verilog, Verilator, SBY and Yosys are all absent in this environment, so no RTL replay, lint or formal verdict is claimed for this topic — the SymbiYosys harness is staged at depth 40 (`tb_nvme_nsmgmt.sby`, `run_sby_nvme_nsmgmt.sh`) as the proof obligation, honestly labelled as unrun here, and the verified evidence is the twin against its independent checker.
+
+### 8. Pitfalls
+
+- **Letting the host choose the NSID.** On Create the NSID field is reserved and set to `0h`; the controller selects the next available identifier and returns it in completion Dword 0. A model that honours a host-supplied NSID, or a host that assumes one, breaks the moment two provisioning flows race.
+- **Writing NSFEAT into the Create structure.** NSFEAT is Identify Namespace byte 24, reported by the controller; byte 24 of the Create structure is reserved. Thin provisioning is requested by NCAP below NSZE, and NSFEAT bit 0 is how the result reads back — the direction of the field is the whole lesson.
+- **Charging NSZE for a thin namespace.** Capacity accounting follows NCAP, the maximum that may be allocated, times the formatted LBA size. Charging NSZE drains the pool on paper, refuses creates that should fit, and makes delete return the wrong number of bytes.
+- **Folding FLBAS bit 4 into the format index, or dropping bits 6:5.** The index is bits 3:0 plus bits 6:5 as high bits; bit 4 is metadata placement. FLBAS `20h` is format 16 and must be `0Ah` on a two-format controller, not format 0.
+- **Confusing `15h` with `16h`.** Insufficient capacity and identifier unavailable are different scarcities with different remedies — free space versus delete a namespace — and `15h` carries the required byte count in the Error Information Log. Collapsing them hides which limit the host hit.
+- **Deleting an attached namespace.** The namespace must currently be inactive; detach first. A delete that succeeds under an attached controller, or half-succeeds and frees capacity while leaving the slot, corrupts every later list and ledger.
+- **Assuming create attaches.** A created namespace is allocated and inactive until Namespace Attachment attaches it. A testbench that issues I/O immediately after create, or a model that marks it active, has skipped a command.
+- **Comparing only the status byte.** `0Ah`, `15h`, `16h` and `1Bh` are command-specific, SCT `1h`; the same bytes with SCT `0h` are generic errors with unrelated meanings. Check SC and SCT together, always.
+- **Inventing the controller.** The sources state Namespace Management Admin opcode `0Dh`, OACS bit 3 advertising Namespace Management and Attachment, CDW10 SEL bits 3:0 (`0h` Create, `1h` Delete, `2h` to `Fh` Reserved), Create NSID reserved with the controller selecting the identifier returned in completion Dword 0, Delete naming an inactive namespace, create not attaching, the 4096-byte Create data structure with NSZE bytes 7:0, NCAP bytes 15:8, FLBAS byte 26, DPS byte 29 and NMIC byte 30, NSZE and NCAP counted in formatted logical blocks, thin provisioning requested by NCAP below NSZE, NSFEAT as Identify Namespace byte 24 with bit 0 thin provisioning, bit 1 atomic write unit and bit 2 deallocated-or-unwritten error, FLBAS index bits 3:0 and 6:5 with bit 4 metadata in an extended data LBA, command-specific status `0Ah`, `15h` with required bytes in the Error Information Log, `16h` and `1Bh`, and `nvme ns create` fields `--nsze`, `--ncap`, `--flbas`, `--dps`, `--nmic`; the twin's four slots, 32 MiB pool, two LBA formats, NCAP-times-LBA-size charging, lowest-free allocation, block cap, DPS and NMIC bounds, identifier-before-capacity ordering, attached-delete and broadcast-delete refusals, NSFEAT bit 2 always set, status `1`/`2`/`0Bh` twin forms, and SET_OACS, SET_THIN, ATTACH, DETACH and IDENTIFY operations are labelled abstractions, not specification facts.
+
+### Summary
+
+Formal NVMe Namespace Management verification (Admin opcode `0Dh`) is proving how a namespace is created and deleted: sourced as opcode `0Dh` gated by OACS bit 3, CDW10 SEL `0h` Create and `1h` Delete with `2h` to `Fh` Reserved, Create NSID reserved with the controller selecting the identifier returned in completion Dword 0, Delete naming a currently inactive namespace, creation allocating without attaching, the 4096-byte Create data structure carrying NSZE, NCAP, FLBAS, DPS and NMIC in formatted logical blocks, thin provisioning requested by NCAP below NSZE, NSFEAT as controller-reported Identify byte 24 readback rather than a host-written field, and command-specific status `0Ah` Invalid Format, `15h` Namespace Insufficient Capacity, `16h` Namespace Identifier Unavailable and `1Bh` Thin Provisioning Not Supported, proved here under labelled twin rules (four NSID slots, a 32 MiB pool charged NCAP times LBA size across 512-byte and 4096-byte formats, lowest-free NSID reuse, derived NSFEAT, status words carrying SC and SCT, and a digest over configuration, free pool and every slot making acceptance, refusal and readback observable) by a Python twin and an independent dict checker with a full digit-mutation sweep over 153 operations, with the synthesizable DUT, simulation replay and depth-40 SBY harness staged and their verdicts honestly not claimed where the tools are absent.
+
+### Sources
+
+- Namespace Management Admin opcode `0Dh`, Namespace Attachment `15h`; opcode table and queue context — NVMe Base Specification Admin command set; Microsoft StorNVMe command-set support table (`Dh` Namespace Management, `15h` Namespace Attachment).
+- OACS bit 3 indicating Namespace Management and Namespace Attachment support — NVMe Base Specification Identify Controller OACS field; nvme-cli `id-ctrl` human-readable OACS decode.
+- SEL `0h` Create / `1h` Delete in CDW10 bits 3:0, Create NSID reserved with controller-selected identifier in completion Dword 0, Delete of an inactive namespace, create allocating without attaching — NVMe Base Specification Namespace Management command, as recorded in this wiki's earlier namespace-management topic and the FreeBSD `nvmecontrol ns create` / `ns delete` manual page (delete requires currently inactive).
+- Create data structure fields NSZE, NCAP, FLBAS at byte 26, DPS, NMIC, ANAGRPID, NVMSETID, ENDGID, LBSTM, NPHNDLS and placement handles, with NSZE/NCAP counted in formatted logical blocks — libnvme `struct nvme_ns_mgmt_host_sw_specified` manual page.
+- Identify Namespace layout NSZE, NCAP, NUSE, NSFEAT byte 24, NLBAF, FLBAS, DPS, NMIC; NCAP at most NSZE under thin provisioning — libnvme `struct nvme_id_ns` manual page; Microsoft `NVME_IDENTIFY_NAMESPACE_DATA` documentation.
+- Command-specific status names and meanings for Namespace Insufficient Capacity (required bytes in the Error Information Log), Namespace Identifier Unavailable and Thin Provisioning Not Supported, in SCT `1h` sequence with `17h` reserved — libnvme `enum nvme_status_field` manual page; Microsoft `NVME_STATUS_COMMAND_SPECIFIC_CODES` documentation.
+- Fields `--nsze`, `--ncap`, `--flbas`, `--dps`, `--nmic`, `--anagrp-id`, `--nvmset-id`, `--csi` — nvme-cli `nvme-ns-create` manual page.
+
+### Code
+
+```systemverilog
+<!-- NVME-NSMGMT-VERBATIM:tb_formal_nvme_nsmgmt.sv -->
+```
+
+```systemverilog
+<!-- NVME-NSMGMT-VERBATIM:tb_nvme_nsmgmt.sby -->
+```
+
+```sh
+<!-- NVME-NSMGMT-VERBATIM:run_sby_nvme_nsmgmt.sh -->
+```
+
+```python
+<!-- NVME-NSMGMT-VERBATIM:nvme_nsmgmt_model.py -->
+```
+
+```python
+<!-- NVME-NSMGMT-VERBATIM:nvme_nsmgmt_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-NSMGMT-VERBATIM:tb_dut_nvme_nsmgmt.sv -->
+```
+
+```systemverilog
+<!-- NVME-NSMGMT-VERBATIM:tb_sim_nvme_nsmgmt.sv -->
+```
+
+## Formal NVMe Namespace Attachment verification — proving the Namespace Attachment command (Admin opcode 15h), SEL attach/detach, controller list, NMIC sharing, and the testbench for proving namespace attachment with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Namespace Attachment verification · Date: 2026-12-13*
+
+### 1. What it is, and when you reach for it
+
+Namespace Attachment (Admin opcode `15h`) is the command that makes an allocated namespace reachable: SEL `0h` attaches the namespace named by the NSID field to every controller in a Controller List data structure, SEL `1h` detaches it from them. It is the second half of the pair the previous topic started — Namespace Management (`0Dh`) creates and deletes, Attachment connects and disconnects — and creation alone attaches nothing: a namespace must be attached to a controller before I/O commands may be directed to it through that controller. The failure modes are visibility failures. Attach a private namespace to a second controller and two hosts mount what was promised to one; apply half a controller list and the subsystem's idea of who can see the namespace diverges from every host's; detach a controller that was never attached, or report success for an attach that changed nothing, and the Identify lists that provisioning software trusts become lies. You reach for this topic when a controller advertises Namespace Management and Attachment and you must prove attach and detach as a closed machine — which SEL values exist, what a valid controller list is, how the NMIC sharing capability set at creation constrains every later attach, and that every refusal leaves the attachment map exactly as it was.
+
+### 2. The command shape, and what is sourced
+
+Namespace Attachment is Admin opcode `15h`; Identify Controller OACS bit 3 set means Namespace Management and Namespace Attachment are supported. CDW10 SEL in bits 3:0 selects the operation: `0h` Controller Attach, `1h` Controller Detach, `2h` to `Fh` Reserved. The NSID field names the namespace, and the data structure is a Controller List: a number-of-identifiers count followed by 16-bit controller identifiers (CNTIDs), up to 2047 identifiers in a 4096-byte list. Host tooling mirrors the shape: `nvme ns attach` takes `--namespace-id` and a comma-separated `--controllers` list (attaching to the command's own controller when no list is given, as in attaching namespace 2 to controllers `21h` and `22h`), and the device argument is the controller character device, not a namespace block device. Whether more than one controller may hold the namespace at once was decided at creation: NMIC bit 0, reported in Identify Namespace, set means the namespace may be a shared namespace accessible by two or more controllers, clear means it is a private namespace that may only be accessed by one controller at a time. Readback is through Identify: CNS `12h` returns the list of controllers attached to a specified namespace, CNS `13h` the list of controllers that exist in the NVM subsystem, both in the same Controller List format. Detaching the last controller makes the namespace inactive again — allocated, but unreachable — which is the state Namespace Management delete requires.
+
+| SEL | Operation | NSID field | Data structure |
+| --- | --- | --- | --- |
+| `0h` | Controller Attach | Namespace to attach | Controller List of CNTIDs |
+| `1h` | Controller Detach | Namespace to detach | Controller List of CNTIDs |
+| `2h` to `Fh` | Reserved | — | — |
+
+| Status (SCT `1h`) | Name | Raised when |
+| --- | --- | --- |
+| `18h` | Namespace Already Attached | A named controller is already attached to the namespace |
+| `19h` | Namespace Is Private | The namespace is private and already attached to one controller |
+| `1Ah` | Namespace Not Attached | A detach names a controller that is not attached |
+| `1Ch` | Controller List Invalid | The controller list provided contains invalid controller identifiers |
+| `27h` | Namespace Attachment Limit Exceeded | Attaching would exceed the maximum number of namespace attachments allowed |
+
+### 3. The twin state
+
+The twin is a labelled abstraction with four NSID slots and four controllers, CNTIDs `21h` to `24h` named by a 4-bit mask. Each slot holds the NMIC sharing bit fixed at allocation and the mask of controllers currently attached. A command names one NSID, a mask of controllers, a declared identifier count, and aux bits standing in for list defects a mask cannot express: aux bit 0 is a duplicate entry in the list, aux bit 1 an entry naming a CNTID that does not exist in the subsystem. Twin operations beside the command model the surrounding lifecycle in miniature: ALLOC and DELETE stand in for Namespace Management create and delete (delete refused while any controller is attached), LIST_ATTACHED and LIST_SUBSYS stand in for Identify CNS `12h` and `13h` readback (packed as mask, count and NMIC, and as the four-controller mask with its count), and SET_OACS flips the support gate. A per-namespace attachment limit of three stands in for the subsystem attachment maximum, and a multi-controller list is applied all-or-nothing in the twin — validation of the whole list completes before any attachment moves, which is labelled as a twin rule rather than claimed as a specification guarantee. A digest mixes the gate and every slot's existence, NMIC bit and attachment mask, so acceptance, refusal and readback are all observable on every operation. Status is reported as a word, SC in bits 7:0 and SCT in bits 15:8, because `18h` with SCT `1h` and a generic code with the same byte are different errors.
+
+### 4. The contract, rule by rule
+
+- **Support gate first.** With OACS bit 3 clear the command is refused whole (twin status `1`, the invalid-opcode form) before SEL, NSID or the list is examined. Attachment is advertised, not universal.
+- **Reserved SEL refuses.** SEL `2h` to `Fh` is Reserved and the twin refuses it with status `2` (its invalid-field form), as it does nonzero reserved aux bits. A reserved SEL is not a detach.
+- **The NSID must name an allocated namespace.** NSID `0h`, an unallocated NSID, an out-of-range NSID, or the broadcast value is refused (twin status `0Bh`, the invalid-namespace form) for both attach and detach. Attachment never creates a namespace.
+- **The controller list is validated whole.** An empty list, a declared count that does not match the identifiers named, a duplicate entry, or an entry naming a nonexistent CNTID is `1Ch` Controller List Invalid, and no attachment moves. The count field is part of the contract, not decoration: a list whose count lies about its contents is invalid even when every identifier in it exists.
+- **Already attached is its own error.** Attach naming any controller already attached to the namespace is `18h` Namespace Already Attached — including a list that mixes an attached controller with fresh ones, where `18h` is reported before the private-namespace check in the twin's labelled ordering. Attach is not idempotent; success must mean something changed.
+- **Private means one controller, ever, at a time.** With NMIC bit 0 clear, an attach that would leave the namespace attached to more than one controller is `19h` Namespace Is Private — whether the second controller arrives in a later command or in the same list as the first. The sharing decision was made at creation and attachment cannot widen it; moving a private namespace means detach first, then attach elsewhere.
+- **Shared still has a ceiling.** With NMIC bit 0 set, several controllers may attach concurrently, but an attach that would exceed the maximum number of attachments is `27h` Namespace Attachment Limit Exceeded. Detaching one controller makes room again; the limit counts current attachments, not history.
+- **Detach names only attached controllers.** Detach naming any controller not attached to the namespace is `1Ah` Namespace Not Attached, and in the twin the whole list is refused — the controllers that were attached stay attached. Detaching the last controller returns the namespace to inactive, the state delete requires.
+- **Readback tells the truth.** LIST_ATTACHED (CNS `12h`) reports exactly the current mask, its count and the NMIC bit; LIST_SUBSYS (CNS `13h`) reports the controllers that exist whether attached or not. After any sequence of accepted and refused commands the two lists must agree with the attachment map, because provisioning software acts on them.
+- **Refusal atomicity.** Every refusal — gate, reserved SEL, bad NSID, invalid list, already attached, private, limit, not attached — leaves every slot's NMIC bit and attachment mask bit-identical. Validation completes before any register moves, and the digest proves it operation by operation.
+
+### 5. The twin and the DUT
+
+The Python twin (`nvme_nsattach_model.py`) implements the contract directly: the OACS gate, SEL decoding, controller-list validation (count, duplicates, unknown CNTIDs), the already-attached, private and limit checks in a fixed order, detach membership checking, and the digest over the gate and all four slots. It emits a trace of directed clean operations, fault operations and a seeded stress sequence, plus a SystemVerilog include file replaying the same operations. The synthesizable DUT (`tb_dut_nvme_nsattach.sv`) is the same contract in RTL: one request per clock, combinational list-validity and population-count checks, validation before any register moves, registered status word and resulting mask, and the identical digest so a simulation replay compares status, value and digest on every operation. The formal harness (`tb_formal_nvme_nsattach.sv`, simulation-only assertions staged for SymbiYosys) asserts the invariants that define the command: any refusal keeps the digest whole; OACS bit 3 clear refuses status `1`; reserved SEL refuses status `2`; a bad controller list refuses whole; a successful attach or detach returns a mask within the four twin controllers and within the attachment limit; unknown twin operations refuse whole.
+
+### 6. Worked example: private move, shared fan-out, limit
+
+Start with no namespaces and LIST_SUBSYS reporting controllers `21h` to `24h`. NSID 1 is allocated private (NMIC 0) and NSID 2 shared (NMIC 1); LIST_ATTACHED on NSID 1 shows an empty mask, because allocation attaches nothing. NSID 1 attaches to `21h`; NSID 2 attaches to `21h` and `22h` in one list, then to `23h` in a second, reaching three concurrent attachments. Detaching `21h` from NSID 2 and re-attaching it shows detach and attach as exact inverses, a single detach list of all three empties NSID 2, and NSID 1 is detached from `21h` and attached to `22h` — the private move, detach first — before both namespaces are detached and deleted. A shared NSID 3 attaches to three controllers in one list and detaches in one list to close the clean sequence. The fault sequence mirrors it: attach of an unallocated NSID, SEL `2h` and `Fh`, NSID `0h`, an out-of-range NSID and the broadcast value all refused; an empty list, a count that lies, a duplicate entry and an unknown CNTID each `1Ch`; reserved aux refused; detach before attach `1Ah`; a private attach naming two controllers `19h`; then NSID 1 attached to `21h`, re-attach `18h`, a mixed list `18h`, a second controller `19h`, delete while attached refused, and a detach list mixing attached and unattached controllers `1Ah` with LIST_ATTACHED proving `21h` survived. NSID 2 attaches to three controllers, a fourth is `27h`, re-attach is `18h`, detach of the unattached fourth is `1Ah`; detaching one makes room and the fourth controller attaches. OACS bit 3 is cleared and both detach and attach are refused at the gate with the map intact; the gate is restored, everything is detached, double-allocation and bad-slot allocation are refused, an unknown twin operation is refused, and both namespaces delete cleanly — proving the long refusal run never disturbed the map.
+
+### 7. Verification results — and what is not claimed
+
+The Python twin ran 23 clean, 40 fault and 90 stress (seed 573) operations, 153 in total. An independent checker (`nvme_nsattach_checker.py`, a dict replay sharing no code with the twin) replayed all 153 records with 0 violations, and a digit-mutation sweep over status, value and digest caught 17352 of 17352 mutations. The synthesizable DUT, simulation replay (`tb_sim_nvme_nsattach.sv` with the generated `nvme_nsattach_ops.inc`) and formal harness are staged alongside the twin, but Icarus Verilog, Verilator, SBY and Yosys are all absent in this environment, so no RTL replay, lint or formal verdict is claimed for this topic — the SymbiYosys harness is staged at depth 40 (`tb_nvme_nsattach.sby`, `run_sby_nvme_nsattach.sh`) as the proof obligation, honestly labelled as unrun here, and the verified evidence is the twin against its independent checker.
+
+### 8. Pitfalls
+
+- **Assuming create attaches.** A created namespace is allocated and inactive until Namespace Attachment attaches it to a controller. I/O through a controller the namespace is not attached to is an error, however fresh the create.
+- **Treating attach as idempotent.** Re-attaching an attached controller is `18h` Namespace Already Attached, not a quiet success. A provisioning flow that retries attach after a timeout must read the CNS `12h` list to learn the truth, not assume either outcome.
+- **Widening a private namespace at attach time.** NMIC bit 0 is fixed at creation; a private namespace attached to one controller refuses a second with `19h`, and naming two controllers in one list from empty is the same violation. Sharing is a creation decision, not an attachment option.
+- **Applying half a controller list.** A list is validated as a whole — count, duplicates, unknown CNTIDs, membership — before attachments move in the twin, and a checker must at minimum prove a refused list changed nothing it can observe through CNS `12h`. Half-applied lists are how two hosts end up believing different things about who owns a namespace.
+- **Confusing `18h`, `19h` and `1Ah`.** Already attached, is private and not attached are three different states with three different remedies — do nothing, detach the holder first, or fix the detach list. Collapsing them into a generic failure hides which one the host hit.
+- **Forgetting the ceiling on shared namespaces.** Shared means two or more, not unbounded: past the attachment maximum the answer is `27h`, and the remedy is detach somewhere, not retry.
+- **Deleting under an attached controller.** Detach every controller first; the namespace must be inactive to delete. A delete that succeeds while attached, or half-succeeds, corrupts every later list.
+- **Comparing only the status byte.** `18h`, `19h`, `1Ah`, `1Ch` and `27h` are command-specific, SCT `1h`; the same bytes with SCT `0h` are generic errors with unrelated meanings. Check SC and SCT together, always.
+- **Inventing the controller.** The sources state Namespace Attachment Admin opcode `15h`, OACS bit 3 advertising Namespace Management and Attachment, CDW10 SEL bits 3:0 (`0h` Controller Attach, `1h` Controller Detach, `2h` to `Fh` Reserved), the NSID field naming the namespace, the Controller List data structure of a count followed by 16-bit CNTIDs up to 2047 in 4096 bytes, NMIC bit 0 set meaning the namespace may be shared by two or more controllers and clear meaning private, Identify CNS `12h` listing controllers attached to a namespace and CNS `13h` listing controllers in the subsystem, a namespace needing attachment before I/O through a controller, command-specific status `18h`, `19h`, `1Ah`, `1Ch` and `27h` with their meanings, and `nvme ns attach` taking `--namespace-id` and `--controllers` against the controller device; the twin's four slots, controllers `21h` to `24h` as a mask, declared-count and duplicate/unknown-entry list defects, attachment limit of three, all-or-nothing list application, already-attached-before-private ordering, broadcast refusal, status `1`/`2`/`0Bh` twin forms, and ALLOC, DELETE, LIST_ATTACHED, LIST_SUBSYS and SET_OACS operations are labelled abstractions, not specification facts.
+
+### Summary
+
+Formal NVMe Namespace Attachment verification (Admin opcode `15h`) is proving how an allocated namespace becomes reachable and unreachable again: sourced as opcode `15h` gated by OACS bit 3, CDW10 SEL `0h` Controller Attach and `1h` Controller Detach with `2h` to `Fh` Reserved, the NSID field naming the namespace, a Controller List data structure carrying a count and 16-bit CNTIDs, NMIC bit 0 deciding at creation whether the namespace may be shared by two or more controllers or is private to one at a time, Identify CNS `12h` and `13h` as the attached and subsystem controller-list readbacks, and command-specific status `18h` Namespace Already Attached, `19h` Namespace Is Private, `1Ah` Namespace Not Attached, `1Ch` Controller List Invalid and `27h` Namespace Attachment Limit Exceeded, proved here under labelled twin rules (four NSID slots, controllers `21h` to `24h` as a mask, declared-count and duplicate/unknown-entry list validation, an attachment limit of three, all-or-nothing list application, status words carrying SC and SCT, and a digest over the gate and every slot making acceptance, refusal and readback observable) by a Python twin and an independent dict checker with a full digit-mutation sweep over 153 operations, with the synthesizable DUT, simulation replay and depth-40 SBY harness staged and their verdicts honestly not claimed where the tools are absent.
+
+### Sources
+
+- Namespace Attachment Admin opcode `15h`, Namespace Management `0Dh`; opcode table and queue context — NVMe Base Specification Admin command set; Microsoft StorNVMe command-set support table (`15h` Namespace Attachment).
+- OACS bit 3 indicating Namespace Management and Namespace Attachment support — NVMe Base Specification Identify Controller OACS field.
+- SEL attach/detach selections — libnvme `enum nvme_ns_attach_sel` manual page (attach and detach selections); FreeBSD `nvmecontrol ns attach` / `ns detach` / `ns attached` / `ns controllers` manual page.
+- Fields `--namespace-id`, `--controllers`, controller device rather than namespace device, attach example namespace 2 to controllers `21h` and `22h` — nvme-cli `nvme-ns-attach` manual page.
+- Private versus shared namespaces, attach/detach as the Attachment command set, creation not attaching — NVM Express, NVMe Namespaces resource page.
+- NMIC bit 0 shared-namespace meaning, private namespace accessible by one controller — Microsoft `NVME_IDENTIFY_NAMESPACE_DATA` documentation.
+- Controller List format, up to 2047 identifiers, CNS `13h` subsystem controller list mandatory with Namespace Management capability — SNIA Swordfish NVMe mapping guide, citing NVMe Base Specification Controller List format and Identify CNS `13h`; CNS `12h` attached-controller list — NVMe Base Specification Identify command.
+- Command-specific status names and meanings for Namespace Already Attached, Namespace Is Private, Namespace Not Attached, Controller List Invalid and Namespace Attachment Limit Exceeded, in SCT `1h` sequence — libnvme `enum nvme_status_field` manual page; Microsoft `NVME_STATUS_COMMAND_SPECIFIC_CODES` documentation.
+
+### Code
+
+```systemverilog
+<!-- NVME-NSATTACH-VERBATIM:tb_formal_nvme_nsattach.sv -->
+```
+
+```systemverilog
+<!-- NVME-NSATTACH-VERBATIM:tb_nvme_nsattach.sby -->
+```
+
+```sh
+<!-- NVME-NSATTACH-VERBATIM:run_sby_nvme_nsattach.sh -->
+```
+
+```python
+<!-- NVME-NSATTACH-VERBATIM:nvme_nsattach_model.py -->
+```
+
+```python
+<!-- NVME-NSATTACH-VERBATIM:nvme_nsattach_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-NSATTACH-VERBATIM:tb_dut_nvme_nsattach.sv -->
+```
+
+```systemverilog
+<!-- NVME-NSATTACH-VERBATIM:tb_sim_nvme_nsattach.sv -->
+```
+
+## Formal NVMe Capacity Management verification — proving the Capacity Management command (Admin opcode 20h), Operation 0h to 4h, Element Identifier, and the testbench for proving Endurance Group and NVM Set capacity allocation with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Capacity Management verification · Date: 2026-12-13*
+
+### 1. What it is, and when you reach for it
+
+Capacity Management (Admin opcode `20h`) is the command that carves an NVM subsystem's capacity into Endurance Groups and NVM Sets — the containers namespaces then live in. It comes in two forms. Fixed Capacity Management selects one of a set of supported configurations, each explicitly allocating Media Units to Endurance Groups and NVM Sets. Variable Capacity Management creates and deletes Endurance Groups and NVM Sets of a host-specified capacity, drawing capacity from a domain into an Endurance Group, then from the Endurance Group into an NVM Set, then (by Namespace Management) from the NVM Set into namespaces. The failure modes are accounting failures with destructive edges: create more capacity than the domain holds and two tenants are promised the same media; delete an Endurance Group and every NVM Set and namespace inside it is deleted with it; select a new fixed configuration over a live one and the media-unit allocation every host relies on changes under it; return an identifier that is already in use and two containers alias. You reach for this topic when a controller advertises either form and you must prove the allocation machine closed — which operations exist, what the Element Identifier means for each one, where capacity is debited and credited, which refusals are Insufficient Capacity versus Identifier Unavailable versus Invalid Field, and that every refusal leaves the capacity map exactly as it was.
+
+### 2. The command shape, and what is sourced
+
+Capacity Management is Admin opcode `20h`. CDW10 carries the whole selector: bits 31:16 Element Identifier, bits 15:04 Reserved, bits 03:00 Operation. CDW11 Capacity Lower and CDW12 Capacity Upper together are the 64-bit capacity in bytes of the Endurance Group or NVM Set to be created, meaningful only for the two create operations and reserved for every other operation. Host tooling mirrors the shape: `nvme capacity-mgmt` takes `--operation`, `--element-id`, `--cap-lower` and `--cap-upper`, and on a successful create the completion queue entry Dword 0 contains the created element identifier, while for other operations it is reserved. Support is advertised in Identify Controller CTRATT: bit 2 NVM Sets, bit 4 Endurance Groups, bit 11 Fixed Capacity Management, bit 12 Variable Capacity Management, bit 13 Delete Endurance Group, bit 14 Delete NVM Set. A controller supporting Capacity Management supports at least one form; Fixed requires the Media Unit Status log page, the Supported Capacity Configuration List log page (LID `11h`, descriptors in ascending Capacity Configuration Identifier order, each identifier once) and the Select operation; Variable requires Create Endurance Group, and Create NVM Set plus non-zero Total and Unallocated Endurance Group Capacity reporting if NVM Sets are supported. The two delete operations are separately optional in the variable form, each with its own CTRATT bit.
+
+| Operation | Meaning | Element Identifier | Capacity fields |
+| --- | --- | --- | --- |
+| `0h` | Select Capacity Configuration | Capacity Configuration Identifier (`0h` clears) | Reserved |
+| `1h` | Create Endurance Group | Domain Identifier (`0h` = controller selects) | Capacity in bytes |
+| `2h` | Delete Endurance Group | Endurance Group Identifier | Reserved |
+| `3h` | Create NVM Set | Endurance Group Identifier (`0h` = controller selects) | Capacity in bytes |
+| `4h` | Delete NVM Set | NVM Set Identifier | Reserved |
+| `5h` to `Fh` | Reserved | — | — |
+
+| Status | Name | Raised when |
+| --- | --- | --- |
+| Invalid Field in Command (generic) | — | Non-zero Element Identifier naming no existing capacity entity; delete of `0h` or a nonexistent identifier; select of an unknown configuration or another configuration while one is selected; Create/Delete NVM Set when NVM Sets are unsupported |
+| `26h` (SCT `1h`) | Insufficient Capacity | The operation requires more free space than is available — beyond MEGCAP or UNVMCAP for an Endurance Group, beyond UEGCAP for an NVM Set |
+| `2Dh` (SCT `1h`) | Identifier Unavailable | The number of Endurance Groups or NVM Sets supported has been exceeded — no unassigned identifier remains |
+
+One sourcing caution belongs here: the Base Specification text for a failed Create Endurance Group says the Error Information log's Command Specific Information field indicates the largest Endurance Group that is able to be created, while the command-specific status figure describes the same field as the total capacity required to create it. A checker must not silently pick one reading; the twin records the largest-creatable value and labels that choice.
+
+### 3. The twin state
+
+The twin is a labelled abstraction with one domain (identifier 1) of 100 capacity units, a Max Endurance Group Capacity (MEGCAP) of 60 units, four Endurance Group slots (identifiers 1 to 4) and six NVM Set slots (identifiers 1 to 6), capacity counted in twin units instead of bytes. Each Endurance Group holds its capacity; each NVM Set holds its parent Endurance Group, its capacity and a namespace count. Unallocated NVM Capacity (UNVMCAP) is derived as domain capacity minus the sum of Endurance Group capacities, and Unallocated Endurance Group Capacity (UEGCAP) as an Endurance Group's capacity minus the sum of its NVM Sets — derived, never stored, so the accounting cannot drift from the map. Two fixed configurations stand in for the Supported Capacity Configuration List: configuration 1 is one Endurance Group of 40 with two NVM Sets of 15 each, configuration 2 is two Endurance Groups of 30, the first holding one NVM Set of 30 and the second two NVM Sets of 10 each, with a Selected Configuration value mirroring the Media Unit Status log field. Gate bits pack the CTRATT facts (Fixed, Variable, Delete Endurance Group, Delete NVM Set, NVM Sets supported). Twin operations beside the command are SET_GATES, READBACK (selected configuration, Endurance Group and NVM Set identifier masks, UNVMCAP) and ADD_NS (a namespace appearing inside an NVM Set, so cascade deletion is observable). Identifier allocation is lowest-free, controller-selects resolves to the lowest suitable parent, and a digest mixes gates, selected configuration and every slot, so acceptance, refusal and readback are all observable on every operation. Status is a word, SC in bits 7:0 and SCT in bits 15:8, because `26h` with SCT `1h` is not a generic code with the same byte.
+
+### 4. The contract, rule by rule
+
+- **Advertised form first.** With neither Fixed nor Variable Capacity Management advertised the command is refused whole (twin status `1`, the invalid-opcode form). An operation the advertised form does not include — Select without Fixed, a create without Variable, a delete without its CTRATT delete bit, an NVM Set operation without NVM Sets — is Invalid Field in the twin. The CTRATT bits are the contract, not decoration.
+- **Reserved Operation refuses.** Operation `5h` to `Fh` is Reserved and refuses Invalid Field, as do non-zero reserved bits and, in the twin's labelled strictness, non-zero capacity fields on a non-create operation, where the specification marks those fields reserved. A reserved operation is not a delete.
+- **Select is a three-way machine.** Selecting a supported configuration while Selected Configuration is `0h` creates its Endurance Groups and NVM Sets and records the selection. Selecting the currently selected configuration succeeds with no change — this one really is idempotent, unlike most of the command. Selecting `0h` clears: all namespaces, NVM Sets and Endurance Groups in the domain are deleted and Selected Configuration is cleared. Selecting an unknown configuration, or a different configuration while one is selected, is Invalid Field and no change is made to any Media Unit allocation — to move between fixed configurations you clear first, then select.
+- **Create Endurance Group debits the domain.** Element Identifier is the Domain Identifier, with `0h` letting the controller select the domain. Capacity beyond MEGCAP or beyond UNVMCAP is `26h` Insufficient Capacity, with the largest creatable capacity recorded; success returns a non-zero unassigned Endurance Group Identifier in CQE Dword 0 bits 15:00 and UNVMCAP falls by the allocated capacity. Zero capacity is refused Invalid Field in the twin.
+- **Create NVM Set debits its Endurance Group, not the domain.** Element Identifier is the parent Endurance Group, with `0h` letting the controller choose an existing Endurance Group. Capacity beyond the parent's UEGCAP is `26h`; a non-zero parent that does not exist is Invalid Field. Creating or deleting an NVM Set does not change UNVMCAP — the capacity was already debited when the Endurance Group was created, and double-debiting it is the classic accounting bug this command exists to catch.
+- **Identifier exhaustion is its own error.** When capacity remains but no unassigned identifier does, the answer is `2Dh` Identifier Unavailable, not `26h`. The remedies differ — delete a container to free an identifier, versus free capacity — so a checker that merges them hides which resource ran out.
+- **Deletes cascade, and credit the right account.** Delete Endurance Group removes the group, every NVM Set inside it and every namespace inside those, and UNVMCAP rises by the group's total capacity. Delete NVM Set removes the set and its namespaces and UEGCAP rises by the set's capacity, UNVMCAP untouched. Delete with Element Identifier `0h` or a nonexistent identifier is Invalid Field — there is no delete-all encoding on the delete operations; clearing everything is Select with `0h`, and only in the fixed form.
+- **Readback tells the truth.** READBACK reports the selected configuration, exactly the live Endurance Group and NVM Set identifier masks, and UNVMCAP derived from the map. After any sequence of accepted and refused commands the readback must agree with the containers that exist, because provisioning software sizes the next create from it.
+- **Refusal atomicity.** Every refusal — unadvertised form, reserved operation, bad selection, insufficient capacity, identifier exhaustion, bad delete — leaves gates, selection, every Endurance Group and every NVM Set bit-identical. Validation completes before any register moves, and the digest proves it operation by operation. The one deliberate exception to refusal-is-invisible is the recorded largest-creatable value on `26h`, which is information, not state.
+
+### 5. The twin and the DUT
+
+The Python twin (`nvme_capmgmt_model.py`) implements the contract directly: gate and Operation decoding, the select three-way machine over the two fixed configurations, create capacity checks against MEGCAP, UNVMCAP and UEGCAP in a fixed order, lowest-free identifier allocation, cascade deletes, derived capacity accounting and the digest. It emits a trace of directed clean operations, fault operations and a seeded stress sequence, plus a SystemVerilog include file replaying the same operations. The synthesizable DUT (`tb_dut_nvme_capmgmt.sv`) is the same contract in RTL: one request per clock, combinational capacity sums (domain, per-group UEGCAP, largest creatable), combinational lowest-free allocation and controller-selects parent picking, validation before any register moves, registered status word and value, and the identical digest so a simulation replay compares status, value and digest on every operation. The formal harness (`tb_formal_nvme_capmgmt.sv`, simulation-only assertions staged for SymbiYosys) asserts the invariants that define the command: any refusal keeps the digest whole; neither form advertised refuses status `1`; reserved Operation refuses status `2`; a successful create returns an identifier inside the twin slot range; a successful select or delete returns value `0`, CQE Dword 0 being reserved outside creates; unknown twin operations refuse whole.
+
+### 6. Worked example: variable carve-up, cascade, fixed select
+
+Start empty: READBACK shows no selection, no containers, 100 units unallocated. Create Endurance Group 1 with capacity 40 in domain 1, create NVM Set 1 of 15 inside it, create another set of 10 with Element Identifier `0h` so the controller picks Endurance Group 1, and add two namespaces to set 1; READBACK shows 60 units still unallocated at domain level. Create Endurance Group 2 at exactly MEGCAP, 60, fill it with one NVM Set of 60, and the domain is fully allocated; delete that set, delete Endurance Group 2, and 60 units return. Delete Endurance Group 1 and the cascade takes both sets and both namespaces with it — READBACK is empty at 100 again, proving the credit was the group's whole 40, not merely its unallocated remainder. Then the fixed form: select configuration 1, READBACK shows the selection and its containers, select configuration 1 again as a no-change success, clear with Select `0h`, select configuration 2, add a namespace inside its third set, and clear again to empty. The fault sequence mirrors it: reserved Operations `5h` and `Fh`, reserved bits, capacity on a delete, an unknown domain, zero capacity, capacity 61 and 101 both `26h` recording 60 as largest creatable, create set in a nonexistent group, create set with no group at all `26h` recording 0, deletes of `0h` and absent identifiers, an unknown configuration — then real containers: a group of 50, a set of 51 refused `26h` recording UEGCAP 50, a set of 50 filling it, a controller-selects set with nowhere to go, a second group of 50 filling the domain, one more unit refused `26h` recording 0, and the deletes that unwind it. Four groups of 1 exhaust identifiers so the fifth create is `2Dh` with capacity to spare; six sets in one group of 60 exhaust set identifiers the same way. Selecting configuration 2 while configuration 1 is selected is Invalid Field with the map intact, while re-selecting 1 succeeds. Gate faults close it: fixed-only refuses creates but selects; variable-only refuses select and both deletes without their CTRATT bits; no NVM Sets refuses set operations; neither form refuses the command itself — and restoring all gates lets the final cascade delete prove the long refusal run never disturbed the map.
+
+### 7. Verification results — and what is not claimed
+
+The Python twin ran 24 clean, 78 fault and 90 stress (seed 574) operations, 192 in total. An independent checker (`nvme_capmgmt_checker.py`, a dict replay sharing no code with the twin) replayed all 192 records with 0 violations, and a digit-mutation sweep over status, value and digest caught 22068 of 22068 mutations. The synthesizable DUT, simulation replay (`tb_sim_nvme_capmgmt.sv` with the generated `nvme_capmgmt_ops.inc`) and formal harness are staged alongside the twin, but Icarus Verilog, Verilator, SBY and Yosys are all absent in this environment, so no RTL replay, lint or formal verdict is claimed for this topic — the SymbiYosys harness is staged at depth 40 (`tb_nvme_capmgmt.sby`, `run_sby_nvme_capmgmt.sh`) as the proof obligation, honestly labelled as unrun here, and the verified evidence is the twin against its independent checker.
+
+### 8. Pitfalls
+
+- **Debiting the domain twice.** NVM Set capacity comes out of its Endurance Group's UEGCAP; UNVMCAP moves only when Endurance Groups are created and deleted. A model that debits both accounts on set creation reports a fuller drive than exists and refuses creates it should accept.
+- **Treating select as a switch.** Selecting a different fixed configuration while one is selected is Invalid Field, not a reconfiguration. The sequence is clear with Select `0h` — which deletes every namespace, set and group in the domain — then select. Software that expects an in-place switch will either fail or, worse, clear live tenants by accident.
+- **Assuming re-select fails, or assuming create is idempotent.** Re-selecting the current configuration is a specified no-change success. Creates are the opposite: every successful create allocates a fresh identifier and fresh capacity, so a retried create after a timeout doubles the allocation unless the host reads back the identifier lists first.
+- **Merging `26h` and `2Dh`.** Insufficient Capacity means free capacity first; Identifier Unavailable means delete a container first. They can both be true at once, and the twin's labelled ordering checks capacity before identifiers — a real checker must at least prove the two are distinguishable in the cases where only one holds.
+- **Forgetting the cascade.** Delete Endurance Group deletes its NVM Sets and their namespaces; Delete NVM Set deletes its namespaces; Select `0h` deletes everything in the domain. There is no refusal for non-empty containers on these operations — the delete is the data-destruction event, and hosts must be quiesced before it, not after.
+- **Reading Element Identifier without Operation.** The same 16-bit field is a Capacity Configuration Identifier, a Domain Identifier, an Endurance Group Identifier or an NVM Set Identifier depending on Operation, and `0h` means clear, controller-selects-domain, invalid, controller-selects-group and invalid across the five operations. Decoding the field before the operation guarantees a wrong-container bug.
+- **Ignoring the optional deletes.** In the variable form, Create Endurance Group is required but Delete Endurance Group and Delete NVM Set are separately optional (CTRATT bits 13 and 14). A provisioning flow that creates containers it cannot delete on that controller has made a one-way allocation.
+- **Trusting the largest-creatable field blindly.** The specification's own text and status figure describe the Error Information Command Specific Information field differently on Insufficient Capacity — largest creatable versus total required. Record which reading a controller implements before sizing a retry from it.
+- **Comparing only the status byte.** `26h` and `2Dh` are command-specific, SCT `1h`; the same bytes with SCT `0h` are generic errors with unrelated meanings. Check SC and SCT together, always.
+- **Inventing the controller.** The sources state Capacity Management Admin opcode `20h`, CDW10 Element Identifier bits 31:16, Reserved bits 15:04 and Operation bits 03:00 (`0h` Select Capacity Configuration, `1h` Create Endurance Group, `2h` Delete Endurance Group, `3h` Create NVM Set, `4h` Delete NVM Set, `5h` to `Fh` Reserved) with the Element Identifier meaning per operation including the `0h` controller-selects and clear forms, CDW11/CDW12 as the 64-bit capacity in bytes for creates and reserved otherwise, Invalid Field for a non-zero Element Identifier naming no existing entity and for delete of `0h` or a nonexistent identifier, the select same-configuration no-change success and other/unknown-configuration Invalid Field with no change, cascade deletion of contained NVM Sets and namespaces, created identifier in CQE Dword 0 bits 15:00 and reserved otherwise, command-specific `26h` Insufficient Capacity and `2Dh` Identifier Unavailable, capacity limits MEGCAP, UNVMCAP and UEGCAP, NVM Set create/delete leaving UNVMCAP unchanged, CTRATT bits 2, 4, 11, 12, 13 and 14, Fixed requiring the Media Unit Status and Supported Capacity Configuration List (LID `11h`) log pages, and `nvme capacity-mgmt` taking `--operation`, `--element-id`, `--cap-lower` and `--cap-upper`; the twin's one domain of 100 units, MEGCAP 60, four group and six set slots, two fixed configurations, lowest-free allocation, lowest-suitable controller-selects, zero-capacity and stray-capacity refusals, unsupported-operation Invalid Field, neither-form status `1`, largest-creatable value on `26h`, namespace counts, and SET_GATES, READBACK and ADD_NS operations are labelled abstractions, not specification facts.
+
+### Summary
+
+Formal NVMe Capacity Management verification (Admin opcode `20h`) is proving how subsystem capacity is carved into Endurance Groups and NVM Sets and given back: sourced as opcode `20h` with CDW10 Element Identifier bits 31:16 and Operation bits 03:00 (`0h` Select Capacity Configuration, `1h` Create Endurance Group, `2h` Delete Endurance Group, `3h` Create NVM Set, `4h` Delete NVM Set, `5h` to `Fh` Reserved), the Element Identifier meaning changing per operation with `0h` as clear or controller-selects where specified, CDW11/CDW12 as the 64-bit create capacity in bytes, CTRATT bits 11 and 12 advertising the Fixed and Variable forms with bits 13 and 14 for the optional deletes, select same-configuration as a no-change success and other/unknown selection as Invalid Field, cascade deletion of contained sets and namespaces, created identifiers returned in CQE Dword 0, and command-specific status `26h` Insufficient Capacity against MEGCAP, UNVMCAP and UEGCAP and `2Dh` Identifier Unavailable, proved here under labelled twin rules (one 100-unit domain, MEGCAP 60, four group and six set slots, two fixed configurations, derived capacity accounting, status words carrying SC and SCT, and a digest over gates, selection and every slot making acceptance, refusal and readback observable) by a Python twin and an independent dict checker with a full digit-mutation sweep over 192 operations, with the synthesizable DUT, simulation replay and depth-40 SBY harness staged and their verdicts honestly not claimed where the tools are absent.
+
+### Sources
+
+- Capacity Management Admin opcode `20h` — Microsoft StorNVMe command-set support table (`20h` Capacity Management).
+- CDW10 Element Identifier / Reserved / Operation layout, Operation values `0h` to `4h` with per-operation Element Identifier meanings, CDW11 Capacity Lower and CDW12 Capacity Upper, select clear/same/other rules, create identifier return, delete `0h`/nonexistent Invalid Field, command-specific status `26h` and `2Dh`, CQE Dword 0 created identifier — NVM Express Base Specification Revision 2.0c, section 5.3 Capacity Management command.
+- Fixed versus Variable Capacity Management requirements, CTRATT advertisement, Media Unit Status and Supported Capacity Configuration List log page requirements, cascade and UNVMCAP/UEGCAP accounting, typical allocate/deallocate sequences — NVM Express Base Specification Revision 2.0c, section 8.3 Capacity Management.
+- CTRATT bits 2 NVM Sets, 4 Endurance Groups, 11 Fixed Capacity Management, 12 Variable Capacity Management, 13 Delete Endurance Group, 14 Delete NVM Set — NVM Express Base Specification Revision 2.0c, Identify Controller data structure.
+- Supported Capacity Configuration List log page LID `11h`, descriptors ascending by Capacity Configuration Identifier, each identifier once — NVM Express Base Specification Revision 2.0c, section 5.16.1.17.
+- Fields `--operation`, `--element-id`, `--cap-lower`, `--cap-upper`, created element identifier in CQE CDW0 on create success and reserved otherwise — nvme-cli `nvme-capacity-mgmt` manual page; libnvme `nvme_capacity_mgmt_args` manual page.
+
+### Code
+
+```systemverilog
+<!-- NVME-CAPMGMT-VERBATIM:tb_formal_nvme_capmgmt.sv -->
+```
+
+```systemverilog
+<!-- NVME-CAPMGMT-VERBATIM:tb_nvme_capmgmt.sby -->
+```
+
+```sh
+<!-- NVME-CAPMGMT-VERBATIM:run_sby_nvme_capmgmt.sh -->
+```
+
+```python
+<!-- NVME-CAPMGMT-VERBATIM:nvme_capmgmt_model.py -->
+```
+
+```python
+<!-- NVME-CAPMGMT-VERBATIM:nvme_capmgmt_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-CAPMGMT-VERBATIM:tb_dut_nvme_capmgmt.sv -->
+```
+
+```systemverilog
+<!-- NVME-CAPMGMT-VERBATIM:tb_sim_nvme_capmgmt.sv -->
+```
+
+## Formal NVMe Directive Send/Receive verification — proving Directive Send and Directive Receive, directive type/operation selection, Streams and Identify directives, and the testbench for proving directive exchange with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Directive Send/Receive verification · Date: 2026-12-13*
+
+### 1. What it is, and when you reach for it
+
+Directives are NVMe's host-to-controller hint channel, and two Admin commands carry all of it: Directive Send (opcode `19h`) transfers a directive-specific data buffer from host to controller, and Directive Receive (opcode `1Ah`) transfers one back. What the hint means is selected by a pair of fields in every command — Directive Type (`DTYPE`) and Directive Operation (`DOPER`) — so the same two opcodes implement discovery, enable/disable switching, stream-resource allocation, and stream release, depending on how those fields are set. In the NVM Express Base Specification 2.0c, section 8.7 defines exactly two directive types: Identify (`00h`), which reports which directives exist and switches the others on and off, and Streams (`01h`, optional), which lets the host tag writes with a stream identifier so the controller may group related data. The failure modes are selection failures and bookkeeping failures: decode `DOPER` without `DTYPE` and operation `01h` means four different things; treat `NUMD` as a byte count instead of a 0-based dword count and every returned structure is truncated or over-read; enable a directive for one namespace and assume it is enabled for another; allocate stream resources twice and double-book the subsystem pool; release a stream identifier and wrongly return its exclusive resource to the pool; or accept a Streams operation while Streams is disabled and let a hint the host never switched on steer placement. You reach for this topic when a controller advertises Directives and you must prove the exchange closed — which `(opcode, DTYPE, DOPER)` triples exist, what `DSPEC` and `CDW12` mean for each, which refusals are Invalid Field in Command versus Invalid Namespace versus the command-specific Stream Resource Allocation Failed, and that every refusal leaves the enable and allocation state exactly as it was. This topic proves the command exchange itself; the earlier NVMe Directives and Streams topic covers the host-visible lifecycle, and this one is the formal twin of the same surface.
+
+### 2. The command shape, and what is sourced
+
+Directive Send is Admin opcode `19h` and Directive Receive is Admin opcode `1Ah`. Both commands use the Data Pointer, Command Dword 10, and Command Dword 11; Command Dwords 12 and 13 may be used depending on `DTYPE` and `DOPER`, and all other command-specific fields are reserved. `CDW10` is Number of Dwords (`NUMD`), a 0-based count of the dwords to transfer: a 4096-byte structure takes `NUMD` 1023, a 32-byte structure takes `NUMD` 7, and `NUMD` 0 transfers exactly one dword. For Directive Receive, if `NUMD` names less than the structure to be returned, only that portion is transferred; if it names more, the whole structure is transferred and nothing beyond it. `CDW11` packs the selector: bits 31:16 Directive Specific (`DSPEC`, interpretation depends on `DTYPE`), bits 15:08 `DTYPE`, bits 07:00 `DOPER`. Support is advertised in Identify Controller Optional Admin Command Support (`OACS`) bit 5; a controller that supports Directives shall support both commands and shall support the Identify Directive. The directive types defined in Base Specification 2.0c Figure 416 are Identify `00h` (not usable in I/O commands) and Streams `01h` (usable in I/O commands, where `DSPEC` is the stream identifier and `DTYPE` `00h` means directives are not in use). If a directive is not supported, or is supported and disabled, every Directive Send and Directive Receive with that `DTYPE` shall be aborted with Invalid Field in Command. Host tooling mirrors the shape: `nvme dir send` and `nvme dir receive` take `--dir-type`, `--dir-oper`, `--dir-spec`, and, for the operations that need them, `--target-dir` with `--endir` or `--req-resource`.
+
+| Command | DTYPE | DOPER | Operation | CDW12 / DSPEC meaning |
+| --- | --- | --- | --- | --- |
+| Receive `1Ah` | Identify `00h` | `01h` | Return Parameters | `DSPEC` not used |
+| Send `19h` | Identify `00h` | `01h` | Enable Directive | `CDW12` bits 15:08 target `DTYPE`, bit 0 `ENDIR` |
+| Receive `1Ah` | Streams `01h` | `01h` | Return Parameters | `DSPEC` not used |
+| Receive `1Ah` | Streams `01h` | `02h` | Get Status | `DSPEC` not used |
+| Receive `1Ah` | Streams `01h` | `03h` | Allocate Resources | `CDW12` bits 15:00 `NSR`, no data transfer |
+| Send `19h` | Streams `01h` | `01h` | Release Identifier | `DSPEC` is the stream identifier, no data transfer |
+| Send `19h` | Streams `01h` | `02h` | Release Resources | no data transfer |
+
+All other `DOPER` values for these types are reserved. The Identify Return Parameters structure is 4096 bytes: bytes 31:00 are a Directives Supported bit vector (bit 0 Identify, always set; bit 1 Streams), bytes 63:32 are a Directives Enabled bit vector for the namespace (bit 0 Identify, always set, because the Identify Directive is always enabled; bit 1 Streams), and bytes 4095:64 are reserved. Specifying `NSID` `FFFFFFFFh` for Identify Return Parameters aborts with Invalid Field in Command, while for Enable Directive that same `NSID` means the operation applies to the whole NVM subsystem. Enable Directive with target `DTYPE` `00h` returns Invalid Field in Command, as does `ENDIR` set to 1 for a directive that is not supported. On an NVM Subsystem Reset every directive other than Identify is disabled in the impacted domains, and on a Controller Level Reset directives other than Identify are disabled for that controller, subject to the shared-Host-Identifier exception for namespaces attached to other enabled controllers with the same Host Identifier. The Streams Return Parameters structure is 32 bytes: bytes 01:00 Max Streams Limit (`MSL`), 03:02 NVM Subsystem Streams Available (`NSSA`), 05:04 NVM Subsystem Streams Open (`NSSO`), byte 06 NVM Subsystem Stream Capability (`NSSC`, bit 0 says whether stream identifiers may be shared across Host Identifiers), bytes 15:07 reserved, 19:16 Stream Write Size (`SWS`), 21:20 Stream Granularity Size (`SGS`), 23:22 Namespace Streams Allocated (`NSA`), 25:24 Namespace Streams Open (`NSO`), and 31:26 reserved; with `NSID` `FFFFFFFFh` the subsystem fields are returned and namespace-specific fields that are not common to all namespaces are cleared. Get Status returns a 16-bit open-stream count followed by the open stream identifiers in ascending numerical order, at most 65535 of them; with `NSID` `FFFFFFFFh` it reports subsystem streams not allocated exclusively to a namespace, each identifier once. Allocate Resources requests `NSR` exclusive stream resources in `CDW12` bits 15:00 and returns the number actually allocated, `NSA`, in completion Dword 0 bits 15:00; the allocated value may be less than or equal to the request, allocating again while resources are already allocated for the namespace aborts with Invalid Field in Command, and if no exclusive resources can be allocated and no subsystem resources are available the command-specific status is Stream Resource Allocation Failed (`7Fh` in the command-specific status space). Release Identifier names the stream in `DSPEC`; an identifier that does not correspond to an open stream should not fail the command, exclusive resources remain allocated, and `NSID` `FFFFFFFFh` aborts with Invalid Field in Command. Release Resources releases the exclusive allocation and clears `NSA`, and issuing it when nothing is allocated takes no action and does not fail. Disabling Streams releases all stream resources and identifiers for the host in the affected namespace. In I/O commands, if no I/O Command Directive is enabled or `DTYPE` is `00h`, the `DTYPE` and `DSPEC` fields are ignored; if an I/O Command Directive is enabled and `DTYPE` names an unsupported or disabled directive, the command aborts with Invalid Field in Command; and a Streams write with `DSPEC` cleared to 0 is processed normally.
+
+### 3. The twin state
+
+The twin is a labelled subset, chosen so every rule above is observable in a digest: one controller, namespaces 1 and 2, `MSL` 8 stream resources in the subsystem pool, stream identifiers 1 to 15 (a subset of the architectural `0001h` to `FFFFh` range; identifiers above 15 on an I/O write are refused by the twin, which is a twin bound, not a specification rule), `NSSC` bit 0 clear (identifiers are per Host Identifier; the twin has one host, so the sharing rules are stated in section 2 and not exercised), `SWS` 128 and `SGS` 16 as reported constants. State is a supported-Streams flag (a test-only configuration operation flips it, standing in for two different controllers), a per-namespace Streams-enabled bit, a per-namespace exclusive allocation `NSA`, and a per-namespace set of open stream identifiers. Derived values are `NSSA = MSL - NSA1 - NSA2` and `NSSO`, the open identifiers in namespaces with no exclusive allocation. Commands enter the twin as raw opcode, `NSID`, `CDW10`, `CDW11`, and `CDW12`, and are decoded exactly as on the wire, so a wrong field shift fails in the twin the same way it would fail on hardware. Three abstract operations complete the surface: an I/O Write carrying `DTYPE` and `DSPEC` (the only way streams open), controller and subsystem reset (identical in a one-controller twin: every directive but Identify disabled, allocations and identifiers released), and the configuration switch. Status words carry the status code in bits 8:1 and the status code type in bits 11:9, matching the completion-queue status field layout with the phase bit omitted: success `0000h`, Invalid Opcode `0002h` (generic `01h`), Invalid Field in Command `0004h` (generic `02h`), Invalid Namespace or Format `0016h` (generic `0Bh`), and Stream Resource Allocation Failed `02FEh` (command-specific `7Fh`). The returned value is the transfer length in bytes for Return Parameters, the open count for Get Status, the granted `NSA` for Allocate Resources, the namespace open count for an I/O write, and zero otherwise. A 32-bit FNV-1a digest over the supported flag, both enabled bits, both allocations, both open-identifier bitmaps, `NSSA`, and `NSSO` makes acceptance, refusal, and readback observable after every operation; a refusal must leave the digest bit-identical.
+
+### 4. The contract, rule by rule
+
+Decode first, semantics second. An opcode other than `19h` or `1Ah` is Invalid Opcode, and a `DTYPE` other than `00h` or `01h` is Invalid Field in Command, before any operation logic runs; the twin's precedence is opcode, then `DTYPE`, then `NSID` form, then the disabled-directive gate, then reserved `DOPER`, then operation-specific checks, and that precedence is a labelled twin choice where the specification does not order overlapping errors. Identify Return Parameters requires `DOPER` `01h`, refuses `NSID` `FFFFFFFFh` with Invalid Field, refuses an unknown namespace with Invalid Namespace, and otherwise returns the `NUMD`-truncated length of the 4096-byte structure — `NUMD` 1023 returns 4096 bytes, `NUMD` 0 returns 4 bytes, and `NUMD` 2000 still returns 4096 bytes, because over-asking transfers the structure and nothing more. The supported mask always has bit 0 set and has bit 1 set exactly when Streams is supported; the enabled mask always has bit 0 set and has bit 1 set exactly when Streams is enabled for the namespace asked about, which is why enabling Streams on namespace 1 leaves namespace 2 reporting enabled mask `00000001h` while namespace 1 reports `00000003h`. Enable Directive requires `DOPER` `01h`; target `00h` is Invalid Field; `ENDIR` 1 for an unsupported target is Invalid Field; `ENDIR` 0 for an unsupported target is a twin no-op success, labelled as an interpretation because the specification mandates the abort only for `ENDIR` 1; enabling an already-enabled directive and disabling an already-disabled one succeed; `NSID` `FFFFFFFFh` applies to both namespaces; and disabling Streams clears that namespace's allocation and open identifiers in the same operation. Every Streams operation first passes the gate: unsupported Streams, or Streams not enabled for the namespace (for `NSID` `FFFFFFFFh`, enabled on neither namespace — a labelled twin reading of the disabled-directive rule), is Invalid Field in Command, so a Streams Return Parameters before any enable is refused, not answered. Streams Return Parameters returns the `NUMD`-truncated 32-byte structure, with namespace fields cleared for `NSID` `FFFFFFFFh`. Get Status returns the open count and the identifiers ascending, deduplicated across namespaces for the subsystem form. Allocate Resources refuses `NSID` `FFFFFFFFh` and refuses a second allocation while `NSA` is non-zero, both Invalid Field; `NSR` 0 is refused by the twin and labelled unspecified, since the specification does not define a zero request; otherwise the grant is `min(NSR, NSSA)`, a partial grant is a success that reports the smaller number in completion Dword 0, and a grant of zero because the pool is empty is Stream Resource Allocation Failed — the specification also permits a controller that cannot allocate exclusively but has subsystem resources available to succeed with `NSA` cleared to 0, and the twin, which always grants what the pool holds, takes the grant-or-fail branch, so a checker for real hardware must accept that second outcome where it applies. Release Identifier removes the identifier if it is open, succeeds if it is not, and never changes `NSA`; Release Resources clears `NSA`, succeeds when `NSA` is already 0, and keeps open identifiers, which then count as subsystem streams — the specification releases the exclusive resources and does not say the identifiers close, unlike disable, which releases both. An I/O write with `DTYPE` 0, or Streams with `DSPEC` 0, is a normal write; with no I/O Command Directive enabled the directive fields are ignored and the write succeeds without opening anything; with Streams enabled, an unsupported `DTYPE` is Invalid Field, a new identifier opens a stream, and when the applicable resource count is exhausted an arbitrary open stream is released to make room — the twin deterministically evicts the lowest identifier, labelled, where the specification says arbitrary — while a namespace with no exclusive allocation and an empty subsystem pool simply processes the write as a normal write. Resets disable Streams everywhere and release everything, and the Identify Directive survives every reset, which the twin shows by the enabled mask returning to `00000001h` rather than zero.
+
+### 5. The twin and the DUT
+
+The Python twin in `nvme_directive_model.py` implements section 4 directly and generates the trace; `nvme_directive_checker.py` is an independent dict-and-set reimplementation that recomputes every record, checks the accounting invariants on every snapshot (`NSA1 + NSA2 + NSSA = MSL`, disabled namespaces hold no allocation and no open identifiers, identifiers inside the twin range and sorted), and runs a mutation sweep over the recorded status, value, and digest. The synthesizable DUT in `tb_dut_nvme_directive.sv` mirrors the twin in hardware shape: state registers for the supported flag, enabled bits, allocations, and open-identifier bitmaps; a combinational next-state block that decodes opcode, `DTYPE`, and `DOPER` and applies the same precedence; and the same FNV-1a digest computed combinationally from the state registers, so simulation replay compares status, value, and digest after every operation. The formal harness in `tb_formal_nvme_directive.sv` states the properties a proof must hold to depth 40 under SymbiYosys: the accounting bound, disabled namespaces holding nothing, identifier 0 never open, unsupported Streams implying disabled, every refused command leaving the digest unchanged, Streams operations on a disabled namespace returning Invalid Field, Enable target Identify returning Invalid Field, allocate-while-allocated returning Invalid Field, a successful grant never exceeding `NSR` or `MSL` and never being zero, Release Identifier preserving `NSA`, Identify Return Parameters transfers bounded by 4096 bytes and dword-aligned, and reset clearing enable, allocation, and open state, with covers for a full-pool grant, an allocation failure, both namespaces holding open streams, and both namespaces enabled. The simulation testbench in `tb_sim_nvme_directive.sv` replays the generated operation include file against the DUT. Code is labelled by kind: the DUT is synthesizable, the formal harness and simulation testbench are simulation-only, and the Python files are the executable specification and its checker.
+
+### 6. Worked example: discover, enable, allocate, open, release, disable
+
+The directed trace walks the whole exchange on the twin controller. Identify Return Parameters on namespace 1 with `NUMD` 1023 returns 4096 bytes with supported mask `00000003h` and enabled mask `00000001h`; `NUMD` 0 returns 4 bytes and `NUMD` 2000 returns 4096 bytes, pinning the 0-based truncation rule at both ends; `NSID` `FFFFFFFFh` is Invalid Field (`0004h`), namespace 3 is Invalid Namespace (`0016h`), and reserved `DOPER` `02h` is Invalid Field. A Streams Return Parameters before enabling is Invalid Field, and an I/O write naming stream 5 while nothing is enabled succeeds and opens nothing, because the directive fields are ignored. Enable target Identify (`CDW12` `0001h`) and enable unsupported target `02h` (`CDW12` `0201h`) are both Invalid Field, while disabling that unsupported target (`CDW12` `0200h`) is the labelled twin no-op success. Enabling Streams on namespace 1 (`CDW12` `0101h`) makes namespace 1 report enabled mask `00000003h` and namespace 2 still report `00000001h`; Streams Return Parameters then reads `MSL` 8, `NSSA` 8, `NSSO` 0, `NSSC` 0, `SWS` 128, `SGS` 16, `NSA` 0, `NSO` 0 in 32 bytes. Allocating 3 resources (`CDW11` `00000103h`, `CDW12` `NSR` 3) grants 3 and drops `NSSA` to 5; allocating again is Invalid Field, because there is no incremental allocation. Writes open streams 9, 4, and 7, and Get Status returns count 3 with identifiers `[4, 7, 9]` ascending; a fourth write, stream 12, evicts the lowest open identifier under the twin's deterministic rule, leaving `[7, 9, 12]`. Release Identifier 7 (`CDW11` `00070101h`) leaves `NSA` at 3 and `NSSA` at 5 — the exclusive resources stay allocated — and releasing 7 a second time still succeeds; Release Identifier with `NSID` `FFFFFFFFh` is Invalid Field. Release Resources clears `NSA` to 0 and returns `NSSA` to 8 while streams 9 and 12 stay open as subsystem streams (`NSSO` 2), and a second Release Resources succeeds without changing anything. Allocating 100 resources grants the partial 8 and empties the pool; enabling Streams on namespace 2 and allocating there returns Stream Resource Allocation Failed (`02FEh`), and a stream write on namespace 2 then succeeds as a normal write opening nothing, because every resource is exclusively allocated elsewhere. After releasing namespace 1's resources, `NSR` 0 is the labelled twin refusal, reserved `DOPER` values on both commands and `DTYPE` `02h` are Invalid Field, and opcode `06h` is Invalid Opcode (`0002h`). A Streams write with `DSPEC` 0 succeeds normally, a write with `DTYPE` 2 while Streams is enabled is Invalid Field, and disabling Streams subsystem-wide (`NSID` `FFFFFFFFh`, `CDW12` `0100h`) releases everything, after which Streams operations are Invalid Field again. Finally the configuration switch stands in for a controller without Streams: the supported mask falls to `00000001h`, enabling Streams is Invalid Field, and after restoring support, enabling both namespaces, allocating 2 resources on namespace 2, and resetting the controller, namespace 2 reports enabled mask `00000001h` with no allocation — Identify survives the reset, Streams does not.
+
+### 7. Verification results — and what is not claimed
+
+The Python twin ran 263 operations: 53 directed operations covering every rule in section 6, 120 seeded random operations (seed 575), and 90 stress operations with resets and configuration flips mixed in. The independent checker recomputed all 263 records with zero violations, checked the accounting invariants on every snapshot, and detected 789 of 789 single-field mutations across status, value, and digest, so no recorded field can drift without the checker noticing. The synthesizable DUT, the simulation replay, and the depth-40 SymbiYosys harness are staged with the topic, and the run script refuses to claim a verdict when its tools are absent: in this environment `sby`, Yosys, Icarus Verilog, and Verilator are not installed, so no RTL simulation result, no lint result, and no formal proof verdict is claimed here — the properties in section 5 are the proof obligation, stated exactly, and the Python evidence is the executed evidence. The twin bounds are also part of the claim: two namespaces, `MSL` 8, identifiers 1 to 15, one host, and the labelled interpretations for `NSR` 0, disabling an unsupported target, subsystem-form Streams gating, deterministic eviction, and Release Resources keeping identifiers open must be re-confirmed against the target specification revision and controller before the twin is used as a sign-off oracle for hardware.
+
+### 8. Pitfalls
+
+- **Decoding `DOPER` without the opcode and `DTYPE`.** Operation `01h` is Identify Return Parameters, Identify Enable Directive, Streams Return Parameters, and Streams Release Identifier depending on the other two fields; a scoreboard keyed on `DOPER` alone misroutes all four, and Identify Enable and Identify Return Parameters even share `CDW11` `00000001h`, distinguished only by opcode `19h` against `1Ah`.
+- **Reading `NUMD` as a byte count or a 1-based count.** `NUMD` is 0-based dwords: 4096 bytes is `NUMD` 1023, and `NUMD` 0 still transfers one dword; over-asking returns the structure and nothing beyond it, so a checker must compare the truncated length, not the requested length.
+- **Assuming the enabled mask starts at zero or is per-controller.** Bit 0, Identify, is always set in both masks, and the enabled mask is per namespace (shared only through the Host Identifier rules); enabling namespace 1 says nothing about namespace 2.
+- **Reading Streams parameters before enabling Streams.** A supported-but-disabled directive refuses every Send and Receive with Invalid Field, so discovery order is Identify Return Parameters, Enable Directive, then Streams operations.
+- **Allocating incrementally.** A second Allocate Resources while `NSA` is non-zero is Invalid Field; to change the allocation the host releases resources and requests the complete set, and a partial grant must be read from completion Dword 0, never assumed equal to `NSR`.
+- **Returning exclusive resources on Release Identifier.** Release Identifier closes one stream and keeps `NSA`; only Release Resources, disable, and reset return the exclusive allocation to the pool, and confusing the two leaks or double-books `NSSA`.
+- **Failing idempotent releases.** Releasing a stream identifier that is not open should not fail, and Release Resources with nothing allocated does not fail; a testbench that expects errors there is stricter than the specification.
+- **Rejecting I/O writes while no directive is enabled.** With no I/O Command Directive enabled, `DTYPE` and `DSPEC` are ignored and the write is normal; the Invalid Field case is an unsupported or disabled `DTYPE` while some I/O Command Directive is enabled, and Streams `DSPEC` 0 is always a normal write.
+- **Treating `NSID` `FFFFFFFFh` uniformly.** It is Invalid Field for Identify Return Parameters and Release Identifier, subsystem-wide for Enable Directive, and the subsystem form for Streams Return Parameters and Get Status; each operation defines it separately.
+- **Asserting which stream was evicted.** When resources are exhausted the controller releases an arbitrary stream; a checker may assert the open count stays at the resource bound, not which identifier survived, unless it is checking a labelled deterministic twin.
+
+### Summary
+
+Directive Send (`19h`) and Directive Receive (`1Ah`) are one exchange selected by `DTYPE` and `DOPER` in `CDW11`, with `NUMD` in `CDW10` as a 0-based dword count that truncates or caps every returned structure: Identify (`00h`) reports supported and per-namespace enabled masks with bit 0 always set and switches other directives through Enable Directive, refusing target `00h` and `ENDIR` 1 for unsupported targets; Streams (`01h`) refuses every operation while disabled, reports `MSL`/`NSSA`/`NSSO`/`NSA`/`NSO`, lists open identifiers ascending, allocates exclusive resources once with a partial grant reported in completion Dword 0 or Stream Resource Allocation Failed (`02FEh`) on an empty pool, releases identifiers without returning exclusive resources, and releases resources idempotently; I/O writes ignore directive fields while nothing is enabled and open streams once Streams is on; and disable and reset release everything except Identify itself — proved here under labelled twin rules (two namespaces, `MSL` 8, identifiers 1 to 15, one host, deterministic eviction, and stated interpretations where the specification is silent) by a Python twin and an independent checker with a full mutation sweep over 263 operations, with the synthesizable DUT, simulation replay, and depth-40 SBY harness staged and their verdicts honestly not claimed where the tools are absent.
+
+### Sources
+
+- Directive Send Admin opcode `19h` and Directive Receive Admin opcode `1Ah` — Microsoft StorNVMe command-set support table (`19h` Directive Send, `1Ah` Directive Receive).
+- Data Pointer, `CDW10` `NUMD` 0-based with truncation and cap on Receive, `CDW11` `DSPEC`/`DTYPE`/`DOPER` layout, `CDW12`/`CDW13` operation-dependent use — NVM Express Base Specification Revision 2.0c, sections 5.10 Directive Receive command and 5.11 Directive Send command.
+- Directive types Identify `00h` and Streams `01h`, `OACS` bit 5 advertisement, both commands and Identify mandatory when Directives are supported, unsupported-or-disabled Invalid Field rule, I/O command directive rules — NVM Express Base Specification Revision 2.0c, section 8.7 Directives.
+- Identify Return Parameters 4096-byte supported/enabled bit vectors, `NSID` `FFFFFFFFh` refusal, Enable Directive `CDW12` target and `ENDIR`, subsystem-wide enable, reset disabling rules — NVM Express Base Specification Revision 2.0c, section 8.7.2.
+- Streams Return Parameters fields, Get Status ascending identifiers, Allocate Resources `NSR`/`NSA` and allocate-while-allocated refusal, Stream Resource Allocation Failed `7Fh`, Release Identifier and Release Resources semantics, disable releasing resources and identifiers — NVM Express Base Specification Revision 2.0c, section 8.7.3.
+- Fields `--dir-type`, `--dir-oper`, `--dir-spec`, `--target-dir`, `--endir`, `--req-resource` and the enable/disable/release examples — nvme-cli `nvme-dir-send` and `nvme-dir-receive` manual pages.
+
+### Code
+
+```systemverilog
+<!-- NVME-DIRECTIVE-VERBATIM:tb_formal_nvme_directive.sv -->
+```
+
+```text
+<!-- NVME-DIRECTIVE-VERBATIM:tb_nvme_directive.sby -->
+```
+
+```sh
+<!-- NVME-DIRECTIVE-VERBATIM:run_sby_nvme_directive.sh -->
+```
+
+```python
+<!-- NVME-DIRECTIVE-VERBATIM:nvme_directive_model.py -->
+```
+
+```python
+<!-- NVME-DIRECTIVE-VERBATIM:nvme_directive_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-DIRECTIVE-VERBATIM:tb_dut_nvme_directive.sv -->
+```
+
+```systemverilog
+<!-- NVME-DIRECTIVE-VERBATIM:tb_sim_nvme_directive.sv -->
+```
+
+## Formal NVMe Doorbell Buffer Config verification — proving the Doorbell Buffer Config command, shadow doorbell buffers, eventidx, and the testbench for proving doorbell buffering with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Doorbell Buffer Config verification · Date: 2026-12-13*
+
+### 1. What it is, and when you reach for it
+
+Every NVMe queue is rung through a doorbell register: the host writes the new Submission Queue tail to `SQyTDBL` or the new Completion Queue head to `CQyHDBL` in BAR0. On real hardware that MMIO write is cheap. In a virtual machine it is not: each doorbell write traps to the hypervisor, and a busy guest can spend more time exiting for doorbells than doing I/O. The Doorbell Buffer Config command (Admin opcode `7Ch`, added in NVMe 1.3) exists to remove most of those traps. The host allocates two buffers in its own memory — a **Shadow Doorbell Buffer** and an **EventIdx Buffer** — and hands their addresses to the controller with one Admin command. From then on the host writes every new doorbell value into the shadow buffer (plain memory, no trap) and writes the real MMIO doorbell only when the controller asks for an event by advancing the matching EventIdx entry. The controller, for its part, may poll the shadow buffer and start work before any MMIO write arrives. You reach for this topic when you are building or verifying a controller (especially an emulated or virtualized one) that advertises the feature, or a host driver that must decide, per doorbell, whether MMIO is required. The failure mode is a hang, not a wrong answer: if the host suppresses an MMIO write the controller was waiting for, the queue stalls forever, which is exactly the kind of two-sided agreement formal verification is good at pinning down.
+
+### 2. The command shape, and what is sourced
+
+Support is optional and advertised in Identify Controller: **OACS bit 8** (Doorbell Buffer Config Support). The command itself carries no CDW10-style selector; its whole payload is the two buffer addresses in the data pointer. PRP Entry 1 is the Shadow Doorbell Buffer address and PRP Entry 2 is the EventIdx Buffer address, as the Linux host driver fills them (`c.dbbuf.prp1 = dbbuf_dbs_dma_addr`, `c.dbbuf.prp2 = dbbuf_eis_dma_addr`). Both buffers mirror the doorbell register layout: for queue `y`, the SQ tail slot is word index `2*y*stride` and the CQ head slot is `(2*y+1)*stride`, where `stride` is the doorbell stride in 32-bit words derived from `CAP.DSTRD` (Linux `sq_idx`/`cq_idx`). Each slot is one 32-bit little-endian word holding a queue index. The host owns the shadow buffer (controller reads it); the controller owns the EventIdx buffer (host reads it). That ownership split is the contract: a controller that writes the shadow buffer, or a host that writes EventIdx, is out of spec even if it appears to work.
+
+| Piece | Value / layout | Owner |
+| --- | --- | --- |
+| Admin opcode | `7Ch` Doorbell Buffer Config | host issues |
+| Support bit | Identify Controller `OACS` bit 8 | controller advertises |
+| PRP Entry 1 | Shadow Doorbell Buffer address | host writes, controller reads |
+| PRP Entry 2 | EventIdx Buffer address | controller writes, host reads |
+| SQ y tail slot | word `2*y*stride` in each buffer | shadow: host, EventIdx: controller |
+| CQ y head slot | word `(2*y+1)*stride` in each buffer | shadow: host, EventIdx: controller |
+
+### 3. The twin state
+
+The Python twin models four queues of depth 16, each with an SQ slot and a CQ slot, and per slot three indices: `shadow` (last value the host wrote), `eventidx` (last value the controller has armed — the host may advance up to and including it without MMIO), and `seen` (last value the controller consumed). Plus `configured`, the two latched PRP addresses, and an `mmio` counter. Operations are `config(opcode, prp1, prp2)`, `host(qid, kind, value, batch)`, `poll(qid, kind, batch)` and `reset`. The `batch` parameter is how far ahead the controller re-arms EventIdx when it consumes a value: batch 0 means "event on the very next advance", batch 4 means "let the host run four more entries before asking again". Real controllers choose this policy internally; making it an input is what lets the twin (and the formal harness) prove the agreement for every policy, not just one.
+
+### 4. The contract, rule by rule
+
+- **Refusal is total.** A config with the wrong opcode, or to a controller that does not advertise OACS bit 8, completes Invalid Command Opcode (`01h`); a zero or non-dword-aligned buffer address completes Invalid Field (`02h`). In both cases nothing latches: previous addresses, `configured` and every index are untouched. (The status-code assignment and the alignment rule are labelled twin interpretations — the spec figures show the PRP entries with the low bits reserved, and Linux always passes DMA-coherent, page-aligned buffers, but the refusal code for a misaligned address is not spelled out in the sources used here.)
+- **Config arms EventIdx at the shadow.** On a successful (re)config, both addresses latch and every slot's EventIdx is set to its current shadow value, so the next host advance crosses and produces an MMIO event that re-synchronizes the two sides. Reconfig replaces both addresses atomically; there is no half-configured state.
+- **The crossing rule decides MMIO.** The host always writes the shadow first, then decides. With `old` the previous shadow value and `new` the value just written, MMIO is required iff `(new - eventidx - 1) < (new - old)` in wrapping index arithmetic — this is Linux `nvme_dbbuf_need_event` verbatim, evaluated modulo queue depth in the twin where Linux evaluates it modulo 2^16 on `u16` indices. Read it as: the move `old -> new` crossed `eventidx`, i.e. `new` reached `eventidx + 1` or jumped past it. Advancing exactly to `eventidx` is still suppressed; one past it is the event.
+- **Ordering is part of the contract.** The host must make the shadow write visible before reading EventIdx (Linux inserts a full memory barrier between the two; without it, on weakly ordered architectures the host can read a stale EventIdx, suppress the MMIO, and hang the queue — a real bug that shipped and was fixed in 2018). Symmetrically the controller must update EventIdx before reading the shadow. The twin models the ordered version only; the barrier requirement is stated here because a testbench that ignores it verifies a contract real hardware does not have.
+- **Consumption re-arms.** When MMIO fires, or when the controller polls the shadow buffer, it consumes the shadow value (`seen = shadow`) and writes `eventidx = shadow + batch` (modulo depth). Polling is always allowed and never requires host action; it is how an emulated controller makes progress with zero MMIO writes.
+- **Unconfigured means always MMIO.** Before any successful config, and after reset, there are no buffers to trust, so every host doorbell is an MMIO write. Reset also clears both addresses and all indices; Linux likewise clears the shadow and EventIdx memory on reset so the driver never observes stale values from a previous instantiation.
+
+### 5. The twin and the DUT
+
+`nvme_dbbuf_model.py` is the executable contract: clean, random (seed 576) and stress suites plus an unsupported-controller suite, emitting a JSON trace of every operation, its output and the full post-state. `nvme_dbbuf_checker.py` is an independent recomputation — it re-derives each record from the rules in section 4 alone and flags any disagreement, then runs a mutation sweep flipping every output and state field in turn to prove the checker actually catches corruption. `tb_dut_nvme_dbbuf.sv` is the synthesizable RTL form of the same contract: one operation per clock (`OP_CONFIG`, `OP_HOST`, `OP_POLL`, `OP_RESET`), the crossing rule as a wrapping-arithmetic function, `mmio_required` as a one-cycle pulse. `tb_formal_nvme_dbbuf.sv` is the SymbiYosys harness: unconstrained inputs, assertions A1–A5 (refused config changes nothing; `mmio_required` equals the crossing rule; a suppressed write leaves EventIdx and seen untouched; MMIO/poll leaves `seen == shadow` and `eventidx == shadow + batch`; reset clears everything) and covers proving suppressed writes, MMIO writes and polls are all reachable. `tb_sim_nvme_dbbuf.sv` replays the worked example below as a directed self-checking simulation.
+
+### 6. Worked example: configure, suppress, cross, poll, wrap
+
+Configure with PRP1 `0x100000` (shadow) and PRP2 `0x200000` (EventIdx): status `00h`, every EventIdx armed at shadow 0. Now advance SQ1's tail 1, 2, 3, 4, 5, 6 with batch 4. The first write crosses EventIdx 0 (`new` 1 is `eventidx + 1`), so MMIO fires, the controller consumes 1 and re-arms EventIdx to 5. Writes 2, 3, 4 and 5 are suppressed — 5 lands exactly on EventIdx and still does not fire. Write 6 crosses, MMIO fires again. Six doorbells, two MMIO writes. CQ1's head with batch 2 fires on 1 and 3, suppressed on 2. On SQ2, after an MMIO write to 1 with batch 0, a poll consumes 1 and re-arms to 4; the host then advances to 2 suppressed and jumps to 5, which crosses 4 and fires — note the jump: the rule is crossing, not equality, so a host that batches several submissions into one shadow write cannot skip the event. SQ3 wraps modulo 16 (15, then 0, then 1, each firing with batch 0). Refusals follow: opcode `7Dh` completes `01h`, PRP1 zero and PRP1 `0x300002` complete `02h`, and the latched addresses never move. A reconfig to `0x500000`/`0x600000` succeeds, reset unconfigures, and the next host write fires MMIO unconditionally.
+
+### 7. Verification results — and what is not claimed
+
+First-hand on this host: the twin ran clean 24 + random 161 + stress 241 + unsupported 2 = **428 operations**; the independent checker found **0 violations in 428 records** and caught **2140 of 2140** single-field mutations. That is the verified part. Icarus Verilog, Verilator, Yosys and SymbiYosys are not installed on this host, so the DUT replay, lint and the depth-40 SBY proof in `tb_nvme_dbbuf.sby` are staged, not executed — no RTL or formal verdict is claimed. Run `run_sby_nvme_dbbuf.sh` where the tools exist; the harness is written so A2/A3 are the assertions that would catch the classic bug (suppressing one write too many) if the crossing arithmetic were off by one.
+
+### 8. Pitfalls
+
+- **Off-by-one on EventIdx.** The event is at `eventidx + 1`, not at `eventidx`. Implementing "fire when `new == eventidx`" wastes one suppressed write per batch; implementing "fire when `new > eventidx + 1`" suppresses the crossing write and hangs the queue. The QEMU shadow-doorbell implementation originally never updated the CQ EventIdx at all, which hung Linux guests on riscv64 exactly this way: the driver correctly skipped MMIO, the device waited for it forever.
+- **Equality instead of crossing.** Hosts batch: one shadow write can jump several indices. Any check of the form `new == eventidx + 1` misses jumps over the threshold. The subtraction form `(new - eventidx - 1) < (new - old)` handles jumps and wrap in one expression — copy it, do not reinvent it with comparisons.
+- **Missing memory barriers.** Shadow-write then EventIdx-read on the host, EventIdx-write then shadow-read on the controller. Without the barrier the two sides can each see the other's stale value and both decide to wait. This is invisible in a single-threaded testbench and fatal on weakly ordered hardware.
+- **Writing the other side's buffer.** The controller must never write the shadow buffer (it is host-owned; QEMU's early hack of copying the MMIO value back into the shadow was called out in review as spec-noncompliant), and the host must never write EventIdx. Ownership is what makes the lock-free agreement sound.
+- **Forgetting the admin queue and queue 0.** The buffers cover every queue including queue 0, at slot 0 (SQ) and slot `stride` (CQ). Sizing the buffers for I/O queues only, or starting slots at queue 1, shifts every slot by one queue.
+- **Stride confusion.** Slots are spaced by the doorbell stride from `CAP.DSTRD`, in 32-bit words — the same spacing as the BAR0 doorbell registers, not packed back-to-back. A packed layout works only when `DSTRD` is 0 and corrupts neighbouring slots otherwise.
+- **Stale buffers across reset.** After controller reset the host must re-issue Doorbell Buffer Config before suppressing anything, and the buffer contents must be re-initialized; trusting pre-reset EventIdx values suppresses doorbells the fresh controller never armed.
+
+### Summary
+
+Doorbell Buffer Config (Admin `7Ch`, OACS bit 8) trades MMIO doorbells for a memory agreement: host writes the shadow buffer always and MMIO only when its advance crosses the controller-armed EventIdx, `(new - eventidx - 1) < (new - old)`; the controller polls the shadow and re-arms EventIdx `batch` entries ahead — prove the crossing arithmetic and the refusal atomicity, and the queue can neither stall nor trap needlessly.
+
+### Sources
+
+- NVM Express Base Specification 2.0d (2024-01-11), Admin Command Set: Doorbell Buffer Config command and PRP Entry 1/2 figures; Identify Controller OACS. (Spec PDF fetch timed out this run; opcode and layout cross-checked against the sources below.)
+- Microsoft StorNVMe command-set support table: Doorbell Buffer Config opcode `7Ch`.
+- Linux host driver `drivers/nvme/host/pci.c`: `nvme_dbbuf_set` (PRP1 shadow, PRP2 EventIdx), `sq_idx`/`cq_idx` slot layout, `nvme_dbbuf_need_event` crossing rule, memory-barrier fix for `nvme_dbbuf_update_and_check_event` (2018).
+- QEMU `hw/nvme` shadow doorbell buffer support (2022) and the missing CQ EventIdx update fix: polling model, EventIdx ownership, riscv64 hang.
+- Collabora, "NVMe: Officially faster for emulated controllers!" (2017): feature origin in NVMe 1.3 for virtualized guests.
+
+### Code
+
+```systemverilog
+<!-- NVME-DBBUF-VERBATIM:tb_formal_nvme_dbbuf.sv -->
+```
+
+```text
+<!-- NVME-DBBUF-VERBATIM:tb_nvme_dbbuf.sby -->
+```
+
+```sh
+<!-- NVME-DBBUF-VERBATIM:run_sby_nvme_dbbuf.sh -->
+```
+
+```python
+<!-- NVME-DBBUF-VERBATIM:nvme_dbbuf_model.py -->
+```
+
+```python
+<!-- NVME-DBBUF-VERBATIM:nvme_dbbuf_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-DBBUF-VERBATIM:tb_dut_nvme_dbbuf.sv -->
+```
+
+```systemverilog
+<!-- NVME-DBBUF-VERBATIM:tb_sim_nvme_dbbuf.sv -->
+```
+
+## Formal NVMe Keep Alive command verification — proving the Keep Alive command (Admin opcode 18h), half-KATO host cadence, traffic-based re-arm, and expiry verdicts with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Keep Alive command verification · Date: 2026-12-13*
+
+### 1. What it is, and when you reach for it
+
+The Keep Alive command (Admin opcode `18h`) is the host's heartbeat on an NVMe association — the fabric case above all, where there is no PCIe link state to tell the controller the host still exists. The host first programs a Keep Alive Timeout (KATO) through the Keep Alive Timer feature (Set Features, Feature ID `0Fh`); from then on it must prove liveness at least that often, and a controller that hears nothing for a whole KATO interval concludes the host is gone and tears the association down. This topic proves the command side of that contract: when a Keep Alive re-arms the timer, when it is refused and with which status, what ordinary traffic does and does not prove, and exactly where the expiry boundary sits. Programming KATO itself — granularity rounding, saveable values, the overflow edge near 2^32 — is the earlier Keep Alive Timer topic's contract; here `set_kato` lands an already-effective timeout so the command verdicts can be proved in isolation. You reach for this when a driver or target "mostly" keeps associations alive: the failures are a heartbeat sent at exactly KATO intervals racing the deadline it was meant to beat, a stray Keep Alive against a disabled timer treated as success, traffic assumed to re-arm on a controller that never advertised traffic-based keep alive, and a late heartbeat expected to revive an association that has already expired. Each is a sharp, checkable verdict, which is what makes the command a good formal subject.
+
+### 2. The command shape, and what is sourced
+
+Keep Alive carries no payload: no data transfer, no selector dword — the opcode is the whole request and the completion status is the whole answer. Support is discovered, not assumed: the Keep Alive Support (`KAS`) field in Identify Controller gives the granularity of KATO in units of 100 milliseconds, and `KAS` of 0 means the controller does not support keep alive at all, the common case on a local PCIe SSD with no fabric association to protect. KATO itself is in milliseconds and 0 disables the functionality. Traffic Based Keep Alive is advertised separately, in Controller Attributes (`CTRATT` bit 6): a controller that sets it may treat ordinary command activity as proof of life, so a busy host need not send dedicated Keep Alives. The two error statuses are distinct and must not be conflated: Keep Alive Timer Expired (`SC` `18h`) for a heartbeat that arrived after the deadline, and Keep Alive Timeout Invalid (`SC` `19h`) for a heartbeat against a timer that was never armed. The host-side rule, quoted in the Linux host driver, is to send Keep Alive at **half** of KATO, accounting for transport round-trip times — KATO is a deadline, not a period, and the factor of two is the margin that absorbs a delayed work queue and one slow completion.
+
+| Piece | Value / layout | Meaning |
+| --- | --- | --- |
+| Admin opcode | `18h` Keep Alive | the host's liveness command, no payload |
+| Feature ID | `0Fh` Keep Alive Timer | programs KATO in milliseconds, 0 disables |
+| `KAS` | Identify Controller | KATO granularity in 100 ms units, 0 = unsupported |
+| `CTRATT` bit 6 | Identify Controller | traffic-based keep alive supported |
+| Host cadence | KATO / 2 | send-by interval, not KATO itself |
+| Expiry status | `SC` `18h` | Keep Alive Timer Expired, sticky |
+| Disabled status | `SC` `19h` | Keep Alive Timeout Invalid, no timer armed |
+
+### 3. The twin state
+
+The Python twin holds `kato` (the effective timeout in milliseconds, 0 = disabled), `elapsed` (silence since the last proof of life), `expired`, and three counters: expiries, successful Keep Alives, and traffic re-arms. Two construction flags model the discovery fields: `supported` (`KAS` nonzero) and `tbkas` (`CTRATT` bit 6). Operations are `set_kato(ms)`, `keepalive(opcode)`, `traffic()`, `tick(ms)` and `reset()`, each returning a `(status, flag)` pair — the flag is "re-armed" for the proof-of-life ops and "expired" after a tick, so a trace record pins both the verdict and its effect. Elapsed time is an explicit `tick` op rather than a wall clock: that is what lets the directed program walk to 9,999 ms of silence against a 10,000 ms timeout, prove the association alive, then add the final millisecond and prove expiry — a boundary no real-time testbench can hit reliably. The snapshot also carries `send_by = kato // 2`, so the half-KATO cadence is a checked state field, not advice in a comment.
+
+### 4. The contract, rule by rule
+
+- **Refusal is total and typed.** A wrong opcode, or a Keep Alive to a controller with `KAS` 0, completes Invalid Command Opcode (`01h`); a Keep Alive with `KATO` 0 completes Keep Alive Timeout Invalid (`19h`); a Keep Alive after expiry completes Keep Alive Timer Expired (`18h`). In all three cases nothing re-arms, no counter moves, and the expiry flag is untouched. (The `01h` assignment for the unsupported case is a labelled twin interpretation — the discovery rule is sourced, the refusal code for ignoring it is not spelled out in the sources used here.)
+- **A live heartbeat re-arms to zero.** With a timer armed and not expired, Keep Alive completes `00h`, sets `elapsed` to 0 and counts. There is no partial credit: elapsed does not decrement, it resets, so the next deadline is a full KATO from the heartbeat.
+- **Traffic re-arms only where advertised.** On a traffic-based controller (`CTRATT` bit 6) ordinary activity re-arms exactly like a Keep Alive; the Linux host driver relies on this, skipping the dedicated heartbeat when completions have been seen and checking at twice the normal frequency because one completion can postpone the next Keep Alive by up to twice the check interval. On a controller without the bit, traffic succeeds as I/O but does not re-arm — the twin's `no_tbkas` suite proves the association still expires on schedule despite traffic at 9,000 ms. Asserting the wrong direction for the controller under test is the classic verification bug here.
+- **Expiry is at the boundary, capped, and sticky.** A tick that brings elapsed to KATO expires the association in that same op, caps elapsed at KATO (a 100,000 ms tick against a 10,000 ms timer leaves elapsed at 10,000, not 100,000), and counts one expiry. Further ticks change nothing. A late Keep Alive or late traffic reports `18h` and revives nothing; recovery is a fresh `set_kato` (a new Set Features) or a reset and reconnect, never an apology heartbeat.
+- **Disabled never expires.** With `KATO` 0, any amount of silence is safe and Keep Alive is the `19h` error above. Confusing disabled with expired is the classic bug in both directions: a host that disables keep alive and panics at `19h` on its stray heartbeat, or a controller that reports expiry for a timer that was never armed.
+- **Cadence is half of KATO.** `send_by` is always `kato // 2`, in the twin snapshot and as a combinational output of the DUT, asserted on every cycle of the formal harness. A host that schedules at exactly KATO is racing its own deadline; the twin makes the boundary exact for proof, and the article-level rule for real hosts stays at half.
+
+### 5. The twin and the DUT
+
+`nvme_keepalive_model.py` is the executable contract: clean, random (seed 577) and stress suites plus `no_tbkas` and `unsupported` suites, emitting a JSON trace of every operation, its output pair and the full post-state. `nvme_keepalive_checker.py` is an independent recomputation — it re-derives each record from the rules in section 4 alone and flags any disagreement, then runs a mutation sweep flipping every output and state field in turn to prove the checker actually catches corruption. `tb_dut_nvme_keepalive.sv` is the synthesizable RTL form of the same contract: one operation per clock (`OP_SET_KATO`, `OP_KEEPALIVE`, `OP_TRAFFIC`, `OP_TICK`, `OP_RESET`), the tick addition done in 33 bits so a huge tick cannot wrap past KATO into a live timer, and `send_by_ms` as `kato_ms >> 1`. `tb_formal_nvme_keepalive.sv` is the SymbiYosys harness: unconstrained inputs, assertions A1–A7 (refused Keep Alive changes nothing; successful Keep Alive leaves elapsed 0; traffic re-arms iff traffic-based and live; expiry fires exactly at KATO, caps elapsed and sticks; disabled never expires; cadence is always KATO/2; set/reset clear expiry) and covers proving re-arm, traffic re-arm, expiry, disabled refusal, late heartbeat and recovery are all reachable. `tb_sim_nvme_keepalive.sv` replays the worked example below as a directed self-checking simulation.
+
+### 6. Worked example: arm, heartbeat, traffic, expire, recover
+
+Start disabled: a Keep Alive completes `19h` — there is no timer to feed. Arm KATO at 10,000 ms; `send_by` reads 5,000. Tick 4,999 ms (inside the cadence) and send Keep Alive: `00h`, elapsed back to 0. Now stress the boundary: tick 9,999 ms and the association is still alive, one millisecond short. Traffic re-arms it (this controller advertises traffic-based keep alive), another 9,999 ms tick is survived, a Keep Alive with opcode `19h` is refused `01h` and re-arms nothing, and the final 1 ms tick reaches KATO exactly: expired, elapsed capped at 10,000, one expiry counted. A late Keep Alive and late traffic both complete `18h`; five more seconds of ticking change nothing. Recovery is a fresh Set: `set_kato` 2,000 clears expiry and elapsed, a 1,000 ms tick plus a heartbeat succeeds, then `set_kato` 0 disables the timer and 100,000 ms of silence expires nothing, with the next stray Keep Alive back to `19h`. Reset returns the twin to the disabled, counter-free state. The `no_tbkas` suite runs the same 9,000 ms traffic pattern on a controller without `CTRATT` bit 6 and expires on schedule; the `unsupported` suite refuses both the Set and the heartbeat with `01h`.
+
+### 7. Verification results — and what is not claimed
+
+First-hand on this host: the twin ran clean 22 + random 161 + stress 241 + no_tbkas 9 + unsupported 4 = **437 operations**; the independent checker found **0 violations in 437 records** and caught **2185 of 2185** single-field mutations. That is the verified part. Icarus Verilog, Verilator, Yosys and SymbiYosys are not installed on this host, so the DUT replay, lint and the depth-40 SBY proof in `tb_nvme_keepalive.sby` are staged, not executed — no RTL or formal verdict is claimed. Run `run_sby_nvme_keepalive.sh` where the tools exist; the harness is written so A4 is the assertion that would catch the classic off-by-one (expiring at KATO+1, or not at all) and A3 the one that would catch traffic re-arming on a controller that never advertised it.
+
+### 8. Pitfalls
+
+- **Sending at KATO instead of half of KATO.** KATO is the deadline by which the controller must have heard from the host, not the heartbeat period. Scheduling at exactly KATO leaves zero margin for round-trip time and a delayed work queue; the specification guidance the Linux driver implements is half of KATO.
+- **Treating disabled as expired, or expired as disabled.** `19h` means no timer was armed; `18h` means the timer fired. A host that cannot tell them apart will either panic over a feature it turned off or keep heartbeating an association that is already being torn down.
+- **Assuming traffic re-arms.** It does only where `CTRATT` bit 6 says so. On a controller without traffic-based keep alive, a busy host that skips dedicated heartbeats because I/O is flowing will be expired mid-workload — and a testbench that asserts re-arm unconditionally will pass that controller.
+- **Expecting a late heartbeat to revive.** Expiry is sticky by design: the controller has already concluded the host is gone. Recovery is a fresh Set Features or reset and reconnect; a test that heartbeats after expiry and expects `00h` is testing a contract no controller has.
+- **Wrapping the tick arithmetic.** Elapsed plus a large tick in 32 bits can wrap past KATO back to a small elapsed and a live timer — the same shape as the KATO round-up overflow in the timer topic. The DUT adds in 33 bits and caps at KATO; a checker should drive a tick near 2^32 and prove expiry, not survival.
+- **Heartbeating an unsupported controller.** `KAS` 0 is the normal case on local PCIe. Discovery comes first: a testbench that programs KATO without reading `KAS` will report device failures on controllers that are legitimately refusing the feature.
+- **Caching the cadence across a reprogram.** `send_by` follows the effective KATO, so a Set that changes KATO changes the heartbeat schedule in the same instant. A host timer left at the old half-KATO can be twice too slow for the new deadline.
+
+### Summary
+
+Keep Alive (Admin `18h`) is a typed heartbeat: re-arm to zero while the timer is live, `19h` when no timer is armed, `18h` sticky once it has fired, traffic counting as proof of life only where `CTRATT` bit 6 advertises it, and the host sending at half of KATO — prove the boundary, the refusal atomicity and the traffic direction, and the association can neither die early nor linger dead.
+
+### Sources
+
+- NVM Express Base Specification, Admin Command Set: Keep Alive command (opcode `18h`); Identify Controller `KAS` and `CTRATT`; Keep Alive Timer feature (`0Fh`). (Opcode cross-checked against the Microsoft StorNVMe command-set table as reproduced in the nvmetool-win command matrix: `18h` Keep Alive, feature `0Fh` Keep Alive Timer.)
+- Linux host driver keep-alive handling: send at half of KATO accounting for round-trip times; traffic-based keep alive skips the heartbeat when completions have been seen, checking at twice the normal frequency.
+- Linux NVMe target keep-alive timer: expiry is a controller fatal error (`nvmet_ctrl_fatal_error`), KATO granularity of seconds (`NVMET_KAS`).
+- This wiki's Formal NVMe Set Features Keep Alive Timer verification topic: KATO programming, granularity rounding, `18h`/`19h` status assignment, and the overflow edge — the programming contract this topic deliberately does not re-prove.
+
+### Code
+
+```systemverilog
+<!-- NVME-KEEPALIVE-VERBATIM:tb_formal_nvme_keepalive.sv -->
+```
+
+```text
+<!-- NVME-KEEPALIVE-VERBATIM:tb_nvme_keepalive.sby -->
+```
+
+```sh
+<!-- NVME-KEEPALIVE-VERBATIM:run_sby_nvme_keepalive.sh -->
+```
+
+```python
+<!-- NVME-KEEPALIVE-VERBATIM:nvme_keepalive_model.py -->
+```
+
+```python
+<!-- NVME-KEEPALIVE-VERBATIM:nvme_keepalive_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-KEEPALIVE-VERBATIM:tb_dut_nvme_keepalive.sv -->
+```
+
+```systemverilog
+<!-- NVME-KEEPALIVE-VERBATIM:tb_sim_nvme_keepalive.sv -->
+```
+
+## Formal NVMe Get LBA Status command verification — proving the Get LBA Status command (Admin opcode 86h), LBA status descriptor list, and the testbench for proving range status reporting with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Get LBA Status command verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+Get LBA Status (opcode `86h`) is how a host asks a controller which logical blocks are potentially unrecoverable — at risk of an Unrecovered Read Error, or last written by Write Uncorrectable — before it reads them, so a RAID or replica layer can rebuild those ranges from elsewhere. It is the reporting half of Rebuild Assist: the command repairs nothing and guarantees nothing about LBAs it does not report. This topic proves the command contract formally: the descriptor-list arithmetic (how many 16-byte entries fit a buffer, when the answer is INCOMPLETE, where the host resumes), the two query mechanisms (ATYPE `10h` scan vs `11h` tracked-only), the per-entry status derivation, and refusal atomicity. The log page (`0Eh`), alerts and report intervals around the command are the earlier NVMe Get LBA Status verification topic's contract; here the twin holds only the tracked/untracked lists so the command verdicts can be proved in isolation. You reach for this when a rebuild stack misses ranges or loops forever: the classic causes are an off-by-one in the three 0-based count fields, resuming at the last reported LBA instead of one past it, polling with ATYPE `11h` after a die failure and seeing nothing, and treating a truncated list as complete because CMPC was never checked.
+
+### 2. The command shape, and what is sourced
+
+Support is discovered in Identify Controller: OACS bit 9 (GLSS, Get LBA Status Supported). The command carries a 64-bit Starting LBA in CDW10–CDW11, Maximum Number of Dwords (MNDW, 0-based, the whole dword) in CDW12, and in CDW13 the Action Type (ATYPE) in bits 31:24 with Range Length (RL, 0-based) in bits 15:00 — RL 0 is special: the range runs from SLBA to the end of the namespace, not zero length. The answer is an LBA Status Descriptor List in the data buffer, not in the completion entry: an 8-byte header (NLSD, the descriptor count, and CMPC, the completion condition) followed by 16-byte entries (DSLBA, NLB 0-based, Status bits 1:0). The list is `2 + 4 × NLSD` dwords and never exceeds `MNDW + 1`. CMPC `1h` means INCOMPLETE (more entries exist, or an ATYPE `10h` scan did not finish), `2h` COMPLETE, `0h` no indication. Status `00b` is potentially unrecoverable, `01b` will fail on read, `11b` Write Uncorrectable only, and `10b` is reserved and must never be returned.
+
+| Piece | Value / layout | Meaning |
+| --- | --- | --- |
+| Opcode | `86h` Get LBA Status | range status query, added in NVMe 1.4 |
+| OACS bit 9 | Identify Controller | GLSS: command supported |
+| CDW10–CDW11 | SLBA, 64 bits | first LBA of the queried range |
+| CDW12 | MNDW, 0-based | buffer holds MNDW + 1 dwords |
+| CDW13 bits 31:24 | ATYPE | `10h` scan, `11h` tracked-only |
+| CDW13 bits 15:00 | RL, 0-based | range length; 0 = to namespace end |
+| List header | NLSD + CMPC, 8 bytes | count and completion condition |
+| Entry | DSLBA + NLB + Status, 16 bytes | NLB 0-based; Status bits 1:0 |
+
+### 3. The twin state
+
+The Python twin holds two per-LBA maps over a 256-LBA namespace: `tracked` (LBAs the controller already knows are potentially unrecoverable, each with a kind — potential, media-error, or Write Uncorrectable) and `untracked` (LBAs only a scan can discover, for example after a die failure). Operations are `mark_tracked`, `mark_untracked`, `rewrite`, `query(opcode, slba, mndw, atype, rl)` and `reset`, each returning `(status, nlsd, cmpc)`; the snapshot also pins the last query's avail count, returned dwords, first descriptor (DSLBA, NLB, status), resume SLBA, both list sizes, and scan/query counters, so a trace record proves the verdict and its effect together. Descriptors are maximal contiguous runs of one derived status: potential derives `00b`, media-only `01b`, Write-Uncorrectable-only `11b` — adjacent ranges of different kinds are separate entries, which is the precise end of what the specification allows.
+
+### 4. The contract, rule by rule
+
+- **Refusal is total and typed.** A wrong opcode, or a query to a controller with OACS bit 9 clear, completes Invalid Command Opcode (`01h`); an ATYPE other than `10h`/`11h`, MNDW 0 (a 1-dword buffer cannot hold even the 2-dword header), or SLBA at or past NSZE completes Invalid Field (`02h`). In every refusal nothing scans, nothing promotes, no counter moves, and the previous query's results stand. (The `01h`/`02h` assignments are labelled twin interpretations — the discovery and field rules are sourced, the refusal codes for ignoring them are not spelled out in the sources used here. Later revisions and libnvme name a third ATYPE, tracked-allocated; its value was not verified from a primary source, so this twin does not implement it and refuses it like any other reserved ATYPE.)
+- **Only whole descriptors fit.** The buffer holds `MNDW + 1` dwords; the header takes 2, each entry 4, so at most `(MNDW − 1) / 4` entries return, `NLSD` is the smaller of available and capacity, and returned dwords are exactly `2 + 4 × NLSD`. A header-only buffer (MNDW 1) is legal and returns NLSD 0.
+- **CMPC tells the truth about truncation.** CMPC is `1h` exactly when available descriptors exceed NLSD, else `2h` — including the empty range, which is COMPLETE with NLSD 0, not an error. The twin always indicates and never returns `0h`.
+- **Resume is one past the last reported LBA.** On INCOMPLETE with at least one entry returned, the host re-issues with SLBA at the end of the last returned descriptor plus one. Resuming at that descriptor's start duplicates it; resuming at its last LBA re-reports one block forever.
+- **ATYPE selects the mechanism, not just the filter.** `11h` returns tracked LBAs only and never scans — after a die failure it sees nothing new. `10h` scans, returns untracked and tracked, counts the scan, and promotes every untracked LBA in the range to tracked (the specification also allows discarding them; promotion is the labelled worked-controller choice, and a verifier must record which its device does). Promotion covers the whole queried range even when the list truncates.
+- **Rewrite removal is observable.** A successful rewrite clears the LBA from both lists, and neither ATYPE reports it again unless newly detected. Rewrite, then query, and the entry must be gone — that is what makes recovery checkable.
+- **Range arithmetic clips, never wraps.** RL 0 runs to NSZE − 1; an RL that would run past the namespace end clips there. SLBA itself past the end is the `02h` refusal above, not an empty COMPLETE.
+
+### 5. The twin and the DUT
+
+`nvme_lba_status_model.py` is the executable contract: clean, random (seed 578), stress and unsupported suites emitting a JSON trace of every operation, its output triple and the full post-state. `nvme_lba_status_checker.py` is an independent set-based recomputation from the rules in section 4 alone, plus a mutation sweep flipping every output and state field in turn to prove the checker catches corruption. `tb_dut_nvme_lba_status.sv` is the synthesizable RTL form: per-LBA tracked/untracked valid and kind arrays, one operation per clock, the query loop coalescing runs, applying the whole-descriptor cap, deriving CMPC and the resume point, and promoting on ATYPE `10h`; NSZE defaults to 64 for formal and the simulation instantiates 256 to match the twin. `tb_formal_nvme_lba_status.sv` is the SymbiYosys harness: unconstrained inputs, assertions A1–A7 (refusal atomicity; `dwords == 2 + 4×nlsd` within the buffer; CMPC iff truncation; NLSD within cap; reserved status `10b` never returned; ATYPE `11h` never scans while `10h` counts exactly one; resume discipline) and covers for truncated, complete, promoting, refused and empty queries. `tb_sim_nvme_lba_status.sv` replays the worked example as a directed self-checking simulation.
+
+### 6. Worked example: tracked, scan, truncate, resume, rewrite
+
+Mark tracked 10..40 potential, 100..109 media, 110..111 Write Uncorrectable (adjacent to the media range but a different status, so its own descriptor), and untracked 200..210 from a die failure. ATYPE `11h` over the whole namespace returns NLSD 3, CMPC `2h`, 14 dwords, first descriptor DSLBA 10, NLB 30, status `00b` — the untracked range is invisible. ATYPE `11h` over 200..210 returns NLSD 0, CMPC `2h`. The ATYPE `10h` scan over the same range returns one descriptor (200, NLB 10), promotes all 11 LBAs (tracked 43 → 54, untracked 11 → 0, scans 1), and now `11h` sees it too. Truncation: MNDW 9 is a 10-dword buffer, header plus 2 descriptors; 4 are available, so NLSD 2, CMPC `1h`, resume SLBA 110 — one past the media descriptor's last LBA, 109. Resuming at 110 returns the Write Uncorrectable entry (status `11b`) and the promoted entry, CMPC `2h`. A header-only MNDW 1 returns NLSD 0, CMPC `1h`. Refusals follow — ATYPE `00h`, ATYPE `12h`, MNDW 0 and SLBA 256 each complete `02h`, opcode `85h` completes `01h`, and no counter moves. RL clipping: SLBA 250 with RL 100 covers only 250..255 and returns empty COMPLETE. Finally rewriting 10..40 removes it: the next whole-namespace query returns NLSD 3 with first descriptor DSLBA 100, status `01b`. The unsupported suite (OACS bit 9 clear) refuses both ATYPEs with `01h` and never scans or promotes.
+
+### 7. Verification results — and what is not claimed
+
+First-hand on this host: the twin ran clean 24 + random 160 + stress 240 + unsupported 4 = **428 operations**; the independent checker found **0 violations in 428 records** and caught **6420 of 6420** single-field mutations. That is the verified part. Icarus Verilog, Verilator, Yosys and SymbiYosys are not installed on this host, so the DUT replay, lint and the depth-40 SBY proof in `tb_nvme_lba_status.sby` are staged, not executed — no RTL or formal verdict is claimed. Run `run_sby_nvme_lba_status.sh` where the tools exist; the harness is written so A2/A4 catch the buffer overrun, A3 the truncated-list-reported-complete bug, and A6 a tracked-only query that secretly scans.
+
+### 8. Pitfalls
+
+- **Reading the count from the completion entry.** NLSD lives in the data buffer header; the CQE carries only generic status. A verifier that reads the count from DW0 reads garbage.
+- **The three 0-based fields.** MNDW, RL and NLB are all 0-based, and RL 0 additionally means to-the-end. A host that writes MNDW for the dwords it wants gets one dword more; a checker that expects NLB to equal the block count is off by one on every entry.
+- **Treating CMPC `0h` or a short list as complete.** Only `2h` means the answer is whole. A host that stops at the first list without checking CMPC silently abandons every range past the buffer.
+- **Resuming at the last reported LBA.** The resume SLBA is last-reported plus one; anything earlier duplicates entries, and resuming at the descriptor start can loop forever on a one-descriptor buffer.
+- **Polling `11h` after a component failure.** Tracked-only never scans, so die-failure damage stays invisible until a background scan or an ATYPE `10h` query discovers it. The cheap mode is for polling known damage, not discovering new damage.
+- **Asserting promotion unconditionally.** After a scan the controller may discard untracked LBAs instead of promoting them. Record the device's choice first; asserting either behaviour on a controller that chose the other is a test bug.
+- **Decoding tracked/untracked out of the status bits.** Status `00b`/`01b`/`11b` says what a read will do, not where the LBA was found, and `10b` is reserved — a host that treats it as a fourth status will misclassify real damage.
+- **Forgetting rewrite removal in the golden model.** A rewritten LBA must disappear from both ATYPEs. A scoreboard that only ever adds ranges will report phantom damage after every successful rebuild.
+
+### Summary
+
+Get LBA Status (opcode `86h`) is descriptor-list arithmetic plus two mechanisms: whole 16-byte entries only, `2 + 4 × NLSD` dwords inside `MNDW + 1`, CMPC `1h` exactly on truncation with resume one past the last reported LBA, ATYPE `11h` tracked-only and never scanning, ATYPE `10h` scanning and promoting, statuses `00b`/`01b`/`11b` derived per range with `10b` never returned, and every refusal atomic — prove those, and a rebuild stack can neither miss a range nor chase one twice.
+
+### Sources
+
+- NVM Express Base Specification, Admin Command Set: Get LBA Status command (opcode `86h`); Identify Controller OACS bit 9. (Opcode cross-checked against the Microsoft StorNVMe command-set table: `86h` Get LBA Status; the command was added in NVMe 1.4 per the Linux kernel opcode addition.)
+- This wiki's NVMe Get LBA Status verification topic (NVM Command Set Specification 1.0c): CDW10–CDW13 layout, descriptor-list and entry format, CMPC values, ATYPE `10h` vs `11h`, status derivation, RL 0 and MNDW 0 worked-controller rules, promotion choice.
+- nvme-cli `nvme-get-lba-status(1)`: SLBA, MNDW, ATYPE and RL option semantics as exposed to hosts.
+- libnvme `nvme_lba_status_atype`: names a third, tracked-allocated ATYPE in later revisions — value not asserted here.
+
+### Code
+
+```systemverilog
+<!-- NVME-LBASTATUS-VERBATIM:tb_formal_nvme_lba_status.sv -->
+```
+
+```text
+<!-- NVME-LBASTATUS-VERBATIM:tb_nvme_lba_status.sby -->
+```
+
+```sh
+<!-- NVME-LBASTATUS-VERBATIM:run_sby_nvme_lba_status.sh -->
+```
+
+```python
+<!-- NVME-LBASTATUS-VERBATIM:nvme_lba_status_model.py -->
+```
+
+```python
+<!-- NVME-LBASTATUS-VERBATIM:nvme_lba_status_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-LBASTATUS-VERBATIM:tb_dut_nvme_lba_status.sv -->
+```
+
+```systemverilog
+<!-- NVME-LBASTATUS-VERBATIM:tb_sim_nvme_lba_status.sv -->
+```
+
+## Formal NVMe Device Self-test command verification — proving the Device Self-test command (Admin opcode 14h), short/extended/abort operations, and the testbench for proving self-test lifecycle with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Device Self-test command verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+The Device Self-test command (Admin opcode `14h`) is how a host tells a controller to test itself: start a short diagnostic, start an extended diagnostic, start a vendor-specific diagnostic, or abort the operation in progress. The command completes as soon as the operation starts — success means "started", never "passed" — and the verdict arrives later, as the newest entry in the Device Self-test log page (Log Identifier `06h`) that the host polls. This topic proves the command lifecycle formally: which commands are refused and with what status, the one-operation-at-a-time rule, abort semantics, completion monotonicity, the result-before-idle ordering, the twenty-entry result history, and the interruption rules that differ between short and extended operations. The log page's byte layout, result-entry fields and diagnostic payload are the earlier NVMe Device Self-test verification and Formal NVMe Device Self-test Log topics' contract; here the twin holds only the operation state and the result history so the command verdicts can be proved in isolation. You reach for this when a health-monitoring stack reports a drive healthy because the start command succeeded, when a second test silently replaces a running one, when an abort leaves no result entry, or when a reboot kills an extended test that should have resumed.
+
+### 2. The command shape, and what is sourced
+
+Support is discovered in Identify Controller: OACS bit 4 says the controller supports the command, EDSTT is the nominal extended-test time in minutes at power state 0, and DSTO bit 0 says whether the subsystem allows only one operation at a time (set) or one per controller (clear); DSTO bit 1 advertises Host-Initiated Refresh. The command itself is minimal: opcode `14h`, the namespace scope in NSID, and the Self-test Code (STC) in CDW10 bits 3:0, with no data buffer. NSID `0` tests the controller only, a valid NSID includes that namespace, and `FFFFFFFFh` includes all attached namespaces accessible through the controller when testing starts. STC `1h` starts a short operation, `2h` an extended operation, `Eh` a vendor-specific operation, and `Fh` aborts. STC `0h` is reserved in the command — `nvme-cli`'s `--self-test-code=0` is a local request to read the log, not a command the host submits — and `3h` is Host-Initiated Refresh in later revisions, not a classic self-test. While an operation runs, the log header reports it in Current Device Self-Test Operation (`1h`/`2h`/`Eh`, `0h` idle) with a completion percentage; when it ends, a 28-byte result entry is created, newest first, twenty kept, and only then does the operation byte clear. The result nibble distinguishes pass (`0h`), abort by command (`1h`), abort by controller-level reset (`2h`), namespace removal (`3h`), Format NVM (`4h`), fatal or unknown test error without completion (`5h`), completed with an unknown failed segment (`6h`), completed with a known failed segment (`7h`), abort for unknown reason (`8h`), abort by sanitize (`9h`), and the unused slot (`Fh`). A short operation should complete within two minutes and an extended operation within EDSTT, but both are nominal expectations, not deadlines a verifier may assert as failures.
+
+| Piece | Value / layout | Meaning |
+| --- | --- | --- |
+| Opcode | `14h` Device Self-test | start / abort a diagnostic operation |
+| OACS bit 4 | Identify Controller | command supported |
+| DSTO bit 0 / bit 1 | Identify Controller | one operation subsystem-wide / Host-Initiated Refresh |
+| NSID | `0` / valid / `FFFFFFFFh` | controller only / one namespace / all attached |
+| CDW10 bits 3:0 | STC | `1h` short, `2h` extended, `Eh` vendor, `Fh` abort |
+| STC `0h`, `3h`–`Dh` | reserved here | `0h` is a tool-local log read; `3h` is Host-Initiated Refresh in later revisions |
+| Log page | LID `06h`, 564 bytes | header (operation + completion) + 20 × 28-byte results |
+| In-progress refusal | SCT `1h`, SC `1Dh` | Device Self-test In Progress |
+
+### 3. The twin state
+
+The worked controller has OACS bit 4 set, DSTO bit 0 set (one operation in the whole subsystem) and bit 1 clear (no Host-Initiated Refresh, so STC `3h` is refused), and namespaces 1 and 2 attached. The Python twin holds the current operation code (`0` idle, `1`/`2`/`Eh` running), its NSID scope, its completion percentage, the newest-first result history as (code, result) pairs capped at twenty, and started/finished/aborted/refused counters; each operation returns an (SCT, SC) status and the snapshot pins the newest entry's packed `dsts` byte (`code << 4 | result`, `0Fh` when the history is empty), so a trace record proves the verdict and its effect together. Operations are `cmd(opcode, nsid, cdw10)`, `progress(delta)`, `finish(result)` for the self-ending results `0h`/`5h`/`6h`/`7h`, and `interrupt(kind)` for reset, namespace removal, format, sanitize and unknown-cause aborts. The twin deliberately does not model what any test checks internally — segment contents are vendor-defined — nor the diagnostic payload fields; it proves the lifecycle around the test, which is the part every implementation must get identically right.
+
+### 4. The contract, rule by rule
+
+- **Refusal is total and typed.** A wrong opcode, or any command to a controller with OACS bit 4 clear, completes Invalid Command Opcode (SCT `0h`, SC `01h`). A reserved STC (`0h`, or `3h`–`Dh` on this controller) or any reserved CDW10 bit above bit 3 completes Invalid Field (SC `02h`). An NSID that is neither `0`, `FFFFFFFFh`, nor an attached namespace completes Invalid Namespace or Format (SC `0Bh`). A start command while an operation runs completes Device Self-test In Progress (SCT `1h`, SC `1Dh`) — the command-specific refusal, not a generic error. In every refusal the running operation, its completion percentage and the result history are untouched; only the refused counter moves. (The `01h`/`02h`/`0Bh` assignments for these inputs and the reserved-CDW10-bit refusal are labelled twin interpretations; the discovery bits, STC values, NSID scope rules and the `1Dh` in-progress status are sourced.)
+- **Start success is not a pass.** An accepted start sets the operation byte and zeroes completion; the verdict exists only when a result entry is created. A verifier that treats the start completion as the diagnostic result has tested the doorbell, not the drive — the twin makes this structural, because no result exists until `finish`, abort or interruption creates one.
+- **One operation at a time.** With DSTO bit 0 set, a second start — short, extended or vendor, on any scope — is refused with `1Dh` and must not queue, preempt or silently replace the running operation. On a DSTO-bit-0-clear subsystem the same rule applies per controller; the twin models one controller, so the subsystem-wide and per-controller forms coincide here, and a multi-controller verifier must check the bit before choosing its concurrency test.
+- **Abort records, then idles.** STC `Fh` against a running operation creates a result entry with result `1h` and the running operation's code (`21h` for an aborted extended test) before the operation byte clears — a poller must never observe idle with the result still missing. Abort while idle completes successfully and creates no phantom entry. (The twin's single-operation simplification: any valid NSID on the abort stops the one operation; a verifier for a per-namespace implementation must additionally pin which scopes an abort matches.)
+- **Completion is monotonic and bounded.** Progress never decreases while the same operation runs and never exceeds 100; reaching 100 does not itself finish the operation or create a result. Completion is ignored while idle, and the twin clears it on going idle so the snapshot cannot be misread as a stale percentage.
+- **Reset treats short and extended differently.** A controller-level reset aborts a short or vendor operation (result `2h`), but an extended operation persists across reset and power restoration and resumes with its progress intact — no result entry, still running. Format NVM (`4h`), sanitize (`9h` — every controller in the subsystem aborts when a sanitize starts on any of them), namespace removal (`3h`) and unknown causes (`8h`) abort any operation. A verifier that reboots mid-extended-test and expects an aborted result has the rule backwards.
+- **History is a twenty-entry shift register.** Each ending operation prepends its result; the twenty-first pushes the oldest out. The newest entry is always entry 0, unused slots read `dsts 0Fh`, and the code nibble of every real entry is the STC that started that operation — the correlation a host uses to match a result to the test it asked for. Lifecycle accounting closes at all times: started equals finished plus aborted plus (one if an operation is running).
+
+### 5. The twin and the DUT
+
+`nvme_dst_cmd_model.py` is the executable contract: clean, random (seed 579), stress and unsupported suites emitting a JSON trace of every operation, its (SCT, SC) status and the full post-state. The clean suite walks the whole lifecycle — short pass (`dsts 10h`), the `1Dh` refusal, extended abort at 62% (`21h`), abort-while-idle, known-segment failure (`27h`), short aborted by reset (`12h`), extended surviving reset and finishing with an unknown-segment failure (`26h`), vendor aborted by sanitize (`E9h`), and format / namespace-removal / fatal / unknown endings. The stress suite runs twenty-five short passes to prove the history caps at twenty. `nvme_dst_cmd_checker.py` is an independent recomputation from the rules in section 4 alone, plus cross-field invariants (operation byte range, completion bounds, idle completion, history cap, lifecycle accounting) and a mutation sweep flipping every status and state field in turn. `tb_dut_nvme_dst_cmd.sv` is the synthesizable RTL form: one operation per clock, the twenty-entry `dsts` history as a shift register, typed refusals, and the reset-persistence rule for extended operations. `tb_formal_nvme_dst_cmd.sv` is the SymbiYosys harness: unconstrained inputs (finish results assumed to the four self-ending codes), assertions A1–A8 (operation-byte range; completion bounded and zero while idle; history cap; lifecycle accounting; newest-entry discipline; result-before-idle; refusal atomicity; completion monotonicity) and covers for each operation code, the pass/abort/segment-failure/sanitize results, the `1Dh` refusal and a full history. `tb_sim_nvme_dst_cmd.sv` replays the clean scenario as a self-checking simulation, including the reserved-STC, Host-Initiated-Refresh, invalid-namespace and reserved-CDW10-bit refusals.
+
+### 6. Worked example
+
+Start a short test on namespace 1 (`14h`, NSID 1, CDW10 `00000001h`): success, operation `1h`, completion 0. Progress to 40%. Issue an extended start on namespace 2: refused SCT `1h` SC `1Dh`, and the short test still runs at 40% — the refusal changed nothing. Finish with result `0h`: entry 0 becomes `dsts 10h`, operation `0h`. Start an extended test on all namespaces (NSID `FFFFFFFFh`, CDW10 `2h`), progress to 62%, abort (CDW10 `Fh`): entry 0 is `21h`, the short pass shifts to entry 1. Abort again while idle: success, history unchanged — no phantom entry. Start an extended test on namespace 1, progress to 30%, reset the controller: still running, completion still 30%, no new entry; the same reset during a short test would have recorded `12h` and gone idle. That asymmetry, plus the `1Dh` refusal and the result-before-idle ordering, is the whole command contract in one scenario.
+
+### 7. Common pitfalls
+
+- **Reading STC `0h` as a command.** It is reserved; `nvme-cli` code 0 reads the log locally. A host that submits `0h` to "show state" and a controller that accepts it are both off-spec, and a testbench copied from the man page's wording will encode the bug as an expectation.
+- **Treating start success as a pass.** The completion means the operation started. The pass/fail verdict is result `0h` versus `5h`/`6h`/`7h` in the log, minutes later; abort results `1h`–`4h`, `8h`, `9h` are not passes either.
+- **Polling entry 0 instead of the header.** Mid-test, entry 0 is the previous test's result. Poll Current Operation until it clears, then read entry 0 — and if idle ever appears before the new entry, the controller broke the ordering rule.
+- **Expecting reset to abort everything.** Extended operations persist and resume; only short (and vendor, in this twin) operations abort on controller-level reset. Sanitize and format abort everything, including operations on other controllers for sanitize.
+- **Asserting nominal times as deadlines.** Two minutes for short and EDSTT for extended are expectations for sizing a generous timeout, not failure criteria; segment contents and order are vendor-defined, so segment numbers are opaque identifiers to correlate, not claims to assert.
+- **Forgetting the scope forms.** NSID `0` (controller only) and `FFFFFFFFh` (all attached) are legal starts, not invalid namespaces; a checker that only accepts attached NSIDs refuses two of the three legal scopes.
+
+### Summary
+
+Device Self-test (opcode `14h`) is a lifecycle, not a result: OACS bit 4 gates the command, STC `1h`/`2h`/`Eh` start and `Fh` aborts with `0h` reserved, NSID selects controller/one/all scope, a second start is refused SCT `1h` SC `1Dh` atomically, abort and every other ending record their result before the operation byte clears, completion is monotonic within 0–100, reset aborts short but extended persists and resumes, and the twenty-entry newest-first history accounts for every started operation — prove those, and a health stack can neither call a started test passed nor lose the verdict it waited for.
+
+### Sources
+
+- NVM Express Base Specification: Device Self-test command (Admin opcode `14h`), Identify Controller OACS bit 4, EDSTT and DSTO, Device Self-test log page (LID `06h`), result codes. Opcode cross-checked against the Microsoft StorNVMe command-set table (`14h` Device Self-Test).
+- This wiki's NVMe Device Self-test (DST) verification topic: NSID scope forms, DSTO concurrency, `1Dh` in-progress status, result-before-idle ordering, twenty-entry history, worked-controller values.
+- `nvme-cli` `nvme-device-self-test(1)` and libnvme `nvme_st_result` / `nvme_status_result` / `nvme_id_ctrl_dsto`: STC values as exposed to hosts, result-code names, DSTO bit meanings; STC `0h` reserved in the command (the tool's code 0 is a local log read), Host-Initiated Refresh is STC `3h` in later revisions.
+- NVM Express 1.4 change summary: sanitize start aborts device self-test operations on all controllers in the subsystem.
+
+### Code
+
+```systemverilog
+<!-- NVME-DSTCMD-VERBATIM:tb_formal_nvme_dst_cmd.sv -->
+```
+
+```text
+<!-- NVME-DSTCMD-VERBATIM:tb_nvme_dst_cmd.sby -->
+```
+
+```sh
+<!-- NVME-DSTCMD-VERBATIM:run_sby_nvme_dst_cmd.sh -->
+```
+
+```python
+<!-- NVME-DSTCMD-VERBATIM:nvme_dst_cmd_model.py -->
+```
+
+```python
+<!-- NVME-DSTCMD-VERBATIM:nvme_dst_cmd_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-DSTCMD-VERBATIM:tb_dut_nvme_dst_cmd.sv -->
+```
+
+```systemverilog
+<!-- NVME-DSTCMD-VERBATIM:tb_sim_nvme_dst_cmd.sv -->
+```
+
+## Formal NVMe Format NVM command verification — proving the Format NVM command (Admin opcode 80h), SES/LBAF/PI/MS fields, and the testbench for proving namespace format lifecycle with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Format NVM command verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+The Format NVM command (Admin opcode `80h`) low-level formats NVM media: it changes a namespace's LBA data size and/or metadata size, sets its end-to-end protection, and optionally secure-erases the user data as part of the same operation. It is the most destructive routine command in the admin set, and its blast radius is not in CDW10 — it is in the interaction between NSID and the Format NVM Attributes (FNA), which can silently widen a one-namespace format to every namespace, or widen only the erase. This topic proves the command lifecycle formally: which commands are refused and with what status, how the format scope and erase scope are computed independently, the in-progress window where the old format is still reported while the remaining percentage counts down, and the atomic apply at completion where format, erase and data loss land together. The geometry arithmetic, Identify field offsets and host rescan behaviour are the earlier NVMe Format NVM verification topic's contract; here the twin holds only per-namespace format state so the command verdicts can be proved in isolation. You reach for this when a reformat erased a neighbouring tenant's namespace, when SES=2 was accepted by a drive with no cryptographic erase, when protection was enabled on a format with nowhere to put it, or when a host read the old block size mid-format and concluded the format had failed.
+
+### 2. The command shape, and what is sourced
+
+Support is discovered in Identify Controller: OACS bit 1 says the controller supports Format NVM, and FNA (byte 524) carries the scope attributes — bit 0, the format operation applies to all namespaces; bit 1, a secure erase applies to all namespaces; bit 2, cryptographic erase is supported. The command itself is opcode `80h`, the namespace scope in NSID, and everything else in CDW10; all other command-specific fields are reserved. NSID names one namespace, and `FFFFFFFFh` applies the format to all namespaces accessible through the controller regardless of FNA. CDW10 packs LBAF in bits 3:0, MSET (metadata settings) in bit 4, PI in bits 7:5, PIL in bit 8, SES in bits 11:9, and LBAFU — the upper two bits of the LBA format index — in bits 13:12, so the format index is six bits wide and a builder that masks only the low nibble corrupts its neighbours. SES `0` requests no secure erase, `1` is User Data Erase (all user data erased, contents afterwards indeterminate), `2` is Cryptographic Erase (deleting the encryption key), and `3`–`7` are reserved; the erase applies to all user data regardless of location, in exposed LBAs, caches or deallocated LBAs. PI `0` disables protection information, `1`/`2`/`3` enable Type 1/2/3, `4`–`7` are reserved; PIL set means protection information is the first eight metadata bytes, clear means the last eight; MSET set means metadata travels as part of an extended data LBA, clear means a separate buffer, and MSET is not applicable when the selected format's metadata size is zero. The command stays outstanding until the format completes; while it runs, the Format Progress Indicator in Identify Namespace reports the percentage remaining, and commands to a namespace being formatted complete Format In Progress. A format that specifies an unsupported LBA format, or enables protection information without sufficient metadata per LBA, completes Invalid Format — a command-specific status, SCT `1h`, SC `0Ah`, not a generic error.
+
+| Piece | Value / layout | Meaning |
+| --- | --- | --- |
+| Opcode | `80h` Format NVM | reformat, optionally secure-erase |
+| OACS bit 1 | Identify Controller | command supported |
+| FNA bits 0/1/2 | Identify Controller byte 524 | format-all / erase-all / crypto erase supported |
+| NSID | valid / `FFFFFFFFh` | one namespace / all namespaces regardless of FNA |
+| CDW10 bits 3:0 + 13:12 | LBAF + LBAFU | six-bit LBA format index |
+| CDW10 bit 4 / 7:5 / 8 | MSET / PI / PIL | metadata placement / protection type / PI location |
+| CDW10 bits 11:9 | SES | `0` none, `1` user data erase, `2` cryptographic erase, `3`–`7` reserved |
+| Invalid Format | SCT `1h`, SC `0Ah` | bad LBA format, or PI without metadata room |
+| Format In Progress | SC `84h` | command to a namespace being formatted |
+
+### 3. The twin state
+
+The worked controller has namespaces 1 and 2 and three LBA formats: index 0 is 512 bytes with no metadata, index 1 is 4096 bytes with 8 metadata bytes, index 2 is 4096 bytes with no metadata — so protection information fits exactly one format, which is what makes the PI/metadata rule testable. Suites vary the discovery bits: the main controller has FNA `100b` (cryptographic erase supported, format and erase per-namespace), one has FNA `111b` (both scopes all-namespaces), one has FNA `101b` (format-all but erase per-namespace — the half-applied case), one has FNA `000b` (no cryptographic erase), and one clears OACS bit 1. The Python twin holds, per namespace, the applied LBAF/MSET/PI/PIL, a has-data flag, a completed-format generation counter and the last SES applied there; globally it holds the pending format with its format mask, erase mask and remaining percentage, plus accepted/completed/refused counters. Operations are `cmd(opcode, nsid, cdw10)`, `progress(delta)` for the remaining-percentage countdown, `finish()` for completion, and `write(nsid)` for a host write. The twin deliberately does not model block counts, capacities or the media erase itself; it proves the scope, refusal and ordering contract around the format, which is the part every implementation must get identically right.
+
+### 4. The contract, rule by rule
+
+- **Refusal is total and typed.** A wrong opcode, or any command to a controller with OACS bit 1 clear, completes Invalid Command Opcode (SCT `0h`, SC `01h`). A reserved SES (`3`–`7`), a reserved PI (`4`–`7`), any reserved CDW10 bit above bit 13, or SES `2` on a controller whose FNA bit 2 is clear completes Invalid Field (SC `02h`). An NSID that is neither a valid namespace nor `FFFFFFFFh` — including `0`, which is not a controller-only scope for this command — completes Invalid Namespace or Format (SC `0Bh`). An LBA format index at or above NLBAF, counting the LBAFU bits, or PI enabled on a format with fewer than eight metadata bytes completes Invalid Format (SCT `1h`, SC `0Ah`). A valid format command while one is already pending completes Format In Progress (SC `84h`). In every refusal both namespaces, the pending format and its remaining percentage are untouched; only the refused counter moves. (The `01h`/`02h`/`0Bh` assignments, the SES-2-without-FNA-bit-2 refusal, the second-format `84h`, and the validation order are labelled twin interpretations; the discovery bits, field layouts, reserved values, broadcast scope and the `0Ah` conditions are sourced.)
+- **Format scope and erase scope are computed independently.** The format mask is all namespaces when NSID is `FFFFFFFFh` or FNA bit 0 is set, else the named namespace. The erase mask is empty when SES is `0`, all namespaces when NSID is `FFFFFFFFh` or FNA bit 1 is set, else the named namespace. The combinations are the trap: with FNA `101b`, formatting namespace 1 with SES `1` reformats both namespaces while the erase scope names only namespace 1 — and namespace 2 still loses its data, because a completed format never returns the old user data whatever SES said. SES controls the erase guarantee (caches and deallocated blocks included), not whether formatted data comes back.
+- **Accept is not apply.** An accepted command only pends: Identify still reports the old format, the remaining percentage starts at 100 and counts down monotonically to 0, and reaching 0 applies nothing by itself. The new LBAF/MSET/PI/PIL, the generation increment and the data loss land atomically at completion. A verifier that re-identifies mid-format and asserts the new geometry has raced the command; a controller that flips FLBAS at accept has broken the ordering every host poller relies on.
+- **In-progress refusal is scoped.** While a format pends, a host write to a namespace in the format mask completes Format In Progress (`84h`) and changes nothing; a write to a namespace outside the mask succeeds. The mask, not the named NSID, decides — on a broadcast or FNA-bit-0 format every namespace refuses writes.
+- **Erase-only namespaces keep their format.** When the erase mask reaches a namespace the format mask does not (FNA bit 1 set, bit 0 clear, named NSID), completion erases its data and records the SES there, but its LBAF/PI/generation stand. The twin's snapshot separates the two masks precisely so this case cannot hide inside a single "affected" flag.
+- **Not-applicable fields normalise, they do not leak.** MSET on a zero-metadata format and PIL with PI disabled are not applicable; the twin stores them as 0 in the applied state (labelled choice), so a later Identify comparison never reports an extended-LBA flag on a format with no metadata to extend. Lifecycle accounting closes at all times: accepted equals completed plus (one if a format is pending), and generations only grow, by at most one per completion.
+
+### 5. The twin and the DUT
+
+`nvme_format_cmd_model.py` is the executable contract: clean, all-scope, half-scope, no-crypto, random (seed 580), stress and unsupported suites emitting a JSON trace of every operation, its (SCT, SC) status and the full post-state. The clean suite walks the lifecycle — user-erase format of namespace 1 (CDW10 `201h`), the `84h` write and second-format refusals at 72% remaining, crypto erase with PI Type 1, PIL first and extended metadata (CDW10 `531h`), the eight typed refusals including the LBAFU index-16 case, and a broadcast format to LBAF 2 with an early finish that applies nothing. `nvme_format_cmd_checker.py` is an independent recomputation from the rules in section 4 alone, plus cross-field invariants (remaining bounds, mask/busy agreement, lifecycle accounting, PI only on the metadata format) and a mutation sweep flipping every status and state field in turn. `tb_dut_nvme_format_cmd.sv` is the synthesizable RTL form: one operation per clock, FNA and support as parameters, typed refusals, scope masks computed at accept, atomic apply at finish. `tb_formal_nvme_format_cmd.sv` is the SymbiYosys harness: unconstrained inputs, assertions A1–A8 (applied formats offered and PI only with metadata; remaining bounded and masks exactly while busy; lifecycle accounting; legal pending SES and erase scope within format scope on this FNA; refusal atomicity; remaining monotonicity; format changes only at completion; generations monotone) and covers for single and broadcast scope, crypto erase, PI applied, the `0Ah` and `84h` refusals, and multi-generation state. `tb_sim_nvme_format_cmd.sv` replays the clean scenario as a self-checking simulation.
+
+### 6. Worked example
+
+Write both namespaces, then format namespace 1 with CDW10 `00000201h` (LBAF 1, SES 1) on the FNA `100b` controller: accepted, format mask `01b`, remaining 100, and namespace 1 still reports LBAF 0. Progress 28: 72% remains. A write to namespace 1 is refused `84h`; a write to namespace 2 succeeds; a second format command is refused `84h` and the pending format is untouched. Progress to 0 and finish: namespace 1 is LBAF 1, generation 1, last SES 1, data gone; namespace 2 is unchanged with its data intact. Format namespace 1 again with CDW10 `00000531h` (LBAF 1, MSET 1, PI 1, PIL 1, SES 2): on completion PI Type 1 sits in the first eight metadata bytes of an extended LBA, and the cryptographic erase is recorded. Now the refusals: LBAF 7 and the LBAFU-encoded index 16 (`1000h`) both complete SCT `1h` SC `0Ah`; PI Type 1 on LBAF 0 (`20h`) is also `0Ah`, because there is no metadata to hold it; SES 3 (`601h`) and PI 4 (`81h`) are `02h`; NSID 0 and NSID 99 are `0Bh`. Finally broadcast CDW10 `2h`: mask `11b`, an early finish at 50% remaining applies nothing, and completion puts both namespaces on LBAF 2 with both data flags clear — SES `0` still returns no old data. That sequence — scoped accept, countdown, atomic apply, typed refusals, broadcast — is the whole command contract in one scenario.
+
+### 7. Common pitfalls
+
+- **Reading bits 13:12 as a zone field.** They are LBAFU, the upper bits of the LBA format index; some vendor headers name the field differently, but the index is six bits wide either way. A builder that ORs an unmasked index into CDW10 bleeds into MSET and PI, and a checker that decodes only the low nibble accepts index 16 as format 0.
+- **Checking CDW10 and not the blast radius.** NSID `FFFFFFFFh` formats everything regardless of FNA, FNA bit 0 widens any format to all namespaces, and FNA bit 1 widens only the erase. The destructive mistake is never the geometry; it is the scope the test forgot to record before issuing.
+- **Treating SES 0 as "data survives".** No secure erase requested still ends with the controller not returning previous user data from a formatted namespace. SES 1 and 2 add the erase guarantee and its scope; asserting read-back equals the old pattern after SES 0, or equals zeroes after SES 1, both test assumptions the specification never made — SES 1 contents afterwards are indeterminate.
+- **Issuing SES 2 without reading FNA bit 2.** Cryptographic erase is a capability, not a request the controller downgrades. The same applies to the command itself: OACS bit 1 clear means `01h`, not a quiet no-op.
+- **Enabling PI where metadata cannot hold it.** PI needs its eight bytes; PI on a zero-metadata format is Invalid Format `0Ah`, command-specific SCT `1h` — a checker that only compares SC, or expects `02h`, misclassifies the refusal it most needs to distinguish.
+- **Re-identifying at accept.** The old format is reported until completion, and the remaining percentage is a countdown to completion, not a progress bar for the new geometry. Poll remaining, wait for the completion, then re-identify — and expect the Changed Namespace List, not the accept, to announce the new state.
+
+### Summary
+
+Format NVM (opcode `80h`) is a scoped, pending, atomic operation: OACS bit 1 gates the command, FNA bits 0/1/2 independently widen the format scope, widen the erase scope and enable cryptographic erase, CDW10 carries a six-bit LBAF/LBAFU index with MSET/PI/PIL/SES where SES `3`–`7` and PI `4`–`7` are reserved, broadcast NSID always means all namespaces, an unsupported format or PI without metadata room is SCT `1h` SC `0Ah`, writes into the format mask refuse `84h` while the remaining percentage counts down, and format, erase and data loss land together only at completion — prove those, and a reformat can neither reach a namespace it was not aimed at nor report a geometry it has not yet applied.
+
+### Sources
+
+- NVM Express Base Specification: Format NVM command (Admin opcode `80h`), Identify Controller OACS bit 1 and FNA, CDW10 LBAF/MSET/PI/PIL/SES/LBAFU layout, Invalid Format and Format In Progress status values. Opcode cross-checked against the Microsoft StorNVMe command-set table (`80h` Format NVM) and the CDW10 layout against Microsoft's `NVME_CDW10_FORMAT_NVM` structure.
+- This wiki's NVMe Format NVM verification topic: worked drives, FPI polling, scope combinations, status-code table, CDW10 goldens `201h`/`531h`. Corrections carried into this topic: bits 13:12 are LBAFU (upper LBA format index bits), CDW11 is reserved rather than an NVM Set selector, FNA is at Identify Controller byte 524, and Invalid Format is command-specific SCT `1h` SC `0Ah` including the PI-without-metadata condition.
+- `nvme-cli` `nvme-format(1)` and libnvme `nvme_init_format_nvm`: SES/PI/PIL/MSET values as exposed to hosts, broadcast NSID behaviour, and the FNA bit 0 namespace-scope warning.
+- FreeBSD NVMe Format NVM command builder change: LBA format indexes above 15 encode via LBAFU at CDW10 bits 13:12, and unmasked fields corrupt neighbouring CDW10 fields.
+
+### Code
+
+```systemverilog
+<!-- NVME-FORMATCMD-VERBATIM:tb_formal_nvme_format_cmd.sv -->
+```
+
+```text
+<!-- NVME-FORMATCMD-VERBATIM:tb_nvme_format_cmd.sby -->
+```
+
+```sh
+<!-- NVME-FORMATCMD-VERBATIM:run_sby_nvme_format_cmd.sh -->
+```
+
+```python
+<!-- NVME-FORMATCMD-VERBATIM:nvme_format_cmd_model.py -->
+```
+
+```python
+<!-- NVME-FORMATCMD-VERBATIM:nvme_format_cmd_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-FORMATCMD-VERBATIM:tb_dut_nvme_format_cmd.sv -->
+```
+
+```systemverilog
+<!-- NVME-FORMATCMD-VERBATIM:tb_sim_nvme_format_cmd.sv -->
+```
+
+## Formal NVMe Asynchronous Event Request command verification — proving the Asynchronous Event Request command (Admin opcode 0Ch), event types, outstanding-request limits, and the testbench for proving asynchronous event lifecycle with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Asynchronous Event Request command verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+The Asynchronous Event Request command (Admin opcode `0Ch`) is how an NVMe controller tells host software that something happened which no command was waiting for: a doorbell was written wrong, the drive crossed a temperature threshold, a namespace changed, firmware activation is starting. It inverts the usual command shape — the host submits the request before there is anything to report, the command has no timeout, and it stays outstanding, sometimes for the life of the controller, until the controller completes it with an event encoded in completion Dword 0. That inversion is exactly where implementations go wrong: the outstanding pool is bounded by a 0-based limit that is easy to read as a plain count, an event that arrives with no request outstanding must be remembered rather than dropped, and once an event type has been reported it is masked until host software reads the associated log page, so a second event of the same type silently coalesces instead of completing another request. This topic proves that lifecycle formally: how many requests may be outstanding, what completes what, what the completion Dword encodes, how masking and clearing interact with the Retain Asynchronous Event bit, and what reset does to pending requests. You reach for it when a driver hangs waiting for a temperature event that was masked by an unread SMART log, when the fifth outstanding request is refused on a controller advertising AERL 3, when a namespace-change notice never arrives because it fired before the first request was submitted, or when a checker counts event completions as if they were incident counts.
+
+### 2. The command shape, and what is sourced
+
+Asynchronous Event Request is a mandatory Admin command, opcode `0Ch`; all command-specific fields are reserved, so the submission carries no parameters at all — everything interesting is in the completion and in the controller state around it. Host software may submit several requests at once to reduce event-reporting latency, and the total number simultaneously outstanding is limited by the Asynchronous Event Request Limit (AERL) in Identify Controller, byte 259. AERL is a 0-based value: AERL 3 means four requests may be outstanding, and AERL 0 still allows one. Submitting beyond the limit completes with Asynchronous Event Request Limit Exceeded, a command-specific status, SCT `1h`, SC `05h`. The command has no timeout; the controller posts its completion when there is an event to report, and requests still outstanding when the controller is reset are aborted. When an event occurs and no request is outstanding, the controller queues the event internally and reports it when a request is next received — the event is retained, not lost, and queued duplicates are reported once. Reporting an event automatically masks subsequent events of that type until host software clears the event by reading the associated log page with Get Log Page; the Retain Asynchronous Event (RAE) bit in Get Log Page lets a reader inspect the log without clearing, so only one entity owns clearing. Which events are reported at all is configured through the Asynchronous Event Configuration feature (feature identifier `0Bh`, mandatory), with optional notice events discovered in the Optional Asynchronous Events Supported (OAES) field of Identify Controller.
+
+Completion Dword 0 packs the whole report: Asynchronous Event Type in bits 2:0, Asynchronous Event Information in bits 15:8, the associated Log Page Identifier in bits 23:16, and reserved bits 7:3 and 31:24 that must read zero. The type values are `0h` Error status, `1h` SMART / Health status, `2h` Notice, `3h`–`5h` reserved, `6h` I/O Command Set specific status, and `7h` Vendor specific. The information byte is interpreted per type: for Error, `00h` write to an invalid doorbell register, `01h` invalid doorbell write value, `02h` diagnostic failure, `03h` persistent internal device error, `04h` transient internal device error, `05h` firmware image load error, `06h`–`FFh` reserved, cleared by reading the Error Information log (`01h`). For SMART / Health, `00h` reliability, `01h` temperature threshold, `02h` available spare threshold, cleared by the SMART / Health Information log (`02h`). For Notice, `00h` attached namespace attribute changed (Changed Namespace List log `04h`), `01h` firmware activation starting (Firmware Slot Information log `03h`), `02h` telemetry log changed (controller-initiated telemetry log `08h`), `03h` ANA change (ANA log `0Ch`), with further notice values for predictable-latency, LBA-status, endurance-group and other aggregate logs. The I/O Command Set specific type carries, for the NVM command set, the reservation log page available event (`00h`, Reservation Notification log `80h`); the vendor specific type names a vendor log page in the `C0h`–`FFh` range.
+
+| Piece | Value / layout | Meaning |
+| --- | --- | --- |
+| Opcode | `0Ch` Asynchronous Event Request | mandatory Admin command, fields reserved, no timeout |
+| AERL | Identify Controller byte 259, 0-based | max outstanding = AERL + 1 |
+| Limit exceeded | SCT `1h`, SC `05h` | pool already holds AERL + 1 requests |
+| Completion DW0 bits 2:0 | Asynchronous Event Type | `0` Error, `1` SMART, `2` Notice, `6` I/O CSS, `7` Vendor |
+| Completion DW0 bits 15:8 | Asynchronous Event Information | per-type detail byte |
+| Completion DW0 bits 23:16 | Log Page Identifier | log to read to clear the event |
+| Masking | per event type | reported type masked until its log is read, RAE clear |
+| Feature `0Bh` | Asynchronous Event Configuration | which events are reported; OAES advertises optional notices |
+
+### 3. The twin state
+
+The worked controller advertises AERL 3, so four requests may be outstanding; suites also run AERL 0 (exactly one outstanding — the 0-based trap in its purest form) and AERL 7 for stress. Events are drawn from a fifteen-entry catalog: the six Error values, the three SMART values, four Notice values, the reservation I/O-command-set event, and one vendor example (`07h` type, `01h` info, log `C1h`). The Python twin holds the outstanding count, one queued-event slot per type, the masked types with the log page that clears each, an enable mask abstracting the Asynchronous Event Configuration feature to one bit per type, the last completion Dword 0, and accepted/completed/refused/aborted/coalesced/masked/disabled counters. Operations are `cmd(opcode, reserved_nz)` for a submission, `event(type, info, log)` for a controller-side event, `get_log(log, rae)`, `config(enable_mask)`, `abort_one()` and `reset()`. The twin deliberately does not model the Admin queues, interrupt delivery, or the contents of any log page; it proves the pool, queueing, masking and encoding contract, which is the part every host and controller must agree on exactly.
+
+### 4. The contract, rule by rule
+
+- **The pool bound is AERL + 1, and refusal is typed and atomic.** A submission with the wrong opcode completes Invalid Command Opcode (SCT `0h`, SC `01h`); a submission with any reserved field set completes Invalid Field (SC `02h`); a well-formed submission while AERL + 1 requests are already outstanding completes Asynchronous Event Request Limit Exceeded (SCT `1h`, SC `05h`). In every refusal the pool, the queued events and the masks are untouched; only the refused counter moves. A controller that reads AERL as a plain count refuses one request early on every controller, and a host that does the same under-submits and pays event latency it did not need to. (The `01h`/`02h` assignments and validation order are labelled twin interpretations; the opcode, reserved fields, 0-based AERL and the `1h`/`05h` limit status are sourced.)
+- **A queued event completes the next submission immediately.** An enabled, unmasked event with no request outstanding is queued inside the controller, one slot per type; a second event of a queued type coalesces into the slot rather than queueing twice. The next well-formed submission completes at once with the queued event and never joins the outstanding pool — so a submission can complete successfully while the pool is full, and pool accounting that only counts submissions against completions will not close. Which queued type drains first when several are pending is the twin's labelled choice (lowest type value); the specification requires retention and single reporting of duplicates, not a drain order.
+- **Reporting masks the type; only the log read unmasks it.** When an event completes a request, its type is masked: further events of that type are dropped (counted as masked hits in the twin), however many requests are outstanding. Reading the associated log page with RAE clear clears the mask; reading it with RAE set, or reading a different log page, leaves the mask in place. This is why notification counts are not incident counts — a persistent condition such as temperature above threshold reports once, and the host must clear it, adjust the threshold, or mask the event in configuration before another report can arrive.
+- **Configuration gates reporting, not queueing history.** An event whose type is disabled in the Asynchronous Event Configuration abstraction is neither reported nor queued; it is gone, and re-enabling the type later does not resurrect it. Changing configuration does not clear queued events or masks in the twin (labelled choice), so a mask earned before a configuration change still needs its log read.
+- **Completion Dword 0 is fully determined by the event.** Type in bits 2:0, information in bits 15:8, log page in bits 23:16, reserved bits zero — a SMART temperature-threshold report is `00020101h`, a namespace-changed notice is `00040002h`, the vendor example is `00C10107h`. A checker that masks off the reserved bits instead of asserting them zero will pass a controller that leaks state into bits 7:3, and a host that decodes the information byte without the type will confuse values that repeat across types.
+- **Reset and abort remove requests without event completions.** A controller reset aborts every outstanding request and, in the twin, drops queued and masked event state; an abort removes one outstanding request. Neither produces a completion Dword, so after a reset the host must resubmit its requests and re-read any log whose event it may have missed — the pool does not refill itself.
+
+### 5. The twin and the DUT
+
+`nvme_aer_cmd_model.py` is the executable contract: clean, queued, limit (AERL 0), config, random (seed 581) and stress suites emitting a JSON trace of every operation, its result kind and (SCT, SC) status, and the full post-state. The clean suite fills the four-deep pool, hits the `1h`/`05h` limit, reports and masks a SMART temperature event, shows RAE retaining the mask and the RAE-clear read clearing it, reports Notice, Error and reservation events, exercises the typed refusals and reserved event encodings, and resets with a request pending. `nvme_aer_cmd_checker.py` is an independent recomputation from the rules in section 4 alone, plus cross-field invariants (pool bound, queued/masked disjointness, reserved Dword bits zero, catalog membership) and a mutation sweep flipping every result and state field in turn. `tb_dut_nvme_aer_cmd.sv` is the synthesizable RTL form: one operation per clock, AERL as a parameter, events as a 4-bit catalog code, per-type queue and mask registers, typed refusals. `tb_formal_nvme_aer_cmd.sv` is the SymbiYosys harness: unconstrained inputs, assertions A1–A8 (pool never exceeds AERL + 1; queued and masked disjoint over defined types only; reserved Dword bits zero and a reported event names a log; only the four legal statuses; refusal atomicity; masks clear only via RAE-clear log read or reset; pool growth/shrinkage only on the right operations; counters monotone and completions caused only by events or queue-draining submissions) and covers for a full pool, the limit status, queued and fully-masked states, SMART and vendor Dwords, and multi-completion histories. `tb_sim_nvme_aer_cmd.sv` replays the clean scenario as a self-checking simulation.
+
+### 6. Worked example
+
+On the AERL 3 controller, submit four requests: all four pend, outstanding is 4. Submit a fifth: it completes SCT `1h`, SC `05h`, and the pool still holds four — AERL 3 never meant three. A SMART temperature-threshold event arrives: one request completes with Dword 0 `00020101h` (log `02h`, info `01h`, type `1h`), outstanding falls to 3, and type 1 is masked. An available-spare event follows immediately and is dropped as masked, however real the condition is. Reading log `02h` with RAE set retains the mask; reading it with RAE clear clears it, and the next spare event completes a request with `00020201h`. Now drain the pool and let a namespace-changed notice arrive with nothing outstanding: it queues, a following ANA notice coalesces into the same Notice slot, and the next submission completes immediately with `00040002h` without ever joining the pool. Finally submit one more request and reset: the request is aborted, masks and queues are dropped, and the host owes the controller a fresh set of requests before any further event can be reported. That sequence — fill, refuse, report, mask, retain, clear, queue, coalesce, drain, reset — is the whole command contract in one scenario.
+
+### 7. Common pitfalls
+
+- **Reading AERL as a plain count.** It is 0-based: AERL 3 allows four outstanding requests and AERL 0 allows one. Both directions of the mistake are live in the wild — hosts that under-submit and controllers that refuse early — and the limit status is command-specific SCT `1h` SC `05h`, so a checker comparing only SC will confuse it with unrelated generic errors.
+- **Expecting an event per incident.** Reporting masks the type until the associated log page is read with RAE clear. A second temperature event, a second namespace change, a second doorbell error of any information value — all coalesce behind the mask. Tests that inject two events and expect two completions without an intervening log read are testing a protocol that does not exist.
+- **Clearing with the wrong read.** RAE set retains the event by design, and reading a different log page clears nothing. The management entity that polls logs with RAE set and the driver that owns clearing must agree on who reads with RAE clear, or the mask — and the silence — persists.
+- **Assuming events need a waiting request.** An event with no request outstanding is queued inside the controller and completes the next submission. A host that submits its first request late still gets the namespace-change notice; a checker that only looks for completions while requests are outstanding misses the drain-on-submit completion entirely.
+- **Decoding the information byte without the type.** Information values repeat across types (`00h` is an invalid doorbell, a reliability warning, a namespace change and a reservation notice), and types `3h`–`5h` are reserved. Decode type first, then information, then read the named log page — and assert the reserved Dword bits are zero rather than masking them away.
+- **Forgetting the pool after reset.** Outstanding requests are aborted by a controller reset and do not come back. A driver that resubmits only after the first missed event has already lost it; resubmission belongs in the reset recovery path, next to re-reading the logs whose masks the reset dropped.
+
+### Summary
+
+Asynchronous Event Request (opcode `0Ch`) is a standing, parameterless subscription: up to AERL + 1 requests may be outstanding (AERL is 0-based, Identify Controller byte 259), the next submission beyond that completes SCT `1h` SC `05h`, an event completes one request with type/info/log-page packed into completion Dword 0 bits 2:0/15:8/23:16, an event with no request waiting queues inside the controller and drains on the next submission, reporting masks the event type until the associated log page is read with RAE clear, configuration decides which events report at all, and reset aborts the pool without completions — prove those, and no event is lost, duplicated, or silently swallowed by a mask nobody cleared.
+
+### Sources
+
+- NVM Express Base Specification: Asynchronous Event Request command (Admin opcode `0Ch`, mandatory, command-specific fields reserved, no timeout, reset aborts outstanding requests), Identify Controller AERL (byte 259, 0-based) and OAES, Asynchronous Event Configuration feature `0Bh`, completion Dword 0 type/information/log-page layout, event type and per-type information values, masking until the associated log page is read, and Get Log Page RAE behaviour. Opcode cross-checked against vendor admin command tables and the Microsoft StorNVMe command-set table (`0Ch` Asynchronous Event Request).
+- libnvme `nvme_id_ctrl` documentation: AERL is the maximum number of concurrently outstanding Asynchronous Event Request commands and is a 0-based value; `nvme_status_field`: Asynchronous Event Request Limit Exceeded when that number has been exceeded. Microsoft `NVME_STATUS_COMMAND_SPECIFIC_CODES` and `NVME_ASYNC_EVENT_ERROR_STATUS_CODES`: the limit status is command-specific, and the Error information values `00h`–`05h`.
+- Linux NVMe host/target code and history: completion result packing `event_type | event_info << 8 | log_page << 16`, the masking rule quoted from the specification (subsequent events of a reported type are masked until the host clears the event by reading the associated log page), and SMART information values reliability/temperature-threshold/spare-threshold.
+- OCP Datacenter NVMe SSD Specification: queued asynchronous events are retained for future requests and queued duplicates are reported once; FreeBSD `nvmecontrol(8)`: log page identifiers `01h`/`02h`/`03h`/`04h`/`80h` and the Retain Asynchronous Event flag on log reads.
+
+### Code
+
+```systemverilog
+<!-- NVME-AERCMD-VERBATIM:tb_formal_nvme_aer_cmd.sv -->
+```
+
+```text
+<!-- NVME-AERCMD-VERBATIM:tb_nvme_aer_cmd.sby -->
+```
+
+```sh
+<!-- NVME-AERCMD-VERBATIM:run_sby_nvme_aer_cmd.sh -->
+```
+
+```python
+<!-- NVME-AERCMD-VERBATIM:nvme_aer_cmd_model.py -->
+```
+
+```python
+<!-- NVME-AERCMD-VERBATIM:nvme_aer_cmd_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-AERCMD-VERBATIM:tb_dut_nvme_aer_cmd.sv -->
+```
+
+```systemverilog
+<!-- NVME-AERCMD-VERBATIM:tb_sim_nvme_aer_cmd.sv -->
+```
+
+## Formal NVMe Admin Queue doorbell verification — proving Admin Submission/Completion Queue head/tail wrap, phase-bit ownership, doorbell stride, and the testbench for proving queue pointer lifecycle with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Admin Queue doorbell verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+Every NVMe command a host ever issues crosses two circular buffers in host memory and two doorbell registers in the controller, and the Admin Queue — queue identifier `0`, the only queue that exists at reset — is where that machinery is bootstrapped. The host writes 64-byte Submission Queue Entries (SQEs) into the Admin Submission Queue, then writes the new tail pointer into the SQ0 Tail Doorbell (`SQ0TDBL`); the controller DMA-reads the entries, executes them, writes 16-byte Completion Queue Entries (CQEs) into the Admin Completion Queue, and the host, after consuming them, writes the new head pointer into the CQ0 Head Doorbell (`CQ0HDBL`). No command bytes ever cross the bus in the host-to-controller direction: the doorbell write is the entire signal, which is why a doorbell computed at the wrong offset, a tail published before the entry is visible, or a phase bit flipped one entry early hangs a driver in ways that look like a dead drive. This topic proves the pointer lifecycle formally: how the queue sizes and base addresses are programmed (`AQA`, `ASQ`, `ACQ`), where the doorbells actually sit as a function of `CAP.DSTRD`, who owns each of the four pointers, what full and empty mean when head equals tail in both cases, how the completion phase tag replaces an explicit CQ tail, and what an invalid doorbell write does. You reach for it when a controller never sees the first Identify command, when completions stop after exactly one queue-depth of admin commands, when a driver works on one SSD and hangs on another with a different doorbell stride, or when a checker passes a design that overwrites unconsumed completions at wrap.
+
+### 2. The registers, and what is sourced
+
+The Admin Queue is programmed before the controller is enabled: the host writes `AQA` (Admin Queue Attributes, offset `24h`), `ASQ` (Admin Submission Queue Base Address, `28h`) and `ACQ` (Admin Completion Queue Base Address, `30h`), then sets `CC.EN` and waits for `CSTS.RDY`. In `AQA`, `ASQS` occupies bits 11:0 and `ACQS` bits 27:16, and both are 0-based sizes: the field holds entries minus one, each queue is at least 2 entries and at most 4096, so a 64-entry pair is `AQA = 003F003Fh` and the smallest legal queue encodes as `0`. `ASQ` and `ACQ` are 64-bit physical base addresses with the queue base in bits 63:12 — the queues are page-aligned, and the low 12 bits are reserved. The doorbells live in a separate region starting at offset `1000h`: for queue `y`, `SQyTDBL` is at `1000h + (2y) × (4 << CAP.DSTRD)` and `CQyHDBL` one stride later at `1000h + (2y+1) × (4 << CAP.DSTRD)`, where `CAP.DSTRD` is bits 35:32 of the 64-bit Controller Capabilities register and the stride in bytes is `2^(2+DSTRD)`. For the Admin Queue (`y = 0`) that is `SQ0TDBL` at `1000h` always, and `CQ0HDBL` at `1000h + stride`: `1004h` when `DSTRD` is 0, `1010h` when it is 2, `2000h` when it is 10 (a 4096-byte stride, one doorbell per page, which is how doorbells get mapped safely to user space). Each doorbell is a 32-bit register whose pointer value occupies bits 15:0; the host writes the *new* tail (for `SQyTDBL`) or the *new* head (for `CQyHDBL`), not a count of entries added. `CAP.MQES` (bits 15:0, also 0-based) bounds I/O queue sizes and is the field most often confused with the admin sizes in `AQA`, which have their own 4096-entry ceiling.
+
+Pointer ownership is split so that each pointer has exactly one writer. The host owns the SQ tail and publishes it through `SQ0TDBL`; the controller owns the SQ head and reports it back inside every CQE as the SQ Head Pointer (`SQHD`, CQE Dword 2 bits 15:0, next to the SQ Identifier in bits 31:16), which is how the host learns which submission slots have been freed. The controller owns the CQ tail but never publishes it as a number: instead each CQE carries a Phase Tag (`P`, bit 0 of the status field, CQE Dword 3 bit 16), all entries of one circuit of the ring share one phase value, and the value inverts each time the controller wraps from the last slot back to slot 0. The host owns the CQ head, tracks the phase it expects, treats a head slot whose phase matches as a fresh completion and a mismatch as "nothing new", and publishes the consumed head through `CQ0HDBL` so the controller may reuse those slots. Head and tail pointers initialise to zero when a queue is created, the first circuit is written with phase `1`, and all pointer arithmetic is modulo the queue size. A queue is empty when head equals tail; it is full when incrementing the tail would make it equal the head — `(tail + 1) mod size == head` — so a queue of `N` entries holds at most `N-1` outstanding entries, and one slot is always kept empty to keep full distinguishable from empty. Writing to an offset that is not a doorbell, or writing a doorbell value that does not name a legal next pointer, is an error the controller reports as an asynchronous event (Error type, information `00h` invalid doorbell register, `01h` invalid doorbell write value); the queues themselves do not move.
+
+| Piece | Value / layout | Meaning |
+| --- | --- | --- |
+| `AQA` `24h` | `ASQS` 11:0, `ACQS` 27:16, 0-based | admin queue sizes, 2–4096 entries each |
+| `ASQ` `28h` / `ACQ` `30h` | base in bits 63:12 | page-aligned physical queue bases |
+| `CAP.DSTRD` | CAP bits 35:32 | doorbell stride = `4 << DSTRD` bytes |
+| `SQ0TDBL` | `1000h` | host publishes new Admin SQ tail, bits 15:0 |
+| `CQ0HDBL` | `1000h + (4 << CAP.DSTRD)` | host publishes new Admin CQ head, bits 15:0 |
+| SQE / CQE | 64 bytes / 16 bytes | command / completion entry sizes |
+| `SQHD` | CQE Dword 2 bits 15:0 | controller's SQ head, frees SQ slots |
+| Phase Tag `P` | CQE Dword 3 bit 16 | flips per CQ circuit; first circuit `1` |
+| Full / empty | `(tail+1) mod N == head` / `head == tail` | usable depth is `N-1`, never `N` |
+
+### 3. The twin state
+
+The worked controller has an 8-entry Admin SQ and an 8-entry Admin CQ, so seven commands may be outstanding and seven completions may wait unconsumed; suites also run 16-entry rings for the random walk and `DSTRD` values 0 and 2 for the offset arithmetic. The Python twin holds the four pointers (`sq_head`, `sq_tail`, `cq_head`, `cq_tail`), both occupancies, the phase the controller is writing and the phase the host expects, the last `SQHD` reported, the last doorbell error, and submitted/fetched/completed/consumed/refused/bad-doorbell counters. Operations are `submit(count)` (host writes entries and rings `SQ0TDBL`), `fetch(count)` (controller consumes SQEs and advances its head), `complete(count)` (controller posts CQEs under the current phase), `consume(count)` (host reads phase-matching CQEs and rings `CQ0HDBL`), `doorbell_write(offset, value)` for raw MMIO writes including illegal ones, and `reset()`. Entry contents are abstracted to counts — the twin deliberately does not model SQE/CQE payloads, DMA ordering, interrupts, or I/O queues — because the contract under test is the pointer lifecycle every host and controller must agree on exactly. Two labelled twin choices: a batch that would overrun a full queue is refused whole rather than partially rung, and a raw doorbell write is validated as a forward move of legal distance from the current pointer; the sourced facts are the offsets, the 0-based sizes, the ownership split, the phase rule, and the full/empty definitions.
+
+### 4. The contract, rule by rule
+
+- **Sizes are 0-based and the doorbells are computed, never assumed.** `ASQS`/`ACQS` hold entries minus one (2–4096 entries), `ASQ`/`ACQ` bases are page-aligned in bits 63:12, `SQ0TDBL` is at `1000h`, and `CQ0HDBL` is at `1000h + (4 << CAP.DSTRD)`. A host that hard-codes `1004h` for the CQ head doorbell works on every `DSTRD = 0` controller and writes into a gap — an invalid doorbell register — on the first controller that strides its doorbells for page mapping. The twin checks `DSTRD` 0, 2 and 10 (`1004h`, `1010h`, `2000h`) and the checker recomputes every offset for all sixteen `DSTRD` values.
+- **Each pointer has one writer, and the other side learns it only through the defined channel.** The SQ tail moves only when the host rings `SQ0TDBL`; the SQ head moves only when the controller fetches, and the host learns it from `SQHD` in completions, never by reading a register. The CQ head moves only when the host rings `CQ0HDBL`; the CQ tail is never published as a number at all — the phase tag is its publication. A design in which the controller samples the SQ tail doorbell as a count, or a host that polls a CQ tail register that does not exist, has the protocol backwards.
+- **Full keeps one slot empty.** Empty is `head == tail`; full is `(tail + 1) mod N == head`; occupancy is the forward distance from head to tail and tops out at `N-1` on both rings. The eighth command submitted to an 8-entry Admin SQ is not "the queue working at full depth", it is an overrun that makes full indistinguishable from empty. The same rule binds the controller on the CQ: it must stop posting — and stop fetching work it cannot complete — rather than overwrite a completion the host has not consumed, which is why CQ sizing relative to SQ sizing is a host obligation, not a courtesy.
+- **The phase tag is ownership, and it flips exactly on wrap.** The first circuit is written with phase `1` and the host expects `1`; when the controller's CQ tail wraps from slot `N-1` to slot 0 the written phase inverts, and when the host's head wraps the expected phase inverts to match. A head slot whose phase equals the expected value is a fresh completion; a mismatch is a stale entry from the previous circuit, not an error and not a completion. Zeroing consumed CQEs is not the protocol — the phase bit is what makes a reused slot readable without a clearing pass, and a checker that demands zeroed slots, or a host that starts expecting phase `0`, breaks on the first wrap or the first command respectively.
+- **Illegal doorbells are reported and atomic.** A write to an offset that is not `SQ0TDBL`/`CQ0HDBL` at the computed stride is an invalid doorbell register (asynchronous Error information `00h`); a write naming a pointer outside the queue, or moving it forward further than occupancy and free space allow, is an invalid doorbell write value (`01h`). In both cases no pointer moves and no entry is submitted or consumed — only the error is recorded. Re-ringing the current pointer value is a legal no-op, which matters because batched submission and interrupt coalescing both produce redundant rings in real drivers.
+- **Reset returns the lifecycle to its initial state.** Pointers go to zero, occupancies to zero, written and expected phase back to `1`, and the host must reprogram `AQA`/`ASQ`/`ACQ` and re-enable before ringing anything. A driver that rings a doorbell with a pre-reset tail value after re-enable has submitted phantom commands into slots the controller believes are empty.
+
+### 5. The twin and the DUT
+
+`nvme_admin_doorbell_model.py` is the executable contract: register-arithmetic assertions (`AQA` encode/decode round-trips including the 2- and 4096-entry extremes, stride and offset values), a clean suite that submits, fetches, completes, consumes, fills the SQ to its seven-entry full state, refuses the eighth, wraps both CQ pointers and both phases, and resets; an errors suite covering the invalid-register, invalid-value and no-op rings; a strided suite proving `1004h` is a gap when `DSTRD = 2`; and a 4000-operation random walk (seed 582) on 16-entry rings. `nvme_admin_doorbell_checker.py` recomputes the rules independently — occupancy as forward head-to-tail distance, full as occupancy `N-1`, matching phases on an empty CQ, counter closure — replays two full CQ circuits back to phase `1`, sweeps eight single-field mutations of a known-good state and requires every one to be caught, and proves illegal doorbells move no pointer. `tb_dut_nvme_admin_doorbell.sv` is the synthesizable RTL form: 8-entry rings, one operation per clock, typed refusals, phase flips on wrapping batches. `tb_formal_nvme_admin_doorbell.sv` is the SymbiYosys harness: unconstrained inputs, assertions A1–A8 (occupancy equals forward distance; empty CQ implies matching phases; only legal error codes; illegal doorbells atomic; each pointer moves only on its owner's operation; refused batches atomic; phase flips exactly on wrap) and covers for full SQ, full CQ, both phases at `0`, each error code, and a wrapped SQ pointer pair. `tb_sim_nvme_admin_doorbell.sv` replays the clean scenario as a self-checking simulation. Where `sby`, `iverilog` or `verilator` are absent the run script says so plainly and claims nothing from the stage that did not run; the Python twin and checker always run.
+
+### 6. Worked example
+
+Program a 64-entry Admin pair: `AQA = 003F003Fh` (63 is 64 entries, twice), `ASQ` and `ACQ` page-aligned, enable, wait for ready. On the twin's 8-entry rings with `DSTRD = 0`, `SQ0TDBL` is at `1000h` and `CQ0HDBL` at `1004h`. Submit three commands: the host writes SQEs at slots 0–2 and rings tail `3`; occupancy is 3. The controller fetches two, its head moves to 2, and the two completions it posts at CQ slots 0–1 carry phase `1` and `SQHD = 2`, telling the host slots 0–1 of the SQ are free. The host consumes both, rings CQ head `2`, and expected phase stays `1` because the head did not wrap. Now submit six more: tail moves `3 → 1` modulo 8, occupancy reaches 7, and the SQ is full — `(1 + 1) mod 8 == 2`, one behind the head — even though slot 1 has never held a command this circuit. An eighth outstanding command is refused; there is no eighth slot, only the guard slot. The controller fetches all seven and posts six completions: its CQ tail moves `2 → 0`, wrapping, so the written phase flips to `0` and the entries at slots 2–7 then 0 carry the new tag — slot 0's fresh completion is distinguishable from the stale phase-`1` entry it replaced precisely because the tag changed. The host consumes six, its head wraps `2 → 0`, expected phase flips to `0` to match, and the empty CQ again has written and expected phase equal. A write to `1008h` — where `SQ1TDBL` would sit — is an invalid doorbell register for the Admin Queue and moves nothing; a write of pointer `8` to `SQ0TDBL` is an invalid value, because slot 8 does not exist in an 8-entry ring. Reset zeroes every pointer and restores phase `1`, and the next command starts the lifecycle over. That sequence — program, ring, fetch, complete under a phase, consume, fill to `N-1`, refuse, wrap both sides, reject the illegal rings, reset — is the whole doorbell contract in one scenario.
+
+### 7. Common pitfalls
+
+- **Hard-coding the CQ doorbell at `1004h`.** That is only `CQ0HDBL` when `CAP.DSTRD` is 0. The stride is `4 << DSTRD` bytes and exists so doorbells can be page-separated; compute every doorbell address from `CAP`, for queue 0 exactly as for I/O queues, or the first strided controller turns your head updates into invalid-register errors and the CQ appears to fill forever.
+- **Reading sizes as plain counts.** `ASQS`, `ACQS` and `CAP.MQES` are all 0-based: a field value of 63 means 64 entries and 0 means the minimum 2. Programming `AQA` with the entry count itself silently makes both rings one entry larger than the memory the host allocated, and the controller will DMA one entry past the end at wrap.
+- **Treating the queue as `N` deep.** Usable depth is `N-1`; full is `(tail + 1) mod N == head`. Hosts that submit `N` outstanding commands, and controllers that post `N` unconsumed completions, both destroy the full/empty distinction — and on the CQ side, overwrite a completion the host has not read, losing it without any error.
+- **Starting phase at 0, or flipping it per entry.** The first circuit is phase `1`, the host's initial expected phase is `1`, and the tag inverts once per wrap of the ring, not once per completion. Either mistake makes every fresh completion look stale (driver hangs with a full CQ) or every stale entry look fresh (driver re-executes last circuit's completions).
+- **Publishing counts instead of pointers.** Doorbell writes carry the new tail or head value in bits 15:0, modulo the queue size — after wrap the correct tail value is smaller than the previous one. A host that writes "entries added", or a checker that asserts doorbell values only increase, breaks at the first wrap.
+- **Ringing before the entry is visible, or after reset with stale values.** The doorbell is a publication: SQEs must be in host memory and visible to DMA before `SQ0TDBL` moves, and consumed CQEs must actually be read before `CQ0HDBL` frees their slots. After a controller reset every pointer is zero and phase is `1` again; a cached pre-reset tail rung into the re-enabled controller submits commands that were never written.
+
+### Summary
+
+The Admin Queue lifecycle is four pointers with one writer each — host SQ tail via `SQ0TDBL` at `1000h`, controller SQ head reported as `SQHD`, controller CQ tail published only as the phase tag (first circuit `1`, flipping per wrap), host CQ head via `CQ0HDBL` at `1000h + (4 << CAP.DSTRD)` — over rings sized 0-based in `AQA` (2–4096 entries, page-aligned `ASQ`/`ACQ` bases) where empty is `head == tail`, full is `(tail + 1) mod N == head` so usable depth is `N-1`, and illegal doorbell registers or values are reported (`00h`/`01h`) without moving any pointer: prove those, and no admin command is lost, duplicated, or overwritten at wrap.
+
+### Sources
+
+- NVM Express Base Specification and NVMe over PCIe Transport Specification: controller registers `CAP` (including `MQES` bits 15:0 and `DSTRD` bits 35:32), `AQA` at `24h` (`ASQS` 11:0, `ACQS` 27:16, 0-based, 2–4096 entries), `ASQ` at `28h` and `ACQ` at `30h` (bases in bits 63:12), doorbell offsets `1000h + (2y)(4 << CAP.DSTRD)` and `1000h + (2y+1)(4 << CAP.DSTRD)`, queue head/tail initialisation to zero, full/empty definitions, phase-tag ownership, and invalid-doorbell asynchronous Error information values `00h`/`01h`.
+- OSDev Wiki NVMe page and AMD PG329 NVMe target controller register tables: register offsets `24h`/`28h`/`30h`, doorbell offset formulae with queue identifier 0 for the Admin Queue, and `CAP` field layout cross-checks.
+- Linux and QEMU NVMe host/device code conventions: CQ-full test `(tail + 1) % size == head`, host expected-phase tracking with flip on head wrap, `SQHD` consumption freeing SQ slots, and doorbell stride computed from `CAP.DSTRD` rather than assumed 4 bytes.
+
+### Code
+
+```systemverilog
+<!-- NVME-ADMINDB-VERBATIM:tb_formal_nvme_admin_doorbell.sv -->
+```
+
+```text
+<!-- NVME-ADMINDB-VERBATIM:tb_nvme_admin_doorbell.sby -->
+```
+
+```sh
+<!-- NVME-ADMINDB-VERBATIM:run_sby_nvme_admin_doorbell.sh -->
+```
+
+```python
+<!-- NVME-ADMINDB-VERBATIM:nvme_admin_doorbell_model.py -->
+```
+
+```python
+<!-- NVME-ADMINDB-VERBATIM:nvme_admin_doorbell_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-ADMINDB-VERBATIM:tb_dut_nvme_admin_doorbell.sv -->
+```
+
+```systemverilog
+<!-- NVME-ADMINDB-VERBATIM:tb_sim_nvme_admin_doorbell.sv -->
+```
+
+## Formal NVMe MSI-X interrupt verification — proving CQ interrupt assertion, INTMS/INTMC masking, MSI-X pending/mask bits, and the testbench for proving interrupt delivery lifecycle with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe MSI-X interrupt verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+An NVMe completion is only useful when the host learns about it, and on PCIe that notification is almost always an MSI-X interrupt: a DMA memory write, carrying a host-programmed address and data, that the controller issues when a Completion Queue (CQ) gains entries. The lifecycle has more moving parts than the write itself. Each I/O CQ is created with an Interrupts Enabled bit (`IEN`) and an Interrupt Vector (`IV`) naming which MSI-X vector it rings; each vector has a 16-byte table entry holding its own Message Address, Message Data and Mask bit; a Function Mask can hold every vector at once; and a Pending Bit Array (PBA) remembers which masked vectors tried to interrupt so the notification is delivered, not lost, when the mask lifts. Layered on top is a trap that catches real drivers: the NVMe controller registers `INTMS` and `INTMC` look like the obvious masking interface, but they belong to the pin-based and MSI regimes — under MSI-X, accessing them is undefined, and masking lives in the MSI-X table instead. This topic proves the delivery lifecycle formally: which completions interrupt, which pend, which never interrupt at all, what unmasking must deliver, and which register accesses are errors that move no state. You reach for it when a driver hangs with completions sitting in the CQ and no interrupt, when interrupts arrive on the wrong CPU because a vector was programmed while unmasked, when masking for polling silently eats a wakeup, or when a checker demands an interrupt per completion even though coalescing makes that a recommendation, not a contract.
+
+### 2. The registers, and what is sourced
+
+Queue-to-vector binding happens at Create I/O Completion Queue (Admin opcode `05h`). Command Dword 10 carries the Queue Identifier in bits 15:0 and the 0-based Queue Size in bits 31:16; Dword 11 carries Physically Contiguous (`PC`) at bit 0, Interrupts Enabled (`IEN`) at bit 1, and the Interrupt Vector (`IV`) in bits 31:16. `IV` is the MSI-X (or multiple-message MSI) vector the queue rings — at most 2048 vectors exist under MSI-X — and for single-message MSI or pin-based interrupts it is cleared to `0`. An `IV` beyond the number of messages the controller supports should be rejected with an Invalid Interrupt Vector error and no queue created. With `IEN` cleared the queue never interrupts and the host polls the phase bit; that is a legitimate configuration, not a broken one. By host allocation convention the Admin CQ rings vector 0 and I/O queues take vectors from 1 upward, so admin completions and I/O completions land on different handlers; the twin and DUT adopt that convention and label it as one.
+
+The MSI-X capability in PCIe configuration space holds a Message Control field — Table Size in bits 10:0 as entries minus one, Function Mask at bit 14, MSI-X Enable at bit 15 — plus two pointers, each a BAR Indicator Register (BIR, bits 2:0) and an offset (bits 31:3): one to the MSI-X table, one to the PBA. Each table entry is 16 bytes: Message Address low at offset 0, Message Address high at 4, Message Data at 8, and Vector Control at 12, whose bit 0 is the per-vector Mask. Masked is the reset state of that bit: software programs address and data while the entry is masked, then clears the mask to arm the vector, and must mask again before reprogramming. The PBA holds one bit per vector, written by hardware and read by software: when a masked (or function-masked, or not-yet-enabled) vector is asked to interrupt, its pending bit sets instead of the message being sent, and clearing the mask delivers the pending message and clears the bit. Multiple requests while masked coalesce into that single pending bit, so unmasking delivers one interrupt, and the handler must drain the CQ fully rather than count interrupts. The Function Mask holds all vectors of the function at once, which is how a driver quiesces a device for reset or error recovery without touching every entry.
+
+`INTMS` (Interrupt Mask Set, controller offset `0Ch`) and `INTMC` (Interrupt Mask Clear, offset `10h`) are the other regime. Writing a `1` to a bit of `INTMS` masks that interrupt vector, writing a `1` to `INTMC` unmasks it, writing `0` has no effect, and both read back the current mask state. They apply to pin-based interrupts, single-message MSI and multiple-message MSI. When the function is configured for MSI-X, host software must use the MSI-X table mask and must not access `INTMS`/`INTMC` at all; any such access is undefined. Finally, interrupt coalescing (feature identifier `08h`, Aggregation Threshold `THR` in Dword 11 bits 7:0 as a 0-based count, Aggregation Time `TIME` in bits 15:8 in 100-microsecond units, plus the Interrupt Vector Configuration feature `09h` whose Coalescing Disable bit is bit 16) is a host recommendation the controller may honour early, late, per-vector or globally. A formal property that asserts an exact interrupt count or an exact delay from `THR`/`TIME` is proving something the specification never promised; the provable contract is that a deliverable vector's pending notification is not lost and a masked one is never sent.
+
+| Piece | Value / layout | Meaning |
+| --- | --- | --- |
+| Create I/O CQ | opcode `05h`, DW11 `PC` bit 0, `IEN` bit 1, `IV` 31:16 | binds a CQ to a vector, or to polling |
+| Invalid `IV` | beyond supported messages | Invalid Interrupt Vector, no queue created |
+| MSI-X Message Control | Table Size 10:0 (entries-1), Function Mask bit 14, Enable bit 15 | up to 2048 vectors |
+| Table / PBA pointers | BIR bits 2:0, offset bits 31:3 | table and PBA live in a BAR |
+| Table entry | 16 bytes: addr lo/hi, data, Vector Control | Mask is Vector Control bit 0, reset masked |
+| PBA | one bit per vector, hardware-written | masked request pends; unmask delivers |
+| `INTMS` `0Ch` / `INTMC` `10h` | write-1-to-set / write-1-to-clear mask bits | pin/MSI only; undefined under MSI-X |
+| Coalescing feature `08h` | `THR` 7:0 (0-based), `TIME` 15:8 (100 µs units) | recommendation, never an exact contract |
+
+### 3. The twin state
+
+The Python twin models four vectors and, by default, MSI-X mode, with a second suite in MSI mode for the `INTMS`/`INTMC` regime. State is the mode, MSI-X Enable and Function Mask, the table entries (address, data, mask), the PBA bits, the `INTMS`/`INTMC` mask word and MSI pending bits, the CQ table mapping queue identifier to (`IEN`, `IV`) with the Admin CQ fixed at vector 0, unconsumed completion counts, the delivered-message log, and request/masked/undefined-access/invalid-vector/polled counters. Operations are `create_io_cq`, `delete_cq`, `program_table_entry`, `complete` (the controller posts completions and, if `IEN` is set, requests the queue's vector), `consume`, `set_vector_mask`, `set_function_mask`, `set_msix_enable`, `write_intms`, `write_intmc` and `reset`. Labelled twin choices: an `INTMS`/`INTMC` access in MSI-X mode is recorded as undefined and changes nothing (real hardware owes the host no particular behaviour, which is exactly why the access must not happen); reprogramming an unmasked table entry is refused rather than modelled as a torn address/data pair; and coalescing is abstracted to one interrupt request per completion batch, because the sourced contract makes the real timing a recommendation. The RTL DUT is the same contract at three vectors and three CQs, one operation per clock, delivering at most one pending vector per cycle — real MSI-X messages are sequential memory writes — with a service NOP that drains the next pending deliverable vector.
+
+### 4. The contract, rule by rule
+
+- **A queue interrupts only through its binding.** Completions on a CQ with `IEN` set request exactly the vector named by `IV` at creation; completions on an `IEN`-clear queue never interrupt and never set a pending bit, however many accumulate. An `IV` past the supported vector count is an Invalid Interrupt Vector error and creates no queue — a host that creates a queue on a vector the table does not have has built a completion path that can only hang. The Admin CQ's vector-0 binding is the host convention that keeps admin and I/O handlers apart.
+- **Masked means pending, never lost and never sent.** A request on a vector that is table-masked, function-masked, or not yet MSI-X-enabled sets that vector's PBA bit and sends nothing; further requests while masked leave the single bit set. Clearing the last mask that holds it delivers exactly one message with the programmed address and data and clears the bit. The handler contract follows: one interrupt means "drain the CQ until the phase bit says empty", never "one completion arrived".
+- **Program while masked, then arm.** Table entries reset masked. Address and data are written under mask, then the mask clears; reprogramming a live entry races the controller's message write against half-updated address/data. The Function Mask is the bulk version of the same discipline: hold every vector, quiesce, then release — pending bits accumulated under it deliver on release, lowest vector first in the DUT, one per cycle, with the service operation draining the rest so a backlog cannot stick.
+- **`INTMS`/`INTMC` and MSI-X masking never mix.** In pin/MSI mode, `INTMS` write-1 sets mask bits, `INTMC` write-1 clears them, write-0 is a no-op in both, both read back the mask, and unmasking a pending vector delivers it. In MSI-X mode the same accesses are undefined: the twin records them, the DUT raises an error pulse, and no mask state moves in either. A driver that masks via `INTMS` while MSI-X is enabled has masked nothing it can rely on.
+- **Enable is a gate, not a delivery.** Setting MSI-X Enable with every vector still table-masked delivers nothing; pending bits wait for their own unmask. Conversely, disabling MSI-X (or setting the Function Mask) mid-stream converts subsequent requests into pending bits rather than dropping them, so re-enabling and unmasking recovers the notification.
+- **Coalescing bounds nothing exactly.** `THR` and `TIME` are recommendations: a controller may interrupt before the threshold, after the time, per-vector or across vectors. The formal contract therefore asserts safety (never deliver masked, never lose pending, never interrupt for a polling queue) and bounded drain (an unmask or service step delivers a pending deliverable vector), and deliberately asserts no exact count or delay.
+
+### 5. The twin and the DUT
+
+`nvme_msix_model.py` is the executable contract: register arithmetic (`INTMS`/`INTMC` offsets, Create I/O CQ Dword 11 encoding, Message Control encoding at 4 and 2048 vectors, table-entry and PBA offsets), a clean MSI-X suite (reset-masked entries, pending before enable, delivery on unmask with programmed address/data, polling queue, Function Mask hold and release, undefined `INTMS`/`INTMC`, invalid `IV`, unmasked-reprogram refusal, reset), an MSI suite (`INTMS` set, write-0 no-op, pending, `INTMC` clear-and-deliver), and a 4000-operation random walk (seed 583) asserting no pending bit ever sits on a deliverable vector after an unmasking step. `nvme_msix_checker.py` recomputes deliverability independently, replays the mask/pend/unmask lifecycle including coalescing of two masked batches into one delivery, sweeps eight single-field mutations of a known-good state and requires every one to be caught, and proves undefined and invalid operations move no state. `tb_dut_nvme_msix.sv` is the synthesizable RTL form: three vectors, three CQs, typed error pulse, one pending delivery per cycle. `tb_formal_nvme_msix.sv` is the SymbiYosys harness: unconstrained inputs, assertions A1–A8 (Admin binding and in-table vectors; delivery only on a deliverable vector; `INTMS`/`INTMC` under MSI-X error atomically; invalid queue creation atomic; polling queues never interrupt; undeliverable completions pend on their queue's vector; unmask delivers; service NOP drains) and covers for a full PBA, delivery on vector 2, the undefined-access error, MSI pending, and a function-masked backlog. `tb_sim_nvme_msix.sv` replays the clean and MSI scenarios as a self-checking simulation. Where `sby`, `iverilog` or `verilator` are absent the run script says so plainly and claims nothing from the stage that did not run; the Python twin and checker always run.
+
+### 6. Worked example
+
+Create I/O CQ 1 with `PC` and `IEN` set on vector 1: Dword 11 is `00010003h`. Program table entry 1 — at table offset 16, Message Address `FEE01000h`, Message Data `41h` — while its Mask bit still holds its reset value of 1, then set MSI-X Enable in Message Control (a four-vector table with Function Mask clear encodes as `8003h`). Two completions land on CQ 1 before software clears the mask: no message is sent, and PBA bit 1 sets. Clearing Vector Control bit 0 of entry 1 delivers one message — a write of `41h` to `FEE01000h` — and clears the pending bit; the handler drains both completions, because the single interrupt stood for the batch, not for one entry. CQ 3, created with `IEN` clear, accumulates five completions and interrupts never; its host polls. Now set the Function Mask for a reset quiesce: completions on CQ 1 and CQ 2 set PBA bits 1 and 2 and send nothing. Clearing the Function Mask delivers vector 1 immediately and vector 2 on the next service step, PBA returning to zero — nothing was lost under the mask. A stray write to `INTMS` at offset `0Ch` during all this is undefined under MSI-X and, in the twin and DUT, changes no mask state; the same write in MSI mode would set the mask bit, pend the next completion, and an `INTMC` write of the same bit would unmask and deliver it. Creating CQ 4 on vector 4 of a four-vector table is an Invalid Interrupt Vector and creates nothing. That sequence — bind, program masked, pend, unmask-deliver, poll, function-mask hold and release, wrong-regime access rejected, invalid vector rejected — is the whole delivery lifecycle in one scenario.
+
+### 7. Common pitfalls
+
+- **Masking through `INTMS`/`INTMC` under MSI-X.** Those registers are the pin/MSI masking interface; under MSI-X the access is undefined and the table Mask bit is the only per-vector mask. Drivers that carry a legacy mask helper into the MSI-X path believe they have quiesced a vector they have not touched.
+- **Counting interrupts instead of draining the queue.** Masked requests coalesce into one PBA bit and coalescing settings are recommendations, so interrupt count carries no completion count. The handler must consume CQEs until the phase bit mismatches, every time, or completions strand behind a delivered interrupt.
+- **Programming address/data while unmasked.** Entries reset masked for a reason: a message issued mid-reprogram can carry the new address with the old data, or vice versa, landing on the wrong handler or none. Mask, program, unmask — and use the Function Mask when the whole function must hold still.
+- **Assuming enable delivers.** MSI-X Enable with table masks still set delivers nothing, and pending bits accumulated before enable wait for their own unmask. Bring-up sequences that enable and immediately expect the admin interrupt hang until vector 0 is unmasked.
+- **Binding a queue past the table, or to vector 0 by accident.** `IV` must name a supported vector (Invalid Interrupt Vector otherwise) and, by convention, I/O queues start at vector 1 so they do not share the Admin CQ's handler. An `IEN`-clear queue is polling by design; expecting interrupts from it is a configuration bug, not a controller bug.
+- **Asserting exact coalescing behaviour in a checker.** `THR`/`TIME` may be honoured early, late, per-vector or globally. Properties must assert no-loss and no-masked-delivery, not an exact interrupt rate, or the checker fails compliant controllers and passes only the one it was tuned on.
+
+### Summary
+
+NVMe interrupt delivery is a binding plus three gates: a CQ created with `IEN` and `IV` (Admin on vector 0 by convention, invalid vectors rejected, `IEN`-clear queues polling) requests its MSI-X vector, and the message — the table entry's programmed address and data — is sent only when MSI-X is enabled, the Function Mask is clear and the entry's Mask bit is clear; otherwise the vector's PBA bit pends, coalescing masked requests into one delivery on unmask, while `INTMS` (`0Ch`) and `INTMC` (`10h`) write-1-to-set/clear masking belongs to the pin/MSI regimes and is undefined under MSI-X, and coalescing `THR`/`TIME` are recommendations that bound no exact count: prove no masked delivery, no lost pending bit, and no interrupt from a polling queue, and no completion wakeup is ever dropped or misrouted.
+
+### Sources
+
+- NVM Express Base Specification and NVMe over PCIe Transport Specification: Create I/O Completion Queue Dword 11 (`PC` bit 0, `IEN` bit 1, `IV` bits 31:16, at most 2048 MSI-X vectors, Invalid Interrupt Vector), controller registers `INTMS` at `0Ch` and `INTMC` at `10h` (write-1-to-set/clear, write-0 no effect, pin/MSI regimes, undefined under MSI-X), Interrupt Coalescing feature `08h` (`THR` 7:0 0-based, `TIME` 15:8 in 100 µs units, recommendation semantics) and Interrupt Vector Configuration feature `09h` (Coalescing Disable bit 16).
+- PCI Express Base Specification MSI-X capability: Message Control (Table Size bits 10:0 as entries minus one, Function Mask bit 14, MSI-X Enable bit 15), Table and PBA BIR/offset pointers, 16-byte table entries (Message Address low/high, Message Data, Vector Control with Mask at bit 0, reset masked), and the Pending Bit Array (one hardware-written bit per vector, delivered and cleared on unmask).
+- Microsoft NVMe controller register documentation and OSDev Wiki NVMe page: `INTMS`/`INTMC` offsets and MSI-X undefined-access rule, Create I/O CQ Dword 11 layout, and the vector-0 Admin CQ allocation convention cross-checks.
+
+### Code
+
+```systemverilog
+<!-- NVME-MSIX-VERBATIM:tb_formal_nvme_msix.sv -->
+```
+
+```text
+<!-- NVME-MSIX-VERBATIM:tb_nvme_msix.sby -->
+```
+
+```sh
+<!-- NVME-MSIX-VERBATIM:run_sby_nvme_msix.sh -->
+```
+
+```python
+<!-- NVME-MSIX-VERBATIM:nvme_msix_model.py -->
+```
+
+```python
+<!-- NVME-MSIX-VERBATIM:nvme_msix_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-MSIX-VERBATIM:tb_dut_nvme_msix.sv -->
+```
+
+```systemverilog
+<!-- NVME-MSIX-VERBATIM:tb_sim_nvme_msix.sv -->
+```
+
+## Formal NVMe I/O queue doorbell verification — proving SQyTDBL/CQyHDBL offsets at CAP.DSTRD stride for queue y, I/O SQ/CQ head/tail wrap, CQ-head-doorbell interrupt re-arm, and the testbench for proving multi-queue pointer lifecycle with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe I/O queue doorbell verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+The Admin Queue doorbells get a driver booted; the I/O queue doorbells are where it spends its life. Every I/O Submission Queue `y` has a tail doorbell `SQyTDBL` and every I/O Completion Queue `y` a head doorbell `CQyHDBL`, laid out as interleaved slots from offset `1000h` in the controller register space, each slot `(4 << CAP.DSTRD)` bytes apart. The arithmetic looks trivial and is a classic source of silent corruption: assume a 4-byte stride on a controller that reports `CAP.DSTRD` of 2 and queue 1's submission doorbell write lands in a gap — or, worse, on another queue's doorbell — so commands are submitted to a queue the host never touched while the intended queue starves. Layered on the layout are three lifecycle contracts. The pointer written is absolute, not a count: the difference between successive `SQT` writes, rollover accounted, is the number of commands added, and the difference between successive `CQH` writes is the number of CQ entries freed for reuse. The CQ head doorbell is also the interrupt acknowledgement: an interrupt vector stays asserted while its CQ holds unacknowledged entries, clears only when the head doorbell acknowledges all of them, and re-arms on the next posted entry. And with Doorbell Buffer Config, the host may skip the MMIO write entirely, updating a Shadow Doorbell buffer in host memory instead, ringing the real register only when the controller-written EventIdx says it must — which means the controller-visible pointer is deliberately stale between polls. This topic proves all four: offset decode at any stride, head/tail wrap with phase-bit ownership, interrupt clear and re-arm through `CQyHDBL`, and shadow-doorbell staleness bounded by the EventIdx rule. You reach for it when a second queue pair hangs while the first works, when interrupts stop after the first batch because the head doorbell acknowledged only part of the queue, when a virtualized controller never sees submissions because the guest elided an MMIO write the EventIdx required, or when a checker asserts the controller sees a submission the moment the host wrote the shadow buffer.
+
+### 2. The registers, and what is sourced
+
+`CAP.DSTRD` (Controller Capabilities bits 35:32) gives the doorbell stride as `2^(2+DSTRD)` bytes, equivalently `4 << DSTRD`; each doorbell register is 32 bits, with the pointer in bits 15:0 (`SQT` for a submission queue, `CQH` for a completion queue) and bits 31:16 reserved. The offsets are `SQyTDBL = 1000h + (2y) * (4 << CAP.DSTRD)` and `CQyHDBL = 1000h + (2y + 1) * (4 << CAP.DSTRD)`, where `y` is the Queue Identifier: `y = 0` is the Admin pair (`SQ0TDBL` at `1000h`, `CQ0HDBL` one stride later), and I/O queues take `y` from 1 upward. At `DSTRD = 0` (4-byte stride) queue 1 sits at `1008h`/`100Ch`, queue 2 at `1010h`/`1014h`, queue 3 at `1018h`/`101Ch`; at `DSTRD = 2` (16-byte stride) queue 1 moves to `1020h`/`1030h` and `1008h` is a gap that decodes to nothing. A written pointer overwrites the previous one — the register holds the new absolute tail or head, never a delta — and the difference between the last write and the current write, with queue rollover accounted for, is what the controller acts on: commands added on the SQ side, entries available for reuse on the CQ side. The host should not read doorbell registers (the value returned is vendor specific), and writing to a non-existent queue's doorbell has undefined results. Queue sizes are set at creation (Create I/O CQ/SQ carry a 0-based size); both rings keep one slot empty so head equals tail unambiguously means empty, and the CQ phase tag inverts each time the controller wraps its tail, with the host's expected phase inverting when its head wraps. Several SQs may share one CQ; the twin pairs them 1:1 and labels that choice.
+
+Interrupt acknowledgement runs through the same register. In the pin-based and MSI regimes an internal interrupt-status bit per vector is set while a CQ using that vector holds unacknowledged entries with interrupts enabled (`IEN` set at Create I/O CQ) and the vector unmasked; to clear the interrupt, host software acknowledges all entries for the CQs on that vector by updating the CQ Head doorbell. A partial acknowledgement — advancing `CQH` past some but not all posted entries — leaves unacknowledged entries behind, so the condition stays asserted; once the head doorbell catches up to the tail the condition clears, and the next posted entry sets it again, which for MSI/MSI-X is a fresh message edge. A CQ created with `IEN` clear never asserts at all: the host polls the phase bit, and its head doorbell still frees entries for reuse exactly the same way.
+
+Doorbell Buffer Config (Admin opcode `7Ch`, support advertised in Identify Controller `OACS` bit 8) is the optional shadow path, aimed mainly at emulated controllers: the host passes two host-memory buffers, the Shadow Doorbell buffer in PRP1 and the EventIdx buffer in PRP2, mirroring the doorbell register layout. Thereafter the host writes every doorbell update into the shadow buffer and writes the MMIO register only when the EventIdx rule requires it: an MMIO write is required iff the pointer advance from old to new passes through the controller-written EventIdx value — in the Linux driver's form, `need_event` is `((new - event_idx - 1) mod 2^16) < ((new - old) mod 2^16)`, i.e. `event_idx` lies in the half-open interval `[old, new)` of the advance, rollover included. The controller may poll the shadow buffer and pick up updates without any MMIO write; when it stops polling it sets EventIdx so the next relevant advance forces one. Two orderings make this safe rather than lossy: the host must ensure the queue entry (or the consumption) is visible before updating the shadow doorbell, and must order the shadow write before reading EventIdx, or host and controller can each conclude the other will act and the queue stalls — a real, historically shipped race. When the feature is not configured, none of this exists: every update is an MMIO write and the controller-visible pointer is never stale.
+
+| Piece | Value / layout | Meaning |
+| --- | --- | --- |
+| `CAP.DSTRD` | CAP bits 35:32, stride `4 << DSTRD` bytes | slot size between doorbells |
+| `SQyTDBL` | `1000h + (2y) * (4 << CAP.DSTRD)`, `SQT` bits 15:0 | absolute SQ tail; write difference = commands added |
+| `CQyHDBL` | `1000h + (2y + 1) * (4 << CAP.DSTRD)`, `CQH` bits 15:0 | absolute CQ head; write difference = entries freed |
+| `y = 0` | Admin pair at `1000h` / `1000h + stride` | I/O queues start at `y = 1` |
+| Full / empty | one slot kept empty, phase tag inverts on wrap | head == tail means empty |
+| Interrupt ack | `CQyHDBL` catching up to tail clears the vector | partial ack keeps it asserted; next entry re-arms |
+| Doorbell Buffer Config | Admin opcode `7Ch`, `OACS` bit 8, PRP1 shadow, PRP2 EventIdx | host-memory doorbells, MMIO only on EventIdx |
+| EventIdx rule | MMIO iff `event_idx` in `[old, new)` of the advance | shadow-only otherwise; controller may poll |
+
+### 3. The twin state
+
+The Python twin models three I/O queue pairs (`y = 1, 2, 3`), SQ and CQ size 8 each (7 usable), queue 3's CQ created with `IEN` clear so it polls. Per queue it keeps the controller's SQ head, the host's SQ tail and the controller-visible SQ tail as separate pointers, the controller's CQ tail, the host's CQ head and the controller-visible CQ head likewise, both phase bits, the shadow SQ/CQ values, the two EventIdx values, the interrupt state and edge count, and submitted/fetched/completed/consumed counters; globally it keeps `CAP.DSTRD`, whether Doorbell Buffer Config is enabled, and MMIO/shadow-only/poll counters. Operations are `doorbell_write` (raw offset/value, decoded at the configured stride), `submit` and `consume` (host advances by a count, MMIO or shadow), `fetch` and `complete` (controller side), `poll_shadow`, `set_eventidx`, `dbbuf_config` and `reset`. Labelled twin choices where the specification is silent: writes to a non-existent queue (including the Admin pair, which is valid hardware but another topic), pointer values at or past the queue size, reserved bits set, an SQ tail advance that would overwrite unfetched entries, and a CQ head advance past posted entries are all refused atomically with no state moved — real hardware owes the host no particular behaviour for any of them, which is precisely why a driver must never issue them. The RTL DUT is the same contract at two queue pairs (queue 1 interrupts, queue 2 polls) with a `dstrd` input feeding the same decode, one operation per clock, and registered MMIO/shadow pulses so the formal harness can assert exactly which updates the controller saw.
+
+### 4. The contract, rule by rule
+
+- **Decode by stride, or ring the wrong queue.** The slot index is `(offset - 1000h) / (4 << CAP.DSTRD)`; even slots are SQ tail doorbells, odd slots CQ head doorbells, and the queue is half the slot. Offsets that are not slot-aligned at the reported stride are gaps, not doorbells. A driver that hard-codes 4-byte spacing works on the bench controller with `DSTRD = 0` and corrupts a neighbour queue on the one with `DSTRD = 2`; the offset must be computed from `CAP` every time, for every queue, including the Admin pair that anchors the sequence at `y = 0`.
+- **The pointer is absolute; the difference is the action.** Writing `SQT = 5` after `SQT = 3` adds two commands; writing `5` again adds none and is a harmless re-ring; writing `1` after `6` on a size-8 queue adds three, because rollover is accounted in the difference. The same holds for `CQH` and entries freed. Two corollaries: a tail advance larger than the free space (usable size minus occupancy) would overwrite entries the controller has not fetched and is a host bug, not a big submission; and a head advance past the posted tail acknowledges entries that do not exist. Both are refused in the twin and must be impossible by construction in a driver, because the specification gives the controller no defined recovery.
+- **Wrap is normal; phase is ownership.** Head and tail chase each other modulo the queue size forever. The controller inverts the phase tag each time its CQ tail wraps, the host inverts its expected phase each time its head wraps, and when the queue drains to empty the two phases agree again — that equality at empty, plus occupancy never exceeding size minus one, is the invariant that replaces any explicit tail register on the CQ side. A checker that treats pointer decrease as an error, or that forgets the host phase flip, fails every long-running queue exactly once per lap.
+- **The CQ head doorbell is the interrupt acknowledgement.** While unacknowledged entries remain on an `IEN`-set CQ, the vector's interrupt condition is asserted; a partial head-doorbell update does not clear it, a full catch-up does, and the next posted entry re-arms it as a new edge. The handler contract follows: drain until the phase bit says empty, then write the head doorbell once with the final head — acknowledging early and partially both leaves the interrupt asserted (a spurious re-entry at best) and, if the driver then sleeps expecting a fresh edge for entries already posted, hangs. An `IEN`-clear CQ is the same lifecycle minus the interrupt: polling the phase bit and ringing `CQyHDBL` to free entries.
+- **Shadow updates are stale by design; EventIdx bounds the staleness.** With Doorbell Buffer Config enabled, a shadow-only update moves the host pointer and the shadow buffer but not the controller-visible pointer: the controller cannot fetch what it has not seen, and an unseen CQ acknowledgement does not clear the interrupt. The update becomes visible exactly two ways — the controller polls the shadow buffer, or the advance passes through EventIdx and the host also writes the MMIO register. Skipping the MMIO write when `need_event` is false is safe only because one of those two will happen; skipping it when `need_event` is true strands the queue. The ordering rules are part of the contract: queue contents visible before the shadow write, shadow write ordered before the EventIdx read.
+- **Queues are independent.** An operation on queue `y` moves no pointer, phase or interrupt state of any other queue — the property the stride arithmetic exists to protect, and the first thing a wrong-stride write violates. The formal harness asserts it directly for qid-routed operations; the offset decode is what extends it to raw doorbell writes.
+
+### 5. The twin and the DUT
+
+`nvme_io_doorbell_model.py` is the executable contract: offset arithmetic at `DSTRD` 0 and 2, EventIdx spot checks, a clean suite (submit/fetch/complete, partial then full acknowledgement, wrap with both phase flips and interrupt re-arm, the polling queue), an error suite (Admin offset, absent queue, pointer equal to size, reserved bits, acknowledge-from-empty, overwrite-the-ring advance, no-op re-ring, CQ full at 7), a strided suite at `DSTRD = 2` (gap refused, `SQ1TDBL` at `1020h`, `CQ1HDBL` at `1030h`), a shadow suite (shadow-only advance, fetch refused while stale, poll catch-up, EventIdx crossing forcing MMIO, unseen acknowledgement holding the interrupt until poll), and a 4000-operation random walk (seed 584) across all three queues with shadow updates and EventIdx changes, asserting occupancy, phase, interrupt and staleness invariants after every operation. `nvme_io_doorbell_checker.py` recomputes the offset table by hand for `DSTRD` 0–3, proves the EventIdx arithmetic against an independent interval-membership definition exhaustively over a 64-value window plus 2^16 wrap cases, replays the re-arm and shadow-staleness lifecycles, proves refused writes move no state, and sweeps seven single-field mutations of a known-good state requiring every one to be caught. `tb_dut_nvme_io_doorbell.sv` is the synthesizable RTL form: a per-queue doorbell module instantiated twice under a stride-decoding top level. `tb_formal_nvme_io_doorbell.sv` is the SymbiYosys harness: unconstrained inputs with `dstrd` held stable, assertions A1–A8 (occupancy bounds; interrupt exactly `IEN` and unacknowledged entries, polling queue never; invalid doorbell writes atomic; shadow-only updates leave the controller-visible pointer stale; MMIO pulses land; poll catches up; queue isolation; phase agreement at empty) and covers for interrupt, shadow-only, shadow MMIO, phase flip, both error kinds, a full polling CQ and a full SQ with interrupt. `tb_sim_nvme_io_doorbell.sv` replays the clean, error, strided and shadow scenarios as a self-checking simulation. Where `sby`, `iverilog` or `verilator` are absent the run script says so plainly and claims nothing from the stage that did not run; the Python twin and checker always run.
+
+### 6. Worked example
+
+Take `CAP.DSTRD = 2`, so the stride is 16 bytes: `SQ1TDBL` is at `1020h`, `CQ1HDBL` at `1030h`, `SQ2TDBL` at `1040h`, and `1008h` — where a 4-byte-stride driver would ring queue 1 — is a gap. Queue 1 has size-8 rings and interrupts enabled. The host writes three commands and rings `SQ1TDBL` with `SQT = 3`; the difference from the previous `0` tells the controller three commands were added, it fetches all three (its SQ head, reported back in completions, reaches 3) and posts three CQEs with phase tag 1. The interrupt asserts. The handler consumes two entries and writes `CQ1HDBL` with `CQH = 2`: two entries are freed, one remains unacknowledged, and the interrupt stays asserted — correctly, because work remains. It consumes the last entry and writes `CQH = 3`; head has caught tail, the interrupt clears. Six more commands go through: `SQT` advances `3 -> 1` (difference 6 with rollover), the CQ tail wraps `3 -> 1` and the written phase flips to 0, the interrupt re-arms as a fresh edge, and when the host consumes all six its head wraps `3 -> 1` and its expected phase flips to 0 to match. Queue 3, created with `IEN` clear, runs the same cycle with no interrupt at any point; its host polls the phase bit and still rings `CQ3HDBL` to free entries. Now enable Doorbell Buffer Config and let the controller set queue 1's SQ EventIdx to 4. The host submits three commands from tail 1: the shadow buffer takes `SQT = 4`; the advance `1 -> 4` does not pass through 4, so no MMIO write is required and the controller-visible tail stays 1 until it polls the shadow buffer and catches up. Two more commands advance `4 -> 6`, which passes through EventIdx 4, so this time the host must also write `SQ1TDBL` — skip that write and the controller, having stopped polling, never learns about the commands. The same rule on the CQ side means a shadow-only head update does not clear the interrupt until the controller polls or the EventIdx forces the MMIO acknowledgement. That sequence — stride decode, absolute pointers with rollover differences, partial versus full acknowledgement, phase flips, polling queue, shadow staleness and EventIdx forcing — is the whole I/O doorbell lifecycle in one scenario.
+
+### 7. Common pitfalls
+
+- **Hard-coding the 4-byte stride.** `CAP.DSTRD` is a controller capability, not a constant. Compute every doorbell address as `1000h + slot * (4 << DSTRD)` from the value read at initialization; a driver that assumes `DSTRD = 0` rings gaps or neighbouring queues on strided controllers, and the failure looks like a hung queue, not an addressing bug.
+- **Treating the doorbell value as a count.** `SQT` and `CQH` are absolute pointers; the controller acts on the difference from the previous write, rollover included. Writing the number of new commands instead of the new tail submits garbage slots, and writing the same pointer twice is a no-op, not a second submission.
+- **Acknowledging partially, then sleeping.** The interrupt condition clears only when the CQ head doorbell acknowledges every posted entry. A handler that rings `CQyHDBL` mid-drain and then waits for the next interrupt edge can sleep through entries that were already posted; drain to the phase-bit end first, then ring once with the final head.
+- **Overrunning the ring.** Usable capacity is size minus one. Advancing the SQ tail into unfetched entries overwrites commands; advancing the CQ head past the posted tail acknowledges entries that do not exist. Neither has defined controller behaviour — both must be prevented by the host's own occupancy tracking, across wrap.
+- **Eliding the MMIO write the EventIdx required.** With shadow doorbells, the shadow write alone is enough only when `need_event` is false. When the advance passes through EventIdx the MMIO write is the wakeup; skipping it strands submissions or acknowledgements on a controller that has stopped polling. The ordering rules (contents before shadow, shadow before EventIdx read) are equally load-bearing.
+- **Expecting the controller to see shadow state instantly.** Between a shadow-only update and the next poll, the controller-visible pointer is stale by design: fetches lag, CQ space is not yet freed, interrupts do not yet clear. Checkers must assert bounded staleness (poll or EventIdx MMIO catches up), not immediate visibility — and must not assert the reverse either, since a polling controller may catch up at any time.
+
+### Summary
+
+NVMe I/O doorbells are interleaved absolute-pointer registers at `SQyTDBL = 1000h + (2y) * (4 << CAP.DSTRD)` and `CQyHDBL = 1000h + (2y + 1) * (4 << CAP.DSTRD)` (Admin pair at `y = 0`, pointer in bits 15:0): the difference between successive writes, rollover accounted, is the commands added or CQ entries freed, both rings keep one slot empty with the phase tag inverting on wrap, the CQ head doorbell is the interrupt acknowledgement — partial acknowledgement leaves the vector asserted, full catch-up clears it, the next entry re-arms it, and an `IEN`-clear queue polls instead — and with Doorbell Buffer Config (Admin opcode `7Ch`) the host updates a Shadow Doorbell buffer in host memory and writes the MMIO register only when the advance passes through EventIdx, so controller-visible pointers are stale until poll or that forced write: prove stride decode, wrap and phase, acknowledgement and re-arm, queue isolation, and bounded shadow staleness, and no queue is ever rung by accident or left asleep.
+
+### Sources
+
+- NVM Express Base Specification and NVMe over PCIe Transport Specification: `CAP.DSTRD` (bits 35:32, stride `2^(2+DSTRD)` bytes), `SQyTDBL` at `1000h + (2y) * (4 << CAP.DSTRD)` and `CQyHDBL` at `1000h + (2y + 1) * (4 << CAP.DSTRD)` with `SQT`/`CQH` in bits 15:0 and bits 31:16 reserved, absolute-pointer overwrite semantics with rollover-accounted differences (commands added / entries freed), host should not read doorbells, writing a non-existent doorbell undefined, phase-tag ownership, `IEN` at Create I/O CQ, interrupt-status assertion while unacknowledged entries remain and clearing by CQ Head doorbell update, Doorbell Buffer Config (Admin opcode `7Ch`, `OACS` bit 8, Shadow Doorbell buffer in PRP1, EventIdx buffer in PRP2).
+- Linux NVMe PCI driver (`drivers/nvme/host/pci.c`): `sq_idx`/`cq_idx` stride indexing of both the MMIO doorbells and the shadow/EventIdx buffers, `nvme_dbbuf_need_event` arithmetic, shadow-write-before-EventIdx-read ordering and its historical race, Admin queue excluded from shadow doorbells in that driver.
+- QEMU NVMe shadow-doorbell implementation notes: Doorbell Buffer Config and Shadow Doorbell/EventIdx handling, controller polling of the shadow buffer, queues created before and after configuration, and the boot hang caused by a stale CQ EventIdx — the failure mode the EventIdx rule exists to prevent.
+
+### Code
+
+```systemverilog
+<!-- NVME-IODB-VERBATIM:tb_formal_nvme_io_doorbell.sv -->
+```
+
+```text
+<!-- NVME-IODB-VERBATIM:tb_nvme_io_doorbell.sby -->
+```
+
+```sh
+<!-- NVME-IODB-VERBATIM:run_sby_nvme_io_doorbell.sh -->
+```
+
+```python
+<!-- NVME-IODB-VERBATIM:nvme_io_doorbell_model.py -->
+```
+
+```python
+<!-- NVME-IODB-VERBATIM:nvme_io_doorbell_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-IODB-VERBATIM:tb_dut_nvme_io_doorbell.sv -->
+```
+
+```systemverilog
+<!-- NVME-IODB-VERBATIM:tb_sim_nvme_io_doorbell.sv -->
+```
