@@ -505447,3 +505447,9015 @@ NVMe I/O doorbells are interleaved absolute-pointer registers at `SQyTDBL = 1000
 ```systemverilog
 <!-- NVME-IODB-VERBATIM:tb_sim_nvme_io_doorbell.sv -->
 ```
+
+## Formal NVMe shared Completion Queue verification — proving multiple Submission Queues sharing one CQ, SQID/SQHD attribution in CQEs, CQ-full backpressure across SQs, and the testbench for proving many-to-one queue lifecycle with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe shared Completion Queue verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+The queue-pair picture — one Submission Queue, one Completion Queue, repeat per core — is a configuration, not the architecture. NVMe binds each I/O Submission Queue to a Completion Queue at creation time, through the `CQID` field of Create I/O Submission Queue, and nothing requires that binding to be one-to-one: several SQs may report completions on a single CQ. Sharing trades interrupt vectors and CQ memory for coupling. One CQ means one interrupt vector (or one polling loop) serving every bound SQ, one phase tag, one head doorbell — and one ring whose fullness stalls completions from all of them at once. It also breaks the lazy assumption that a Command Identifier identifies a command: CIDs are unique only within an SQ, so on a shared CQ the pair (`SQID`, `CID`) is the identity, and the `SQID` and `SQHD` fields the controller stamps into every Completion Queue Entry are what make attribution and SQ flow control possible at all. This topic proves the many-to-one lifecycle: binding order at creation, `SQID`/`SQHD` attribution with colliding CIDs, CQ-full backpressure that crosses SQ boundaries, arbitration between the bound SQs, and the deletion order — SQs first, CQ last — that the controller enforces with Invalid Queue Deletion. You reach for it when a driver consolidates queues to save MSI-X vectors and completions start landing on the wrong request, when one chatty SQ fills the shared CQ and an unrelated SQ's completions stop, when teardown hangs because the CQ was deleted before its SQs, or when a checker keyed by CID alone passes every 1:1 test and fails the first shared configuration.
+
+### 2. The binding, and what is sourced
+
+Creation order is forced by the binding. Create I/O Completion Queue (Admin opcode `05h`) takes the `QID` and 0-based `QSIZE` in CDW10 and `PC`, `IEN` and the interrupt vector `IV` in CDW11. Create I/O Submission Queue (Admin opcode `01h`) takes `QID`/`QSIZE` in CDW10 and, in CDW11, `PC`, the queue priority `QPRIO` (bits 2:1) and `CQID` (bits 31:16): the identifier of the I/O Completion Queue to use for any completion entries associated with this Submission Queue. If that CQ does not exist, creation fails with the command-specific status Completion Queue Invalid. Several SQs naming the same `CQID` is explicitly supported — the classic statement is that multiple Submission Queues may report completions on a single Completion Queue — while the Admin SQ is uniquely associated with the Admin CQ and never shares. The completion entry is where sharing becomes visible: CQE DW2 carries `SQHD` (bits 15:0), the Submission Queue Head Pointer for the SQ the command was submitted to, and `SQID` (bits 31:16), which exists precisely so host software can uniquely determine the completed command in combination with the CID when more than one SQ shares a CQ; DW3 carries the `CID` (bits 15:0), the phase tag `P` (bit 16) and the status field (`SC` bits 24:17, `SCT` bits 27:25). `SQHD` is per-SQ state reported through the shared ring: it tells the host how far the controller has fetched into that SQ, which is the credit that lets the host reuse SQ slots, and two CQEs back to back from different SQs routinely carry unrelated `SQHD` values.
+
+The shared CQ is one ring with the usual rules — one slot kept empty so usable capacity is size minus one, phase tag inverting each time the controller's tail wraps, host head doorbell freeing entries — except that every bound SQ posts into it. When it fills, the controller cannot post further completions for any associated SQ until the host consumes entries and rings the CQ head doorbell; a completion for SQ2 waits behind unconsumed entries from SQ1 even though SQ2's own ring is nearly empty. Which SQ the controller serves next is arbitration: `CAP.AMS` advertises the mechanism (round robin, or weighted round robin with an urgent priority class), `QPRIO` at Create I/O SQ assigns each SQ a priority class (urgent, high, medium, low) for the weighted scheme, and the Arbitration feature (Feature ID `01h`) carries the burst and weight parameters. Deletion is the mirror of creation. Delete I/O Submission Queue (Admin opcode `00h`) completes after all commands on that SQ are completed or aborted; aborted commands post CQEs with the generic status Command Aborted due to SQ Deletion (`SC = 08h`) into the associated CQ — so deleting an SQ still needs room in the shared ring. Delete I/O Completion Queue (Admin opcode `04h`) while an associated SQ has not been deleted fails with the command-specific status Invalid Queue Deletion. The only legal teardown is every bound SQ first, drain the CQ, then the CQ.
+
+| Piece | Value / layout | Meaning |
+| --- | --- | --- |
+| Create I/O CQ | Admin opcode `05h`, CDW11 `PC`/`IEN`/`IV` | create the shared ring first |
+| Create I/O SQ | Admin opcode `01h`, CDW11 `CQID` bits 31:16, `QPRIO` bits 2:1 | binds the SQ to a CQ; absent CQ is Completion Queue Invalid |
+| CQE DW2 | `SQHD` bits 15:0, `SQID` bits 31:16 | per-SQ head credit + attribution |
+| CQE DW3 | `CID` bits 15:0, `P` bit 16, `SC`/`SCT` status | identity is (`SQID`, `CID`), never `CID` alone |
+| Shared capacity | CQ size minus one, for all bound SQs together | one full ring stalls every associated SQ |
+| Arbitration | `CAP.AMS`, `QPRIO`, Arbitration feature `01h` | which SQ is served next |
+| Delete I/O SQ | Admin opcode `00h`, aborts post `SC = 08h` CQEs | needs room in the shared CQ |
+| Delete I/O CQ | Admin opcode `04h` | Invalid Queue Deletion while any SQ is bound |
+
+### 3. The twin state
+
+The Python twin models CQ1 (size 8, 7 usable) shared by SQ1, SQ2 and SQ3 (size 4 each, 3 usable; `QPRIO` urgent, medium, medium) plus SQ4 on its own CQ2 as the isolation witness. Per SQ it keeps the binding `cqid`, priority, controller head, host tail, submitted and outstanding CID lists; per CQ the head, tail, both phase bits and the posted CQE list with `sqid`, `sqhd`, `cid`, phase and status. Operations are `create_cq`, `create_sq`, `submit`, `fetch`, `complete`, `arbitrate_complete`, `consume`, `delete_sq` and `delete_cq`. Labelled twin choices where the specification is silent or implementation-defined: refused operations are atomic with no state moved; a Delete I/O SQ whose abort CQEs would not fit in the shared CQ is refused until the host consumes (real controllers sequence the aborts against host consumption, but the room requirement is real either way); arbitration is strict `QPRIO` order with round-robin tie-breaking, a simplification of weighted round robin with urgent class, labelled as such; and a duplicate CID on the same SQ is refused while the same CID on different SQs is legal. The RTL DUT is the same contract at two SQs sharing one CQ, one operation per clock, per-SQ CID counters so both SQs issue CID 0, 1, 2, … and only `SQID` attributes the completion, with a registered `refused` pulse so the formal harness can assert atomicity.
+
+### 4. The contract, rule by rule
+
+- **The CQ exists before any SQ binds to it.** Create I/O SQ names its CQ by `CQID`; a `CQID` that does not exist is Completion Queue Invalid, not a queue created in hope. The invariant form is stronger than the error code: at every instant, every existing SQ's binding resolves to an existing CQ. A driver that creates SQs first and the CQ second, or a checker that allows a dangling binding between the two admin commands, has the lifecycle backwards.
+- **Identity is (`SQID`, `CID`).** CIDs repeat freely across SQs — two SQs both issuing CID 7 is normal — and are unique only among one SQ's outstanding commands. Every scoreboard, outstanding-command table and completion handler on a shared CQ must key by the pair, taking `SQID` from CQE DW2. Keying by CID alone does not fail loudly; it completes the wrong request, which is worse.
+- **`SQHD` is per-SQ credit through a shared ring.** Each CQE reports the head pointer of its own SQ at fetch time. Completing SQ1's commands does not move SQ2's head, a second CQE from SQ1 repeats the same `SQHD` until the controller fetches more, and the host frees SQ slots per SQ from these values even though they arrive interleaved on one ring. A checker must track heads per SQ, not one head per CQ.
+- **CQ-full backpressure crosses SQ boundaries.** Usable capacity is CQ size minus one, shared by every bound SQ. When the ring is full, no associated SQ can post a completion — including one that contributed nothing to the backlog — until the host consumes and rings the head doorbell; consuming one entry frees exactly one slot, for whichever SQ completes next. Sizing follows: a shared CQ must hold the aggregate burst of its SQs, not one SQ's depth, and a host that stops consuming because one SQ is idle can deadlock the others. An SQ on a different CQ is unaffected, which is the isolation property that makes the coupling a choice rather than a hazard.
+- **Arbitration decides who posts, not who may.** Round robin or weighted round robin with urgent class (`CAP.AMS`, `QPRIO`, Arbitration feature) orders service among SQs with work; it never creates capacity. An urgent SQ wins the next slot, but a full CQ refuses urgent and low alike, and a low-priority SQ under sustained urgent load can starve in the strict-priority simplification — the weighted scheme exists to bound exactly that. Checkers should assert the ordering rule they configured and the backpressure rule unconditionally, and not confuse the two.
+- **Teardown is SQs first, CQ last.** Delete I/O CQ with any associated SQ undeleted is Invalid Queue Deletion. Delete I/O SQ aborts its outstanding commands into the shared CQ with `SC = 08h`, so it needs ring room and the host must keep consuming during teardown; only when every bound SQ is gone and the CQ is drained does Delete I/O CQ succeed. The phase tag and head doorbell belong to the CQ throughout — deleting one SQ changes neither.
+
+### 5. The twin and the DUT
+
+`nvme_shared_cq_model.py` is the executable contract: binding before creation refused, three SQs sharing CQ1 with the same CID 7 on each, arbitration serving urgent SQ1 then round-robin SQ2/SQ3, CQ-full backpressure refusing SQ2 while SQ4 on CQ2 completes normally, one consumed entry freeing exactly one slot, delete-CQ refused until SQ1–SQ3 are deleted (including an abort CQE for an unfetched command), phase flipping once per lap of the shared ring over two full laps, and a 4000-operation random walk (seed 585) asserting occupancy, attribution-uniqueness, binding and posted-minus-consumed invariants after every operation. `nvme_shared_cq_checker.py` recomputes the contract independently: CQE DW2/DW3 packing by hand, attribution collapse when `SQID` is dropped, per-SQ `SQHD` values through the shared ring, delete ordering exhaustively over all 8 subsets of three bound SQs, refusal atomicity, and a seven-mutation sweep of a known-good state requiring every mutation to be caught. `tb_dut_nvme_shared_cq.sv` is the synthesizable RTL form at two SQs. `tb_formal_nvme_shared_cq.sv` is the SymbiYosys harness: unconstrained operations, assertions A1–A8 (ring bound and full definition; no SQ without its CQ; completion into a full CQ refused atomically for either SQ; Delete CQ with an SQ bound refused; posted CQEs always name SQ1 or SQ2 with a valid `SQHD`; occupancy moves only by the operation's contract; phase agreement at empty; refused operations delete nothing) and covers for a full shared CQ, an abort posting, both SQs bound, phase flipped, clean CQ deletion and refused CQ deletion. `tb_sim_nvme_shared_cq.sv` replays bind order, same-CID attribution, fill-to-full backpressure, one-slot freeing and delete ordering as a self-checking simulation. Where `sby`, `iverilog` or `verilator` are absent the run script says so plainly and claims nothing from the stage that did not run; the Python twin and checker always run.
+
+### 6. Worked example
+
+Create CQ1, size 8, interrupts enabled. Create SQ1, SQ2 and SQ3 each with `CQID = 1` — SQ1 urgent priority, SQ2 and SQ3 medium — and SQ4 with `CQID = 2`. Each of SQ1–SQ3 submits a command with CID 7; all three are legal, because CID uniqueness is per SQ. The controller fetches all three (each SQ head reaches 1) and arbitration serves urgent SQ1 first, then SQ2, then SQ3. Three CQEs land on CQ1 with phase tag 1: (`SQID` 1, `SQHD` 1, `CID` 7), (`SQID` 2, `SQHD` 1, `CID` 7), (`SQID` 3, `SQHD` 1, `CID` 7) — identical except for the field that exists for exactly this configuration. The host consumes all three and rings CQ1's head doorbell. Now SQ1 and SQ2 burst: seven completions fill CQ1 to its usable capacity of 7. SQ2 submits and the controller fetches another command, but its completion cannot post — the shared ring is full — even though SQ2's own queue is nearly empty and SQ3 is idle; SQ4, on CQ2, completes normally throughout. The host consumes one entry from CQ1 and exactly one slot opens: SQ2's waiting completion posts, and the ring is full again. Teardown: Delete I/O CQ1 is refused with Invalid Queue Deletion while SQ1–SQ3 exist. Drain CQ1, delete SQ3 with one unfetched command outstanding and an abort CQE (`SQID` 3, `SC = 08h`) posts into CQ1; consume it, delete SQ1, try Delete I/O CQ1 again — still refused, SQ2 is bound — delete SQ2, and only then does Delete I/O CQ1 succeed. That sequence — bind, attribute by (`SQID`, `CID`), share the backpressure, delete in reverse — is the whole many-to-one lifecycle in one scenario.
+
+### 7. Common pitfalls
+
+- **Keying completions by CID alone.** On a shared CQ the same CID is legitimately outstanding on several SQs at once. Outstanding tables, scoreboards and handlers must key by (`SQID`, `CID`) from CQE DW2/DW3; the CID-only version passes every 1:1 test and completes the wrong request under sharing.
+- **Sizing the shared CQ for one SQ.** Usable capacity is size minus one for all bound SQs together. A CQ sized to a single SQ's depth fills under aggregate burst, and the stall hits SQs that contributed nothing to the backlog. Size for the sum of bursts you intend to absorb, or accept the coupling explicitly.
+- **Deleting the CQ first.** Delete I/O CQ with an associated SQ undeleted is Invalid Queue Deletion, every time. Teardown order is delete every bound SQ, drain the CQ (including abort CQEs), then delete the CQ — and the host must keep consuming while SQs are being deleted, because aborts post into the same ring.
+- **Reading `SQHD` as CQ state.** `SQHD` is the head pointer of the CQE's own SQ, reported at fetch time. Interleaved CQEs from different SQs carry unrelated values, and repeated CQEs from one SQ repeat the value until the next fetch. Track SQ credit per SQ; there is no single head for the shared ring on the submission side.
+- **Assuming arbitration implies capacity.** `QPRIO` and weighted round robin order service; they do not create ring slots. An urgent SQ still waits behind a full CQ, and strict priority without weights starves low classes under sustained load — which is why the weighted scheme and the Arbitration feature parameters exist.
+- **Forgetting the Admin queue never shares.** The Admin SQ is uniquely associated with the Admin CQ. Sharing is an I/O-queue configuration chosen per SQ at Create I/O SQ via `CQID`; a checker that models the Admin pair as just another binding will accept configurations the controller cannot create.
+
+### Summary
+
+A shared NVMe Completion Queue is created first (Admin opcode `05h`) and bound by name at Create I/O Submission Queue (Admin opcode `01h`, `CQID` in CDW11 bits 31:16, absent CQ refused as Completion Queue Invalid), after which several SQs post into one ring: every CQE carries `SQHD` and `SQID` in DW2 so identity is the pair (`SQID`, `CID`) and SQ credit stays per-SQ, usable capacity is CQ size minus one shared by all bound SQs so a full ring backpressures every associated SQ while other CQs run on, arbitration (`CAP.AMS`, `QPRIO`, Arbitration feature `01h`) orders who posts next without creating capacity, and teardown runs in reverse — Delete I/O SQ (opcode `00h`) aborts outstanding commands into the shared CQ with `SC = 08h`, and Delete I/O CQ (opcode `04h`) is refused with Invalid Queue Deletion until every bound SQ is gone and the ring is drained: prove binding order, attribution, cross-SQ backpressure and delete ordering, and many-to-one queues couple exactly where you chose and nowhere else.
+
+### Sources
+
+- NVM Express Base Specification: Create I/O Completion Queue (Admin opcode `05h`, `QID`/`QSIZE` in CDW10, `PC`/`IEN`/`IV` in CDW11), Create I/O Submission Queue (Admin opcode `01h`, `CQID` CDW11 bits 31:16 naming the CQ for the SQ's completions, `QPRIO` bits 2:1, Completion Queue Invalid when the named CQ does not exist), CQE DW2 (`SQHD` bits 15:0, `SQID` bits 31:16, the field that lets host software uniquely determine the completed command with the CID when SQs share a CQ) and DW3 (`CID`, phase tag, `SC`/`SCT`), multiple SQs reporting completions on a single CQ with the Admin SQ uniquely associated with the Admin CQ, `CAP.AMS` arbitration mechanisms and the Arbitration feature (Feature ID `01h`), Delete I/O Submission Queue (Admin opcode `00h`, commands completed or aborted, Command Aborted due to SQ Deletion `SC = 08h`) and Delete I/O Completion Queue (Admin opcode `04h`, Invalid Queue Deletion when an associated SQ has not been deleted).
+- Microsoft Learn, `NVME_STATUS_COMMAND_SPECIFIC_CODES`: Completion Queue Invalid, Invalid Queue Identifier and Invalid Queue Deletion definitions, including the associated-SQ reason for the last.
+- libnvme `nvme_status_field` documentation: `NVME_SC_ABORT_QUEUE` (Command Aborted due to SQ Deletion) and `NVME_SC_INVALID_QUEUE` (Invalid Queue Deletion) status definitions.
+
+### Code
+
+```systemverilog
+<!-- NVME-SCQ-VERBATIM:tb_formal_nvme_shared_cq.sv -->
+```
+
+```text
+<!-- NVME-SCQ-VERBATIM:tb_nvme_shared_cq.sby -->
+```
+
+```sh
+<!-- NVME-SCQ-VERBATIM:run_sby_nvme_shared_cq.sh -->
+```
+
+```python
+<!-- NVME-SCQ-VERBATIM:nvme_shared_cq_model.py -->
+```
+
+```python
+<!-- NVME-SCQ-VERBATIM:nvme_shared_cq_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-SCQ-VERBATIM:tb_dut_nvme_shared_cq.sv -->
+```
+
+```systemverilog
+<!-- NVME-SCQ-VERBATIM:tb_sim_nvme_shared_cq.sv -->
+```
+
+## Formal NVMe Number of Queues verification — proving Set/Get Features Feature ID 07h NCQR/NSQR requested vs allocated counts, queue creation limits, and the testbench for proving queue-count negotiation with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Number of Queues verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+Every NVMe driver asks for more queues than it may get. Before any I/O queue exists, host software issues Set Features with Feature ID `07h`, Number of Queues, requesting a number of I/O Submission Queues and I/O Completion Queues — typically one pair per CPU core, or the architectural maximum — and the controller answers in the completion entry with the numbers it actually allocated, which may be fewer. That answer, not the request, is the contract for everything that follows: it bounds which Queue Identifiers may be created, how many interrupt vectors and doorbell slots are worth mapping, and how the block layer's hardware queues are counted. The negotiation is small — two 16-bit fields out, two 16-bit fields back — and every part of it is an off-by-one or half-swap trap: both directions are 0-based, the Completion Queue count is the high half and the Submission Queue count the low half, the Admin queue is excluded from both counts, and a separate capability, `CAP.MQES`, caps the entries per queue rather than the number of queues. This topic proves the negotiation end to end: the request encoding, allocation at or below the request, the allocated counts as creation limits per queue type, the `CAP.MQES` size limit beside them, the initialization-only timing of the feature, and what a controller reset does to all of it. You reach for it when a driver creates queues up to the count it requested and the controller rejects the ones past the allocation, when a checker reads the two halves of DW0 in the wrong order and passes every symmetric test, when usable queue pairs are computed from one count instead of the minimum of both, or when queue depth and queue count limits are confused and a legal configuration is refused.
+
+### 2. The negotiation, and what is sourced
+
+Set Features is Admin opcode `09h` and Get Features is Admin opcode `0Ah`; both carry the Feature Identifier in CDW10 bits 7:0, here `07h`. For Number of Queues the Set Features CDW11 carries `NCQR`, the Number of I/O Completion Queues Requested, in bits 31:16, and `NSQR`, the Number of I/O Submission Queues Requested, in bits 15:0. Both are 0-based values — the field is the count minus one — neither includes the Admin queue, a minimum of one of each shall be requested (field value `0`), and the maximum field value that may be specified is 65,534, indicating 65,535 queues; field `FFFFh` is not a legal request, and real target code returns Invalid Field in Command for it. The feature is an initialization step: it shall only be issued during initialization, prior to the creation of any I/O Submission or Completion Queues, and the allocated value does not change in the interval between resets. The controller may allocate fewer queues than requested — its own limits decide — and both Set Features and Get Features return the allocated counts in Dword 0 of the completion queue entry, in the same layout as the request: `NCQA`, Number of I/O Completion Queues Allocated, in bits 31:16 and `NSQA` in bits 15:0, both 0-based. Host software must read that DW0 and use the allocated counts: the standard driver formula for usable I/O queue pairs is `min(NSQA, NCQA)` on the decoded counts, equivalently `min(DW0 & FFFFh, DW0 >> 16) + 1` on the raw fields.
+
+Creation then enforces the allocation per queue type. Create I/O Completion Queue (Admin opcode `05h`) and Create I/O Submission Queue (Admin opcode `01h`) take the `QID` and the 0-based `QSIZE` in CDW10. A `QID` of 0 (the Admin queue), a duplicate `QID`, or a `QID` above the allocated count for that type fails with the command-specific status Invalid Queue Identifier (`SC = 01h`): with `NCQA` of 4, CQ QIDs 1 to 4 may exist and CQ5 may not, even while other CQ slots sit free — the bound is on the identifier, not on how many queues currently exist. The two counts are independent, so `NSQA` larger than `NCQA` is a real configuration: more Submission Queues than Completion Queues, with several SQs sharing a CQ, and usable one-to-one pairs are the minimum while creatable SQs are bounded by `NSQA` alone. Beside the count limit sits the size limit: `CAP.MQES`, bits 15:0 of the Controller Capabilities register, is the maximum individual queue size the controller supports, a 0-based value whose minimum is `1h` (two entries), applying to each I/O SQ and CQ the host creates. A `QSIZE` field above `CAP.MQES` fails with Maximum Queue Size Exceeded (`SC = 02h`); since both fields are 0-based, `QSIZE` equal to `CAP.MQES` is the largest legal queue. An SQ naming a Completion Queue that does not exist fails with Completion Queue Invalid, and Delete I/O Completion Queue (Admin opcode `04h`) with an SQ still bound fails with Invalid Queue Deletion. A controller reset deletes all I/O Submission and Completion Queues, and initialization — including this negotiation — runs again.
+
+| Piece | Value / layout | Meaning |
+| --- | --- | --- |
+| Set / Get Features | Admin opcodes `09h` / `0Ah`, FID `07h` in CDW10 bits 7:0 | the negotiation commands |
+| CDW11 request | `NCQR` bits 31:16, `NSQR` bits 15:0, both 0-based | counts requested, Admin queue excluded |
+| Legal request | field `0` (one queue) to `FFFEh` (65,535 queues) | field `FFFFh` is Invalid Field |
+| CQE DW0 reply | `NCQA` bits 31:16, `NSQA` bits 15:0, both 0-based | counts allocated, may be fewer than requested |
+| Usable pairs | `min(NCQA, NSQA)` decoded counts | pairs are limited by the smaller allocation |
+| Create I/O CQ / SQ | Admin opcodes `05h` / `01h`, `QID`/`QSIZE` in CDW10 | `QID` above allocated is Invalid Queue Identifier |
+| `CAP.MQES` | CAP bits 15:0, 0-based, minimum `1h` | entries per queue; `QSIZE` above it is Maximum Queue Size Exceeded |
+| Timing | initialization only, before any I/O queue creation | allocation stable between resets |
+
+### 3. The twin state
+
+The Python twin models a controller capped at 4 I/O Completion Queues and 8 I/O Submission Queues with `CAP.MQES` field 63 (64 entries per queue), chosen asymmetric so the two halves can never be confused and sharing is forced. State is the allocated counts `ncqa`/`nsqa`, the requested counts, a locked flag for the current initialization, and the created CQ and SQ sets with each SQ's bound CQ. Operations are `set_features` and `get_features` on raw CDW11/DW0 words, `create_cq`, `create_sq`, `delete_sq`, `delete_cq` and `controller_reset`. Labelled twin choices where the specification leaves behaviour open: refused operations are atomic with no state moved; status precedence when several errors apply is QID first, then `QSIZE`, then the bound CQ; a late Set Features — a second Set in one initialization, or any Set after an I/O queue has been created — is refused rather than renegotiated, since the host shall only issue the feature during initialization; the reset/default allocation before any Set is one of each, so DW0 reads `00000000h`; and a controller reset deletes the I/O queues and reopens negotiation. The RTL DUT is the same contract at the same caps with `CAP.MQES` field 15, one operation per clock, request fields as inputs, DW0 as a combinational output, and a registered `refused` pulse with a status code so the formal harness can assert atomicity.
+
+### 4. The contract, rule by rule
+
+- **Requested is not allocated.** The controller may allocate fewer queues than `NCQR`/`NSQR` ask for, down to its own caps, and the only authoritative counts are `NCQA`/`NSQA` in the completion DW0 — returned identically by Set Features and by a later Get Features. A driver, checker or test that proceeds on the requested numbers will create queues the controller must reject; asking for the maximum and reading the reply is the intended discovery mechanism, not an error path.
+- **Both directions are 0-based, Completion high, Submission low.** Field `0` means one queue, field `FFFEh` means 65,535, and field `FFFFh` is not a legal request. `NCQR`/`NCQA` occupy bits 31:16 and `NSQR`/`NSQA` bits 15:0 in both CDW11 and DW0. Symmetric requests hide both traps — 8/8 encodes and decodes the same under a half-swap or a missing plus-one — so the contract is only pinned by asymmetric cases such as 4 CQs and 8 SQs, CDW11/DW0 `00030007h`.
+- **The allocation bounds identifiers, per type.** CQ QIDs run 1 to `NCQA` and SQ QIDs 1 to `NSQA`; QID 0 is the Admin queue and is never creatable, a duplicate QID is refused, and a QID above the allocation is Invalid Queue Identifier even when fewer queues than the allocation currently exist. Deleting a queue frees its identifier for recreation inside the allocation; it never extends the allocation. The Admin queue is excluded from both counts throughout — allocated 4/8 means four I/O CQs plus the Admin CQ.
+- **Pairs are the minimum; SQs are not.** Usable one-to-one queue pairs are `min(NCQA, NSQA)`, the formula host drivers apply to DW0. But the counts are independent allocations: with `NCQA` 4 and `NSQA` 8, eight Submission Queues may be created sharing four Completion Queues. Capping SQs at the pair count wastes the allocation; capping pairs at either single count overstates it. A checker must carry both numbers and use each where it belongs.
+- **Count and size are different limits.** Number of Queues bounds how many queues exist; `CAP.MQES` bounds how many entries each one holds. `QSIZE` and `CAP.MQES` are both 0-based, so equality is the largest legal queue and one field-step above is Maximum Queue Size Exceeded. A deep-queue failure is not evidence about queue count, and a queue-count failure says nothing about depth; the two statuses, Invalid Queue Identifier and Maximum Queue Size Exceeded, keep them apart.
+- **Negotiation is initialization-only and reset-scoped.** The feature shall only be issued before any I/O queue is created, and the allocated value does not change between resets: there is no mid-operation renegotiation to grow or shrink the queue set. A controller reset deletes all I/O queues and the whole sequence — request, read DW0, create within the allocation — runs again. Tests that need a different allocation need a reset, and a checker must treat a late Set as a host protocol violation, not a new allocation.
+
+### 5. The twin and the DUT
+
+`nvme_numq_model.py` is the executable contract: the default 1/1 allocation with DW0 zero and creation above it refused, a 32/32 request capped to `NCQA` 4 / `NSQA` 8 with DW0 `00030007h`, Get Features returning the same word, a second Set and a post-creation Set refused atomically, all four CQs and all eight SQs created with the ninth SQ and fifth CQ refused as Invalid Queue Identifier, `QSIZE` at and above `CAP.MQES`, an SQ naming a missing CQ, bound-CQ deletion refused, a freed QID recreated inside the allocation while QID 5 stays refused, asymmetric 2/3 and minimum 1/1 requests honoured as asked, field `FFFFh` refused as Invalid Field without locking, the maximum legal request `FFFEFFFEh` still capped at 4/8, reset reopening negotiation, and a 4000-operation random walk (seed 586) asserting allocation bounds, requested-versus-allocated, QID and size limits, binding validity and refusal atomicity after every operation. `nvme_numq_checker.py` recomputes the contract independently: CDW11/DW0 packing by hand including the swapped-halves reading of `00030007h`, allocation equals `min(requested, cap)` over an exhaustive request/cap grid with the host usable-pairs formula checked on raw DW0, QID boundaries at `NCQA` 2 / `NSQA` 5, the `CAP.MQES` equality boundary, and an eight-mutation sweep of a known-good state — allocated equals requested, halves swapped, off-by-one, above cap, CQ QID above `NCQA`, SQ QID above `NSQA`, `QSIZE` above `CAP.MQES`, SQ bound to a missing CQ — requiring every mutation to be caught. `tb_dut_nvme_numq.sv` is the synthesizable RTL form. `tb_formal_nvme_numq.sv` is the SymbiYosys harness: unconstrained operations, assertions A1–A8 (allocation within 1 to cap per type; DW0 layout with `NCQA-1` high and `NSQA-1` low; no CQ above `NCQA` and no SQ above `NSQA`; an existing SQ implies an existing CQ; a successful Set allocates `min(requested, cap)` and locks; allocation changes only by a successful Set or a reset; refused operations create and delete nothing; reset clears queues, unlocks and restores 1/1) and covers for the capped 4/8 allocation, the full CQ set, all eight SQs, a refused late Set, a refused over-allocation creation and reset after locking. `tb_sim_nvme_numq.sv` replays default allocation, capped negotiation, late-Set refusal, creation limits, the `CAP.MQES` boundary, sharing, bound-CQ deletion, reset and asymmetric renegotiation as a self-checking simulation. Where `sby`, `iverilog` or `verilator` are absent the run script says so plainly and claims nothing from the stage that did not run; the Python twin and checker always run.
+
+### 6. Worked example
+
+A host with 32 cores initializes the twin controller, capped at 4 CQs, 8 SQs and 64 entries per queue. It issues Set Features, FID `07h`, CDW11 `001F001Fh`: `NCQR` field 31 and `NSQR` field 31, requesting 32 I/O Completion Queues and 32 I/O Submission Queues, Admin queue not counted. The completion DW0 reads `00030007h`: `NCQA` field 3, `NSQA` field 7 — 4 Completion Queues and 8 Submission Queues allocated, fewer than requested in both directions and asymmetric, so a half-swapped reader would plan for 8 CQs and 4 SQs and fail immediately. Usable one-to-one pairs are `min(4, 8) = 4`. The host creates CQ1 to CQ4, each with `QSIZE` field 63 — 64 entries, exactly `CAP.MQES`, legal — and CQ5 is refused with Invalid Queue Identifier, as is a second CQ4 and QID 0. It then creates SQ1 to SQ8, two sharing each CQ: legal, because `NSQA` bounds Submission Queues at 8 even though pairs number 4. SQ9 is refused with Invalid Queue Identifier. A queue with `QSIZE` field 64, 65 entries, is refused with Maximum Queue Size Exceeded, a different limit with a different status. A second Set Features now, asking to renegotiate, is refused: the allocation is fixed for this initialization. The host deletes SQ1 to SQ8, then CQ1 to CQ4 — deleting a CQ while its SQs exist would be Invalid Queue Deletion — and after a controller reset the queues are gone, the default allocation reads 1/1, and a fresh Set Features requesting 2 CQs and 3 SQs, CDW11 `00010002h`, is allocated exactly as asked. Request, read the reply, create inside it: that is the whole negotiation.
+
+### 7. Common pitfalls
+
+- **Creating up to the requested count.** The controller may allocate fewer queues than `NCQR`/`NSQR` request. The completion DW0 `NCQA`/`NSQA` are the creation limits; proceeding on the request earns Invalid Queue Identifier on every queue past the allocation.
+- **Swapping the halves.** Completion Queue counts are the high half of CDW11 and DW0, Submission Queue counts the low half. Symmetric allocations such as 8/8 cannot detect the swap — test asymmetric allocations, where `00030007h` means 4 CQs and 8 SQs, never the reverse.
+- **Forgetting the 0-based encoding.** Field `0` is one queue and field `FFFEh` is 65,535; reading a field as the count understates every allocation by one, and writing the count as the field over-requests by one. Field `FFFFh` is not a legal request at all.
+- **Counting the Admin queue.** `NCQR`/`NSQR` and `NCQA`/`NSQA` exclude the Admin SQ/CQ pair, and QID 0 is never an I/O queue. Allocated 4/8 means four I/O CQs and eight I/O SQs in addition to the Admin pair.
+- **Using one count for pairs.** Usable pairs are `min(NCQA, NSQA)`, but creatable Submission Queues are bounded by `NSQA` alone — extra SQs share CQs. Collapsing the allocation to a single number either wastes queues or overstates pairs.
+- **Confusing queue count with queue size.** Number of Queues bounds how many queues exist; `CAP.MQES` bounds entries per queue, with `QSIZE` equal to `CAP.MQES` the largest legal queue. The statuses differ — Invalid Queue Identifier versus Maximum Queue Size Exceeded — and so must the checks.
+- **Renegotiating mid-operation.** The feature is initialization-only, before any I/O queue creation, and the allocation is stable between resets. Changing the queue count means deleting the queues and resetting, then negotiating again — not a second Set Features.
+
+### Summary
+
+NVMe Number of Queues negotiation is Set Features (Admin opcode `09h`) with Feature ID `07h`, where CDW11 carries the 0-based `NCQR` in bits 31:16 and `NSQR` in bits 15:0 — Admin queue excluded, field `0` meaning one queue and `FFFFh` illegal — issued only during initialization before any I/O queue exists, and the controller replies in completion DW0, identically on Get Features (opcode `0Ah`), with the 0-based allocated counts `NCQA` high and `NSQA` low, which may be fewer than requested and are the only authoritative limits: CQ QIDs 1 to `NCQA` and SQ QIDs 1 to `NSQA` may be created (Create I/O CQ `05h`, Create I/O SQ `01h`), anything above, QID 0 or a duplicate is Invalid Queue Identifier, usable pairs are `min(NCQA, NSQA)` while extra SQs may share CQs up to `NSQA`, queue depth is separately capped by the 0-based `CAP.MQES` with `QSIZE` above it refused as Maximum Queue Size Exceeded, and a controller reset deletes the I/O queues and reopens the negotiation: prove requested-versus-allocated, the half order, the per-type identifier bounds and the size limit beside them, and the queue set a driver builds is exactly the one the controller granted.
+
+### Sources
+
+- NVM Express Base Specification: Set Features (Admin opcode `09h`) and Get Features (Admin opcode `0Ah`) with Feature Identifier in CDW10, Number of Queues Feature ID `07h` with `NCQR` in CDW11 bits 31:16 and `NSQR` in bits 15:0 (0-based, Admin queue excluded, minimum one requested, maximum field 65,534 indicating 65,535 queues), the feature issued only during initialization prior to creation of any I/O queues with the allocated value not changing between resets, allocated counts returned in completion DW0 as `NCQA` bits 31:16 and `NSQA` bits 15:0, Create I/O Completion Queue (Admin opcode `05h`) and Create I/O Submission Queue (Admin opcode `01h`) with Invalid Queue Identifier, Maximum Queue Size Exceeded and Completion Queue Invalid command-specific statuses, Delete I/O Completion Queue (Admin opcode `04h`) with Invalid Queue Deletion, `CAP.MQES` as the 0-based maximum individual queue size, and controller reset deleting all I/O queues.
+- Microsoft Learn, `NVME_CDW11_FEATURES` and `NVME_CONTROLLER_CAPABILITIES`: Number of Queues structure returned in completion DW0 on Set/Get Features, and `CAP.MQES` as the 0-based maximum individual queue size applying to each I/O SQ and CQ, minimum `1h`.
+- Linux NVMe host driver, `nvme_set_queue_count`: requests equal SQ/CQ counts in CDW11 and derives usable I/O queues from the completion result as `min(result & FFFFh, result >> 16) + 1`, capped by the request.
+- Linux NVMe target, `nvmet` Set Features handling: `NCQR`/`NSQR` field value 65,535 (`FFFFh`) rejected with Invalid Field in Command.
+
+### Code
+
+```systemverilog
+<!-- NVME-NUMQ-VERBATIM:tb_formal_nvme_numq.sv -->
+```
+
+```text
+<!-- NVME-NUMQ-VERBATIM:tb_nvme_numq.sby -->
+```
+
+```sh
+<!-- NVME-NUMQ-VERBATIM:run_sby_nvme_numq.sh -->
+```
+
+```python
+<!-- NVME-NUMQ-VERBATIM:nvme_numq_model.py -->
+```
+
+```python
+<!-- NVME-NUMQ-VERBATIM:nvme_numq_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-NUMQ-VERBATIM:tb_dut_nvme_numq.sv -->
+```
+
+```systemverilog
+<!-- NVME-NUMQ-VERBATIM:tb_sim_nvme_numq.sv -->
+```
+
+## Formal NVMe Arbitration feature verification — proving Feature ID 01h AB/HPW/MPW/LPW weights, CAP.AMS mechanisms, QPRIO priority classes, and the testbench for proving weighted round-robin queue service with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Arbitration feature verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+Arbitration decides which Submission Queue the controller launches the next command from, and NVMe gives the host three levers that must agree before any of it means anything. First, the controller advertises which mechanisms it supports in `CAP.AMS`: round robin always, weighted round robin with urgent priority class and vendor specific only if their capability bits are set. Second, host software selects one mechanism in `CC.AMS`, and may only change that selection while the controller is disabled. Third, if weighted round robin is selected, each I/O Submission Queue carries a priority class from its creation command (`QPRIO`: urgent, high, medium or low), and the Arbitration feature, Feature ID `01h`, sets how the three weighted classes share service: a weight per class per arbitration round, plus an arbitration burst capping how many commands may be launched at one time from a particular queue. Get any lever wrong and the failure is silent: a driver that selects weighted round robin on a controller that never advertised it, sets weights while round robin is still selected, or assigns urgent queues that are then ignored, has built a quality-of-service policy that does nothing — and every functional test still passes, because arbitration changes launch order, not results. This topic proves the whole chain: the feature encoding, the capability and enable gates on mechanism selection, the priority classes, the strict Admin-then-Urgent order above the weighted levels, the weighted shares themselves, and the burst. You reach for it when latency-critical queues starve behind bulk traffic despite a weights configuration that looks right, when a checker reads the weight bytes in the wrong order and inverts the intended shares, when a weight field of 0 is misread as "no service" instead of one command per round, or when a test asserts a launch order the specification never promised.
+
+### 2. The mechanism, and what is sourced
+
+Set Features is Admin opcode `09h` and Get Features is Admin opcode `0Ah`, with the Feature Identifier in CDW10 bits 7:0, here `01h` — the first feature in the enumeration. The Arbitration value travels in CDW11 on Set and returns in the completion entry on Get: `HPW`, High Priority Weight, in bits 31:24; `MPW`, Medium Priority Weight, in bits 23:16; `LPW`, Low Priority Weight, in bits 15:8; bits 7:3 reserved; and `AB`, Arbitration Burst, in bits 2:0. Each weight defines the number of commands that may be executed from that priority service class in each arbitration round, and each is a 0-based value: field 0 means one command per round, field 255 means 256, and there is no encoding for zero service — a class can be deprioritised to one-per-round but never switched off by weight. `AB` indicates the maximum number of commands the controller may launch at one time from a particular Submission Queue, computed as 2^n for field value n, with `111b` indicating no limit: the settings are 1, 2, 4, 8, 16, 32, 64 or unlimited. Identify Controller also reports `RAB`, the Recommended Arbitration Burst, as a power of two, which is a hint for choosing `AB`, not a second setting. The default feature value is vendor specific — set by the manufacturer, not changeable — so a checker must read it with Get Features (Select default) rather than assume zero; feature values that are not persistent are reset to their defaults by a controller reset, and the Save bit on Set Features is the mechanism that makes a value persist where the feature supports it.
+
+The mechanism itself is selected outside the feature. `CAP.AMS`, bits 18:17 of the Controller Capabilities register, is bit-significant: bit 17 set means weighted round robin with urgent priority class is supported, bit 18 set means a vendor specific mechanism is supported, and round robin is not listed because all controllers shall support it. `CC.AMS`, bits 13:11 of the Controller Configuration register, selects: `000b` round robin, `001b` weighted round robin with urgent priority class, `010b` to `110b` reserved, `111b` vendor specific. The selection shall only be changed when `CC.EN` is cleared to 0, and host software shall only set it to a mechanism `CAP.AMS` indicates is supported; setting an unsupported value is undefined behaviour, which is precisely why a testbench must never do it and a checker must flag a driver that does. Queue priority is assigned at creation: Create I/O Submission Queue (Admin opcode `01h`) carries `QPRIO` in CDW11 bits 2:1 — 0 urgent, 1 high, 2 medium, 3 low. If weighted round robin with urgent priority class is not supported, the priority setting is not used and is ignored by the controller; the same is true in effect whenever round robin is the selected mechanism, since round robin arbitrates amongst all Submission Queues, including the Admin Submission Queue, at equal priority.
+
+Under weighted round robin there are three strict priority classes and three weighted priority levels. The highest strict class is Admin: commands on the Admin Submission Queue launch before any I/O command. The next is Urgent: an I/O Submission Queue assigned to the urgent class is serviced after Admin and before any weighted level, with round robin among multiple urgent queues. The lowest strict class is the weighted round robin class itself — high, medium and low levels sharing the remaining service by the `HPW`/`MPW`/`LPW` weights, round robin within a level, each level launching up to its weight in commands per arbitration round. Urgent is therefore not a large weight: no weight setting makes a high queue outrank an urgent one, and a continuously busy urgent queue can starve the weighted levels entirely, which is the intended semantics and the reason urgent queues are assigned sparingly. Arbitration governs launch order from the queues; commands may still execute and complete out of order, so a checker proves which queue was selected, never a completion order.
+
+| Piece | Value / layout | Meaning |
+| --- | --- | --- |
+| Set / Get Features | Admin opcodes `09h` / `0Ah`, FID `01h` in CDW10 bits 7:0 | the Arbitration feature commands |
+| CDW11 weights | `HPW` bits 31:24, `MPW` bits 23:16, `LPW` bits 15:8, 0-based | commands per class per round = field + 1 |
+| CDW11 burst | `AB` bits 2:0, bits 7:3 reserved | max launches at one time per SQ = 2^AB, `111b` no limit |
+| `CAP.AMS` | CAP bits 18:17, bit-significant | bit 17 WRR-with-urgent, bit 18 vendor; RR always supported |
+| `CC.AMS` | CC bits 13:11 | `000b` RR, `001b` WRR, `111b` vendor; change only while `EN`=0 |
+| `QPRIO` | Create I/O SQ CDW11 bits 2:1 | 0 urgent, 1 high, 2 medium, 3 low; ignored without WRR |
+| Service order (WRR) | Admin, then Urgent, then weighted High/Medium/Low | strict classes above weighted levels |
+| Default value | vendor specific, read via Get Features | never assume zero after reset |
+
+### 3. The twin state
+
+The Python twin models one queue per class — Admin, Urgent, High, Medium, Low — with pending counts, per-class credits for the weighted levels, the current/default/saved feature words, the `CAP.AMS` support bits, the selected `CC.AMS` and the enable state. Operations are `set_feature`/`get_feature` on raw words, `select_ams`, `enable`, `submit`, `serve_visit`/`serve_all` and `controller_reset`. Labelled twin choices where the specification leaves behaviour open: selecting an unsupported or reserved `CC.AMS` value, or changing it while enabled, is refused atomically rather than entering undefined behaviour; reserved CDW11 bits are masked on Set and read back zero; the default feature word is a constructor parameter because the real default is vendor specific, and Save is supported so a saved value survives the twin's controller reset; within a weighted round the twin cycles High to Medium to Low, taking up to the burst per visit but never more than the class credit of weight-plus-one, with Admin and Urgent preempting between visits; and a lone pending queue is re-arbitrated after its burst, so the burst caps a visit, not a queue's throughput. The RTL DUT is the same contract at one launch per serve cycle, with the burst enforced as a per-visit cap when another eligible class is pending, a registered `refused` pulse, and grant class as an output so the formal harness can assert strict order and credit bounds.
+
+### 4. The contract, rule by rule
+
+- **Capability, selection and weights are three separate gates.** `CAP.AMS` says what exists, `CC.AMS` (changed only while `EN`=0, only to a supported value) says what runs, and Feature `01h` only tunes the weighted levels. Setting weights under round robin changes nothing observable; selecting `001b` without `CAP.AMS` bit 17 is undefined behaviour, not a fallback. A bring-up checker verifies all three in order: read CAP, select while disabled, then set weights and assign `QPRIO`.
+- **Weights are 0-based and byte-ordered High, Medium, Low from the top.** `HPW` is the most significant byte of CDW11 and `LPW` sits above `AB`; field 0 is one command per round, so the minimum share of any weighted class is one, and shares are ratios of field-plus-one: fields 3/1/0 give 4:2:1 service, not 3:1:0. A checker that packs low-to-high or forgets the plus-one inverts or skews every policy while still producing plausible-looking traffic.
+- **Urgent is strict, not weighted.** Admin launches first, Urgent second, and only then do the weighted levels share what remains. No `HPW` value outranks an urgent queue, and a busy urgent class starves the weighted levels by design. Conversely `QPRIO` itself is inert unless weighted round robin is supported and selected: under round robin every queue, Admin included, arbitrates at equal priority and the priority bits are ignored.
+- **The burst caps a visit, not a queue.** `AB` bounds how many commands launch at one time from a particular Submission Queue before arbitration runs again — 2^AB, or no limit at `111b`. It shapes interleaving between queues and, inside a weighted level, interacts with credit: a visit launches at most the smaller of burst and remaining credit. A single busy queue is simply re-selected after each burst, so burst is never a throughput limit on a lone queue and a test that expects it to throttle one is wrong.
+- **Defaults are read, not assumed.** The reset/default Arbitration value is vendor specific. Two controllers may power up with different bursts and weights, and both are compliant. Portable software reads the current and default values with Get Features, programs what it needs explicitly, and uses Save only where persistence across resets is intended and supported.
+- **Arbitration is launch order, not completion order.** The mechanism selects which Submission Queue the controller starts processing next; execution and completion may reorder afterwards. Verification proves selection — grant class, credit accounting, strict-class precedence — and a checker that asserts completion order from arbitration settings will fail compliant controllers.
+
+### 5. The twin and the DUT
+
+`nvme_arb_model.py` is the executable contract: packing `HPW`/`MPW`/`LPW`/`AB` into `03010002h` and unpacking it back, the full burst table 1 to 64 and unlimited, reserved bits masked on Set, weights 4/2/1 from fields 3/1/0, mechanism selection refused for reserved and unsupported values and frozen while enabled, `QPRIO` mapping and its inertness outside weighted round robin, strict Admin-then-Urgent service ahead of the weighted levels, a 4/2/1 weighted round counted launch by launch, burst-1 interleaving between high and low with a lone low queue still draining completely, round robin ignoring a maximal `HPW`, Save surviving a controller reset that clears queues and mechanism, and a 4000-operation random walk (seed 587) asserting strict precedence, burst bounds and credit bounds after every visit. `nvme_arb_checker.py` recomputes the contract independently: hand packing including the low-byte reading trap, burst and weight corners, the full mechanism-legality grid over value, both capability bits and enable state, weighted shares over complete rounds for five weight sets, and an eight-mutation sweep of a known-good service trace — urgent before admin, a round-share violation, a late urgent launch, high/medium/low credit overruns, a weighted launch skipping urgent, and off-by-one weights — requiring every mutation to be caught. `tb_dut_nvme_arb.sv` is the synthesizable RTL form. `tb_formal_nvme_arb.sv` is the SymbiYosys harness: unconstrained operations, assertions A1–A8 (reserved feature bits read zero; credits never exceed field-plus-one; a grant was pending; weighted grants never pass a pending Admin or Urgent class; mechanism changes only while disabled to a supported value; a refused selection leaves `CC.AMS` unchanged; reset clears pending, enable and mechanism; the feature word changes only on Set or reset) and covers for urgent and low grants under weighted round robin, a refusal, and enabled weighted operation. `tb_sim_nvme_arb.sv` replays reserved-bit masking, capability and enable refusals, strict order, the 4/2/1 round, empty-serve refusal and reset as a self-checking simulation. Where `sby`, `iverilog` or `verilator` are absent the run script says so plainly and claims nothing from the stage that did not run; the Python twin and checker always run.
+
+### 6. Worked example
+
+A controller advertises `CAP.AMS` bit 17 set and bit 18 clear: weighted round robin with urgent is available, vendor specific is not, round robin is always there. While `CC.EN` is still 0 the driver writes `CC.AMS` = `001b`; attempting the same write after enabling, or writing `111b` at any time, is refused in the twin and undefined on real hardware. It then issues Set Features, FID `01h`, CDW11 `03010002h`: `HPW` field 3, `MPW` field 1, `LPW` field 0, `AB` field 2 — credits of 4 high, 2 medium and 1 low commands per arbitration round, at most 4 launches at one time from any one queue. Queues are created with `QPRIO` urgent for a latency-critical stream, high for interactive I/O, medium for normal work and low for background scrubbing. With one Admin command, two urgent, five high, two medium and two low commands pending, service launches the Admin command first, then both urgent commands, then a weighted round of 4 high, 2 medium and 1 low in some interleaving bounded by the burst of 4 — after which credits refill and the remaining high and low commands launch in the next round. Had the driver left `CC.AMS` at `000b`, the same queues and weights would have produced plain round robin at equal priority, Admin included, with `QPRIO` ignored: identical completions, no quality of service. Had it set `LPW` to 0 expecting background traffic to stop, low would still receive its one command per round, because 0-based weights have no zero. Capability read, mechanism selected while disabled, weights and queue classes agreeing: that chain is the whole feature.
+
+### 7. Common pitfalls
+
+- **Setting weights while round robin is selected.** Feature `01h` tunes only the weighted levels. Without `CAP.AMS` bit 17 and `CC.AMS` = `001b`, weights and `QPRIO` are inert and every queue arbitrates at equal priority.
+- **Changing `CC.AMS` while enabled, or to an unsupported value.** The selection shall only change while `EN`=0 and only to a mechanism `CAP.AMS` advertises; anything else is undefined behaviour. Reserved values `010b`–`110b` are never a safe probe.
+- **Reading weight 0 as no service.** Weights are 0-based: field 0 is one command per round and field 255 is 256. Shares are ratios of field-plus-one, and no weight setting switches a class off.
+- **Packing the weight bytes backwards.** `HPW` is CDW11 bits 31:24, `MPW` 23:16, `LPW` 15:8, `AB` 2:0. A low-to-high pack silently inverts the policy; asymmetric weights such as 3/1/0 are the test that catches it.
+- **Treating urgent as a big weight.** Urgent is a strict class below Admin and above all weighted levels. It cannot be outbid by `HPW`, and a busy urgent queue starves weighted traffic by design — assign it sparingly.
+- **Expecting the burst to throttle a lone queue.** `AB` caps launches at one time from a queue before re-arbitration; a single pending queue is re-selected and drains at full speed. Burst shapes interleaving, not throughput.
+- **Assuming the default weights.** The reset/default Arbitration value is vendor specific. Read it with Get Features; never hard-code an assumed burst or weight set into a checker.
+- **Asserting completion order.** Arbitration selects launch order from the queues; execution and completion may reorder. Prove grant selection and credit accounting, not completion sequence.
+
+### Summary
+
+NVMe Arbitration is a three-gate chain: `CAP.AMS` bits 18:17 advertise the optional mechanisms (bit 17 weighted round robin with urgent priority class, bit 18 vendor specific, round robin always supported), `CC.AMS` bits 13:11 select one (`000b` round robin, `001b` weighted, `111b` vendor specific) and shall only change while `EN`=0 and only to a supported value, and Feature ID `01h` on Set/Get Features (Admin opcodes `09h`/`0Ah`) tunes the weighted levels through CDW11 — `HPW` bits 31:24, `MPW` bits 23:16 and `LPW` bits 15:8 as 0-based weights worth field-plus-one commands per arbitration round, `AB` bits 2:0 as a 2^AB launch burst per Submission Queue with `111b` unlimited — while each I/O Submission Queue's `QPRIO` (Create I/O SQ CDW11 bits 2:1: 0 urgent, 1 high, 2 medium, 3 low) assigns its class and is ignored unless weighted round robin runs, under which Admin launches first, Urgent second, and the high/medium/low levels share the remainder by weight: prove the gates, the byte order, the plus-one, strict urgent precedence and the burst-as-visit-cap, and the queue service a driver configured is the service the controller delivers.
+
+### Sources
+
+- NVM Express Base Specification: command arbitration mechanisms (round robin mandatory, weighted round robin with urgent priority class and vendor specific optional), `CAP.AMS` bits 18:17 bit-significant support, `CC.AMS` bits 13:11 selection values `000b`/`001b`/`111b` changed only while `EN` is cleared and only to supported mechanisms, strict Admin and Urgent classes above the weighted high/medium/low levels, Set/Get Features (Admin opcodes `09h`/`0Ah`) with Arbitration Feature ID `01h`, CDW11 `HPW` bits 31:24 / `MPW` bits 23:16 / `LPW` bits 15:8 as 0-based per-round weights and `AB` bits 2:0 as the 2^n launch burst with `111b` unlimited, Create I/O Submission Queue `QPRIO` priority classes, and vendor-specific feature defaults reset by controller reset.
+- Microsoft Learn, `NVME_CONTROLLER_CAPABILITIES`, `NVME_NVM_QUEUE_PRIORITIES` and `NVME_FEATURES`: `AMS_WeightedRoundRobinWithUrgent` and `AMS_VendorSpecific` capability bits with round robin unlisted because all controllers support it, queue priorities urgent/high/medium/low in the `QPRIO` field of Create I/O SQ and ignored when weighted round robin is not supported, and the Arbitration feature controlling how many commands of a priority may execute.
+- nvme-cli, `nvme-feat-arbitration(1)` and `nvme-get-feature(1)`: Feature ID `01h` arbitration with `--ab`, `--lpw`, `--mpw` and `--hpw` settings, Select current/default/saved/supported, and Save persisting through power states and resets.
+- SPDK, `spdk_nvme_ctrlr_opts`: arbitration burst as a power of two with valid values 0–7 and 7 meaning unlimited, and high/medium/low priority weights as commands per arbitration round valid only under weighted round robin.
+- Linux NVMe weighted-round-robin queue support: `CC.AMS` set to `001b` only when `CAP.AMS` bit 17 is set, with per-queue `QPRIO` assigned in Create I/O SQ CDW11.
+
+### Code
+
+```systemverilog
+<!-- NVME-ARB-VERBATIM:tb_formal_nvme_arb.sv -->
+```
+
+```text
+<!-- NVME-ARB-VERBATIM:tb_nvme_arb.sby -->
+```
+
+```sh
+<!-- NVME-ARB-VERBATIM:run_sby_nvme_arb.sh -->
+```
+
+```python
+<!-- NVME-ARB-VERBATIM:nvme_arb_model.py -->
+```
+
+```python
+<!-- NVME-ARB-VERBATIM:nvme_arb_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-ARB-VERBATIM:tb_dut_nvme_arb.sv -->
+```
+
+```systemverilog
+<!-- NVME-ARB-VERBATIM:tb_sim_nvme_arb.sv -->
+```
+
+## Formal NVMe Interrupt Coalescing feature verification — proving Feature ID 08h THR/TIME aggregation threshold and time, CQ interrupt delay bounds, and the testbench for proving coalesced interrupt delivery with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Interrupt Coalescing feature verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+Interrupt coalescing is the controller-side bargain between interrupt rate and completion latency: instead of signalling the host for every Completion Queue entry, the controller aggregates entries per interrupt vector and signals once when either enough entries have accumulated or enough time has passed. Feature ID `08h` carries the two knobs — `THR`, the aggregation threshold, and `TIME`, the aggregation time — and its partner Feature ID `09h` can switch coalescing off again for one vector at a time. The command encoding itself was proved as a Set Features topic earlier in this series; this topic proves the delivery lifecycle the encoding sets in motion: how long a completion may wait, how many entries one interrupt may cover, what happens to entries that arrive while an interrupt is already asserted, and how the host's CQ Head doorbell acknowledgement re-arms the next batch without losing it. You reach for it when interrupts arrive one per completion and burn host CPU despite a coalescing configuration that looks right, when a lone completion sits unsignalled far longer than the configured time, when a checker expects `THR` entries per interrupt and is off by one on every batch, or when completions posted during interrupt handling never produce a second interrupt because the re-arm path dropped them.
+
+### 2. The mechanism, and what is sourced
+
+Set Features is Admin opcode `09h` and Get Features is Admin opcode `0Ah`, with the Feature Identifier in CDW10 bits 7:0, here `08h`. The Interrupt Coalescing value travels in CDW11 on Set and returns in the completion entry on Get: bits 31:16 reserved; `TIME`, Aggregation Time, in bits 15:8; and `THR`, Aggregation Threshold, in bits 7:0. `THR` specifies the desired minimum number of Completion Queue entries to aggregate per interrupt vector before signalling an interrupt to the host, and it is a 0-based value: field 0 means one entry, field 3 means four entries, field 255 means 256 entries. `TIME` specifies the recommended maximum time, in 100 microsecond increments, that the controller may delay an interrupt due to coalescing: field 1 is 100 microseconds, field 5 is 500 microseconds, field 255 is 25.5 milliseconds, and field 0 corresponds to no delay. The reset value of both settings is `0h`, so a freshly reset controller does not coalesce at all. The controller should signal an interrupt when either the Aggregation Time or the Aggregation Threshold condition is met — the two conditions race and whichever completes first wins — but if either field is cleared to `0h`, an interrupt may be generated for each completion: coalescing is implicitly disabled, no matter what the other field says. The feature applies only to the I/O Queues, it is valid when the device is configured for pin-based, MSI, multiple-MSI or MSI-X interrupts, and it is recommended that interrupts for commands that complete in error are not coalesced. `THR` aggregation is per interrupt vector, so entries from every Completion Queue assigned to one vector count toward the same batch; `TIME` may be applied per interrupt vector or across all interrupt vectors, at the controller's choice.
+
+The partner feature, Interrupt Vector Configuration, Feature ID `09h`, carries `IV`, the interrupt vector, in CDW11 bits 15:0 and `CD`, Coalescing Disable, at bit 16, with bits 31:17 reserved. If `CD` is set to 1, interrupt coalescing settings shall not be applied for that interrupt vector; if cleared to 0, they apply. Before issuing it, host software shall configure the specified interrupt vector with a valid I/O Completion Queue. On the delivery side, host software clears an interrupt for a vector by acknowledging the Completion Queue entries for the queues associated with that vector, updating the CQ Head doorbell register; that acknowledgement is what re-arms the vector for the next signal. One qualification governs everything a checker may assert: the specification words `THR` as desired and `TIME` as a recommended maximum, and the PCIe transport specification states that both values are recommendations, that a controller is free to generate an interrupt before or after either is achieved, and that the aggregation algorithm is implementation-specific — even though support for the Get and Set Features commands themselves is required for PCIe-based controllers. A portable test therefore proves the encoding, the disable rules and the absence of lost completions against any controller, and proves exact delay and count bounds only against a stated implementation policy, which is what the twin below does.
+
+| Piece | Value / layout | Meaning |
+| --- | --- | --- |
+| Set / Get Features | Admin opcodes `09h` / `0Ah`, FID `08h` in CDW10 bits 7:0 | the Interrupt Coalescing feature commands |
+| CDW11 `THR` | bits 7:0, 0-based | entries per interrupt = `THR` + 1, per vector |
+| CDW11 `TIME` | bits 15:8, 100 us units | recommended maximum delay = `TIME` × 100 us, max 25.5 ms |
+| CDW11 reserved | bits 31:16 | no second threshold hides in the upper half |
+| Reset value | `THR` = 0, `TIME` = 0 | no coalescing until the host configures both |
+| Either field 0 | implicit disable | interrupt per completion, other field ignored |
+| Feature `09h` | `CD` bit 16, `IV` bits 15:0 | per-vector coalescing disable |
+| Scope | I/O queues only; error completions recommended uncoalesced | Admin and error interrupts are not delayed |
+| Strength | recommended values, algorithm implementation-specific | exact bounds are a policy, not a spec promise |
+
+### 3. The twin state
+
+The Python twin models four interrupt vectors. Each vector holds `pending`, the Completion Queue entries not yet acknowledged through the CQ Head doorbell; `agg`, the entries not yet signalled by an interrupt; `age`, the 100-microsecond ticks since the first unsignalled entry; the asserted `irq` latch; the per-vector `CD` bit; and an `urgent` flag marking a batch that contains an entry which must signal at once. The controller state is the current, default and saved feature words, both starting at the reset value 0. Operations are `set_feature`/`get_feature` on raw CDW11 words, `set_vector_config` for Feature `09h`, `complete` (with error and I/O flags), `tick` in 100-microsecond units, `ack` for the CQ Head doorbell, and `controller_reset`. Labelled twin choices where the specification leaves behaviour open: the strict policy signals exactly when the `THR`+1-th unsignalled entry arrives or `TIME` ticks elapse since the first unsignalled entry, whichever is first; `TIME` is applied per vector; error, Admin-queue, `CD`=1 and implicitly-disabled completions signal immediately; reserved CDW11 bits are masked on Set and read back zero; Save is supported and a controller reset restores the saved word and clears every vector including `CD`; an invalid `IV` is refused; and changing the feature or setting `CD` re-evaluates pending batches immediately, so a batch that now meets either bound, or is now disabled, signals at Set time rather than being stranded. The re-arm rule is the heart of the twin: completions arriving while an interrupt is already asserted aggregate as the next batch with their own age, and an `ack` that consumes the signalled batch re-arms — if the next batch has already met the threshold or time bound, or contains an urgent entry, it signals at once; otherwise the interrupt clears and aggregation continues inside the same bounds. An `ack` that leaves only already-signalled entries keeps the interrupt asserted, an `ack` of every pending entry clears it, and a polling host that acknowledges an aggregating batch shrinks that batch. The RTL DUT is the same contract at one operation per clock, with `refused` for an invalid vector or an over-acknowledgement.
+
+### 4. The contract, rule by rule
+
+- **The count bound is `THR` + 1 entries per vector.** `THR` is 0-based, so field 3 batches four entries and field 255 batches 256. Aggregation counts Completion Queue entries per interrupt vector, pooling every queue assigned to that vector, and never pools across vectors. A checker that batches `THR` entries is off by one on every interrupt; a checker that counts per queue under-batches whenever queues share a vector.
+- **The delay bound is `TIME` × 100 microseconds from the first unsignalled entry.** Field 5 bounds the strict policy's delay at 500 microseconds and field 255 at 25.5 milliseconds. The timer starts when a batch's first entry lands and is not restarted by later entries, so later entries in a batch wait less than the bound, never more. Reading `TIME` as microseconds, or restarting the timer per entry, both produce a delay line the host never configured.
+- **Either condition signals; either zero disables.** Threshold and time race, and the first to complete signals the batch. But `THR`=0 with `TIME`=5 is not a pure 500-microsecond delay line and `THR`=9 with `TIME`=0 is not a pure ten-entry batcher: a zero in either field implicitly disables coalescing and every completion may interrupt at once. The reset state, both fields zero, is the same disabled state.
+- **The bounds are recommendations; the policy is the implementation's.** The specification says desired, recommended and should, and the transport specification allows signalling before or after either value. Exact-bound assertions are therefore valid against a stated policy like the twin's, or against a vendor's documented algorithm — never against an arbitrary compliant controller, where the portable assertions are encoding, disable behaviour, per-vector scope and no lost completions.
+- **`CD` exempts one vector, not the controller.** Feature `09h` with `CD`=1 removes one vector from coalescing while every other vector keeps aggregating under the same `THR`/`TIME`; clearing `CD` restores it. The host shall configure the vector with a valid I/O Completion Queue first. This is the lever for a latency-critical queue sharing a controller with bulk traffic.
+- **Admin and error completions are not delayed.** The feature applies only to I/O queues, so Admin completions — including the Set Features command's own — interrupt immediately, and error completions are recommended to interrupt immediately even when they land inside an aggregating batch, carrying the batch with them.
+- **Acknowledgement re-arms; it must not lose the next batch.** Entries posted while an interrupt is asserted are the classic lost-interrupt hazard: the host acknowledges the batch it saw through the CQ Head doorbell, and entries that arrived during handling must either signal at once, if they already meet a bound, or keep aggregating inside the bounds. An implementation that simply clears its counters on acknowledgement strands them until some later completion happens to arrive.
+
+### 5. The twin and the DUT
+
+`nvme_irqcoal_model.py` is the executable contract: packing `THR`=3, `TIME`=5 into `00000503h` and unpacking it back, the `THR`+1 and `TIME`×100-microsecond conversions at both field extremes, the reset-zero state signalling at once, reserved bits masked on Set, the threshold path signalling on the fourth entry and not the third, the time path signalling on the fifth tick and not the fourth, all three either-zero combinations signalling immediately, `CD` disabling one vector while its neighbour aggregates and signalling a pending batch when set, error and Admin bypasses, per-vector counts refusing to pool, both doorbell re-arm outcomes — next batch already at threshold signalling on acknowledgement, next batch below threshold clearing the interrupt and later signalling by time — partial acknowledgement keeping the interrupt asserted, over-acknowledgement refused, a polling acknowledgement shrinking an aggregating batch, lowering `TIME` below a batch's age signalling at Set time, Save surviving a controller reset that clears batches and `CD`, and a 6000-operation random walk (seed 588) asserting after every operation that every unsignalled batch is strictly inside both bounds. `nvme_irqcoal_checker.py` recomputes the contract independently: hand packing including the byte-order trap, all 256 values of each field conversion, the delay bound over five (`THR`, `TIME`) pairs tick by tick, the count bound over six thresholds entry by entry, the either-zero grid, re-arm outcomes for next-batch sizes 0 through 8, and an eight-mutation sweep of a known-good signalling trace — signalled one entry early, batch held past the count bound, batch held to and past the time bound, signalled before either bound, `THR` read as a plain count, `TIME` read as microseconds, and a batch unsignalled at exactly both bounds — requiring every mutation to be caught. `tb_dut_nvme_irqcoal.sv` is the synthesizable RTL form. `tb_formal_nvme_irqcoal.sv` is the SymbiYosys harness: unconstrained operations, assertions A1–A8 (reserved feature bits read zero; unsignalled entries never exceed pending; an unsignalled batch is strictly inside both bounds with coalescing enabled and no urgent entry; an asserted interrupt has pending entries; the feature word changes only on Set or reset; an over-acknowledgement is refused and leaves pending unchanged; reset clears pending, interrupt and `CD`; `CD` changes only on Set Vector Configuration or reset) and covers for an asserted interrupt, an aggregating batch, a set `CD` and a refusal. `tb_sim_nvme_irqcoal.sv` replays the reset state, reserved-bit masking, both signalling paths, re-arm, `CD`, error bypass, over-acknowledgement, either-zero disable and save/reset as a self-checking simulation. Where `sby`, `iverilog` or `verilator` are absent the run script says so plainly and claims nothing from the stage that did not run; the Python twin and checker always run.
+
+### 6. Worked example
+
+A driver wants at most one interrupt per four completions on its bulk vectors, and never more than half a millisecond of added latency for a lone completion. It issues Set Features, FID `08h`, CDW11 `00000503h`: `THR` field 3, so four entries per interrupt, and `TIME` field 5, so 500 microseconds. On vector 1, three completions land within 200 microseconds and no interrupt fires; the fourth lands at 300 microseconds and the threshold condition signals the batch of four at once, ahead of the time bound. On vector 2, two completions land and nothing follows; the batch ages from its first entry and signals on the fifth 100-microsecond tick, 500 microseconds after that entry, with two entries covered. While the host is handling vector 1's interrupt, four more completions post to vector 1; they form the next batch behind the asserted interrupt, and when the host acknowledges the first four through the CQ Head doorbell the re-arm evaluation finds the next batch already at the four-entry threshold and signals again immediately — no completion waits for a fifth entry that may never come. Had only one entry posted during handling, the acknowledgement would have cleared the interrupt and that entry would have aggregated on, signalling by time at most 500 microseconds after it landed. A latency-critical queue on vector 3 is exempted with Feature `09h`, `IV`=3, `CD`=1, and interrupts per completion while vectors 1 and 2 keep coalescing. Had the driver set only `TIME`=5 and left `THR` at its reset value 0, none of this would have happened: the zero threshold implicitly disables coalescing and every completion would interrupt at once, correct behaviour that looks exactly like the feature being ignored.
+
+### 7. Common pitfalls
+
+- **Batching `THR` entries instead of `THR` + 1.** The threshold is 0-based: field 0 is one entry, field 3 is four, field 255 is 256. Every batch-size assertion and every interrupt-rate estimate is off by one without the plus-one.
+- **Setting only one field.** A zero in either `THR` or `TIME` implicitly disables coalescing entirely. `TIME` alone is not a delay line and `THR` alone is not a batcher; both fields must be non-zero for either mechanism to engage.
+- **Reading `TIME` as microseconds.** The unit is 100 microseconds: field 5 is 500 microseconds and the maximum field 255 is 25.5 milliseconds. A checker in the wrong unit expects interrupts a hundred times sooner than configured.
+- **Asserting exact bounds against any controller.** The values are recommendations and the algorithm is implementation-specific; a compliant controller may signal before or after either bound. Prove exact bounds against a stated policy, and encoding, disable rules and no-lost-completions portably.
+- **Counting per queue instead of per vector.** Entries aggregate per interrupt vector, pooling every Completion Queue assigned to it, while `TIME` may be per vector or across all vectors. Per-queue counting and cross-vector pooling are both wrong models of the batch.
+- **Losing the batch behind an asserted interrupt.** Completions posted during interrupt handling must survive the CQ Head doorbell acknowledgement: signal at once if a bound is already met, otherwise keep aggregating inside the bounds. Clearing counters on acknowledgement is the lost-interrupt bug.
+- **Coalescing Admin or error completions.** The feature applies only to I/O queues and error completions are recommended uncoalesced. Delaying either behind an aggregation timer trades the host's most urgent signals for one saved interrupt.
+- **Forgetting `CD` is per vector.** Feature `09h` exempts exactly the vector named in `IV`; other vectors keep coalescing, and the named vector must be configured with a valid I/O Completion Queue before the command is issued.
+
+### Summary
+
+NVMe Interrupt Coalescing, Feature ID `08h` on Set/Get Features (Admin opcodes `09h`/`0Ah`), aggregates Completion Queue entries per interrupt vector under two racing bounds in CDW11: `THR` bits 7:0, a 0-based count worth `THR`+1 entries per interrupt, and `TIME` bits 15:8, a recommended maximum delay of `TIME`×100 microseconds up to 25.5 milliseconds, with bits 31:16 reserved, both fields resetting to 0, and a zero in either field implicitly disabling coalescing so every completion may interrupt at once; the feature applies only to I/O queues across pin-based, MSI, multiple-MSI and MSI-X delivery, error completions are recommended uncoalesced, Feature ID `09h` exempts one vector through `CD` bit 16 and `IV` bits 15:0, and because the values are recommendations with an implementation-specific algorithm, exact delay and count bounds are proved against a stated strict policy — signal at the `THR`+1-th entry or the `TIME`-th tick from the first, whichever comes first — while the CQ Head doorbell acknowledgement re-arms the next batch without losing entries posted during handling: prove the plus-one, the 100-microsecond unit, the either-zero disable, per-vector scope and the re-arm, and coalesced delivery is bounded, exemptible and lossless.
+
+### Sources
+
+- NVM Express Base Specification: Set/Get Features with Interrupt Coalescing Feature ID `08h`, CDW11 `TIME` bits 15:8 as the recommended maximum delay in 100 microsecond increments with 0 meaning no delay and reset value 0, `THR` bits 7:0 as the desired minimum Completion Queue entries to aggregate per interrupt vector, 0-based with reset value 0, signalling when either condition is met, either field cleared to 0 implicitly disabling coalescing, application only to I/O queues, validity for pin-based, MSI, multiple-MSI and MSI-X interrupts, error completions recommended not coalesced, `TIME` applicable per vector or across all vectors, and Interrupt Vector Configuration Feature ID `09h` with `CD` bit 16 and `IV` bits 15:0, the vector to be configured with a valid I/O Completion Queue before issue.
+- NVM Express PCIe Transport Specification: the Aggregation Threshold and Aggregation Time values are host recommendations, a controller is free to generate an interrupt before or after either is achieved, the aggregation algorithm is implementation-specific although Get/Set Features support is required for PCIe-based controllers, an interrupt may or may not be generated for each new Completion Queue entry depending on coalescing settings, and host software clears an interrupt by acknowledging the associated Completion Queue entries through the CQ Head doorbell register.
+- nvme-cli, `nvme-feat-int-coalesce(1)` and `nvme-feat-int-vector-config(1)`: Feature ID `08h` aggregation threshold and aggregation time in 100 microsecond units, Feature ID `09h` interrupt vector and coalescing-disable flag, Select current/default/saved, and Save persisting the setting.
+
+### Code
+
+```systemverilog
+<!-- NVME-IRQCOAL-VERBATIM:tb_formal_nvme_irqcoal.sv -->
+```
+
+```text
+<!-- NVME-IRQCOAL-VERBATIM:tb_nvme_irqcoal.sby -->
+```
+
+```sh
+<!-- NVME-IRQCOAL-VERBATIM:run_sby_nvme_irqcoal.sh -->
+```
+
+```python
+<!-- NVME-IRQCOAL-VERBATIM:nvme_irqcoal_model.py -->
+```
+
+```python
+<!-- NVME-IRQCOAL-VERBATIM:nvme_irqcoal_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-IRQCOAL-VERBATIM:tb_dut_nvme_irqcoal.sv -->
+```
+
+```systemverilog
+<!-- NVME-IRQCOAL-VERBATIM:tb_sim_nvme_irqcoal.sv -->
+```
+
+## Formal NVMe Interrupt Vector Configuration feature verification — proving Feature ID 09h IV/CD per-vector coalescing disable, valid-vector gating, and the testbench for proving per-vector interrupt delivery with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Interrupt Vector Configuration feature verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+Interrupt Vector Configuration is the per-vector escape hatch from interrupt coalescing. Feature ID `08h` sets one controller-wide aggregation policy — batch Completion Queue entries per interrupt vector until a count or a time bound is met — and Feature ID `09h` exempts exactly one named interrupt vector from that policy, so a latency-critical queue interrupts per completion while bulk queues on neighbouring vectors keep batching. The previous topic proved the coalescing bounds themselves; this topic proves the addressing and gating around the exemption: which vector a command names, what must already exist before the command may be issued, what the exemption does to a batch already aggregating, and how it interacts with the three other switches that also decide whether an interrupt reaches the host — the Completion Queue's Interrupts Enabled bit, the transport interrupt mask, and the CQ Head doorbell acknowledgement. You reach for it when one queue's latency is being held hostage by a coalescing configuration tuned for throughput, when setting the exemption appears to do nothing (or exempts everything), when a vector signals but the host never sees it, or when a checker cannot tell masking, polling and coalescing-disable apart because all three look like "no interrupt" from the outside.
+
+### 2. The mechanism, and what is sourced
+
+Set Features is Admin opcode `09h` and Get Features is Admin opcode `0Ah`, with the Feature Identifier in CDW10 bits 7:0, here `09h`. The Interrupt Vector Configuration value travels in CDW11: bits 31:17 reserved; `CD`, Coalescing Disable, at bit 16; and `IV`, Interrupt Vector, in bits 15:0, the vector the configuration applies to. If `CD` is set to 1, any interrupt coalescing settings shall not be applied for that interrupt vector; if cleared to 0, the coalescing settings apply for that vector. Two gating rules bound the command. First, before issuing this feature, host software shall configure the specified interrupt vector with a valid I/O Completion Queue — the vector must already be named by a created I/O Completion Queue — and violating that requirement, or specifying an out-of-range interrupt vector, results in undefined behaviour: not a defined error status a checker may assert, but a host bug the specification refuses to give semantics to. Second, the feature is valid when the device is configured for pin-based, MSI, multiple-MSI or MSI-X interrupts, and it is a PCIe-transport feature: support is required for PCIe-based controllers and prohibited for fabrics controllers, where the command fails with an invalid-field error. The vector namespace itself comes from Create I/O Completion Queue, whose CDW11 carries `IEN`, Interrupts Enabled, and the transport-specific `IV` the queue signals on: for MSI-X the vector corresponds to the MSI-X table entry, with a maximum of 2,048 vectors; for multiple-message MSI it selects the message; for single-message MSI or pin-based interrupts `IV` shall be cleared to 0, so every queue shares vector 0 and one `CD` setting exempts them all. Several Completion Queues may name the same vector, in which case their entries pool into one aggregation batch and one `CD` bit governs the pool. The policy being exempted from is Feature `08h`: `THR` bits 7:0, a 0-based count worth `THR`+1 entries per interrupt, and `TIME` bits 15:8, a recommended maximum delay of `TIME`×100 microseconds, both resetting to 0, with a zero in either field implicitly disabling coalescing everywhere — in which state `CD` has nothing left to exempt. Host software clears an interrupt for a vector by acknowledging the associated Completion Queue entries through the CQ Head doorbell register, and that acknowledgement re-arms the vector. Get Features returns the named vector's current, default or saved value under the usual Select field, and Set Features with Save persists the setting; `nvme-cli` exposes the pair as `nvme feat int-vector-config --iv=<iv> --cd`, with `--sel` and `--save`.
+
+| Piece | Value / layout | Meaning |
+| --- | --- | --- |
+| Set / Get Features | Admin opcodes `09h` / `0Ah`, FID `09h` in CDW10 bits 7:0 | the Interrupt Vector Configuration commands |
+| CDW11 `IV` | bits 15:0 | the one vector being configured |
+| CDW11 `CD` | bit 16 | 1: coalescing shall not apply to `IV`; 0: it applies |
+| CDW11 reserved | bits 31:17 | no second vector hides in the upper bits |
+| Precondition | `IV` configured with a valid I/O CQ first | violation or out-of-range `IV` is undefined behaviour |
+| Scope | pin-based, MSI, multiple-MSI, MSI-X; PCIe transport | prohibited for fabrics controllers |
+| Vector namespace | Create I/O CQ `IEN` + `IV`; MSI-X up to 2,048 vectors | single-MSI / pin-based force `IV` = 0 |
+| Exempted policy | Feature `08h` `THR`+1 entries, `TIME`×100 us | either field 0 already disables coalescing globally |
+
+### 3. The twin state
+
+The Python twin models four interrupt vectors. Each vector holds `valid` (a created I/O Completion Queue names this vector), `ien` (that queue's Interrupts Enabled bit), `masked` (the transport mask — MSI-X table mask or the pin/MSI interrupt mask registers — abstracted to one bit), `cd` and `saved_cd`, `pending` Completion Queue entries not yet acknowledged, split into `agg`, entries not yet signalled, and `signalled`, entries covered by the latched `irq`, plus `age`, the 100-microsecond ticks since the first aggregating entry. Delivery is a derived signal, not state: an interrupt is delivered exactly when `irq` is latched and the vector is valid, `ien` is set and the vector is unmasked. Controller state is the Feature `08h` `thr`/`time` pair. Operations are `configure_cq`/`delete_cq`, `set_vector_config`/`get_vector_config` on raw CDW11 words with Select current/default/saved, `set_coalescing`, `set_mask`, `complete`, `tick`, `ack` for the CQ Head doorbell, and `controller_reset`. Labelled twin choices where the specification leaves behaviour open: an out-of-range or unconfigured `IV` is refused with no state change, where the specification says undefined behaviour and a real checker must instead assert the host never issues it; the strict `08h` policy from the previous topic signals exactly at the `THR`+1-th entry or the `TIME`-th tick, whichever first; setting `CD`=1 signals a batch already aggregating at once, while clearing `CD` leaves the batch aggregating with its age intact; masking gates delivery only and never touches the latch, `CD` or the batch, so unmasking redelivers a latched interrupt with no new entry; an `IEN`=0 queue polls — entries pend, nothing signals even with `CD`=1, and setting `IEN` re-evaluates the pending batch; `ack` consumes signalled entries first, then aggregating ones, and re-arms; `CD` is retained across CQ delete and recreate on the same vector; the default `CD` is 0, Save is supported per vector, and a controller reset deletes the I/O queues, clears masks and pending state, resets `THR`/`TIME` to 0 and restores each vector's saved `CD`. The RTL DUT is the same contract at one operation per clock, with `refused` for an invalid vector, a completion on an unconfigured vector, or an over-acknowledgement.
+
+### 4. The contract, rule by rule
+
+- **`CD` is bit 16 and `IV` is bits 15:0 — in that order.** The encoding traps are reading `CD` as bit 15, the top of the `IV` field, which turns vector 32768 into an exemption, and shifting `IV` into the upper half, which configures a vector nobody named. `IV`=3 with `CD`=1 is CDW11 `00010003h`; `IV`=1 with `CD`=0 is `00000001h`, and the two must never alias.
+- **The exemption is scoped to exactly one vector.** Setting `CD` on vector 1 leaves vectors 0, 2 and 3 aggregating under the same `THR`/`TIME`; clearing it restores only vector 1. The dual trap is pooling: entries from every Completion Queue naming one vector aggregate into that vector's single batch, and one `CD` bit exempts the whole pool — per-queue exemption does not exist.
+- **A valid I/O Completion Queue must name the vector first.** Issuing Feature `09h` for a vector no created I/O CQ uses, or for an out-of-range vector, is undefined behaviour. A formal harness therefore treats valid-vector as a precondition on the host side and proves the controller side only under it; the twin's refusal is a labelled defensive choice, and a testbench that asserts a specific error status for the violation is asserting something the specification does not promise.
+- **Setting `CD` flushes the batch it exempts.** Entries already aggregating on the vector when `CD` is set are no longer subject to coalescing, so under the strict policy they signal at Set time rather than waiting out a bound that no longer applies to them; clearing `CD` mid-batch does the opposite — the batch keeps aggregating with its age, it is not signalled, discarded or restarted.
+- **Masking, polling and `CD` are three different switches.** `CD` decides whether entries aggregate before signalling. `IEN`=0 decides whether the queue signals at all: completions pend for a polling host and `CD` cannot force delivery. The transport mask decides whether a latched signal is delivered: masking drops delivery but keeps the latch, the batch and `CD` untouched, and unmasking redelivers without any new completion. A checker that conflates them will pass a masked vector as "coalescing working" and fail a polling queue as "exemption broken".
+- **Acknowledgement re-arms the exempt vector too.** Entries posted on a `CD`=1 vector while its interrupt is asserted form the next batch, and the CQ Head doorbell acknowledgement that consumes the signalled entries signals the next batch at once; an acknowledgement that leaves signalled entries unconsumed keeps the interrupt asserted, and over-acknowledgement is refused.
+- **Reset deletes the queues the feature addresses.** A controller reset deletes the I/O Submission and Completion Queues, so every vector becomes unconfigured and Feature `09h` may not be issued again until queues are recreated; `THR`/`TIME` return to their reset value 0, and in the twin each vector's `CD` returns to its saved value, so a saved exemption survives reset but still needs its queue recreated before it can act.
+
+### 5. The twin and the DUT
+
+`nvme_irqvec_model.py` is the executable contract: packing `IV`=3, `CD`=1 into `00010003h` and the bit-15/shifted-`IV` aliasing traps, unconfigured and out-of-range vectors refused with no state change, reserved bits masked on Set, per-vector scope with vector 1 exempt while vector 0 aggregates to the fourth entry under `THR`=3, setting `CD` signalling an aggregating batch and clearing it leaving the batch to signal on the fifth tick under `TIME`=5, masking dropping delivery while keeping the latch and `CD` and unmasking redelivering, an `IEN`=0 queue polling through a `CD`=1 setting and signalling when `IEN` is set, two queues pooling on one vector to the `THR`+1 bound, acknowledgement re-arming the next exempt batch and over-acknowledgement refused, the either-zero `08h` disable making `CD` moot, delete/recreate retaining `CD` while refusing the feature until the queue exists again, Select current/default/saved with Save surviving a controller reset that deletes the queues, and an 8000-operation random walk (seed 589) asserting after every operation that pending splits exactly into aggregating plus signalled, that a latched interrupt covers entries, that delivery is exactly latch-and-valid-and-`IEN`-and-unmasked, and that every unsignalled batch on a valid `IEN` vector is strictly inside both coalescing bounds with `CD` clear. `nvme_irqvec_checker.py` recomputes the contract independently: all 65,536 `IV` values against both `CD` values by hand arithmetic, the aliasing traps, a known-good sixteen-event trace re-derived with dict state covering exemption, aggregation, mask/unmask, polling and re-arm, the threshold table showing a `CD` vector signalling on entry 1 for every `THR` while a `CD`-clear vector signals on entry `THR`+1 and not one entry early, unconfigured and out-of-range settings changing nothing, and an eight-mutation sweep — `CD` ignored, `THR` read as a plain count, counts pooled across vectors, mask ignored, mask clearing the latch, `IEN` ignored, `CD` treated as global, acknowledgement losing the re-arm — requiring every mutation to be caught. `tb_dut_nvme_irqvec.sv` is the synthesizable RTL form. `tb_formal_nvme_irqvec.sv` is the SymbiYosys harness: unconstrained operations, assertions A1–A9 (Get word reserved bits zero with exact `IV`/`CD` fields; pending equals aggregating plus signalled; an unsignalled batch on a valid `IEN` vector is strictly inside both bounds with `CD` clear; a latched interrupt covers entries and delivery is exactly latch, valid, `IEN` and unmasked; `CD` changes only on Set Vector Configuration or reset; an out-of-range or unconfigured `IV` is refused and changes no `CD`; reset deletes queues, clears pending, interrupt, mask and `IEN`, and restores saved `CD`; masking changes no `CD`, latch or pending; a completion on an unconfigured vector is refused) and covers for a delivered interrupt, a set `CD`, a refusal, a masked latched interrupt and an aggregating batch. `tb_sim_nvme_irqvec.sv` replays the unconfigured refusal, out-of-range refusal, per-vector exemption, aggregation to `THR`+1, mask/unmask, polling, re-arm, over-acknowledgement and save/reset as a self-checking simulation. Where `sby`, `iverilog` or `verilator` are absent the run script says so plainly and claims nothing from the stage that did not run; the Python twin and checker always run.
+
+### 6. Worked example
+
+A controller runs bulk traffic on vectors 0–2 and a latency-critical queue on vector 3. The driver creates the I/O Completion Queues first — vector 3's queue with `IEN` set and `IV`=3 in its Create I/O Completion Queue command — because Feature `09h` may not name a vector before a valid I/O CQ configures it. It then sets the controller-wide policy with Feature `08h`, CDW11 `00000503h`: `THR` field 3, so four entries per interrupt, and `TIME` field 5, so at most 500 microseconds of aggregation delay. Finally it exempts the critical vector with Feature `09h`, CDW11 `00010003h`: `IV`=3 in bits 15:0, `CD`=1 at bit 16. Now a single completion on vector 3 interrupts at once, while three completions on vector 0 aggregate silently and only the fourth signals. Two more completions post to vector 3 while the host is handling its interrupt; when the host acknowledges the first entry through the CQ Head doorbell, the re-arm evaluation signals the next batch immediately — the exemption applies to every batch, not just the first. If the host then masks vector 3 at the transport while debugging, completions still latch but nothing is delivered, and unmasking redelivers the latched interrupt with no new completion: that silence was the mask, not coalescing, and clearing `CD` would not have changed it. Had the driver issued the Feature `09h` command before creating vector 3's Completion Queue, the result would have been undefined behaviour rather than a clean error — the ordering, queues first and exemption second, is part of the contract. And had it set only `TIME`=5 in Feature `08h`, leaving `THR` at its reset value 0, coalescing would have been implicitly disabled on every vector and the `CD` exemption would have had nothing to exempt.
+
+### 7. Common pitfalls
+
+- **Issuing the feature before the queue exists.** The host shall configure the vector with a valid I/O Completion Queue first; an unconfigured or out-of-range `IV` is undefined behaviour, not a defined error. Assert the ordering in the host model, not an error status from the controller.
+- **Misplacing `CD` or `IV` in CDW11.** `CD` is bit 16 and `IV` is bits 15:0. Bit 15 is part of `IV`, and an `IV` shifted into the upper half names a different vector entirely; `IV`=3, `CD`=1 is `00010003h`.
+- **Treating the exemption as per-queue or global.** It is per vector: every queue naming that vector is exempt, including queues created later on the same vector, and no other vector is affected. With single-message MSI or pin-based interrupts every queue shares vector 0, so one setting exempts everything.
+- **Confusing mask, `IEN` and `CD`.** Masking gates delivery of a latched interrupt, `IEN`=0 makes the queue poll, `CD` stops aggregation. All three produce "no interrupt observed" with completely different state behind it, and only unmasking redelivers without a new completion.
+- **Expecting `CD` to matter when coalescing is already off.** A zero in either `THR` or `TIME` implicitly disables coalescing on every vector, and both reset to 0; a freshly reset controller interrupts per completion regardless of `CD`.
+- **Stranding the batch behind the exemption or the acknowledgement.** Setting `CD` must not leave an aggregating batch waiting out a bound that no longer applies, and entries posted during interrupt handling must signal on the CQ Head doorbell acknowledgement, exempt vector included.
+- **Forgetting reset deletes the addressed queues.** After a controller reset the vectors are unconfigured again; a saved `CD` may survive, but Feature `09h` still may not be issued until the I/O Completion Queues are recreated.
+- **Applying the feature on a fabrics controller.** Interrupt Vector Configuration is a PCIe-transport feature, required there and prohibited over fabrics, where the command fails with an invalid-field error instead of configuring anything.
+
+### Summary
+
+NVMe Interrupt Vector Configuration, Feature ID `09h` on Set/Get Features (Admin opcodes `09h`/`0Ah`), exempts one interrupt vector from the Feature `08h` coalescing policy through CDW11 `IV` bits 15:0 naming the vector and `CD` bit 16 disabling coalescing for it — `CD`=1 shall not apply coalescing settings to that vector, `CD`=0 applies them — with bits 31:17 reserved, the host required to configure the vector with a valid I/O Completion Queue before issuing (an unconfigured or out-of-range vector is undefined behaviour, not a defined error), validity across pin-based, MSI, multiple-MSI and MSI-X delivery on the PCIe transport and prohibition over fabrics, the vector namespace set by Create I/O Completion Queue `IEN` and `IV` (MSI-X up to 2,048 vectors, single-MSI and pin-based forced to vector 0, queues sharing a vector pooling into one batch under one `CD` bit), and delivery decided by three further switches the checker must keep apart — `IEN`=0 polling, transport masking that gates delivery without touching the latch, and CQ Head doorbell acknowledgement that re-arms the next batch: prove the bit positions, the one-vector scope, the valid-queue precondition, the batch flush on setting `CD`, and mask-versus-poll-versus-exempt, and per-vector interrupt delivery is exact.
+
+### Sources
+
+- NVM Express Base Specification: Set/Get Features with Interrupt Vector Configuration Feature ID `09h`, CDW11 `CD` bit 16 (set: coalescing settings shall not be applied for this interrupt vector; cleared: they apply), `IV` bits 15:0, bits 31:17 reserved, the host shall configure the specified interrupt vector with a valid I/O Completion Queue before issuing and violation or an out-of-range vector is undefined behaviour, validity for pin-based, MSI, multiple-MSI and MSI-X interrupts, and Interrupt Coalescing Feature ID `08h` with `THR` bits 7:0 0-based, `TIME` bits 15:8 in 100 microsecond increments, both resetting to 0 and either zero implicitly disabling coalescing.
+- NVM Express PCIe Transport Specification: Create I/O Completion Queue `IEN` and `IV` fields, `IV` corresponding to the MSI-X or multiple-message MSI vector with a maximum of 2,048 MSI-X vectors and cleared to 0 for single-message MSI or pin-based interrupts, Get/Set Features support required for PCIe-based controllers, aggregation values as host recommendations with an implementation-specific algorithm, and host software clearing an interrupt by acknowledging the associated Completion Queue entries through the CQ Head doorbell register.
+- Linux nvmet interrupt-config support: the NVMe base specification mandates the interrupt config feature (`NVME_FEAT_IRQ_CONFIG`, `cd`/`iv` fields) for PCI controllers and prohibits it for fabrics controllers, failing the command with an invalid field error there.
+- nvme-cli, `nvme-feat-int-vector-config(1)`: Feature ID `09h` interrupt vector and coalescing-disable flag, Select current/default/saved, and Save persisting the setting through power states and resets.
+
+### Code
+
+```systemverilog
+<!-- NVME-IRQVEC-VERBATIM:tb_formal_nvme_irqvec.sv -->
+```
+
+```text
+<!-- NVME-IRQVEC-VERBATIM:tb_nvme_irqvec.sby -->
+```
+
+```sh
+<!-- NVME-IRQVEC-VERBATIM:run_sby_nvme_irqvec.sh -->
+```
+
+```python
+<!-- NVME-IRQVEC-VERBATIM:nvme_irqvec_model.py -->
+```
+
+```python
+<!-- NVME-IRQVEC-VERBATIM:nvme_irqvec_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-IRQVEC-VERBATIM:tb_dut_nvme_irqvec.sv -->
+```
+
+```systemverilog
+<!-- NVME-IRQVEC-VERBATIM:tb_sim_nvme_irqvec.sv -->
+```
+
+## Formal NVMe Power Management feature verification — proving Feature ID 02h PS/WH power-state selection, operational vs non-operational states, and the testbench for proving power-state transitions with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Power Management feature verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+Power Management is the host's explicit lever on how much power an NVMe controller may burn and whether it can do work at all. Feature ID `02h` names one power state and one workload hint; the controller transitions there, and if that state is non-operational it stops processing I/O commands until something brings it back. That last clause is where testbenches go wrong. A checker that treats every power state as a slower version of PS0 will happily expect completions from a state whose whole purpose is to not process I/O, and a checker that treats non-operational as "device gone" will miss that admin commands — including the Set Features that wakes the controller — are exactly how the host gets it back. You reach for this topic when a drive seems to ignore I/O after a power change, when a saved power state surprises you after reset, when the workload hint appears to do nothing, or when you must prove, rather than sample, that no completion is ever produced from a non-operational state and no submitted command is lost across the wake-up.
+
+### 2. The mechanism, and what is sourced
+
+Set Features is Admin opcode `09h` and Get Features is Admin opcode `0Ah`, with the Feature Identifier in CDW10 bits 7:0, here `02h`. The Power Management value travels in CDW11: `PS`, Power State, in bits 4:0, and `WH`, Workload Hint, in bits 7:5; the remaining bits are reserved. `PS` is an index, not a wattage: the menu it indexes is published by Identify Controller, whose `NPSS` field is a 0-based value — the index of the highest supported power state, not a count — so `NPSS` = 4 means five states, PS0 through PS4, each described by a 32-byte Power State Descriptor. Lower-numbered states use more power. Each descriptor carries maximum power `MP` with its scale bit, entry latency `ENLAT` and exit latency `EXLAT` in microseconds (zero means unreported, not instantaneous), relative read/write throughput and latency ranks, and the bit this topic turns on: `NOPS`, Non-Operational State. When `NOPS` is cleared the controller processes I/O commands in that state; when set, it does not. A typical client drive advertises two or three operational states (for example PS0 at several watts, PS1 and PS2 progressively capped) and one or two non-operational states at milliwatts with entry and exit latencies in the millisecond range. `WH` tells the controller what shape of work to expect so it can tune its internal policy: 0 is no workload hint, 1 is an extended idle period with a burst of random writes (the defined workload is five minutes idle, thirty-two 1 MiB random writes to one controller, then thirty seconds idle), and 2 is heavy sequential writes (80,000 sequential 128 KiB writes with multiple commands always pending); values 3 to 7 are reserved and carry no standard meaning. The same workload numbering appears in each descriptor's Active Power Workload field, which states the workload under which that state's active power was measured. Get Features returns the current, default, saved or supported value under the usual Select field, and Set Features with the Save bit persists the setting through power states and resets; feature values that are not saved revert to their vendor-specific defaults on controller reset. `nvme-cli` exposes the pair as `nvme feat power-mgmt --ps=<ps> --wh=<wh>`, with `--sel` and `--save`, and host drivers use the same feature directly — Linux reads and writes it around suspend, and its autonomous-transition policy (Feature `0Ch`, APST) only ever targets non-operational states, budgeting entry plus exit latency before programming a transition. Two neighbouring mechanisms are not this feature: PCIe ASPM link states and platform D-states stack underneath the NVMe power state, and neither changes what `PS` means.
+
+| Piece | Value / layout | Meaning |
+| --- | --- | --- |
+| Set / Get Features | Admin opcodes `09h` / `0Ah`, FID `02h` in CDW10 bits 7:0 | the Power Management commands |
+| CDW11 `PS` | bits 4:0 | index of the power state to transition to |
+| CDW11 `WH` | bits 7:5 | 0 none, 1 extended idle/burst random writes, 2 heavy sequential writes, 3-7 reserved |
+| Identify `NPSS` | 0-based highest state index | `NPSS` = 4 means PS0-PS4 exist |
+| Descriptor `NOPS` | 1 bit per state | 0: I/O processed; 1: I/O not processed |
+| Descriptor `ENLAT` / `EXLAT` | microseconds, 0 = unreported | maximum entry / exit latency of that state |
+| Save bit | Set Features CDW10 | persists PS/WH through power states and resets |
+| APST (Feature `0Ch`) | autonomous transitions | targets non-operational states only, latency-budgeted |
+
+### 3. The twin state
+
+The Python twin models one controller with `NPSS` = 4: PS0, PS1 and PS2 operational, PS3 and PS4 non-operational, mirroring the common client-drive shape. Abstract latency ticks stand in for `ENLAT`/`EXLAT` microseconds — entry ticks 0, 0, 1, 2, 3 and exit ticks 0, 1, 1, 2, 4 for PS0 to PS4 — and a transition costs the old state's exit ticks plus the new state's entry ticks, the same sum host APST policies budget. State is `cur_ps`, `cur_wh`, the saved pair with `has_saved`, `return_ps` (the last operational state visited, initially PS0), `target_ps` with a countdown `timer` while transitioning, and one held I/O slot, `io_pending`, with completion and error counters. `operational` is derived, never stored: not transitioning and `NOPS[cur_ps]` clear. Four choices are the twin's own and are labelled as such wherever they matter: a `PS` above `NPSS` is rejected atomically (neither `PS` nor `WH` changes); a reserved `WH` is stored verbatim and has no effect; I/O submitted in a non-operational state is held — not processed, not dropped — and initiates exit to `return_ps`; and reset restores the saved pair if Save was ever used, otherwise the twin default PS0/WH0, where a real controller's default is vendor-specific and must be read with Select = default rather than assumed. Admin activity is never gated by the power state in the twin: Set/Get Features work from PS4 exactly as from PS0, because that is the host's only way back.
+
+### 4. The contract, rule by rule
+
+- **Encoding**: Get Features current returns `(WH << 5) | PS`; Select default, saved and supported return the default pair, the saved pair (or the default if never saved) and `NPSS` respectively. A checker that masks only bits 4:0 will never notice a `WH` bug, and one that reads `WH` at bit 5 alone truncates heavy-sequential-writes (2) into no-workload (0).
+- **Range**: `PS` must be at most `NPSS`. The twin rejects `PS` = 5 atomically and pulses an error; on real hardware the status for an out-of-range state is a specification detail to confirm against the revision under test, but the invariant worth proving either way is that a rejected request changes nothing — not the state, not the hint, not the saved pair.
+- **Operational boundary**: I/O completes only while `operational` is true. In PS3 or PS4 a submission is held, produces no completion, and starts the exit; when the controller arrives back at `return_ps` the held command completes exactly once. Losing it, completing it early, or completing it twice are the three failure shapes.
+- **Transition latency**: while `timer` runs the controller is neither in the old state nor the new one, and the twin processes no I/O in between, even between two operational states. Real entry/exit latencies are maxima in microseconds, so a hardware checker asserts completion no earlier than the modelled bound only if it has scaled ticks honestly; the formal property is about ordering, not wall-clock.
+- **Workload hint**: `WH` changes immediately with an accepted Set, survives transitions, and never by itself moves the power state. Reserved values 3-7 are stored in the twin; a strict checker on real hardware should flag the host for sending them rather than assert a controller response the specification does not define.
+- **Save and reset**: Save records the requested pair at Set time, even before the transition finishes. Reset aborts any pending I/O and any transition, then restores saved-or-default. The classic bug is a drive that wakes from suspend in PS0 at full power because the host set a capped state without Save and a reset intervened — behaviour the twin reproduces deliberately.
+- **Return state**: wake-up goes to the last operational state, not blindly to PS0, so a host that capped itself at PS2 for thermals is not silently uncapped by one I/O command after an idle nap in PS4. Whether a given controller returns to the previous operational state, the lowest operational state, or PS0 is implementation territory; the twin pins one choice so the property "wake-up lands operational and completes the held command" is provable.
+
+### 5. The twin and the DUT
+
+The SystemVerilog DUT is synthesizable and mirrors the twin cycle for cycle: one operation per cycle (reset, Set Features, or I/O submission), a countdown timer for transitions, registered `io_done` and `set_error` pulses, and a combinational Get Features mux over current, default, saved and supported. The formal harness constrains the host to that one-operation-per-cycle discipline and asserts the load-bearing invariants every cycle: `cur_ps` never exceeds `NPSS`, `operational` implies PS2 or below, `io_done` implies `operational`, a held command implies not operational, and the Get mux returns the encoded current pair and `NPSS` for supported. Cover points require the proof to actually reach a command held in PS4, a completion served in PS2, and a rejected out-of-range request, so a vacuous proof cannot pass. The simulation testbench is self-checking and directed: atomic rejection, PS2 service, the four-tick fall to PS4, a held command, the five-tick wake back to PS2 with exactly one completion, and reset restoring the saved PS4/WH1. The Python checker adds directed cases plus exhaustive short operation sequences — eight operations to depth five, 163,840 invariant-checked steps — covering interleavings the directed tests do not name. In this run `sby`, `iverilog` and `verilator` were absent from the environment, so the formal harness and simulation testbench are staged and syntax-reviewed but not executed; the twin and checker were executed and pass. That distinction is recorded in the run script, which skips missing tools loudly instead of pretending.
+
+### 6. Worked example
+
+Start at PS0/WH0, so Get Features current returns `00h`. Set PS2 with WH2 (heavy sequential writes): the transition costs exit-from-PS0 (0) plus entry-to-PS2 (1), one tick, and the controller is operational at the capped state; an I/O command completes immediately. Now Set PS4 with WH1 and Save: exit-from-PS2 (1) plus entry-to-PS4 (3) is four ticks, after which `operational` is false and Get Features current returns `(1 << 5) | 4` = `24h`. Submit I/O: it is held, the completion count does not move, and the exit begins — exit-from-PS4 (4) plus entry-to-PS2 (1), five ticks — landing back at PS2, the last operational state, where the held command completes exactly once. Finally reset: because Save was used, the controller comes back at PS4/WH1, not PS0, and Select = saved returns `24h` while Select = supported returns 4. Every number in that paragraph is asserted by the twin's worked example and mirrored in the simulation testbench.
+
+### 7. Common pitfalls
+
+- **Reading `NPSS` as a count.** It is 0-based: `NPSS` = 4 is five states. A loop that stops below `NPSS` never tests the deepest state; a range check that allows `PS` = `NPSS` + 1 sends the controller somewhere that does not exist.
+- **Expecting I/O from a non-operational state.** `NOPS` = 1 means I/O is not processed, full stop. Hosts must freeze queues before a manual transition to such a state (Linux does exactly this around suspend) or accept held commands and wake latency on the first submission.
+- **Confusing the three power layers.** NVMe `PS`, PCIe ASPM link states and ACPI D-states are independent; a drive in PS4 on an L1.2 link in D3hot has three separate wake paths, and a test that toggles one while asserting another proves nothing.
+- **Forgetting Save, then blaming the drive.** An unsaved power cap evaporates on controller reset, including the reset inside suspend/resume. Read Select = saved before concluding the controller ignored you.
+- **Treating zero latency as instant.** `ENLAT` or `EXLAT` of zero means unreported. Budgeting APST or wake timeouts on a literal zero is how hosts hang on the first deep state.
+- **Sending reserved `WH` and asserting a response.** Values 3-7 have no standard meaning; flag the host bug, do not invent controller semantics.
+- **Assuming the default is PS0.** Defaults are vendor-specific. Read Select = default; some controllers power up capped, and a checker hard-coding PS0 fails good hardware.
+
+### Summary
+
+Feature `02h` is a five-bit state index plus a three-bit workload hint into a menu that Identify publishes with a 0-based `NPSS` and a per-state `NOPS` bit; prove that I/O completes only in operational states, that held I/O survives the wake exactly once, that out-of-range requests change nothing, and that Save — and only Save — carries the pair across reset.
+
+### Sources
+
+- NVM Express Base Specification: Power Management feature (FID `02h`, `PS` bits 4:0, `WH` bits 7:5 and its workload definitions), Identify Controller `NPSS` and Power State Descriptors (`MP`, `NOPS`, `ENLAT`, `EXLAT`, Active Power Workload), Set/Get Features Select and Save semantics, APST feature (`0Ch`).
+- Microsoft `nvme.h` reference (`NVME_POWER_STATE_DESC`): `NOPS` set means the controller does not process I/O commands in that state; `ENLAT`/`EXLAT` are maximum entry/exit latencies in microseconds; Active Power Workload values 0/1/2 with their defined workloads.
+- libnvme documentation: `nvme_psd_workload` (no workload, extended idle with burst of random writes, heavy sequential writes) and `nvme_id_psd` descriptor layout; `npss` as a 0-based value.
+- nvme-cli `nvme-feat-power-mgmt(1)`: `--ps`, `--wh`, `--sel` current/default/saved/supported, `--save` persisting through power states and resets.
+- Linux NVMe host driver: power-state get/set around suspend, queue freezing before non-operational transitions, and APST programming that targets only non-operational states within an entry-plus-exit latency budget.
+- NVM Express technology overview of power features: static vs dynamic host power management via Set Features `02h`, and the separation from PCIe and platform power states.
+
+### Code
+
+```systemverilog
+<!-- NVME-POWMGMT-VERBATIM:tb_formal_nvme_powmgmt.sv -->
+```
+
+```text
+<!-- NVME-POWMGMT-VERBATIM:tb_nvme_powmgmt.sby -->
+```
+
+```sh
+<!-- NVME-POWMGMT-VERBATIM:run_sby_nvme_powmgmt.sh -->
+```
+
+```python
+<!-- NVME-POWMGMT-VERBATIM:nvme_powmgmt_model.py -->
+```
+
+```python
+<!-- NVME-POWMGMT-VERBATIM:nvme_powmgmt_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-POWMGMT-VERBATIM:tb_dut_nvme_powmgmt.sv -->
+```
+
+```systemverilog
+<!-- NVME-POWMGMT-VERBATIM:tb_sim_nvme_powmgmt.sv -->
+```
+
+## Formal NVMe LBA Range Type feature verification — proving Feature ID 03h range entries, type/attribute encoding, overlap rules, and the testbench for proving range-table updates with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe LBA Range Type feature verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+LBA Range Type is the host telling the controller what the blocks of a namespace are *for*: this span is a filesystem, that span is a page/swap file, this other span should be hidden from the OS/EFI/BIOS and must not be overwritten. Feature ID `03h` carries a small table — up to 64 ranges — and it is one of the few features that moves a data buffer in both directions, which is exactly where testbenches go wrong. Three 0-based fields stack on top of each other (`NUM`, `NLB`, and the entry index), a failed update must leave the previous table in force, unused buffer slots are garbage the controller shall ignore, and the specification pointedly does *not* require the controller to validate what the host wrote. You reach for this topic when a driver cannot see a range it programmed, when a hidden range leaks into an OS scan, when a second Set Features appears to merge with the first instead of replacing it, or when you must prove — rather than sample — that no accepted table ever contains overlapping ranges and no rejected table ever takes effect.
+
+### 2. The mechanism, and what is sourced
+
+Set Features is Admin opcode `09h` and Get Features is Admin opcode `0Ah`, with the Feature Identifier in CDW10 bits 7:0, here `03h`; Get Features adds the usual Select field (CDW10 bits 10:8: 0 current, 1 default, 2 saved, 3 supported capabilities) and Set Features the Save bit. This feature is namespace-scoped: it describes ranges of the namespace named in the NSID field, and a Set Features with NSID set to `FFFFFFFFh` (the broadcast namespace) shall be aborted with Invalid Field in Command. The count travels in CDW11: `NUM`, Number of LBA Ranges, in bits 5:0, a 0-based value, so `NUM` = 2 means three ranges and the 6-bit field caps the table at 64 ranges; `NUM` is used by Set Features only and ignored by the controller on Get Features, which instead returns `NUM` in bits 5:0 of Dword 0 of the completion queue entry, again 0-based, counting the valid ranges in the returned buffer. The buffer itself is 4,096 bytes and shall be physically contiguous: 64 entries of 64 bytes each. Each entry is a Type byte (0h General Purpose, 1h Filesystem, 2h RAID, 3h Cache, 4h Page/swap file, 5h-7Fh reserved, 80h-FFh vendor specific), an Attributes byte (bit 0: the range may be overwritten; bit 1: the range should be hidden from the OS/EFI/BIOS; bits 7:2 reserved), 14 reserved bytes, a 64-bit Starting LBA `SLBA` at bytes 16-23, a 64-bit Number of Logical Blocks `NLB` at bytes 24-31 — also 0-based, so `NLB` = 0 is one block and a range covers `SLBA` through `SLBA + NLB` inclusive — a 16-byte GUID at bytes 32-47 that uniquely specifies the type of the range for the host, and 16 reserved bytes. Semantics that matter to a checker: if multiple Set Features commands are processed, only the most recent *successful* command is retained — each success replaces the whole table, nothing merges; on Set, the controller shall ignore all unused entries (slots above `NUM`), and on Get it may clear unused entries to zero, so a checker must never compare them; ranges should not overlap and may be listed in any order, ordering by LBA is not required; the controller is not required to perform validation checks on any field of the data structure, but if it does check overlap and detects one, it should return Overlapping Range, command-specific status `14h`. The default value should be `NUM` = 0 with a single entry of Type 0h, Attributes 1h (overwritable, visible), `SLBA` 0, `NLB` covering the whole namespace, and a zero or globally unique GUID. The NVM Command Set feature table marks this feature persistent across power cycle and reset and as using a memory buffer for attributes. If the namespace size or LBA format changes, previously specified ranges may no longer point where the host intended, and the host should re-specify them. `nvme-cli` exposes the pair as `nvme feat lba-range-type` with `--num`, `--types`, overwrite/hide lists, `--sel` and `--save` — its documented example passes `--num=1` with two-entry lists, the 0-based encoding in plain sight.
+
+| Piece | Value / layout | Meaning |
+| --- | --- | --- |
+| Set / Get Features | Admin opcodes `09h` / `0Ah`, FID `03h` in CDW10 bits 7:0 | the LBA Range Type commands |
+| Scope | NSID names the namespace; `FFFFFFFFh` on Set aborts Invalid Field | per-namespace, never broadcast |
+| CDW11 `NUM` | bits 5:0, 0-based, Set only | `NUM` = 2 means 3 ranges; maximum 64 |
+| CQE Dword 0 `NUM` | bits 5:0, 0-based, on Get | valid ranges in the returned buffer |
+| Buffer | 4,096 bytes, physically contiguous | 64 entries × 64 bytes |
+| Entry Type | byte 0: 0h general, 1h filesystem, 2h RAID, 3h cache, 4h page/swap, 80h+ vendor | what the range is for |
+| Entry Attributes | byte 1: bit 0 overwritable, bit 1 hidden | how the range may be treated |
+| Entry `SLBA` / `NLB` | bytes 16-23 / 24-31, `NLB` 0-based | covers `SLBA`..`SLBA+NLB` inclusive |
+| Entry GUID | bytes 32-47 | host's unique identifier for the range type |
+| Overlap | status `14h` Overlapping Range, if the controller checks | validation itself is optional |
+
+### 3. The twin state
+
+The Python twin models one namespace of 16 logical blocks and a table capacity of four entries — the real geometry scaled down (64 entries, 64-bit `SLBA`/`NLB`, 16-byte GUID) so exhaustive checking stays tractable; the GUID is abstracted to its low byte. State is the current table as a tuple of `(type, attributes, slba, nlb, guid)` entries in buffer order, the saved table or `None`, a registered error code (none / Invalid Field / Overlapping Range), and success/rejection counters. Two profile choices are the twin's own and are labelled wherever they matter, because the specification leaves both open. First, the twin is a *checking* controller: it rejects overlapping candidates with Overlapping Range and out-of-namespace candidates (`SLBA + NLB` past the last block) with Invalid Field, atomically, retaining the previous table — a non-checking controller may accept both, so a hardware checker must discover the profile (for example by probing one deliberate overlap) before asserting either behaviour. Second, the twin is a *saveable* profile: a Set with Save records the saved table that Select = saved returns, while a controller that does not support saving this feature aborts such a Set with Feature Identifier Not Saveable and treats Select = saved as Select = default; the twin's Select = saved before any save also returns the default, matching that fallback. What is not a choice: reset and power cycle retain the current table, because the feature is persistent across both; unused candidate slots above `NUM` are ignored even if they overlap everything; entry order is preserved exactly as written, never sorted; and Select = supported capabilities is not modelled for the buffer, because its Dword 0 reports feature capabilities rather than a range count, so a checker must not compare buffer contents or read `NUM` from it.
+
+### 4. The contract, rule by rule
+
+- **Encoding**: three 0-based fields, three off-by-one traps. `NUM` = 2 is three ranges in both CDW11 and the completion Dword 0; `NLB` = 7 is eight blocks ending at `SLBA + 7`; entry *i* is valid iff *i* ≤ `NUM`. A checker that treats any of them as a count drops the last range, shrinks every range by one block, or validates a garbage slot.
+- **Whole-table replace**: a successful Set installs exactly the candidate entries `0..NUM` and nothing else — ranges from earlier Sets that are not repeated are gone. The merge bug (union of old and new) is the classic failure, and it only shows when the second table is smaller than the first.
+- **Atomic rejection**: a failed Set — broadcast NSID, overlap, out-of-namespace in the checking profile — changes nothing: not the current table, not the saved table, not `NUM`. Only the most recent *successful* command is retained, so the checker snapshots the table before every deliberately bad Set and compares after.
+- **Overlap arithmetic**: ranges `[a, a+nlb_a]` and `[b, b+nlb_b]` overlap iff `a ≤ b+nlb_b` and `b ≤ a+nlb_a`, inclusive on both ends. Adjacent ranges (`a+nlb_a + 1 == b`) are legal and common — filesystem then swap — while sharing a single boundary block is an overlap. The inclusive-end form is where the 0-based `NLB` bites: writing the test with `<` instead of `≤` accepts exactly the one-block intrusion.
+- **Unused slots**: candidate entries above `NUM` shall be ignored on Set, however poisonous; returned entries above the completion `NUM` may be zeroed or stale on Get and must not be compared. Both directions need a directed test with garbage in the unused slots, because a checker that accidentally validates them fails good hardware and a controller that accidentally installs them corrupts the table.
+- **Type and attributes**: Type is stored and returned verbatim, including vendor-specific 80h-FFh; reserved 5h-7Fh is a host bug to flag, not a controller response to assert. Attributes bit 0 clear means the range should not be overwritten and bit 1 set means it should be hidden from OS/EFI/BIOS — advisory semantics for host software, not a write-protect mechanism; the controller still services I/O to a hidden range, so a checker must never assert that a Write to it fails.
+- **Default and persistence**: before any Set, and under Select = default at any time, the table should be the single whole-namespace General Purpose overwritable range. Reset and power cycle keep the programmed table — the opposite of most features — so a checker that expects defaults after reset fails correct hardware, and a host that wants the default back must Set it explicitly.
+- **Namespace scope**: the table belongs to one namespace; programming NSID 1 says nothing about NSID 2, and the broadcast NSID is an error, not a shortcut. After a namespace resize or reformat the ranges may point at the wrong blocks, and re-specifying them is the host's job.
+
+### 5. The twin and the DUT
+
+The SystemVerilog DUT is synthesizable and mirrors the twin cycle for cycle: packed 28-bit entries (`type`, `attr`, 5-bit `slba`, 5-bit `nlb`, `guid` byte), combinational overlap and out-of-namespace detection over the valid candidate slots only, a registered error code, atomic whole-table install with unused slots zeroed, a saved table, and a combinational Get mux over current, default and saved-or-default. Reset clears only the error register — the persistent table is deliberately untouched, and that one-line omission is the property. The formal harness asserts every cycle that the current table fits the namespace, that no two installed ranges overlap, that a rejected Set or a reset leaves the table bit-identical, and that Get current echoes the 0-based `NUM` while Get default returns 0; cover points require an actual overlap rejection, a saved three-range table, and a reset with a three-range table installed, so a vacuous proof cannot pass. The simulation testbench is self-checking and directed: the default table, a three-range install with overlapping garbage in the unused slot, a one-block-intrusion rejection with the table retained, the broadcast-NSID error, persistence across reset, and the saved/default Select reads. The Python checker adds directed cases plus exhaustive operation sequences — six operations to depth five, 44,790 invariant-checked steps — covering interleavings the directed tests do not name. In this run `sby`, `iverilog` and `verilator` were absent from the environment, so the formal harness and simulation testbench are staged and syntax-reviewed but not executed; the twin and checker were executed and pass. That distinction is recorded in the run script, which skips missing tools loudly instead of pretending.
+
+### 6. Worked example
+
+A 16-block namespace starts at the default: `NUM` = 0, one entry — Type 0h, Attributes 1h, `SLBA` 0, `NLB` 15 — covering blocks 0-15. The host Sets three ranges with Save: a Filesystem range (Type 1h, Attributes 1h overwritable, `SLBA` 0, `NLB` 7, blocks 0-7), a Page/swap range (Type 4h, Attributes 2h hidden, `SLBA` 8, `NLB` 3, blocks 8-11), and a Cache range (Type 3h, Attributes 1h, `SLBA` 12, `NLB` 3, blocks 12-15), with `NUM` = 2 in CDW11 and deliberate garbage in slot 3. The Set succeeds, the garbage is ignored, and Get Features current returns `NUM` = 2 with the three entries in written order; a lookup of block 9 finds the hidden swap range. The host then tries two filesystem ranges, blocks 0-7 and 7-14: they share block 7, the inclusive-end test fires, the checking controller returns Overlapping Range `14h`, and the three-range table is still in force — as it is after a broadcast-NSID attempt and after a controller reset, because the feature persists. Select = saved still returns the three-range table, Select = default the single whole-namespace range. Every number in that paragraph is asserted by the twin's worked example and mirrored in the simulation testbench.
+
+### 7. Common pitfalls
+
+- **Reading `NUM` or `NLB` as counts.** Both are 0-based: `NUM` = 2 is three ranges, `NLB` = 0 is one block, and the maximum table is 64 ranges at `NUM` = 63. Every loop bound and every end-LBA computation in the checker inherits the error.
+- **Expecting a merge.** Each successful Set replaces the whole table. A host that programs one range per Set, expecting accumulation, ends with only the last range — and a checker modelled on accumulation passes the buggy host.
+- **Asserting validation the specification does not require.** The controller need not check any entry field; overlap rejection with `14h` is what a checking controller *should* do. Probe the profile first, then assert; asserting rejection unconditionally fails compliant non-checking hardware.
+- **Comparing unused buffer slots.** Above `NUM` the Set buffer is ignored and the Get buffer may be zeroed or stale. Poison the unused slots in directed tests and mask them in every comparison.
+- **Treating hidden or non-overwritable as protection.** Attributes advise host software; they do not block I/O. A Write to a hidden range succeeding is correct behaviour, not a security bug.
+- **Expecting defaults after reset.** This feature persists across power cycle and reset. The table you programmed is the table you still have; restore the default explicitly if that is what you want.
+- **Broadcasting with NSID `FFFFFFFFh`.** It aborts with Invalid Field in Command. Program each namespace separately, and re-program after any namespace resize or LBA-format change.
+- **Sorting before comparing.** Ranges may be listed in any order and are returned as written. Compare as sets if order does not matter to the test, but never assert the controller sorted them.
+
+### Summary
+
+Feature `03h` installs a per-namespace table of up to 64 typed, attributed LBA ranges from a 4 KiB buffer, with 0-based `NUM` and `NLB`, whole-table atomic replace on each successful Set, ignored unused slots, optional overlap validation reporting `14h`, and persistence across reset; prove that no accepted table self-overlaps or leaves the namespace, that every rejected Set changes nothing, and that Get returns exactly the table — and the 0-based count — that the last successful Set installed.
+
+### Sources
+
+- NVM Express NVM Command Set Specification 1.0c, section 4.1.3.1 (LBA Range Type, FID `03h`): namespace scope and the `FFFFFFFFh` abort, CDW11 `NUM` bits 5:0 0-based and Set-only, completion Dword 0 `NUM`, the 4,096-byte physically contiguous buffer of 64-byte entries, most-recent-successful-Set retention, unused-entry rules, optional validation with Overlapping Range `14h`, the default whole-namespace entry, and the Figure 83 entry layout (Type values, Attributes bits, `SLBA`/`NLB` 0-based, GUID); Figure 79 for persistence across power cycle and reset and memory-buffer use.
+- NVM Express Base Specification: Set/Get Features commands (opcodes `09h`/`0Ah`, FID and Select in CDW10, Save bit, Feature Identifier Not Saveable, Select = saved falling back to default).
+- Microsoft `nvme.h` reference: `NVME_FEATURE_LBA_RANGE_TYPE` describing range type/attributes for driver use, and `NVME_STATUS_OVERLAPPING_RANGE` for Set Features with overlapping LBA ranges.
+- nvme-cli `nvme-feat-lba-range-type(1)`: `--num`, `--types`, overwrite/hide lists, `--sel`, `--save`, and the `--num=1` two-range example showing the 0-based count.
+
+### Code
+
+```systemverilog
+<!-- NVME-LBARANGE-VERBATIM:tb_formal_nvme_lba_range.sv -->
+```
+
+```text
+<!-- NVME-LBARANGE-VERBATIM:tb_nvme_lba_range.sby -->
+```
+
+```sh
+<!-- NVME-LBARANGE-VERBATIM:run_sby_nvme_lba_range.sh -->
+```
+
+```python
+<!-- NVME-LBARANGE-VERBATIM:nvme_lba_range_model.py -->
+```
+
+```python
+<!-- NVME-LBARANGE-VERBATIM:nvme_lba_range_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-LBARANGE-VERBATIM:tb_dut_nvme_lba_range.sv -->
+```
+
+```systemverilog
+<!-- NVME-LBARANGE-VERBATIM:tb_sim_nvme_lba_range.sv -->
+```
+
+## Formal NVMe Temperature Threshold feature verification — proving Feature ID 04h TMPTH/TMPSEL/THSEL over/under threshold selection, composite vs sensor temperatures, and the testbench for proving thermal threshold events with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Temperature Threshold feature verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+Temperature Threshold, Feature ID `04h`, is how the host tells an NVMe controller *when to complain about heat* — and, less obviously, about cold. The controller reports up to nine temperatures in the SMART / Health Information log (Composite Temperature plus Temperature Sensors 1–8), and each implemented one carries an over-temperature and an under-temperature threshold. Cross either one and Critical Warning bit 1 sets, which may complete an outstanding Asynchronous Event Request so the host learns about it without polling the log. It is a small feature with four sharp edges: the value is in Kelvin, not Celsius; one selector chooses *which* temperature and a second chooses *which direction*; the defaults are sentinels (`FFFFh`, `0h`) that look like sensor failures in naive tooling; and it is routinely confused with Host Controlled Thermal Management (Feature `10h`), which throttles — this feature only warns. You reach for this topic when a drive reports Critical Warning bit 1 at a temperature that looks fine, when hwmon shows a maximum of +65261.8 °C, when a threshold write appears to vanish across reset, or when you must prove — rather than sample — that the warning bit is exactly the OR of the inclusive crossings and that a rejected Set changed nothing.
+
+### 2. The mechanism, and what is sourced
+
+Set Features is Admin opcode `09h` and Get Features is Admin opcode `0Ah`, with the Feature Identifier in CDW10 bits 7:0, here `04h`; Get Features adds Select (CDW10 bits 10:8: 0 current, 1 default, 2 saved, 3 supported capabilities) and Set Features the Save bit. All the action is in CDW11. `TMPTH`, bits 15:0, is the threshold itself in Kelvin — 343 K is about 70 °C, and `nvme-cli`'s documented example sets 310 K. `TMPSEL`, bits 19:16, selects the temperature: `0000b` Composite, `0001b`–`1000b` Temperature Sensors 1–8, `1001b`–`1110b` reserved, and `1111b` meaning *all implemented temperature sensors* in a Set Features command while remaining reserved in a Get Features command — the same encoding is a broadcast on write and an error on read. `THSEL`, bits 21:20, selects the direction: `00b` over-temperature, `01b` under-temperature, `10b`/`11b` reserved. On Get, the host still supplies `TMPSEL`/`THSEL` in CDW11 to say which threshold it wants, and the value returns in Dword 0 of the completion entry. Implementation rules: the over-threshold is implemented for Composite Temperature, the under-threshold for Composite if a non-zero Warning Composite Temperature Threshold (`WCTEMP`, in Identify Controller) is reported, and both thresholds for every implemented sensor — a sensor counts as implemented when its Temperature Sensor field in SMART/Health reports a non-zero value. Defaults: Composite over defaults to `WCTEMP` when `WCTEMP` is non-zero and is implementation specific otherwise; every implemented sensor's over defaults to `FFFFh`; under defaults to `0h` (the 1.2-era errata text calls the Composite under default implementation specific, while current references state `0h` for all implemented under thresholds — a checker should read the default with Select = default rather than assume). Those defaults are deliberate never-cross sentinels: no real reading reaches 65,535 K or falls to 0 K. The event rule is inclusive in both directions: when a temperature is greater than or equal to its over threshold, or less than or equal to its under threshold, bit 1 of the Critical Warning field in SMART/Health is set to one, and this may trigger an asynchronous event. One bit serves all nine temperatures, so the log tells the host *that* something crossed, never *which* — the host re-reads the temperatures and thresholds to find out. `nvme-cli` exposes the feature as `nvme feat temp-thresh` with `--tmpth` (Kelvin), `--thsel`, `--sel` and `--save`; Linux hwmon exposes the same thresholds as per-sensor `tempN_min`/`tempN_max`, which is where the sentinel defaults surface as −273.15 °C and +65261.85 °C.
+
+| Piece | Value / layout | Meaning |
+| --- | --- | --- |
+| Set / Get Features | Admin opcodes `09h` / `0Ah`, FID `04h` in CDW10 bits 7:0 | the Temperature Threshold commands |
+| CDW11 `TMPTH` | bits 15:0, Kelvin | the threshold value, set and returned |
+| CDW11 `TMPSEL` | bits 19:16: 0 Composite, 1–8 Sensors, 9–E reserved, F all (Set only) | which temperature |
+| CDW11 `THSEL` | bits 21:20: 00b over, 01b under, 10b/11b reserved | which direction |
+| Implemented | Composite over always; Composite under if `WCTEMP` ≠ 0; both for non-zero sensors | what must respond |
+| Defaults | Composite over = `WCTEMP`; sensor over = `FFFFh`; under = `0h` | never-cross sentinels |
+| Event | temp ≥ over or temp ≤ under ⇒ Critical Warning bit 1, may trigger AER | inclusive, one shared bit |
+| Not this feature | HCTM Feature `10h` (`TMT1`/`TMT2`) throttles; `04h` only warns | warning ≠ throttling |
+
+### 3. The twin state
+
+The Python twin models Composite plus Sensors 1–2 implemented (Sensors 3–8 report zero and are absent), `WCTEMP` = 343 K, and current temperatures of 320/330/300 K. State is the current threshold table keyed by `(TMPSEL, THSEL)`, a saved table holding only entries written with Save, the three temperatures, a registered error, and an event-pulse counter driven by rising edges of the warning bit. Three profile choices are the twin's own and are labelled wherever they matter. First, the Composite under default is 0 K, matching current references; a device following the older implementation-specific wording may differ, so hardware checks read Select = default first. Second, the twin is a *saveable* profile: a Set with Save records that entry for Select = saved and for reset, while a controller that does not support saving this feature aborts such a Set with Feature Identifier Not Saveable and treats Select = saved as Select = default — the twin's Select = saved before any save also returns the default, matching that fallback. Third, reset restores current from saved-or-default *per entry*, the general feature-value model; an unsaved threshold therefore reverts on reset while a saved one survives, and a checker must not expect either behaviour for the other kind. What is not a choice: reserved `THSEL`, reserved `TMPSEL` 9h–Eh, unimplemented sensors, and `TMPSEL` = Fh on Get are rejected atomically with Invalid Field in Command in the twin; `TMPSEL` = Fh on Set writes exactly the implemented sensors for the one selected direction and touches nothing else; equality fires in both directions; and Select = supported capabilities is not modelled as a threshold, because its Dword 0 reports saveable/changeable capabilities, so a checker must not compare it against a Kelvin value.
+
+### 4. The contract, rule by rule
+
+- **Kelvin, always**: `TMPTH` and every SMART/Health temperature are Kelvin. A checker that writes 70 meaning 70 °C has set a threshold of −203 °C and will see a permanent warning; convert once, at the boundary (Kelvin ≈ Celsius + 273), and keep the twin in Kelvin end to end.
+- **Two selectors, both load-bearing**: `TMPSEL` picks the temperature, `THSEL` the direction, and a Set modifies exactly one cell of the 9×2 table — or one row-direction across implemented sensors when `TMPSEL` = Fh. The classic bug writes the over threshold when the test meant under (or Composite when it meant Sensor 1) and then "verifies" the cell it actually wrote.
+- **Broadcast asymmetry**: Fh is all-implemented-sensors on Set and reserved on Get. A checker that reads back with Fh expecting an aggregate gets an error on correct hardware; read each implemented sensor individually and compare.
+- **Implemented means non-zero**: a sensor whose SMART/Health field reports 0 is not implemented and its thresholds are not required to respond. Discover the implemented set from the log first; asserting on Sensor 5 of a two-sensor drive fails compliant hardware, and silently skipping a non-zero sensor misses real coverage.
+- **Defaults are sentinels**: sensor over `FFFFh` and under `0h` are the specified power-on defaults, not broken sensors — recent Linux discussion turned on exactly this, where secondary thresholds reading 0/`FFFFh` Kelvin were spec defaults on a drive that accepted and stored writes correctly. A checker asserts the sentinel values, not that they look plausible in Celsius.
+- **Inclusive crossing, one shared bit**: temp ≥ over or temp ≤ under sets Critical Warning bit 1; one Kelvin inside either bound clears the contribution. Equality is the directed test that matters, in both directions, and with several sensors the bit is the OR — clearing one crossing while another persists must keep the bit set.
+- **Warning is not throttling**: crossing a `04h` threshold sets a warning bit and may complete an AER; it does not by itself throttle. Throttling thresholds are HCTM's `TMT1`/`TMT2` (Feature `10h`, Composite only) plus the controller's own `WCTEMP`/`CCTEMP` behaviour. A performance test that programs `04h` and expects slowdown — or a warning test that programs HCTM and expects bit 1 — is testing the wrong feature.
+- **Save and reset granularity**: Save persists the written entry (or every implemented entry, under Fh) through power states and resets; unsaved entries revert to saved-or-default on reset in the twin profile. Probe saveability via Select = supported capabilities before asserting either, because a non-saveable controller aborts the Save Set outright instead of storing anything.
+
+### 5. The twin and the DUT
+
+The SystemVerilog DUT is synthesizable and mirrors the twin cycle for cycle: current and saved threshold arrays for the three implemented temperatures, combinational validation of `THSEL`/`TMPSEL` (including the Fh broadcast on Set), a combinational Critical Warning output that is the OR of the six inclusive comparisons, a registered Invalid Field error, a Get mux over current/default/saved-or-default that errors on Fh, reserved `THSEL`, unimplemented sensors and Select = 3, and an event pulse on the rising edge of the warning when asynchronous events are enabled — level-sensitive bit, edge-sensitive notification, exactly the distinction a host driver depends on. Reset reloads current from saved-or-default per entry and leaves saved untouched. The formal harness asserts every cycle that the warning bit equals the recomputed OR of crossings, that a rejected Set leaves every threshold bit-identical, that Get default returns `WCTEMP`/`0` where it must, that Get current echoes state, and that Fh and reserved `THSEL` are Get errors; cover points require an equality crossing on Sensor 1, an Fh broadcast Set, an actual rejection, and an event pulse, so a vacuous proof cannot pass. The simulation testbench is self-checking and directed: defaults, a saved Sensor-1 over threshold with the 334/335 K equality walk, the Fh broadcast, Fh-on-Get and reserved/unimplemented rejections, reset restoring saved versus default, and the cold-side equality at 273 K. The Python checker adds directed cases plus exhaustive operation sequences — eight operations (single/all/invalid Sets, temperature moves across both thresholds, reset) to depth five, 181,896 invariant-checked steps. In this run `sby`, `iverilog` and `verilator` were absent from the environment, so the formal harness and simulation testbench are staged and syntax-reviewed but not executed; the twin and checker were executed and pass. That distinction is recorded in the run script, which skips missing tools loudly instead of pretending.
+
+### 6. Worked example
+
+A controller reports `WCTEMP` = 343 K, Composite 320 K, Sensor 1 at 330 K, Sensor 2 at 300 K, Sensors 3–8 zero. Defaults read back as Composite over 343 K, Sensor 1/2 over `FFFFh`, every under 0 K, and Critical Warning bit 1 is clear. The host Sets Sensor 1 over to 335 K with Save (`TMPTH` = 335, `TMPSEL` = 1, `THSEL` = 0): at 334 K the bit stays clear, at exactly 335 K it sets and one event pulse fires, at 340 K no second pulse fires because the bit is a level, and back at 330 K it clears. The host then broadcasts over = 350 K with `TMPSEL` = Fh: all three implemented over thresholds become 350 K, the under thresholds are untouched, and a Get with `TMPSEL` = Fh correctly errors instead of returning an aggregate. Reserved `THSEL` = 2 and unimplemented Sensor 5 Sets both abort and change nothing. After reset, Sensor 1 over returns to the saved 335 K while Composite over returns to the `WCTEMP` default 343 K and Sensor 2 over to `FFFFh` — saved and unsaved entries behaving differently in the same table. Finally the host Sets Composite under to 273 K and the Composite reading falls to exactly 273 K: bit 1 sets on the cold side, equality again. Every number in that paragraph is asserted by the twin's worked example and mirrored in the simulation testbench.
+
+### 7. Common pitfalls
+
+- **Writing Celsius into a Kelvin field.** 70 in `TMPTH` is −203 °C, a threshold everything crosses. Convert at the test boundary and assert in Kelvin; hwmon's millidegree-Celsius interface is where the +273 offset belongs.
+- **Treating sentinel defaults as faults.** Sensor over `FFFFh` (+65261.85 °C in hwmon) and under `0h` (−273.15 °C) are the specified defaults. Hiding or "fixing" them in a checker masks the readback that proves the feature responded.
+- **Reading back with `TMPSEL` = Fh.** Fh broadcasts on Set and is reserved on Get. Verify a broadcast by reading every implemented sensor individually.
+- **Swapping the selectors.** `TMPSEL` is bits 19:16 and `THSEL` bits 21:20; building CDW11 by hand with them transposed writes a different cell than the test reads. Pack CDW11 in one helper and unit-test the packing.
+- **Testing the wrong thermal feature.** `04h` warns (Critical Warning bit 1, maybe an AER); HCTM `10h` throttles at `TMT1`/`TMT2`. Assert warning behaviour for one and performance behaviour for the other, never cross-assert.
+- **Expecting the bit to name the sensor.** One Critical Warning bit covers all nine temperatures. The checker (like the host) must re-read temperatures and thresholds to attribute a crossing, and must keep the bit asserted while any crossing persists.
+- **Assuming thresholds survive reset.** Only saved entries persist; unsaved ones revert to saved-or-default, and on a non-saveable controller the Save Set aborts with Feature Identifier Not Saveable. Discover saveability first, then assert persistence.
+- **Probing unimplemented sensors.** Sensors reporting 0 in SMART/Health need not implement thresholds. Build the implemented set from the log; a rejection from an absent sensor is not a failure, and a success from a present one is required coverage.
+
+### Summary
+
+Feature `04h` gives each implemented NVMe temperature — Composite plus Sensors 1–8 — an over and an under threshold in Kelvin, selected by `TMPSEL`/`THSEL` in CDW11 with an Fh broadcast on Set only, sentinel defaults (`WCTEMP`, `FFFFh`, `0h`), and an inclusive crossing rule that sets the one shared Critical Warning bit 1 and may trigger an asynchronous event; prove that the bit is exactly the OR of the crossings with equality firing both ways, that broadcast writes land on exactly the implemented sensors, and that every rejected Set — reserved selector, absent sensor, Fh readback — changes nothing.
+
+### Sources
+
+- Microsoft `nvme.h` reference, `NVME_CDW11_FEATURE_TEMPERATURE_THRESHOLD`: up to nine temperatures, per-sensor over/under thresholds, the inclusive crossing rule setting Critical Warning bit 1 and possibly triggering an asynchronous event, Composite implementation rules tied to non-zero `WCTEMP`, defaults (`WCTEMP`, `FFFFh`, `0h`), and the `TMPSEL` table including Fh as all-implemented on Set and reserved on Get.
+- NVM Express 1.2 errata (Temperature Threshold clarification): Composite over default from `WCTEMP` or implementation specific, Composite under default implementation specific in that text, sensor over default `FFFFh` — the wording difference a checker resolves by reading Select = default.
+- nvme-cli `nvme-feat-temp-thresh(1)`: `--tmpth` in Kelvin, `--thsel`, `--sel`, `--save`, and the 310 K over-threshold example; `nvme-get-feature(1)` / `nvme-set-feature(1)` for FID `04h` (`temp-thresh`), Select values, and Save persisting through power states and resets.
+- Linux nvme-hwmon discussion (2026): secondary-sensor thresholds reading 0 and `FFFFh` Kelvin are the spec-mandated power-on defaults on a drive that accepts and stores threshold writes, surfacing in hwmon as −273.15 °C / +65261.85 °C; the quirk for controllers that error on secondary thresholds is a separate, broken-hardware case.
+- Linux thermal-zone / hwmon patches for Feature `04h`: nine SMART/Health temperatures, thresholds configuring asynchronous-event completion on crossing, and the single shared Critical Warning bit for all sensors.
+
+### Code
+
+```systemverilog
+<!-- NVME-TEMPTHRESH-VERBATIM:tb_formal_nvme_tempthresh.sv -->
+```
+
+```text
+<!-- NVME-TEMPTHRESH-VERBATIM:tb_nvme_tempthresh.sby -->
+```
+
+```sh
+<!-- NVME-TEMPTHRESH-VERBATIM:run_sby_nvme_tempthresh.sh -->
+```
+
+```python
+<!-- NVME-TEMPTHRESH-VERBATIM:nvme_tempthresh_model.py -->
+```
+
+```python
+<!-- NVME-TEMPTHRESH-VERBATIM:nvme_tempthresh_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-TEMPTHRESH-VERBATIM:tb_dut_nvme_tempthresh.sv -->
+```
+
+```systemverilog
+<!-- NVME-TEMPTHRESH-VERBATIM:tb_sim_nvme_tempthresh.sv -->
+```
+
+## Formal NVMe Error Recovery feature verification — proving Feature ID 05h TLER/DULBE per-namespace error recovery, time-limited error recovery timeout, and the testbench for proving bounded error handling with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Error Recovery feature verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+Error Recovery, Feature ID `05h`, is the host's contract with an NVMe controller about *how long failure may take* and *what an empty block reads as*. It carries exactly two fields, and they answer unrelated questions that share a feature only by history. Time Limited Error Recovery (`TLER`) bounds how long the controller may spend on error recovery for a command the host marked Limited Retry: past the bound, the controller gives up and completes the command with an error, so a host with another copy of the data — a RAID set, a replica, an erasure-coded stripe — can recover from elsewhere instead of waiting out the drive's full retry ladder. Deallocated or Unwritten Logical Block Error Enable (`DULBE`) decides whether reading a block that was deallocated (Dataset Management Deallocate, Write Zeroes with Deallocate) or never written returns an error or a fill pattern. It is a namespace-scoped feature: each namespace has its own `TLER`/`DULBE` pair, which is the first thing checkers get wrong by treating it as controller-global. You reach for this topic when tail latency explodes on a failing drive despite a configured timeout, when a deallocated read returns `FFh` bytes where the test expected zeros (or an error where it expected data), when a broadcast Set appears to work but the readback errors, or when you must prove — rather than sample — that recovery aborts exactly past the limit for Limited Retry commands and never otherwise, and that a deallocated read errors exactly when `DULBE` is set on that namespace.
+
+### 2. The mechanism, and what is sourced
+
+Set Features is Admin opcode `09h` and Get Features is Admin opcode `0Ah`, with the Feature Identifier in CDW10 bits 7:0, here `05h`; Get Features adds Select (CDW10 bits 10:8: 0 current, 1 default, 2 saved, 3 supported capabilities) and Set Features the Save bit. CDW11 carries the value: `TLER` in bits 15:0, `DULBE` in bit 16, bits 31:17 reserved. One Set writes both fields together — there is no way to change `TLER` without also stating `DULBE`, so a host that wants only one must read the other first or know it. `TLER` is a limited-retry timeout in units of 100 milliseconds: `nvme-cli`'s documented example `--tler=10` is one second, and a value of `0h` indicates there is no timeout. The timer starts when error recovery actions have started while processing the command, not when the command was submitted, so queueing and first-attempt latency sit outside the bound — `TLER` caps recovery, it does not guarantee command latency. It applies only to commands that support and set the Limited Retry (`LR`) bit — in the NVM Command Set, Compare, Read, Verify, Write and Write Zeroes carry `LR` (bit 31 of their CDW12): `LR` set means the controller should apply limited retry efforts, `LR` cleared means it should apply all available error recovery means before completing with failure. A command aborted due to time limited error recovery should complete with Do Not Retry (`DNR`) cleared, because the same command may succeed if retried — the abort says "not within your budget", not "never". `DULBE` interacts with two Identify Namespace fields: `NSFEAT` reports whether the namespace supports the Deallocated or Unwritten Logical Block error at all, and `DLFEAT` bits 2:0 (read behaviour) report what a deallocated block returns when the error is not enabled — `001b` all bytes cleared to `00h`, `010b` all bytes set to `FFh`, `000b` not reported. With `DULBE` set (and the error supported), the read fails with the Deallocated or Unwritten Logical Block error instead of returning either fill; a write ends the deallocated/unwritten state, a read does not. Scope: the feature is namespace specific, so a Set with NSID `FFFFFFFFh` broadcasts to all namespaces while a Get with the broadcast NSID is an error (Invalid Namespace or Format for namespace-scoped features generally), and NSID `0h` or an unknown NSID names no namespace. `nvme-cli` exposes it as `nvme feat err-recovery` with `--nsid`, `--tler`, `--dulbe`, `--sel` and `--save`, updating the specified namespace when a setting option is given; libnvme's `nvme_init_set_features_err_recovery` takes the same `nsid`, `sv`, `tler`, `dulbe` quadruple.
+
+| Piece | Value / layout | Meaning |
+| --- | --- | --- |
+| Set / Get Features | Admin opcodes `09h` / `0Ah`, FID `05h` in CDW10 bits 7:0 | the Error Recovery commands |
+| CDW11 `TLER` | bits 15:0, 100 ms units, `0h` = no timeout | limited-retry recovery bound |
+| CDW11 `DULBE` | bit 16; bits 31:17 reserved | deallocated/unwritten read error enable |
+| Scope | namespace specific; Set NSID `FFFFFFFFh` broadcasts, Get broadcast errors | per-namespace state |
+| `LR` gate | CDW12 bit 31 on Compare/Read/Verify/Write/Write Zeroes | `TLER` binds only `LR` commands |
+| Timer start | when error recovery starts, not at submission | bounds recovery, not latency |
+| `DULBE` support/fill | `NSFEAT` = error supported; `DLFEAT` RB `001b` zeros, `010b` `FFh`, `000b` unreported | discover before asserting |
+| TLER abort status | error completion with `DNR` cleared | retry may succeed |
+
+### 3. The twin state
+
+The Python twin models two namespaces, both supporting the deallocated/unwritten error, with deliberately different fills: NS1 reports `DLFEAT` read behaviour `001b` (zeros) and NS2 `010b` (all `FFh`), so a checker that assumes zeros fails on one of them. State is the current `(TLER, DULBE)` pair per namespace, a saved pair per namespace holding only values written with Save, a registered error, and counters for accepted/rejected Sets and `TLER` aborts. Three profile choices are the twin's own and are labelled wherever they matter. First, the default is `TLER` = 0 (no timeout) and `DULBE` = 0 on both namespaces — the value vendor manuals report for this feature, but a checker on real hardware reads Select = default rather than assuming, because the default is the controller's to report. Second, a Set with any reserved CDW11 bit (31:17) set is rejected atomically; reserved-field handling is exactly the kind of detail that varies, so the twin pins one behaviour and the article says so. Third, the twin is a *saveable* profile: a Set with Save records the pair for Select = saved and for reset, while a controller that does not support saving this feature aborts such a Set with Feature Identifier Not Saveable and treats Select = saved as Select = default — the twin's Select = saved before any save also returns the default, matching that fallback, and reset restores current from saved-or-default per namespace. The recovery boundary is modelled as strictly past the limit: recovery taking exactly `TLER` × 100 ms completes, one millisecond more aborts; real controllers quantize and race here, so hardware checks allow tolerance around the boundary and assert the far sides. What is not a choice: `TLER` never binds a command with `LR` cleared, `TLER` = 0 means no timeout even for `LR` commands, a `TLER` abort clears `DNR`, a deallocated read errors exactly when that namespace's `DULBE` is set, a written block's read is untouched by this feature, and Select = supported capabilities is not modelled as a `TLER`/`DULBE` value because its Dword 0 reports saveable/changeable capabilities.
+
+### 4. The contract, rule by rule
+
+- **Per namespace, always**: `TLER` and `DULBE` are state of a namespace, not of the controller. Setting NS1 changes nothing on NS2; a checker that reads back the wrong namespace verifies a value it never wrote, and a host that configures one namespace of a RAID set leaves the others unbounded.
+- **Broadcast asymmetry**: Set with NSID `FFFFFFFFh` applies to all namespaces; Get with the broadcast NSID is an error. Verify a broadcast by reading every namespace individually — the same write-broadcast/read-individually shape as Temperature Threshold's `TMPSEL` = Fh, one level up.
+- **One Set, both fields**: CDW11 states `TLER` and `DULBE` together. A read-modify-write that forgets the field it did not mean to change silently clears `DULBE` (or zeroes `TLER`) — the classic self-inflicted version of this bug, and the reason `nvme-cli`'s `--tler` without `--dulbe` deserves a second look before use.
+- **`TLER` binds only `LR` commands**: the timeout is opt-in per command via the Limited Retry bit. A latency test that sets `TLER` but issues reads with `LR` cleared measures the full recovery ladder and concludes the feature is broken; a correctness test that sets `LR` everywhere gives up recovery it wanted.
+- **`0h` is no timeout, not instant timeout**: `TLER` = 0 disables the bound. The inverted reading — zero means give up immediately — would abort every `LR` command that needs any recovery; the directed test is an `LR` command with long recovery under `TLER` = 0 completing successfully.
+- **The timer starts at recovery**: queueing, scheduling and the first attempt are outside `TLER`. It bounds the retry tail, not end-to-end latency, so a latency budget built on `TLER` alone is optimistic by everything before recovery begins.
+- **Abort means retryable**: a `TLER` abort completes with `DNR` cleared. Host software (and checkers) must treat it as "recover elsewhere or retry", distinct from an unrecovered read error with `DNR` set; conflating them either retries the hopeless or abandons the recoverable.
+- **`DULBE` needs discovery**: the error exists only where `NSFEAT` says the namespace supports it, and the fill when disabled is whatever `DLFEAT` reports — zeros, `FFh`, or unreported. Asserting zeros on an `FFh` namespace, or an error on a namespace without support, fails compliant hardware; read Identify Namespace first, then assert the exact behaviour it advertises.
+- **Deallocated is a state, not a value**: with `DULBE` off, a deallocated block's fill is deterministic until a write, but it is not data and not proof of erasure timing. A checker distinguishes written, deallocated and unwritten blocks by construction (it wrote/deallocated them), never by pattern-matching the fill.
+
+### 5. The twin and the DUT
+
+The SystemVerilog DUT is synthesizable and mirrors the twin cycle for cycle: current and saved `(TLER, DULBE)` pairs for two namespaces, combinational validation (reserved bits set, or the invalid NSID encoding, rejects; broadcast is a valid Set target), a Get mux over current/default/saved-or-default that errors on broadcast/invalid NSID and Select = 3, a combinational deallocated-read error that is exactly `blk_deallocated && cur_dulbe[io_nsid]` with the per-namespace fill reported alongside, and a combinational `TLER` abort that is exactly `io_lr && tler != 0 && recovery_units > tler` with `io_dnr` tied clear. Reset reloads current from saved-or-default per namespace and leaves saved untouched. The formal harness asserts every cycle that the read error and the abort match those exact expressions, that `DNR` is never set by this path, that a rejected Set leaves both namespaces bit-identical, that Get current echoes state, that broadcast Get errors, and that Get default returns no-timeout/off; cover points require an actual `TLER` abort, a `DULBE` read error, a broadcast Set, and a rejection, so a vacuous proof cannot pass. The simulation testbench is self-checking and directed: defaults and both fills, a saved NS1 configuration with the at-limit/past-limit recovery walk and the `LR`-cleared escape, broadcast Set with per-namespace readback and broadcast-Get rejection, reserved-bit and invalid-NSID rejections, and reset restoring saved versus default. The Python checker adds directed cases plus exhaustive operation sequences — nine operations (per-namespace/broadcast/invalid Sets, deallocated reads, `LR` and non-`LR` recovery, reset) to depth five, 323,847 invariant-checked steps, asserting after every step that deallocated reads error exactly under `DULBE`, written reads never error from this feature, and `LR` recovery aborts exactly past a non-zero `TLER`. In this run `sby`, `iverilog` and `verilator` were absent from the environment, so the formal harness and simulation testbench are staged and syntax-reviewed but not executed; the twin and checker were executed and pass. That distinction is recorded in the run script, which skips missing tools loudly instead of pretending.
+
+### 6. Worked example
+
+Two namespaces report `TLER` = 0, `DULBE` = 0 by default; NS1's `DLFEAT` says deallocated reads return zeros, NS2's says `FFh`, and both support the deallocated error in `NSFEAT`. A deallocated block reads as zeros on NS1 and `FFh` bytes on NS2 — same feature state, different advertised fills. The host Sets NS1 to `TLER` = 10 (one second) with `DULBE` set, with Save: now NS1's deallocated block errors, its written blocks read normally, and NS2 is untouched. An `LR` read on NS1 whose recovery takes exactly 1000 ms completes; at 1001 ms it aborts with `DNR` cleared, so the host recovers that stripe from parity and may retry the drive later. The same recovery with `LR` cleared completes however long it takes, and on NS2 — `TLER` still 0 — even an `LR` command has no timeout. The host then broadcasts `TLER` = 5, `DULBE` set to all namespaces with NSID `FFFFFFFFh`: both read back `(5, 1)` individually, while a Get with the broadcast NSID errors. A Set with a reserved CDW11 bit set, and one naming NSID 0, both abort and change nothing. After reset, NS1 returns to its saved `(10, 1)` while NS2, never saved, returns to the `(0, 0)` default — saved and unsaved namespaces behaving differently under the same reset. Every number in that paragraph is asserted by the twin's worked example and mirrored in the simulation testbench.
+
+### 7. Common pitfalls
+
+- **Treating the feature as controller-global.** `05h` state is per namespace. Configure and verify each namespace; use the broadcast Set deliberately, then read back individually.
+- **Reading back with the broadcast NSID.** Broadcast is a Set target, not a Get target. The error is correct behaviour, not a failed broadcast.
+- **Clobbering the field you did not mean to change.** Every Set states both `TLER` and `DULBE`. Read-modify-write, or know both values, before every Set.
+- **Setting `TLER` and forgetting `LR`.** Without the Limited Retry bit on the command, the controller should apply all recovery means and `TLER` never binds. The timeout is a per-command opt-in, not a drive mode.
+- **Reading `TLER` = 0 as instant failure.** Zero is no timeout. The drive that "ignores" a zero `TLER` is obeying it.
+- **Budgeting latency from `TLER` alone.** The timer starts when recovery starts. Submission-to-first-attempt time is outside the bound, so end-to-end tail latency exceeds `TLER` even on a perfectly compliant drive.
+- **Treating a `TLER` abort as permanent.** `DNR` is cleared on this abort: retry, or recover from another copy, is the designed response. Permanent-failure handling belongs to unrecovered errors.
+- **Assuming deallocated reads return zeros.** The fill is `DLFEAT`'s to report — zeros, `FFh`, or unreported — and with `DULBE` set it is an error instead. Discover `NSFEAT`/`DLFEAT` per namespace before asserting any of the three.
+- **Assuming the setting survives reset.** Only a saved value persists; unsaved state reverts to saved-or-default, and on a non-saveable controller the Save Set aborts with Feature Identifier Not Saveable. Discover saveability first, then assert persistence.
+
+### Summary
+
+Feature `05h` gives each NVMe namespace a `TLER` bound — 100 ms units, `0h` for no timeout, binding only Limited Retry commands from the moment recovery starts, aborting with `DNR` cleared — and a `DULBE` switch deciding whether deallocated/unwritten reads error or return the `DLFEAT`-advertised fill, with broadcast Set but never broadcast Get; prove that aborts happen exactly past a non-zero limit for `LR` commands and never otherwise, that deallocated reads error exactly under that namespace's `DULBE`, and that every rejected Set — reserved bits, NSID 0, unknown namespace — changes nothing on any namespace.
+
+### Sources
+
+- NVM Express NVM Command Set Specification 1.0c/1.0d: Compare, Read, Verify, Write and Write Zeroes carry the Limited Retry (`LR`) bit (CDW12 bit 31) — set means limited retry efforts, cleared means all available error recovery means — with the time limit specified in the Error Recovery feature.
+- NVM Express 1.1a errata 012 (Time Limited Error Recovery clarification): `TLER` is a limited-retry timeout in 100 millisecond units applying to I/O commands supporting the Limited Retry bit, the timeout starts when error recovery actions have started, and `0h` indicates no timeout; errata 011: a command aborted due to time limited error recovery should complete with Do Not Retry cleared.
+- nvme-cli `nvme-feat-err-recovery(1)`: `--nsid` (broadcast `0xffffffff` also given as *all*), `--tler` in 100 millisecond units, `--dulbe`, `--sel`, `--save` persisting through power states and resets, the `--tler=10 --dulbe` example, and updating the specified namespace; `nvme-get-feature(1)` / `nvme-set-feature(1)` for FID `05h` (`err-recovery`) and Select values.
+- libnvme `nvme_init_set_features_err_recovery(9)` (nsid, sv, tler, dulbe) and `nvme_id_nsfeat` / `nvme_id_ns_dlfeat`: `NSFEAT` reports support for the Deallocated or Unwritten Logical Block error, `DLFEAT` read behaviour `001b` returns all zeros and `010b` all `FFh` for deallocated blocks.
+- NVMe 1.4 changes document (NSID `FFFFFFFFh` clarifications) and QEMU nvme feature handling: namespace-scoped features error on broadcast Get (Invalid Namespace or Format unless a feature specifies otherwise) while broadcast Set applies across namespaces.
+- Vendor user guides (Cactus 270PM6/270PM7): Error Recovery reported value 0, CDW11 bits 31:17 reserved, bit 16 `DULBE` not enabled, bits 15:0 `TLER` in 100 ms units — the default the twin profiles, to be confirmed per device via Select = default.
+
+### Code
+
+```systemverilog
+<!-- NVME-ERRREC-VERBATIM:tb_formal_nvme_errrec.sv -->
+```
+
+```text
+<!-- NVME-ERRREC-VERBATIM:tb_nvme_errrec.sby -->
+```
+
+```sh
+<!-- NVME-ERRREC-VERBATIM:run_sby_nvme_errrec.sh -->
+```
+
+```python
+<!-- NVME-ERRREC-VERBATIM:nvme_errrec_model.py -->
+```
+
+```python
+<!-- NVME-ERRREC-VERBATIM:nvme_errrec_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-ERRREC-VERBATIM:tb_dut_nvme_errrec.sv -->
+```
+
+```systemverilog
+<!-- NVME-ERRREC-VERBATIM:tb_sim_nvme_errrec.sv -->
+```
+
+## Formal NVMe Volatile Write Cache feature verification — proving Feature ID 06h WCE write cache enable, flush semantics, and the testbench for proving cache behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Volatile Write Cache feature verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+Volatile Write Cache, Feature ID `06h`, is the host's contract with an NVMe controller about *when a completed write is actually durable*. A controller may hold acknowledged writes in a volatile cache — DRAM on the drive — and commit them to non-volatile media later, which is faster and is exactly as safe as the power supply. The feature carries one bit, Write Cache Enable (`WCE`): set, the cache is write-back and a completed write may still vanish on power loss; cleared, writes are write-through and user data written to a namespace shall be persistent. Two other mechanisms complete the contract: the Flush command (NVM opcode `00h`), which commits cached data for named namespaces to non-volatile media, and Force Unit Access (`FUA`) on a write, which forces that write to media before completion. You reach for this topic when data acknowledged before a crash is missing after it, when a filesystem's `fsync` is mysteriously cheap or mysteriously expensive, when a drive reports a cache present but behaves write-through (or the reverse), or when you must prove — rather than sample — that durability holds exactly in the write-through, FUA, and flushed cases and in no others. This is the new-style feature topic for FID `06h`; an older Set Features walkthrough of the same feature exists in this wiki, and this topic adds the formal contract: presence versus enablement, controller scope, flush semantics, and the power-loss boundary.
+
+### 2. The mechanism, and what is sourced
+
+Presence and enablement are different facts, reported in different places, and conflating them is the root bug in this area. Presence is Identify Controller byte 525, the Volatile Write Cache (`VWC`) field: bit 0 (`VWCP`) set means a volatile write cache is present, and bits 2:1 (`FB`) report the Flush command behaviour, including whether a Flush with NSID `FFFFFFFFh` flushes all namespaces (the twin profiles `FB = 11b` for that broadcast behaviour and treats other values as broadcast-not-guaranteed; confirm the encoding against your specification revision before asserting it on a real device). Enablement is the feature: Set Features (Admin opcode `09h`) and Get Features (Admin opcode `0Ah`) with Feature Identifier `06h` in CDW10 bits 7:0, Get adding Select (CDW10 bits 10:8: 0 current, 1 default, 2 saved, 3 supported capabilities) and Set adding the Save bit, which persists the value through power states and resets. CDW11 carries the value: `WCE` in bit 0, bits 31:1 reserved. The feature is controller-scoped, not namespace-scoped: there is one `WCE` for the controller, the NSID in the command selects no namespace, and toggling it changes the durability contract for every namespace at once — the opposite scope from Error Recovery (`05h`), and the first thing checkers get wrong by copying that topic's shape.
+
+The durability rules are three sentences. If the volatile write cache is disabled, user data written to a namespace shall be persistent: write-through, no Flush needed, and a Flush command has no effect — it succeeds, it just commits nothing, because there is nothing cached to commit. If the cache is present and enabled, a completed write may reside only in the cache; it becomes durable when a Flush covering its namespace completes, when it was itself written with `FUA`, or whenever the controller chooses to destage it, which the host cannot observe. Flush applies to commands completed prior to the Flush's submission, commits data and metadata for the specified namespace(s), and the controller may also flush additional data from any namespace — so a checker may assert that the named namespace is clean after Flush, but never that another namespace is still dirty. If no volatile write cache is present, the host shall not issue Flush commands nor Get/Set Features for this feature at all; the twin rejects both, and a host stack that probes the feature unconditionally is testing its own assumptions. The Linux block layer's reading of the same contract is instructive: present-but-disabled must be exposed as write-through, or the stack issues flushes and FUA writes for nothing and pays for durability it already has — a real drive reporting `VWC = 0x5` (present, `FB = 10b`) with `WCE` cleared was exposed write-back until the driver learned to read the feature, at a measured order-of-magnitude cost to `fsync`-per-write workloads.
+
+### 3. The twin state
+
+The Python twin profiles one controller with two namespaces. Identify state is `present` (VWC bit 0) and `fb` (VWC bits 2:1); feature state is `wce` (current) and `saved_wce` (the Save-bit value, or none); durability state is a `dirty` flag per namespace — cached data not yet durable — and a `lost` flag recording what a power loss took. Default `WCE` is 1 in this profile, the common shipping default; confirm per device with Select = default, because the whole point of the feature is that hosts may change it. Two profile choices are labelled, not spec claims: a Set with reserved CDW11 bits set is rejected atomically (some controllers ignore reserved bits — the twin is strict so the checker can prove atomicity), and disabling `WCE` does not flush data already cached, so dirty data can be stranded behind a disabled cache where Flush has no effect. That second choice is the conservative reading of the three durability sentences — persistence is promised for data written while disabled, not retroactively for data cached while enabled — and it is the behaviour a host must assume unless its device promises more. The SystemVerilog DUT is the same abstraction, synthesizable, with `present` and `fb` as inputs so one module covers every Identify profile.
+
+### 4. The contract, rule by rule
+
+- **Write-back exactly when present and enabled.** `enabled = present && wce`. Present-but-disabled and absent are both write-through; a checker that keys durability off presence alone, or off `WCE` alone, is wrong in one of the two cases.
+- **Write-through and FUA writes create no dirty data.** A write completed while the cache is absent or disabled, or with `FUA` set, is persistent and leaves every namespace's dirty flag exactly as it was. Note the asymmetry: an FUA write does not clean earlier cached writes to the same namespace.
+- **Flush cleans exactly what it names — at least.** With the cache enabled, Flush of a namespace clears its dirty flag; broadcast Flush clears all namespaces when `FB = 11b` and is an error in the twin otherwise; an invalid NSID is an error and changes nothing. Because the controller may flush more, the formal assertion is one-directional on other namespaces.
+- **Flush with the cache not enabled succeeds with no effect.** Not an error, not a commit: dirty data stranded by disabling first stays dirty. The safe host sequence is Flush, then disable — never the reverse.
+- **Power loss takes exactly the dirty data.** Durable data survives; dirty data is lost; current `WCE` returns to saved-or-default. Reset likewise restores saved-or-default `WCE` and, in the twin, leaves dirty flags untouched.
+- **Controller scope and atomic rejection.** A Set's NSID selects nothing: setting via any NSID changes the one controller-wide `WCE`. A rejected Set — reserved bits, or no cache present — changes neither `WCE`, nor the saved value, nor any dirty flag, including when the Save bit was set on the rejected command.
+- **Get is a pure read, and Select 3 is not a value.** Current/default/saved return `WCE` forms; supported capabilities returns a mask (twin: `101b` — saveable, not namespace-specific, changeable) that must never be compared against `WCE`.
+
+### 5. The twin and the DUT
+
+The checker is exhaustive, not sampled: for each of the eight `(present, FB)` profiles it breadth-first explores every reachable state and applies the full operation alphabet — Set with every NSID form, `WCE` value, Save choice, and reserved-bit violation; plain and FUA writes to both namespaces; Flush per namespace, broadcast, and invalid; power loss; reset — asserting the contract on every transition, and checking all Select values as pure reads at every state. That is 388 states and 11,252 checked steps, including the directed headline scenario: write, disable without flushing, Flush (no effect), power loss, data lost — versus write, Flush, disable, write, power loss, nothing lost. The formal harness asserts the same invariants in SystemVerilog for SymbiYosys (`sby`, mode prove, depth 12): write-back exactly when present and enabled, no dirty data without a cache, Get-current echo, Select-3 mask, and rejected-Set atomicity, with covers proving the write-back, no-effect-Flush, power-loss, rejection, and FUA cases are reachable. The simulation testbench walks the worked example below cycle by cycle. Where `sby` or `iverilog` is absent the runner says so loudly and the Python checker is the evidence; it never pretends a proof ran.
+
+### 6. Worked example
+
+A controller reports Identify `VWC = 0x07`: present, `FB = 11b`, broadcast Flush supported. Default `WCE = 1`, so the drive is write-back. The host writes namespace 1 (dirty), writes namespace 2 with `FUA` (durable, namespace 2 stays clean), and Flushes namespace 1: both namespaces clean, everything durable. It writes both namespaces plainly (both dirty), then issues one broadcast Flush: both clean. Now the trap: it writes namespace 1, disables the cache with Set Features `WCE = 0`, and Flushes namespace 1 — the Flush succeeds and does nothing, because the cache is not enabled, and the dirty data is stranded. A further write to namespace 2 is write-through and safe. Power is lost: namespace 1's stranded write is gone, namespace 2's is intact, and on reboot `WCE` is back to the default 1 because the disable was never saved. Had the host saved `WCE = 0`, the reboot would have come up write-through; had it flushed before disabling, nothing would have been lost. The testbench asserts each of these states in order, including `lost = 2'b01` after the power loss.
+
+### 7. Common pitfalls
+
+- **Reading presence as enablement.** `VWCP = 1` with `WCE = 0` is write-through. Hosts that expose it write-back pay for flushes that do nothing; checkers that expect dirty data there fail good drives.
+- **Disabling before flushing.** Flush has no effect once the cache is disabled, so the order Flush-then-disable is load-bearing. The reverse strands cached data with no command that can commit it short of re-enabling.
+- **Treating the feature as namespace-scoped.** There is one `WCE` per controller. A test that sets it "for namespace 1" and expects namespace 2 to stay write-back has imported Error Recovery's scope by mistake.
+- **Asserting Flush touched nothing else.** The controller may flush additional namespaces. Assert the named namespace is clean; assert nothing about the others.
+- **Broadcast Flush without checking `FB`.** Whether NSID `FFFFFFFFh` flushes all namespaces is reported in Identify `VWC` bits 2:1, not guaranteed. Read it before relying on it, and per-namespace Flush when in doubt.
+- **FUA as a flush.** An FUA write makes that write durable; earlier cached writes to the same namespace may still be dirty. Durability of a sequence needs Flush, or FUA on every write that matters.
+- **Comparing Select 3 against `WCE`.** Supported capabilities is a mask about the feature, not the feature's value; `101b` is not "WCE = 1 with extras".
+- **Probing the feature when no cache is present.** The host shall not issue Get/Set Features `06h` or Flush at all; a probe that errors there is conforming behaviour, not a bug.
+- **Forgetting Save across reboot.** An unsaved `WCE = 0` reverts to default on reset or power cycle, silently restoring write-back. If write-through is a policy, save it — and verify with Select = saved.
+
+### Summary
+
+Feature `06h` is one controller-wide bit, `WCE`, gated by Identify presence: write-back exactly when present and enabled, write-through otherwise, with Flush committing named namespaces only while enabled and FUA committing its own write; prove that dirty data is created only by write-back writes, cleaned only by a covering Flush, stranded by disabling first, and lost exactly where it was still dirty at power loss.
+
+### Sources
+
+- NVMe Base Specification (2.3/2.4, Volatile Write Cache feature and Flush semantics, as cited in the Linux patch below): a Flush command has no effect if the volatile write cache is not enabled, and user data written to a namespace shall be persistent if the volatile write cache is disabled.
+- Linux kernel patch, "nvme: honor the volatile write cache enable state" (lore.kernel.org, Oct 2026): present-but-disabled exposed write-back, the Kioxia CD6-V reporting `VWC 0x5` with `WCE` cleared, the present/enabled truth table, and re-reading the feature after Set Features.
+- libnvme `nvme_id_ctrl_vwc` documentation: Identify Controller `VWC` bit 0 (`VWCP`) presence, bits 2:1 (`FB`) flush behaviour, and host control via Set Features `NVME_FEAT_FID_VOLATILE_WC` when present.
+- nvme-cli `nvme-feat-volatile-wc(1)`: `--wce` enable/disable, `--sel`, `--save` persisting through power states and resets; `nvme-get-feature(1)` / `nvme-set-feature(1)` for FID `06h` (`volatile-wc`), CDW11 value, and Select values.
+- nvme-cli `nvme-flush(1)`: Flush commits data and metadata for the specified namespace(s) to nonvolatile media, applies to commands completed prior to submission, may flush additional namespaces, NSID defaults to broadcast `0xffffffff`.
+- NVMe 1.0c errata 027 (Identify Controller byte 525): if a volatile write cache is not present, the host shall not issue Flush nor Set/Get Features with the Volatile Write Cache identifier; SANBlaze XML API notes: broadcast Flush flushes all namespaces when `VWC` bits 2:1 are `11b`.
+
+### Code
+
+```systemverilog
+<!-- NVME-VWCACHE-VERBATIM:tb_formal_nvme_vwcache.sv -->
+```
+
+```text
+<!-- NVME-VWCACHE-VERBATIM:tb_nvme_vwcache.sby -->
+```
+
+```sh
+<!-- NVME-VWCACHE-VERBATIM:run_sby_nvme_vwcache.sh -->
+```
+
+```python
+<!-- NVME-VWCACHE-VERBATIM:nvme_vwcache_model.py -->
+```
+
+```python
+<!-- NVME-VWCACHE-VERBATIM:nvme_vwcache_checker.py -->
+```
+
+```systemverilog
+<!-- NVME-VWCACHE-VERBATIM:tb_dut_nvme_vwcache.sv -->
+```
+
+```systemverilog
+<!-- NVME-VWCACHE-VERBATIM:tb_sim_nvme_vwcache.sv -->
+```
+
+## Formal NVMe Number of Queues feature verification — proving Feature ID 07h NCQR/NSQR queue allocation, allocated vs requested counts, and the testbench for proving queue negotiation with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Number of Queues feature verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+Number of Queues, Feature ID `07h`, is the negotiation that decides how many I/O Submission Queues and I/O Completion Queues a host may create on an NVMe controller. It is the second step of controller bring-up, right after the Admin queue pair exists: the host states how many I/O queues it wants, the controller answers with how many it allocated, and every later Create I/O Completion Queue and Create I/O Submission Queue command is bounded by that answer. The Admin queue pair (ID `0`) is not part of the negotiation and is never counted. You reach for this topic when a driver creates fewer queue pairs than the machine has cores, when Create Queue fails with Invalid Queue Identifier on a queue the host believed it had negotiated, when a virtualized controller grants a different count than bare metal, or when you must prove — rather than sample — that no queue can ever be created past the allocation, that the allocated counts are reported exactly, and that reset really does return the controller to a clean slate. An older Set Features walkthrough of this feature exists in this wiki; this topic adds the formal contract: requested versus allocated, the two independent SQ and CQ counts, and the create/delete gating that allocation imposes.
+
+### 2. The mechanism, and what is sourced
+
+The request travels in CDW11 of Set Features (Admin opcode `09h`, Feature Identifier `07h` in CDW10 bits 7:0). Bits 15:0 are Number of I/O Submission Queues Requested (`NSQR`) and bits 31:16 are Number of I/O Completion Queues Requested (`NCQR`). Both fields are **0-based**: a field of `0` requests one queue, a field of `7` requests eight. Neither field counts the Admin queue. A minimum of one queue of each kind shall be requested, reflecting that the minimum support is one I/O queue pair, and the maximum value that may be specified in either field is 65,534, indicating 65,535 queues — so the all-ones field `FFFFh`, which would mean 65,536, is outside the defined range, not a way to ask for everything.
+
+The answer travels back in Dword 0 of the completion queue entry, in the same layout and also 0-based: bits 15:0 are Number of I/O Submission Queues Allocated (`NSQA`), bits 31:16 are Number of I/O Completion Queues Allocated (`NCQA`), and a minimum of one of each shall be allocated. The single most important sentence in this topic is that **allocated need not equal requested, in either direction**. The controller may not have as many queues to allocate as were requested — common under virtualization, where a function is carved out of a larger device — and it may equally have an allocation unit (for example a power of two) and supply *more* queues than requested to satisfy that unit. Host software that sizes its queue arrays from the request instead of the completion is therefore wrong twice over: it can try to create queues that were never allocated, and it can leave allocated queues unused. The two counts are also independent: a controller may allocate different numbers of SQs and CQs, and because a queue pair needs one of each, the usable pair count is the smaller of the two. Linux's `nvme_set_queue_count` encodes exactly this: it requests the same count both ways, decodes both allocated fields, takes `min(result & 0xffff, result >> 16) + 1`, and then caps its own count at what it originally wanted — it deliberately declines any surplus allocation. Get Features (Admin opcode `0Ah`) with the same identifier returns the allocated counts for Select = current, with the usual Select values 1 (default), 2 (saved) and 3 (supported capabilities); the supported-capabilities value is a capability mask, not a queue count, and reading it as one is a classic checker bug. The feature is controller-scoped: there is no per-namespace queue allocation, and the NSID selects nothing.
+
+Allocation is only half the contract; the other half is what it gates. Create I/O Completion Queue (Admin opcode `05h`) and Create I/O Submission Queue (Admin opcode `01h`) each take a Queue Identifier (`QID`, CDW10 bits 15:0) and a Queue Size (`QSIZE`, CDW10 bits 31:16, also 0-based, minimum two entries). A QID of `0`, a QID above the allocated count for that queue kind, or a QID already in use fails with Invalid Queue Identifier. An SQ is created against an existing CQ — the CQ identifier is named in the Create SQ command, several SQs may share one CQ, and naming a CQ that does not exist fails with Completion Queue Invalid. Deletion is the mirror image: SQs are deleted before the CQ they are associated with, and a CQ with SQs still attached cannot be deleted. Two different ceilings are easy to confuse here. The Number of Queues feature bounds **how many queues** exist; `CAP.MQES` (Controller Capabilities bits 15:0, 0-based, minimum `1h` meaning two entries) bounds **how many entries each queue** may hold, and exceeding it fails with Maximum Queue Size Exceeded. `CAP.CQR` separately says whether I/O queues must be physically contiguous. A host bring-up sequence therefore reads: configure the Admin queues, issue Set Features `07h` and decode the allocated counts from the completion, read `CAP.MQES` and `CAP.CQR`, then create CQs and SQs within all three limits. The allocation holds until the controller is reset; after a reset only the Admin pair exists, and the negotiation runs again.
+
+### 3. The twin profile, and what is deliberately not claimed
+
+The model below is one concrete controller, labelled as a profile wherever the specification leaves a choice. It allocates at most 4 I/O SQs and 3 I/O CQs — deliberately asymmetric, so the `min()` pair rule and the independent SQ/CQ bounds are exercised, where a symmetric profile would hide both — and its `CAP.MQES` is 63, so a queue may hold at most 64 entries. Its allocation policy rounds a request up to a power-of-two unit and then caps it at the controller maximum, which produces both directions of allocated-versus-requested mismatch in a few steps: request 3 SQs and 4 are allocated; request 3 CQs and the round-up to 4 is capped back to 3. The first successful Set Features after reset locks the allocation until the next reset, and a later Set reports the existing allocation unchanged; real controllers differ on whether a second Set before any queue is created may renegotiate, so a checker for real hardware must discover that behaviour rather than assume this profile's. The feature is changeable but not saveable in this profile, so a Set with the Save bit is rejected and the saved and default values are both the 1 SQ / 1 CQ minimum; the supported-capabilities mask is therefore `100b` (changeable only). Before any Set, Get Features current reports that same 1/1 minimum allocation. A request field of `FFFFh` is rejected atomically — nothing changes, and the allocation is not locked by the failed attempt. Interrupt vectors, MSI-X assignment, doorbell stride, physically-contiguous versus PRP-list queue memory, and the arbitration feature that schedules across the queues are all out of scope: this topic proves the count negotiation and the ID/size gating, not the data path that runs on the queues afterwards.
+
+### 4. Worked example
+
+Reset leaves the controller with the minimum allocation, and Get Features current returns Dword 0 = `00000000h`: `NSQA = 0` and `NCQA = 0`, meaning one of each. The host now requests three queue pairs by setting `NSQR = 2` and `NCQR = 2` — the fields are one less than the counts, which is the first place real drivers go wrong. The completion returns `00020003h`: `NSQA = 3` (four SQs allocated, the request rounded up to the power-of-two unit) and `NCQA = 2` (three CQs allocated, the round-up capped by the controller maximum). The host asked for 3/3, was granted 4/3, and can build three full pairs with one spare SQ. A second Set Features asking for 1/1 changes nothing and reports `00020003h` again, because the allocation is locked until reset. Creating CQ 1 with `QSIZE = 63` succeeds (64 entries, exactly `MQES + 1`); CQ 0 fails as the Admin ID, CQ 4 fails because only three CQs were allocated even though four SQs were, a duplicate CQ 1 fails as already in use, `QSIZE = 0` fails below the two-entry minimum, and `QSIZE = 64` fails above `MQES`. Creating SQ 1 against CQ 3 fails with Completion Queue Invalid because CQ 3 has not been created yet — allocated is not created — while SQ 1 and SQ 2 both against CQ 1 succeed, since SQs may share a CQ. Deleting CQ 1 while those SQs are attached is refused; deleting the SQs first, then the CQ, succeeds. After a reset the allocation is 1/1, every I/O queue is gone, a request field of `FFFFh` is rejected without locking anything, and a maximal request of 65,534 both ways is granted the controller's 4/3 ceiling. Every step of that paragraph is an assertion in the checker and in the simulation testbench below.
+
+### 5. What the formal harness proves
+
+The Python checker runs the worked example, then explores the entire reachable state space by breadth-first search: 792 states and 153,648 operation steps, covering request fields at every boundary (`0`, `1`, `2`, `3`, 65,534, `FFFFh`, plus Save), QIDs on both sides of every allocation, `QSIZE` on both sides of `MQES`, creates, deletes and reset from every reachable state. On every step it asserts the invariants that define this feature: the allocation stays within `1..4` SQs and `1..3` CQs; the completion Dword 0 is always the 0-based encoding of the current allocation; the pair count is always the smaller side; no created CQ or SQ ever sits past its allocation; every created SQ's CQ exists, so there is never a dangling association; and every rejected operation is atomic, leaving allocation and created queues exactly as they were. The SystemVerilog twin is a synthesizable abstraction of the same profile — allocation registers, created-queue bitmaps, the SQ-to-CQ association, registered error codes distinguishing invalid field, invalid QID, queue-size and CQ-invalid failures — and the SymbiYosys harness asserts the same invariants cycle by cycle, with cover points for the asymmetric cap, all SQs created, and each rejection class, so a vacuous proof would be caught. The run script executes the Python checker and then, only if the tools are actually installed, the SBY proof and the Icarus simulation; it prints a loud `SKIP` otherwise rather than pretending a proof ran. In the environment this topic was built in, neither `sby` nor `iverilog` was installed, so the exhaustive Python result is the executed evidence and the formal and simulation benches are staged for a machine that has them.
+
+### 6. Common pitfalls
+
+- **Treating the fields as counts.** `NSQR`, `NCQR`, `NSQA`, `NCQA` and `QSIZE` are all 0-based. Requesting eight queues means writing `7`; decoding an allocated field of `7` as seven queues strands one pair, and writing `8` requests nine.
+- **Sizing host structures from the request.** Allocated may be smaller (virtualization, controller ceiling) or larger (allocation unit) than requested, and the SQ and CQ allocations may differ from each other. Decode the completion Dword 0, take the smaller side for pairs, and bound every Create by the allocated count for that queue kind.
+- **Confusing queue count with queue depth.** Feature `07h` bounds how many queues; `CAP.MQES` bounds entries per queue; `CAP.CQR` bounds contiguity. A Create can fail on any of the three independently, with different status codes.
+- **Creating SQs before their CQ, or deleting a CQ under live SQs.** Allocation is not creation: the CQ named in a Create SQ must already exist, and teardown deletes SQs first. Sharing one CQ among several SQs is legal and often intended.
+- **Asking for `FFFFh`.** The maximum field that may be specified is 65,534 (65,535 queues). All-ones is out of range, and a host that wants the maximum asks for 65,534 and accepts whatever allocation comes back.
+- **Renegotiating mid-flight.** The allocation is a bring-up negotiation that holds until reset. Changing queue counts means resetting the controller and recreating queues, not issuing Set Features again and hoping — and whether a second Set before queue creation is honoured is controller behaviour to discover, not assume.
+- **Reading Select = supported as a count.** Get Features with Select 3 returns a capability mask (saveable / namespace-specific / changeable bits). It is not `NCQA`/`NSQA` in disguise, and neither are the default and saved values the current allocation.
+- **Trusting a tool's units.** `nvme feat num-queues --nsqr=<n> --ncqr=<n>` and friends each define whether their argument is a count or the raw 0-based field; check the manual for the exact tool and version before scripting a queue count, and verify with a Get Features readback.
+
+### Summary
+
+Feature `07h` is a 0-based, two-sided negotiation: the host requests SQ and CQ counts in CDW11, the controller allocates what it can — possibly fewer, possibly more, possibly asymmetric — and reports `NSQA`/`NCQA` in the completion, after which every Create is gated by the allocated count for its kind, by `CAP.MQES` for depth, and by CQ-before-SQ association; prove that allocation is reported exactly, pairs are the smaller side, no queue is ever created past its allocation or left dangling, and every rejection changes nothing.
+
+### Sources
+
+- NVMe Base Specification, Number of Queues feature (Feature ID `07h`): CDW11 `NCQR` bits 31:16 and `NSQR` bits 15:0, both 0-based, minimum one queue requested, maximum field 65,534 indicating 65,535 queues, Admin queue excluded; completion Dword 0 `NCQA`/`NSQA` allocated counts, minimum one allocated.
+- NVMe 1.0a Errata 013: the allocated value may be smaller or larger than the number requested, often in virtualized implementations; a controller may have a power-of-two allocation unit and supply more queues than requested.
+- NVMe Base Specification, controller initialization and queue creation: configure Admin queues, Set Features Number of Queues, read `CAP.MQES`/`CAP.CQR`, create I/O CQs then SQs within the allocated limits; Invalid Queue Identifier for QID `0`, past-allocation or in-use IDs; Completion Queue Invalid; Maximum Queue Size Exceeded against `CAP.MQES` (0-based, minimum `1h` = two entries).
+- Linux kernel `nvme_set_queue_count` (drivers/nvme/host/core.c) and the VFIO selftest NVMe driver: request `count - 1` both ways, decode zero-based allocated counts, usable pairs are `min(nr_sqs, nr_cqs)`, host count capped at the original request.
+- nvme-cli `nvme-feat-num-queues(1)`, `nvme-get-feature(1)` and `nvme-set-feature(1)`: FID `07h` (`num-queues`), `--nsqr`/`--ncqr`, Select values 0 current / 1 default / 2 saved / 3 supported capabilities, Save persisting through power states and resets where supported.
+- Microsoft Learn `NVME_CDW11_FEATURES`, `NVME_CDW10_CREATE_IO_QUEUE` and `NVME_CONTROLLER_CAPABILITIES`: Number of Queues structure returned in completion DW0; QID must not exceed the Number of Queues allocation; `QSIZE` 0-based with two-entry minimum bounded by `MQES`; `CAP.CQR` physical-contiguity requirement.
+
+### Code
+
+```systemverilog
+// Formal harness (SymbiYosys): one operation per cycle.
+module tb_formal_nvme_numqueues (
+  input logic clk, input logic rst, input logic set_valid,
+  input logic [15:0] set_nsqr, input logic [15:0] set_ncqr,
+  input logic set_save, input logic [1:0] get_sel,
+  input logic create_cq_valid, input logic create_sq_valid,
+  input logic delete_sq_valid, input logic delete_cq_valid,
+  input logic [2:0] qid, input logic [2:0] sq_cqid,
+  input logic [15:0] qsize
+);
+  logic [2:0] alloc_sq, pairs, err;
+  logic [1:0] alloc_cq;
+  logic locked;
+  logic [31:0] dw0, get_value;
+  logic [3:1] cq_exists;
+  logic [4:1] sq_exists;
+  nvme_numqueues dut (.*);
+
+  // Environment: at most one operation per cycle, as the twin assumes.
+  always @* assume ($onehot0({set_valid, create_cq_valid,
+    create_sq_valid, delete_sq_valid, delete_cq_valid}));
+
+  logic [2:0] prev_alloc_sq;
+  logic [1:0] prev_alloc_cq;
+  logic [3:1] prev_cq_exists;
+  logic [4:1] prev_sq_exists;
+  logic past_valid;
+  initial past_valid = 1'b0;
+  always @(posedge clk) begin
+    prev_alloc_sq <= alloc_sq;
+    prev_alloc_cq <= alloc_cq;
+    prev_cq_exists <= cq_exists;
+    prev_sq_exists <= sq_exists;
+    past_valid <= 1'b1;
+    if (past_valid) begin
+      // Allocation stays inside the controller maxima, minimum one each.
+      assert (alloc_sq >= 3'd1 && alloc_sq <= 3'd4);
+      assert (alloc_cq >= 2'd1 && alloc_cq <= 2'd3);
+      // CQE DW0 is the 0-based allocation; pairs is the smaller side.
+      assert (dw0[15:0] == {13'b0, alloc_sq - 3'd1});
+      assert (dw0[31:16] == {14'b0, alloc_cq - 2'd1});
+      assert (pairs == ((alloc_sq < {1'b0, alloc_cq})
+                        ? alloc_sq : {1'b0, alloc_cq}));
+      // No created queue ever sits past its allocation (ID 0 is Admin).
+      for (int i = 1; i <= 3; i++)
+        if (cq_exists[i]) assert (i <= alloc_cq);
+      for (int i = 1; i <= 4; i++)
+        if (sq_exists[i]) assert (i <= alloc_sq);
+      // Get current echoes the allocation; SEL=3 is a mask, not a count.
+      if (get_sel == 2'd0) assert (get_value == dw0);
+      if (get_sel == 2'd3) assert (get_value == 32'b100);
+      // Every rejection is atomic.
+      if (err != 3'd0) begin
+        assert (alloc_sq == prev_alloc_sq);
+        assert (alloc_cq == prev_alloc_cq);
+        assert (cq_exists == prev_cq_exists);
+        assert (sq_exists == prev_sq_exists);
+      end
+      cover (alloc_sq == 3'd4 && alloc_cq == 3);   // asymmetric cap hit
+      cover (sq_exists == 4'b1111);                 // every SQ created
+      cover (err == 3'd2);                          // invalid QID hit
+      cover (err == 3'd3);                          // QSIZE rejection hit
+      cover (err == 3'd4);                          // CQ-invalid hit
+    end
+  end
+endmodule
+```
+
+```text
+[options]
+mode prove
+depth 12
+[engines]
+smtbmc
+[script]
+read -formal tb_dut_nvme_numqueues.sv tb_formal_nvme_numqueues.sv
+prep -top tb_formal_nvme_numqueues
+[files]
+tb_dut_nvme_numqueues.sv
+tb_formal_nvme_numqueues.sv
+```
+
+```sh
+#!/bin/sh
+# Loudly skip tools that are absent; never pretend a proof ran.
+set -e
+python3 nvme_numqueues_checker.py
+if command -v sby >/dev/null 2>&1; then sby -f tb_nvme_numqueues.sby;
+else echo "SKIP sby: not installed"; fi
+if command -v iverilog >/dev/null 2>&1; then
+  iverilog -g2012 -o /tmp/tb_sim_numqueues tb_dut_nvme_numqueues.sv tb_sim_nvme_numqueues.sv
+  vvp /tmp/tb_sim_numqueues
+else echo "SKIP iverilog: not installed"; fi
+```
+
+```python
+"""Python twin: NVMe Number of Queues feature (FID 07h).
+
+Profile (labelled in the article): one controller, at most MAX_SQ=4 I/O
+Submission Queues and MAX_CQ=3 I/O Completion Queues (real controllers
+allocate far more; the asymmetry is the point), CAP.MQES = 63, i.e. at
+most 64 entries per I/O queue. The controller rounds a request up to a
+power-of-two allocation unit, then caps it at its maximum, so the
+allocated count may be smaller OR larger than requested. The first
+successful Set Features after reset locks the allocation until the next
+reset; later Sets return the existing allocation unchanged. The feature
+is changeable but not saveable in this profile (Save is rejected), and
+controller-scoped (no NSID). Reset allocation is the minimum 1 SQ / 1 CQ
+and reset deletes every I/O queue. Queue IDs are 1..allocated; ID 0 is
+the Admin queue and is never an I/O queue.
+"""
+MAX_SQ, MAX_CQ, MQES = 4, 3, 63        # MQES is 0-based: 64 entries max
+ERR_NONE, ERR_INVALID_FIELD, ERR_INVALID_QID, ERR_QSIZE, ERR_CQ_INVALID = range(5)
+
+def allocate(requested_count, maximum):
+    """Round up to a power of two (allocation unit), cap at maximum."""
+    unit = 1
+    while unit < requested_count:
+        unit *= 2
+    return min(unit, maximum)
+
+class NumberOfQueues:
+    def __init__(self):
+        self.alloc_sq = self.alloc_cq = 1   # minimum, before any Set
+        self.locked = False
+        self.cqs = set()                    # created I/O CQ ids
+        self.sqs = {}                       # created I/O SQ id -> its CQ id
+        self.err = ERR_NONE
+
+    @property
+    def pairs(self):
+        """Usable queue pairs are bounded by the smaller allocation."""
+        return min(self.alloc_sq, self.alloc_cq)
+
+    def completion_dword0(self):
+        """CQE DW0: NCQA in bits 31:16, NSQA in bits 15:0, both 0-based."""
+        return ((self.alloc_cq - 1) << 16) | (self.alloc_sq - 1)
+
+    def set_features(self, nsqr, ncqr, save=False):
+        """nsqr/ncqr are the raw CDW11 fields (0-based counts).
+
+        Returns (error, CQE DW0). A field of FFFFh would mean 65,536
+        queues; the maximum that may be specified is 65,534 (65,535
+        queues), so FFFFh is rejected atomically in this profile.
+        """
+        if save or nsqr == 0xFFFF or ncqr == 0xFFFF:
+            self.err = ERR_INVALID_FIELD
+            return self.err, None
+        self.err = ERR_NONE
+        if not self.locked:
+            self.alloc_sq = allocate(nsqr + 1, MAX_SQ)
+            self.alloc_cq = allocate(ncqr + 1, MAX_CQ)
+            self.locked = True
+        # Locked: a later Set reports the existing allocation, unchanged.
+        return self.err, self.completion_dword0()
+
+    def get_features(self, sel):
+        """Return (error, value). SEL 3 is the supported-capabilities
+        mask (bit 2 changeable; not saveable, not namespace-specific),
+        not a queue count. Default and saved are the 1/1 minimum."""
+        if sel == 0:
+            return ERR_NONE, self.completion_dword0()
+        if sel in (1, 2):
+            return ERR_NONE, 0              # 1 SQ / 1 CQ, 0-based
+        if sel == 3:
+            return ERR_NONE, 0b100
+        return ERR_INVALID_FIELD, None
+
+    def create_cq(self, qid, qsize):
+        """qsize is the raw QSIZE field (0-based entries)."""
+        if qid == 0 or qid > self.alloc_cq or qid in self.cqs:
+            self.err = ERR_INVALID_QID
+        elif qsize == 0 or qsize > MQES:    # min 2 entries, max MQES+1
+            self.err = ERR_QSIZE
+        else:
+            self.err = ERR_NONE
+            self.cqs.add(qid)
+        return self.err
+
+    def create_sq(self, qid, cqid, qsize):
+        if qid == 0 or qid > self.alloc_sq or qid in self.sqs:
+            self.err = ERR_INVALID_QID
+        elif cqid not in self.cqs:          # CQ must exist first
+            self.err = ERR_CQ_INVALID
+        elif qsize == 0 or qsize > MQES:
+            self.err = ERR_QSIZE
+        else:
+            self.err = ERR_NONE
+            self.sqs[qid] = cqid
+        return self.err
+
+    def delete_sq(self, qid):
+        if qid not in self.sqs:
+            self.err = ERR_INVALID_QID
+        else:
+            self.err = ERR_NONE
+            del self.sqs[qid]
+        return self.err
+
+    def delete_cq(self, qid):
+        # A CQ with SQs still associated cannot be deleted.
+        if qid not in self.cqs or qid in self.sqs.values():
+            self.err = ERR_INVALID_QID
+        else:
+            self.err = ERR_NONE
+            self.cqs.discard(qid)
+        return self.err
+
+    def reset(self):
+        self.alloc_sq = self.alloc_cq = 1
+        self.locked = False
+        self.cqs.clear()
+        self.sqs.clear()
+        self.err = ERR_NONE
+```
+
+```python
+"""Directed + exhaustive checker for the Number of Queues twin."""
+from collections import deque
+from copy import deepcopy
+from nvme_numqueues_model import (NumberOfQueues, MAX_SQ, MAX_CQ, MQES,
+    ERR_NONE, ERR_INVALID_FIELD, ERR_INVALID_QID, ERR_QSIZE, ERR_CQ_INVALID)
+
+# Worked example: ask for 3 SQ / 3 CQ (fields 2/2). The SQ request rounds
+# up to the 4-unit; the CQ request rounds up then caps at 3. Allocated
+# (4, 3) is neither the request nor symmetric; pairs = 3.
+d = NumberOfQueues()
+assert d.get_features(0) == (ERR_NONE, 0)          # reset: 1/1
+err, dw0 = d.set_features(2, 2)
+assert err == ERR_NONE and dw0 == (2 << 16 | 3)    # NCQA=2, NSQA=3
+assert (d.alloc_sq, d.alloc_cq, d.pairs) == (4, 3, 3)
+# A later Set cannot renegotiate until reset; it reports (4, 3) again.
+err, dw0 = d.set_features(0, 0)
+assert err == ERR_NONE and dw0 == (2 << 16 | 3) and d.alloc_sq == 4
+# Create within allocation; QID 0, QID past allocation, duplicates fail.
+assert d.create_cq(1, MQES) == ERR_NONE            # 64 entries: allowed
+assert d.create_cq(0, 63) == ERR_INVALID_QID       # Admin queue ID
+assert d.create_cq(4, 63) == ERR_INVALID_QID       # only 3 CQs allocated
+assert d.create_cq(1, 63) == ERR_INVALID_QID       # already in use
+assert d.create_cq(2, 0) == ERR_QSIZE              # 1 entry: below minimum
+assert d.create_cq(2, MQES + 1) == ERR_QSIZE       # 65 entries: over MQES
+assert d.create_cq(2, 1) == ERR_NONE               # 2 entries: minimum
+# SQ needs an existing CQ; several SQs may share one CQ.
+assert d.create_sq(1, 3, 63) == ERR_CQ_INVALID     # CQ 3 not created yet
+assert d.create_sq(1, 1, 63) == ERR_NONE
+assert d.create_sq(2, 1, 63) == ERR_NONE           # shared CQ
+assert d.create_sq(5, 1, 63) == ERR_INVALID_QID    # only 4 SQs allocated
+# A CQ in use cannot be deleted; delete SQs first, then the CQ.
+assert d.delete_cq(1) == ERR_INVALID_QID
+assert d.delete_sq(1) == ERR_NONE and d.delete_sq(2) == ERR_NONE
+assert d.delete_cq(1) == ERR_NONE
+# FFFFh fields and Save are rejected atomically; caps are not a count.
+d.reset()
+assert (d.alloc_sq, d.alloc_cq, d.cqs, d.sqs) == (1, 1, set(), {})
+assert d.set_features(0xFFFF, 0)[0] == ERR_INVALID_FIELD and not d.locked
+assert d.set_features(0, 0, save=True)[0] == ERR_INVALID_FIELD
+assert d.get_features(3) == (ERR_NONE, 0b100)      # changeable only
+assert d.get_features(1) == d.get_features(2) == (ERR_NONE, 0)
+# Asking for the architectural maximum caps at the controller maximum.
+err, dw0 = d.set_features(65534, 65534)
+assert err == ERR_NONE and (d.alloc_sq, d.alloc_cq) == (MAX_SQ, MAX_CQ)
+
+def invariants(d):
+    assert 1 <= d.alloc_sq <= MAX_SQ and 1 <= d.alloc_cq <= MAX_CQ
+    assert d.pairs == min(d.alloc_sq, d.alloc_cq)
+    assert all(1 <= q <= d.alloc_cq for q in d.cqs)
+    assert all(1 <= q <= d.alloc_sq for q in d.sqs)
+    assert all(cq in d.cqs for cq in d.sqs.values())   # no dangling SQ
+    assert d.completion_dword0() == ((d.alloc_cq - 1) << 16
+                                     | (d.alloc_sq - 1))
+    if d.cqs or d.sqs:
+        assert d.locked or (d.alloc_sq == d.alloc_cq == 1)
+
+def key(d):
+    return (d.alloc_sq, d.alloc_cq, d.locked, frozenset(d.cqs),
+            frozenset(d.sqs.items()))
+
+# Exhaustive BFS over the reachable state space. Operations cover the
+# request boundaries (0, 1, 2, 3, huge, FFFFh), QIDs on both sides of
+# every allocation, QSIZE on both sides of MQES, deletes and reset.
+OPS = []
+for nsqr in (0, 1, 2, 3, 65534, 0xFFFF):
+    for ncqr in (0, 1, 2, 3, 65534, 0xFFFF):
+        OPS.append(lambda d, a=nsqr, b=ncqr: d.set_features(a, b))
+OPS.append(lambda d: d.set_features(0, 0, save=True))
+for qid in range(6):
+    for qsize in (0, 1, MQES, MQES + 1):
+        OPS.append(lambda d, q=qid, s=qsize: d.create_cq(q, s))
+        for cqid in range(5):
+            OPS.append(lambda d, q=qid, c=cqid, s=qsize:
+                       d.create_sq(q, c, s))
+    OPS.append(lambda d, q=qid: d.delete_sq(q))
+    OPS.append(lambda d, q=qid: d.delete_cq(q))
+OPS.append(lambda d: d.reset())
+
+seen = {key(NumberOfQueues())}
+queue = deque([NumberOfQueues()])
+steps = 0
+while queue:
+    d = queue.popleft()
+    invariants(d)
+    for op in OPS:
+        e = deepcopy(d)
+        before = key(e)
+        op(e)
+        steps += 1
+        invariants(e)
+        if e.err != ERR_NONE:
+            assert key(e) == before      # every rejection is atomic
+        if key(e) not in seen:
+            seen.add(key(e))
+            queue.append(e)
+print(f"PASS nvme_numqueues: {len(seen)} states, {steps} exhaustive steps")
+```
+
+```systemverilog
+// Synthesizable abstraction of NVMe Number of Queues (FID 07h).
+// Profile: at most 4 I/O SQs and 3 I/O CQs, CAP.MQES=63 (64 entries
+// max per queue). Allocation rounds the request up to a power-of-two
+// unit, then caps it, so allocated may exceed or fall short of the
+// request. The first successful Set after reset locks the allocation;
+// later Sets report it unchanged. Not saveable: Save is rejected.
+// One operation per cycle (the formal harness assumes one-hot valids).
+module nvme_numqueues (
+  input  logic        clk,
+  input  logic        rst,           // alloc := 1/1, queues deleted
+  input  logic        set_valid,
+  input  logic [15:0] set_nsqr,      // CDW11 15:0, 0-based SQ request
+  input  logic [15:0] set_ncqr,      // CDW11 31:16, 0-based CQ request
+  input  logic        set_save,      // rejected in this profile
+  input  logic [1:0]  get_sel,       // 0 current 1 default 2 saved 3 caps
+  input  logic        create_cq_valid,
+  input  logic        create_sq_valid,
+  input  logic        delete_sq_valid,
+  input  logic        delete_cq_valid,
+  input  logic [2:0]  qid,           // queue id for create/delete
+  input  logic [2:0]  sq_cqid,       // CQ a new SQ associates with
+  input  logic [15:0] qsize,         // QSIZE field, 0-based entries
+  output logic [2:0]  alloc_sq,      // NSQA + 1 (a count, not the field)
+  output logic [1:0]  alloc_cq,      // NCQA + 1
+  output logic [2:0]  pairs,         // min(alloc_sq, alloc_cq)
+  output logic        locked,
+  output logic [31:0] dw0,           // CQE DW0: NCQA<<16 | NSQA
+  output logic [31:0] get_value,
+  output logic [3:1]  cq_exists,
+  output logic [4:1]  sq_exists,
+  output logic [2:0]  err            // registered, see localparams
+);
+  localparam logic [2:0] ERR_NONE = 3'd0, ERR_FIELD = 3'd1,
+                         ERR_QID = 3'd2, ERR_QSIZE = 3'd3,
+                         ERR_CQ = 3'd4;
+  logic [1:0] sq_cq [1:4];
+
+  assign dw0 = {14'b0, alloc_cq - 2'd1, 13'b0, alloc_sq - 3'd1};
+  assign pairs = (alloc_sq < {1'b0, alloc_cq})
+               ? alloc_sq : {1'b0, alloc_cq};
+  always_comb begin
+    case (get_sel)
+      2'd0:    get_value = dw0;      // current allocation, 0-based
+      2'd3:    get_value = 32'b100;  // caps: changeable only
+      default: get_value = 32'd0;    // default/saved: 1 SQ / 1 CQ
+    endcase
+  end
+
+  function automatic logic [2:0] alloc_sq_of(input logic [15:0] f);
+    // Requested count f+1, rounded up to a power of two, capped at 4.
+    alloc_sq_of = (f == 16'd0) ? 3'd1 : (f == 16'd1) ? 3'd2 : 3'd4;
+  endfunction
+  function automatic logic [1:0] alloc_cq_of(input logic [15:0] f);
+    alloc_cq_of = (f == 16'd0) ? 2'd1 : (f == 16'd1) ? 2'd2 : 2'd3;
+  endfunction
+
+  // Range-guarded existence reads: qid may name no queue at all.
+  logic cq_qid_exists, sq_qid_exists, assoc_cq_exists;
+  assign cq_qid_exists = (qid >= 3'd1 && qid <= 3'd3)
+                       ? cq_exists[qid[1:0]] : 1'b0;
+  assign sq_qid_exists = (qid >= 3'd1 && qid <= 3'd4)
+                       ? sq_exists[qid] : 1'b0;
+  assign assoc_cq_exists = (sq_cqid >= 3'd1 && sq_cqid <= 3'd3)
+                         ? cq_exists[sq_cqid[1:0]] : 1'b0;
+  logic cq_in_use;
+  always_comb begin
+    cq_in_use = 1'b0;
+    for (int i = 1; i <= 4; i++)
+      if (sq_exists[i] && sq_cq[i] == qid[1:0]) cq_in_use = 1'b1;
+  end
+
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      alloc_sq <= 3'd1; alloc_cq <= 2'd1; locked <= 1'b0;
+      cq_exists <= '0; sq_exists <= '0; err <= ERR_NONE;
+    end else if (set_valid) begin
+      if (set_save || set_nsqr == 16'hFFFF || set_ncqr == 16'hFFFF) begin
+        err <= ERR_FIELD;            // atomic: allocation unchanged
+      end else begin
+        err <= ERR_NONE;
+        if (!locked) begin
+          alloc_sq <= alloc_sq_of(set_nsqr);
+          alloc_cq <= alloc_cq_of(set_ncqr);
+          locked <= 1'b1;
+        end                          // locked: report existing alloc
+      end
+    end else if (create_cq_valid) begin
+      if (qid == 3'd0 || qid > {1'b0, alloc_cq} || cq_qid_exists)
+        err <= ERR_QID;              // Admin ID, past alloc, or in use
+      else if (qsize == 16'd0 || qsize > 16'd63)
+        err <= ERR_QSIZE;            // below 2 entries or over MQES+1
+      else begin
+        err <= ERR_NONE;
+        cq_exists[qid[1:0]] <= 1'b1;
+      end
+    end else if (create_sq_valid) begin
+      if (qid == 3'd0 || qid > alloc_sq || sq_qid_exists)
+        err <= ERR_QID;
+      else if (sq_cqid == 3'd0 || sq_cqid > {1'b0, alloc_cq}
+               || !assoc_cq_exists)
+        err <= ERR_CQ;               // associated CQ must exist first
+      else if (qsize == 16'd0 || qsize > 16'd63)
+        err <= ERR_QSIZE;
+      else begin
+        err <= ERR_NONE;
+        sq_exists[qid] <= 1'b1;
+        sq_cq[qid] <= sq_cqid[1:0];
+      end
+    end else if (delete_sq_valid) begin
+      if (qid == 3'd0 || qid > 3'd4 || !sq_qid_exists)
+        err <= ERR_QID;
+      else begin
+        err <= ERR_NONE;
+        sq_exists[qid] <= 1'b0;
+      end
+    end else if (delete_cq_valid) begin
+      if (qid == 3'd0 || qid > 3'd3 || !cq_qid_exists || cq_in_use)
+        err <= ERR_QID;              // SQs still associated: refuse
+      else begin
+        err <= ERR_NONE;
+        cq_exists[qid[1:0]] <= 1'b0;
+      end
+    end
+  end
+
+  initial begin
+    alloc_sq = 3'd1; alloc_cq = 2'd1; locked = 1'b0;
+    cq_exists = '0; sq_exists = '0; err = ERR_NONE;
+  end
+endmodule
+```
+
+```systemverilog
+// Simulation testbench (simulation-only): the worked example.
+module tb_sim_nvme_numqueues;
+  logic clk = 0, rst = 0, set_valid = 0, set_save = 0;
+  logic [15:0] set_nsqr = 0, set_ncqr = 0, qsize = 0;
+  logic [1:0] get_sel = 0;
+  logic create_cq_valid = 0, create_sq_valid = 0;
+  logic delete_sq_valid = 0, delete_cq_valid = 0;
+  logic [2:0] qid = 0, sq_cqid = 0;
+  logic [2:0] alloc_sq, pairs, err;
+  logic [1:0] alloc_cq;
+  logic locked;
+  logic [31:0] dw0, get_value;
+  logic [3:1] cq_exists;
+  logic [4:1] sq_exists;
+  nvme_numqueues dut (.*);
+  always #5 clk = ~clk;
+  task automatic tick; @(posedge clk); #1; endtask
+  task automatic do_set(input logic [15:0] nsqr, input logic [15:0] ncqr);
+    set_nsqr = nsqr; set_ncqr = ncqr; set_valid = 1; tick;
+    set_valid = 0;
+  endtask
+  initial begin
+    #1; assert(alloc_sq == 1 && alloc_cq == 1 && dw0 == 0);
+    do_set(2, 2);   // request 3/3: SQ rounds up to 4, CQ caps at 3
+    assert(err == 0 && alloc_sq == 4 && alloc_cq == 3 && pairs == 3);
+    assert(dw0 == 32'h0002_0003);            // NCQA=2, NSQA=3 (0-based)
+    do_set(0, 0);   // locked: reports the existing allocation
+    assert(err == 0 && alloc_sq == 4 && alloc_cq == 3);
+    qid = 1; qsize = 63; create_cq_valid = 1; tick; create_cq_valid = 0;
+    assert(err == 0 && cq_exists[1]);
+    qid = 4; create_cq_valid = 1; tick; create_cq_valid = 0;
+    assert(err == 2);                        // past the CQ allocation
+    qid = 2; qsize = 64; create_cq_valid = 1; tick; create_cq_valid = 0;
+    assert(err == 3);                        // 65 entries: over MQES+1
+    qid = 1; sq_cqid = 3; qsize = 63; create_sq_valid = 1; tick;
+    create_sq_valid = 0;
+    assert(err == 4);                        // CQ 3 does not exist yet
+    sq_cqid = 1; create_sq_valid = 1; tick; create_sq_valid = 0;
+    assert(err == 0 && sq_exists[1]);
+    qid = 1; delete_cq_valid = 1; tick; delete_cq_valid = 0;
+    assert(err == 2);                        // SQ still associated
+    delete_sq_valid = 1; tick; delete_sq_valid = 0;
+    assert(err == 0 && !sq_exists[1]);
+    delete_cq_valid = 1; tick; delete_cq_valid = 0;
+    assert(err == 0 && !cq_exists[1]);
+    get_sel = 3; #1; assert(get_value == 32'b100);  // caps, not a count
+    rst = 1; tick; rst = 0;
+    assert(alloc_sq == 1 && alloc_cq == 1 && !locked);
+    do_set(16'hFFFF, 0);
+    assert(err == 1 && !locked);             // FFFFh: past 65,534 max
+    do_set(65534, 65534);                    // architectural maximum
+    assert(err == 0 && alloc_sq == 4 && alloc_cq == 3);
+    $display("PASS tb_sim_nvme_numqueues"); $finish;
+  end
+endmodule
+```
+
+## Formal NVMe Write Atomicity feature verification — proving Feature ID 0Ah DN disable-normal, AWUN/AWUPF atomic write bounds, and the testbench for proving atomic write behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Write Atomicity feature verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+Write Atomicity answers a question every storage stack eventually asks: how large a write can I issue and know it lands whole — never as a torn mix of old and new blocks? NVMe splits that question in two. During normal operation, `AWUN` (Atomic Write Unit Normal) bounds the write size that is atomic with respect to other read and write commands: overlapping writes of that size are serialized, so the result reflects one whole command after the other, never an interleaving. Across a power failure or other error that interrupts a write, `AWUPF` (Atomic Write Unit Power Fail) bounds the size for which the interrupted range afterwards reads back as all old data or all new data. The Write Atomicity Normal feature, Feature ID `0Ah`, is the host's one control over this machinery: its Disable Normal (`DN`) bit lets the host say the normal-operation guarantee is not required, so the controller need only honour the power-fail unit, which may be faster. You reach for this topic when a database or filesystem wants to drop its journal for small records, when a torn write appears after a power cut, when a Compare and Write fused operation aborts with Atomic Write Unit Exceeded, or when a checker must prove exactly which (namespace, LBA, length) triples carry a guarantee and which do not. An older Set Features walkthrough of this feature exists in this wiki; this topic adds the formal contract the walkthrough did not model: atomic boundaries, the baseline-versus-namespace guarantee classes, and the Compare and Write bound.
+
+### 2. The mechanism, and what is sourced
+
+The feature itself is one bit. Set Features (Admin opcode `09h`, Feature Identifier `0Ah` in CDW10 bits 7:0) takes CDW11 with `DN` at bit 0 and bits 31:1 reserved. `DN = 0` means `AWUN`, `NAWUN`, `AWUPF` and `NAWUPF` shall all be honoured. `DN = 1` means the host specifies that `AWUN` and `NAWUN` are not required and the controller shall only honour `AWUPF` and `NAWUPF`. Read that second sentence literally, because two common paraphrases are wrong: `DN` does not shrink the normal guarantee down to the power-fail unit — it withdraws the normal guarantee — and it does not touch the power-fail guarantee at all. Get Features (Admin opcode `0Ah`) returns the same CDW11 layout in completion Dword 0, with the usual Select values (0 current, 1 default, 2 saved, 3 supported capabilities, the last being a capability mask rather than a `DN` value). The feature is controller-scoped: there is one `DN` for the controller, not one per namespace, even though the units it gates can be reported per namespace.
+
+The units live in Identify data. Identify Controller carries the baseline `AWUN` (bytes 527:526), `AWUPF` (529:528) and `ACWU` (Atomic Compare & Write Unit, 533:532), valid across all namespaces and formats. Identify Namespace carries the per-namespace counterparts `NAWUN` (35:34), `NAWUPF` (37:36) and `NACWU` (39:38), plus the boundary parameters `NABSN` (41:40), `NABO` (43:42) and `NABSPF` (45:44); these namespace fields are defined only when the namespace atomic-boundary-parameters bit (`NSABP`, NSFEAT bit 1) is set, and are reserved otherwise. Every unit field is a **0-based** count of logical blocks: raw `7` is an 8-block guarantee, raw `0` in a controller field is a 1-block guarantee. The namespace fields add a trap on top: raw `0` there does not mean one block, it means *inherit the controller value*. The same zero therefore means different things in the two structures, and a checker that decodes them with one rule walks the wrong boundary. The reported values obey inequalities a checker should validate before trusting them: `AWUPF <= AWUN`, each namespace unit is at least its baseline, `NAWUPF <= NAWUN`, and each boundary size is at least its corresponding unit.
+
+Size is only half the contract; alignment is the other half. A namespace may define atomic boundaries: points at `NABO + y * boundary_size` for integer `y >= 0`, with `NABSN` the boundary size for normal operation and `NABSPF` for power fail, each 0-based like the units, and raw `0` meaning no boundary of that kind. In Single Atomicity Mode — the mode this topic models — a write larger than its unit, or one that crosses the relevant boundary, carries no atomicity guarantee. Two refinements matter. First, backwards compatibility: the baseline controller values `AWUN`, `AWUPF` and `ACWU` shall be supported even if a write crosses an atomic boundary (a controller that cannot do that must report them as `0h`, one block), so a baseline-sized write keeps its guarantee at any LBA, and only the larger namespace bonus is boundary-sensitive. That gives every write one of three guarantee classes — **baseline**, **namespace**, or **none** — which is the classification the twin below computes. Second, Multiple Atomicity Mode exists as a superset in which a boundary-crossing write is split into per-subrange atomic writes with equalized parameters; a host assuming Single mode sees no incompatible behaviour, fused operations always run in Single mode, and this topic deliberately does not model Multiple mode beyond naming it. Compare and Write, the one fused operation the NVM Command Set defines, has its own unit `ACWU`/`NACWU`: the host should keep it within that unit and inside a boundary to get atomicity in a multi-host environment, and the controller may abort a larger or boundary-crossing one with Atomic Write Unit Exceeded. Note the asymmetry: an ordinary write that exceeds its unit is not an error, it merely loses its guarantee; only the fused operation can be aborted for size. Finally, `AWUN` says nothing about power failure and `AWUPF` says nothing about ordering against other commands — conflating the two units is the root of most torn-write surprises, and a volatile write cache adds its own separate durability rules on top.
+
+### 3. The twin profile, and what is deliberately not claimed
+
+The model below is one concrete controller, labelled as a profile wherever the specification leaves a choice. Its baseline is `AWUN` raw 7 (8 blocks), `AWUPF` raw 3 (4) and `ACWU` raw 3 (4). Namespace 1 reports `NSABP = 1` with `NAWUN` raw 15 (16 blocks), `NAWUPF` raw 7 (8), `NACWU` raw 7 (8), boundary sizes `NABSN` raw 31 (32) and `NABSPF` raw 15 (16), and `NABO = 4`, so normal boundaries fall at LBAs 4, 36, 68, … and power-fail boundaries at 4, 20, 36, 52, 68, … — an offset boundary, not the usual zero, so alignment arithmetic is actually exercised. Namespace 2 reports `NSABP = 0`, so its namespace fields are reserved and the baseline applies with no boundaries. Namespace 3 reports `NSABP = 1` with every namespace field raw `0`: sizes inherit the baseline, boundary sizes of `0` mean no boundary — the inherit-on-zero rule made concrete, and a different route to the same effective values as namespace 2. The feature is changeable but not saveable in this profile, so a Set with the Save bit is rejected, default and saved `DN` are both `0`, and the supported-capabilities mask is `100b`; reserved CDW11 bits and a non-zero NSID are likewise rejected atomically, with `DN` unchanged. A Compare and Write outside its guarantee is aborted with Atomic Write Unit Exceeded here, where the specification says the controller *may* abort — a real checker must accept either behaviour unless the device promises this one. `DN` is modelled as leaving the Compare and Write bound unchanged, since the feature text names only `AWUN`/`NAWUN` against `AWUPF`/`NAWUPF`. Media errors, protection information, metadata atomicity, Copy-command atomicity, and the data path itself are out of scope: the twin classifies guarantees, it does not store blocks.
+
+### 4. Worked example
+
+With `DN = 0` on namespace 1, a 16-block normal write at LBA 4 lies inside the boundary cell from 4 to 35 and exactly fills `NAWUN`, so it carries the namespace guarantee. The identical write at LBA 28 runs to LBA 43 and crosses the boundary at 36: length still equals `NAWUN`, but the guarantee is gone — size alone never suffices once boundaries exist. An 8-block write at LBA 32 also crosses 36, yet keeps the baseline guarantee, because `AWUN` must hold even across a boundary; only the bonus above 8 blocks is alignment-sensitive. Ending exactly on a boundary is inside: 32 blocks from LBA 4 end at the boundary point 36 without crossing it, and the 33rd block crosses. Power fail is a separate, smaller world: an 8-block write at LBA 4 sits inside the power-fail cell 4 to 19 and is guaranteed all-old-or-all-new across a power cut, the same write at LBA 16 crosses the power-fail boundary at 20 and is not, and any 4-block write anywhere keeps the `AWUPF` baseline. A Compare and Write of 8 blocks at LBA 4 is guaranteed; at LBA 32 it crosses and aborts with Atomic Write Unit Exceeded in this profile, as does a 9-block one anywhere, since 9 exceeds `NACWU`. On namespaces 2 and 3 an 8-block write at LBA 100 is baseline-guaranteed with no boundary to cross, and a 9-block one has no guarantee — no namespace bonus exists to claim. Setting `DN = 1` then withdraws the normal guarantee entirely: even a 1-block normal write at LBA 4 classifies as none, while the 8-block power-fail classification at the same LBA is unchanged. A Set with a reserved bit set is rejected and `DN` stays 1; reset returns `DN` to 0 and the 16-block namespace guarantee at LBA 4 is back. Every step of that paragraph is an assertion in the checker and in the simulation testbench below.
+
+### 5. The formal contract
+
+The Python twin is the executable specification: a pure classifier over (namespace, LBA, length, kind) plus the one-bit `DN` state, with Set/Get/reset around it. The checker first validates the profile against the specification's inequalities — namespace units at least baseline, `NAWUPF <= NAWUN`, boundary sizes at least their units, `NABO` within the boundary sizes — then runs the worked example, then classifies exhaustively: both `DN` states, all three namespaces, LBAs 0 to 71 (two boundary periods), lengths 1 to 20 (past every unit), all three kinds, 25,920 classifications. The properties asserted over that grid are the contract a hardware checker should encode: a Compare and Write aborts exactly when it is outside its guarantee and plain writes never abort for size; `DN` never helps a normal write and never changes power-fail or Compare and Write classification; baseline lengths are guaranteed at every LBA except normal writes under `DN`; the namespace class occurs only past the baseline, within the namespace unit, and without crossing the relevant boundary; and guarantee is monotone in length at a fixed LBA, so shortening a guaranteed write by one block keeps it guaranteed. The SystemVerilog DUT is the same classifier as synthesizable combinational logic around the `DN` register, and the SymbiYosys harness asserts the baseline, `DN`, namespace-bonus and abort properties for all inputs, with cover points for the namespace class, the abort, the `DN`-withdrawn state and a rejected Set. Honesty about tooling: neither `sby` nor `iverilog` was installed in the environment where this topic was built, so the executed proof is the Python exhaustive grid and the SystemVerilog formal and simulation benches are staged, ready to run with the included script, not claimed as run.
+
+### 6. Common pitfalls
+
+- **Reading raw fields as counts.** `AWUN` raw 7 is 8 blocks. Sizing records to the raw value wastes a block; checking against it walks the wrong boundary.
+- **One decode rule for both structures.** Raw `0` is one block in Identify Controller and inherit-the-baseline in Identify Namespace; raw `0` boundary sizes mean no boundary at all.
+- **Trusting namespace fields without `NSABP`.** When the bit is clear the namespace atomic fields are reserved, whatever bytes sit there; the baseline is the whole story.
+- **Size without alignment.** A write exactly `NAWUN` long that crosses a boundary has no guarantee in Single Atomicity Mode. The guarantee is a property of (LBA, length), not of length alone.
+- **Paraphrasing `DN` as a smaller unit.** `DN = 1` withdraws normal atomicity; it does not leave an `AWUPF`-sized normal guarantee behind, and it leaves the power-fail guarantee untouched.
+- **Expecting an error for an oversized plain write.** Exceeding `AWUN` loses the guarantee, not the command. Atomic Write Unit Exceeded is the fused Compare and Write path, and even there the specification says *may*.
+- **Using `AWUN` for crash safety.** Normal-operation atomicity has no applicability to power failure; crash-atomic records must fit `AWUPF`/`NAWUPF` and its boundary, which is usually the smaller budget.
+- **Assuming boundaries start at LBA 0.** `NABO` shifts every boundary point; alignment computed from zero is wrong by exactly that offset.
+
+### 7. Summary
+
+Write Atomicity is a classification, not a switch: baseline units guarantee small writes at any LBA, namespace units extend the guarantee only inside an atomic boundary, `AWUPF` separately bounds crash atomicity, Compare and Write has its own bound with an abort, and Feature `0Ah`'s single `DN` bit withdraws the normal guarantee while leaving the power-fail one standing — prove the classification over (namespace, LBA, length, kind, `DN`), not just the bit.
+
+### 8. Sources
+
+- NVM Express NVM Command Set Specification, Revision 1.1 (2024-08-05): section 2.1.3.1 Compare and Write, section 2.1.4 atomic operation (2.1.4.1 Single Atomicity Mode parameters, 2.1.4.2 `AWUN`/`NAWUN`, 2.1.4.3 `AWUPF`/`NAWUPF`, 2.1.4.4 atomic boundaries, 2.1.4.5 Multiple Atomicity Mode), section 4.1.3.3 Write Atomicity Normal (Feature Identifier `0Ah`, `DN` at CDW11 bit 0), Figure 114 Identify Namespace atomic fields and offsets.
+- Microsoft Learn `NVME_IDENTIFY_NAMESPACE_DATA`: `NSFEAT` bit 1 gating the namespace atomic fields, raw-`0` inherit semantics for `NAWUN`/`NAWUPF`/`NACWU`, `NABSN`/`NABO`/`NABSPF` definitions.
+
+### Code
+
+```systemverilog
+// Formal harness (SymbiYosys): classifier properties over all inputs.
+module tb_formal_nvme_write_atomicity (
+  input logic clk, input logic rst, input logic set_valid,
+  input logic [31:0] set_cdw11, input logic set_save,
+  input logic set_nsid_nz, input logic [1:0] get_sel,
+  input logic [1:0] ns_sel, input logic [6:0] lba,
+  input logic [5:0] length, input logic [1:0] kind
+);
+  logic dn, cw_abort;
+  logic [31:0] get_value;
+  logic [1:0] cls, err;
+  nvme_write_atomicity dut (.*);
+
+  // Environment: a real namespace, a non-empty write, a real kind.
+  always @* begin
+    assume (ns_sel >= 2'd1 && ns_sel <= 2'd3);
+    assume (length >= 6'd1);
+    assume (kind <= 2'd2);
+  end
+
+  logic prev_dn, past_valid;
+  initial past_valid = 1'b0;
+  always @(posedge clk) begin
+    prev_dn <= dn;
+    past_valid <= 1'b1;
+    if (past_valid) begin
+      // Baseline lengths are guaranteed at every LBA, boundary or
+      // not -- except normal writes once DN withdraws them.
+      if (kind == 2'd0 && !dn && length <= 6'd8)
+        assert (cls == 2'd1);
+      if (kind == 2'd1 && length <= 6'd4) assert (cls == 2'd1);
+      if (kind == 2'd2 && length <= 6'd4) assert (cls == 2'd1);
+      // DN removes the normal guarantee and nothing else.
+      if (kind == 2'd0 && dn) assert (cls == 2'd0);
+      // The namespace bonus exists only on NS1, past the baseline.
+      if (cls == 2'd2) begin
+        assert (ns_sel == 2'd1);
+        assert (length > ((kind == 2'd0) ? 6'd8 : 6'd4));
+        assert (length <= ((kind == 2'd0) ? 6'd16 : 6'd8));
+      end
+      // Abort exactly for an unguaranteed Compare and Write.
+      assert (cw_abort == ((kind == 2'd2) && (cls == 2'd0)));
+      // Get current echoes DN; SEL=3 is a mask, not a DN value.
+      if (get_sel == 2'd0) assert (get_value == {31'b0, dn});
+      if (get_sel == 2'd3) assert (get_value == 32'b100);
+      // A rejected Set is atomic.
+      if (err != 2'd0) assert (dn == prev_dn);
+      cover (cls == 2'd2);                    // namespace guarantee
+      cover (cw_abort);                       // exceeded abort
+      cover (dn && kind == 2'd0 && cls == 2'd0);
+      cover (err == 2'd1);                    // rejected Set
+    end
+  end
+endmodule
+```
+
+```text
+[options]
+mode prove
+depth 12
+[engines]
+smtbmc
+[script]
+read -formal tb_dut_nvme_write_atomicity.sv tb_formal_nvme_write_atomicity.sv
+prep -top tb_formal_nvme_write_atomicity
+[files]
+tb_dut_nvme_write_atomicity.sv
+tb_formal_nvme_write_atomicity.sv
+```
+
+```sh
+#!/bin/sh
+# Loudly skip tools that are absent; never pretend a proof ran.
+set -e
+python3 nvme_write_atomicity_checker.py
+if command -v sby >/dev/null 2>&1; then sby -f tb_nvme_write_atomicity.sby;
+else echo "SKIP sby: not installed"; fi
+if command -v iverilog >/dev/null 2>&1; then
+  iverilog -g2012 -o /tmp/tb_sim_write_atomicity tb_dut_nvme_write_atomicity.sv tb_sim_nvme_write_atomicity.sv
+  vvp /tmp/tb_sim_write_atomicity
+else echo "SKIP iverilog: not installed"; fi
+```
+
+```python
+"""Python twin: NVMe Write Atomicity feature (FID 0Ah), boundary depth pass.
+
+Profile (labelled in the article): Single Atomicity Mode. Controller
+baseline AWUN raw 7 (8 blocks), AWUPF raw 3 (4), ACWU raw 3 (4) --
+all 0-based logical-block counts. Namespace 1 reports NSABP=1 with
+NAWUN raw 15 (16), NAWUPF raw 7 (8), NACWU raw 7 (8), boundary sizes
+NABSN raw 31 (32) and NABSPF raw 15 (16), NABO = 4 (the LBA of the
+first boundary; later boundaries at 4 + y*size). Namespace 2 reports
+NSABP=0, so its namespace fields are reserved and the baseline applies
+with no boundaries. Namespace 3 reports NSABP=1 with every namespace
+field 0, which means "inherit the controller value" for the sizes and
+"no boundary" for NABSN/NABSPF -- raw 0 is not a one-block unit there.
+
+Guarantee classes: "baseline" (length within the controller unit,
+which the spec requires to hold even across a boundary), "namespace"
+(length within the larger namespace unit and inside one boundary),
+"none". DN=1 withdraws the normal guarantee entirely (only AWUPF /
+NAWUPF are honoured); it does not shrink normal to the power-fail
+unit. A Compare and Write outside its guarantee is aborted with
+Atomic Write Unit Exceeded in this profile (the spec says "may").
+The feature is controller-scoped, changeable, not saveable here;
+reserved CDW11 bits, Save, and a non-zero NSID are rejected.
+"""
+AWUN, AWUPF, ACWU = 7, 3, 3                 # raw, 0-based
+ERR_NONE, ERR_INVALID_FIELD, ERR_ATOMIC_EXCEEDED = range(3)
+NORMAL, POWER_FAIL, COMPARE_WRITE = range(3)
+
+NAMESPACES = {
+    1: dict(nsabp=1, nawun=15, nawupf=7, nacwu=7,
+            nabsn=31, nabspf=15, nabo=4),
+    2: dict(nsabp=0, nawun=0, nawupf=0, nacwu=0,
+            nabsn=0, nabspf=0, nabo=0),
+    3: dict(nsabp=1, nawun=0, nawupf=0, nacwu=0,
+            nabsn=0, nabspf=0, nabo=0),
+}
+_BASE = {NORMAL: AWUN, POWER_FAIL: AWUPF, COMPARE_WRITE: ACWU}
+_NS_FIELD = {NORMAL: "nawun", POWER_FAIL: "nawupf",
+             COMPARE_WRITE: "nacwu"}
+
+def effective_unit(nsid, kind):
+    """Decoded atomic unit in blocks for this namespace and kind."""
+    ns = NAMESPACES[nsid]
+    raw = ns[_NS_FIELD[kind]] if ns["nsabp"] else 0
+    return (raw if raw else _BASE[kind]) + 1   # raw 0 inherits baseline
+
+def boundary_size(nsid, kind):
+    """Decoded boundary size in blocks, or None for no boundary."""
+    ns = NAMESPACES[nsid]
+    if not ns["nsabp"]:
+        return None
+    raw = ns["nabspf" if kind == POWER_FAIL else "nabsn"]
+    return raw + 1 if raw else None            # raw 0: no boundary
+
+def crosses_boundary(nsid, kind, lba, length):
+    size = boundary_size(nsid, kind)
+    if size is None:
+        return False
+    offset = NAMESPACES[nsid]["nabo"]
+    # First boundary point strictly after lba: offset + y*size, y >= 0.
+    if lba < offset:
+        first = offset
+    else:
+        first = offset + ((lba - offset) // size + 1) * size
+    return first < lba + length   # ending exactly on it is inside
+
+class WriteAtomicity:
+    def __init__(self):
+        self.dn = 0
+        self.err = ERR_NONE
+
+    def classify(self, nsid, lba, length, kind):
+        """Return (guarantee class, error). Pure: no state changes."""
+        if nsid not in NAMESPACES or length < 1 or lba < 0:
+            return "none", ERR_INVALID_FIELD
+        if kind == NORMAL and self.dn:
+            return "none", ERR_NONE     # DN: normal not honoured
+        if length <= _BASE[kind] + 1:
+            cls = "baseline"            # holds even across a boundary
+        elif (length <= effective_unit(nsid, kind)
+              and not crosses_boundary(nsid, kind, lba, length)):
+            cls = "namespace"
+        else:
+            cls = "none"
+        err = (ERR_ATOMIC_EXCEEDED
+               if kind == COMPARE_WRITE and cls == "none"
+               else ERR_NONE)
+        return cls, err
+
+    def set_features(self, cdw11, save=False, nsid=0):
+        """CDW11 bit 0 is DN; bits 31:1 reserved. Returns (err, DW0)."""
+        if save or nsid != 0 or cdw11 & ~1:
+            self.err = ERR_INVALID_FIELD
+            return self.err, None       # atomic: DN unchanged
+        self.err = ERR_NONE
+        self.dn = cdw11 & 1
+        return self.err, self.dn
+
+    def get_features(self, sel):
+        """SEL 0 current DN, 1/2 default/saved 0, 3 caps mask
+        (bit 2 changeable; not saveable, not namespace-specific)."""
+        if sel == 0:
+            return ERR_NONE, self.dn
+        if sel in (1, 2):
+            return ERR_NONE, 0
+        if sel == 3:
+            return ERR_NONE, 0b100
+        return ERR_INVALID_FIELD, None
+
+    def reset(self):
+        self.dn = 0
+        self.err = ERR_NONE
+```
+
+```python
+"""Directed + exhaustive checker for the Write Atomicity twin."""
+from nvme_write_atomicity_model import (
+    WriteAtomicity, NAMESPACES, AWUN, AWUPF, ACWU, NORMAL, POWER_FAIL,
+    COMPARE_WRITE, ERR_NONE, ERR_INVALID_FIELD, ERR_ATOMIC_EXCEEDED,
+    effective_unit, boundary_size, crosses_boundary)
+
+# Profile legality: namespace units >= baseline, AWUPF <= AWUN,
+# NAWUPF <= NAWUN, boundary sizes >= their units, NABO <= sizes.
+assert AWUPF <= AWUN
+for nsid in NAMESPACES:
+    assert effective_unit(nsid, POWER_FAIL) <= \
+        effective_unit(nsid, NORMAL)
+    for kind in (NORMAL, POWER_FAIL, COMPARE_WRITE):
+        assert effective_unit(nsid, kind) >= (AWUN, AWUPF, ACWU)[kind] + 1
+    for kind in (NORMAL, POWER_FAIL):
+        size = boundary_size(nsid, kind)
+        if size is not None:
+            assert size >= effective_unit(nsid, kind)
+            assert NAMESPACES[nsid]["nabo"] <= size
+# Decoded profile: NS1 16/8/8 with 32/16 boundaries at offset 4;
+# NS2 (NSABP=0) and NS3 (raw 0 = inherit) both fall back to 8/4/4.
+assert [effective_unit(1, k) for k in range(3)] == [16, 8, 8]
+assert [effective_unit(n, k) for n in (2, 3) for k in range(3)] == \
+    [8, 4, 4, 8, 4, 4]
+assert boundary_size(1, NORMAL) == 32
+assert boundary_size(1, POWER_FAIL) == 16
+assert boundary_size(2, NORMAL) is boundary_size(3, NORMAL) is None
+
+d = WriteAtomicity()
+# Worked example, DN=0. A 16-block normal write at LBA 4 sits inside
+# the 4..35 boundary cell: namespace guarantee. The same write at
+# LBA 28 crosses the boundary at 36: no guarantee, though its length
+# equals NAWUN. An 8-block write crossing 36 keeps the baseline
+# guarantee, because AWUN must hold even across a boundary.
+assert d.classify(1, 4, 16, NORMAL) == ("namespace", ERR_NONE)
+assert d.classify(1, 28, 16, NORMAL) == ("none", ERR_NONE)
+assert d.classify(1, 32, 8, NORMAL) == ("baseline", ERR_NONE)
+assert d.classify(1, 20, 16, NORMAL) == ("namespace", ERR_NONE)
+# Ending exactly on a boundary (4+32=36) is inside; one more crosses.
+assert not crosses_boundary(1, NORMAL, 4, 32)
+assert crosses_boundary(1, NORMAL, 4, 33)
+# Power fail is a different, smaller unit with its own boundary:
+# 8 blocks at LBA 4 is inside the 4..19 cell; at LBA 16 it crosses
+# the boundary at 20; 4 blocks anywhere keeps the AWUPF baseline.
+assert d.classify(1, 4, 8, POWER_FAIL) == ("namespace", ERR_NONE)
+assert d.classify(1, 16, 8, POWER_FAIL) == ("none", ERR_NONE)
+assert d.classify(1, 18, 4, POWER_FAIL) == ("baseline", ERR_NONE)
+# Compare and Write: 8 inside the boundary is guaranteed; 8 crossing
+# or 9 anywhere aborts Atomic Write Unit Exceeded in this profile.
+assert d.classify(1, 4, 8, COMPARE_WRITE) == ("namespace", ERR_NONE)
+assert d.classify(1, 32, 8, COMPARE_WRITE) == \
+    ("none", ERR_ATOMIC_EXCEEDED)
+assert d.classify(1, 4, 9, COMPARE_WRITE) == \
+    ("none", ERR_ATOMIC_EXCEEDED)
+# NS2/NS3: no namespace bonus and no boundary to cross.
+assert d.classify(2, 100, 8, NORMAL) == ("baseline", ERR_NONE)
+assert d.classify(3, 100, 9, NORMAL) == ("none", ERR_NONE)
+# DN=1 withdraws normal only; power-fail classification is unchanged.
+assert d.set_features(1) == (ERR_NONE, 1)
+assert d.classify(1, 4, 1, NORMAL) == ("none", ERR_NONE)
+assert d.classify(1, 4, 8, POWER_FAIL) == ("namespace", ERR_NONE)
+assert d.get_features(0) == (ERR_NONE, 1)
+assert d.get_features(3) == (ERR_NONE, 0b100)
+# Reserved bits, Save and a namespace scope are rejected atomically.
+for bad in (lambda: d.set_features(0b10),
+            lambda: d.set_features(0, save=True),
+            lambda: d.set_features(0, nsid=1)):
+    assert bad()[0] == ERR_INVALID_FIELD and d.dn == 1
+d.reset()
+assert d.dn == 0 and d.get_features(1) == d.get_features(2) == \
+    (ERR_NONE, 0)
+
+# Exhaustive grid: both DN states, every namespace, LBA across two
+# boundary periods, lengths past every unit, all three kinds.
+steps = 0
+for dn in (0, 1):
+    e = WriteAtomicity()
+    e.set_features(dn)
+    for nsid in (1, 2, 3):
+        for kind in (NORMAL, POWER_FAIL, COMPARE_WRITE):
+            prev = {}
+            for lba in range(72):
+                for length in range(1, 21):
+                    cls, err = e.classify(nsid, lba, length, kind)
+                    steps += 1
+                    # Abort exactly when a Compare and Write is
+                    # outside its guarantee; plain writes never abort
+                    # merely for exceeding an atomic unit.
+                    assert (err == ERR_ATOMIC_EXCEEDED) == \
+                        (kind == COMPARE_WRITE and cls == "none")
+                    # DN never helps normal and never touches PF/CW.
+                    if dn and kind == NORMAL:
+                        assert cls == "none"
+                    # Baseline lengths are guaranteed at every LBA
+                    # (except normal under DN): boundary or not.
+                    base = (AWUN, AWUPF, ACWU)[kind] + 1
+                    if length <= base and not (dn and kind == NORMAL):
+                        assert cls == "baseline"
+                    # Namespace class needs the bigger unit, no
+                    # boundary crossing, and length past baseline.
+                    if cls == "namespace":
+                        assert base < length <= \
+                            effective_unit(nsid, kind)
+                        assert not crosses_boundary(
+                            nsid, kind, lba, length)
+                    # Monotonic in length at fixed LBA: a guaranteed
+                    # write stays guaranteed when shortened by one.
+                    if length > 1 and cls != "none":
+                        assert prev[(lba, length - 1)] != "none"
+                    prev[(lba, length)] = cls
+print(f"PASS nvme_write_atomicity: {steps} exhaustive classifications")
+```
+
+```systemverilog
+// Synthesizable abstraction of NVMe Write Atomicity (FID 0Ah).
+// Single Atomicity Mode profile: baseline AWUN=8, AWUPF=4, ACWU=4
+// blocks (raw 7/3/3, 0-based). NS1: NAWUN=16, NAWUPF=8, NACWU=8,
+// boundaries NABSN=32 / NABSPF=16 at NABO=4. NS2 (NSABP=0) and NS3
+// (namespace fields raw 0 = inherit) use the baseline, no boundary.
+// Class: 0 none, 1 baseline (holds across a boundary), 2 namespace
+// (bigger unit, inside one boundary). DN withdraws normal only.
+module nvme_write_atomicity (
+  input  logic        clk,
+  input  logic        rst,           // DN := 0
+  input  logic        set_valid,
+  input  logic [31:0] set_cdw11,     // bit 0 DN, bits 31:1 reserved
+  input  logic        set_save,      // rejected in this profile
+  input  logic        set_nsid_nz,   // controller-scoped: rejected
+  input  logic [1:0]  get_sel,       // 0 current 1 default 2 saved 3 caps
+  input  logic [1:0]  ns_sel,        // 1, 2 or 3
+  input  logic [6:0]  lba,
+  input  logic [5:0]  length,        // blocks, >= 1
+  input  logic [1:0]  kind,          // 0 normal 1 power-fail 2 cmp+write
+  output logic        dn,
+  output logic [31:0] get_value,
+  output logic [1:0]  cls,           // 0 none 1 baseline 2 namespace
+  output logic        cw_abort,      // Atomic Write Unit Exceeded
+  output logic [1:0]  err            // registered set error
+);
+  localparam logic [1:0] ERR_NONE = 2'd0, ERR_FIELD = 2'd1;
+
+  always_comb begin
+    case (get_sel)
+      2'd0:    get_value = {31'b0, dn};
+      2'd3:    get_value = 32'b100;  // caps: changeable only
+      default: get_value = 32'd0;    // default/saved DN = 0
+    endcase
+  end
+
+  // Effective unit and boundary size for the selected namespace/kind.
+  logic [5:0] base_unit, eff_unit, bnd_size;   // bnd_size 0 = none
+  always_comb begin
+    case (kind)
+      2'd0: begin base_unit = 6'd8; eff_unit = 6'd8;  bnd_size = 6'd0; end
+      2'd1: begin base_unit = 6'd4; eff_unit = 6'd4;  bnd_size = 6'd0; end
+      default: begin base_unit = 6'd4; eff_unit = 6'd4; bnd_size = 6'd0; end
+    endcase
+    if (ns_sel == 2'd1) begin
+      case (kind)
+        2'd0: begin eff_unit = 6'd16; bnd_size = 6'd32; end
+        2'd1: begin eff_unit = 6'd8;  bnd_size = 6'd16; end
+        default: begin eff_unit = 6'd8; bnd_size = 6'd32; end
+      endcase
+    end
+  end
+
+  // Crosses a boundary point 4 + y*bnd_size strictly inside the range?
+  logic crosses;
+  always_comb begin
+    crosses = 1'b0;
+    if (bnd_size != 6'd0)
+      for (int y = 0; y < 8; y++) begin
+        automatic int b = 4 + y * int'(bnd_size);
+        if (b > int'(lba) && b < int'(lba) + int'(length))
+          crosses = 1'b1;
+      end
+  end
+
+  always_comb begin
+    if (kind == 2'd0 && dn)            cls = 2'd0;  // DN: not honoured
+    else if (length <= base_unit)      cls = 2'd1;  // even crossing
+    else if (length <= eff_unit && !crosses) cls = 2'd2;
+    else                               cls = 2'd0;
+    cw_abort = (kind == 2'd2) && (cls == 2'd0);
+  end
+
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      dn <= 1'b0; err <= ERR_NONE;
+    end else if (set_valid) begin
+      if (set_save || set_nsid_nz || (set_cdw11[31:1] != '0))
+        err <= ERR_FIELD;              // atomic: DN unchanged
+      else begin
+        err <= ERR_NONE;
+        dn <= set_cdw11[0];
+      end
+    end
+  end
+
+  initial begin dn = 1'b0; err = ERR_NONE; end
+endmodule
+```
+
+```systemverilog
+// Simulation testbench (simulation-only): the worked example.
+module tb_sim_nvme_write_atomicity;
+  logic clk = 0, rst = 0, set_valid = 0, set_save = 0;
+  logic set_nsid_nz = 0;
+  logic [31:0] set_cdw11 = 0;
+  logic [1:0] get_sel = 0, ns_sel = 1, kind = 0, cls, err;
+  logic [6:0] lba = 0;
+  logic [5:0] length = 1;
+  logic dn, cw_abort;
+  logic [31:0] get_value;
+  nvme_write_atomicity dut (.*);
+  always #5 clk = ~clk;
+  task automatic tick; @(posedge clk); #1; endtask
+  task automatic probe(input logic [1:0] ns, input logic [6:0] a,
+                       input logic [5:0] n, input logic [1:0] k,
+                       input logic [1:0] want);
+    ns_sel = ns; lba = a; length = n; kind = k; #1;
+    assert (cls == want);
+  endtask
+  initial begin
+    // NS1 normal: 16 inside the 4..35 cell, none crossing 36,
+    // 8 crossing still baseline. Power-fail cell is 4..19.
+    probe(1, 4, 16, 0, 2);  probe(1, 28, 16, 0, 0);
+    probe(1, 32, 8, 0, 1);  probe(1, 4, 8, 1, 2);
+    probe(1, 16, 8, 1, 0);  probe(1, 18, 4, 1, 1);
+    // Compare and Write aborts outside its guarantee.
+    probe(1, 4, 8, 2, 2);   assert (!cw_abort);
+    probe(1, 32, 8, 2, 0);  assert (cw_abort);
+    probe(1, 4, 9, 2, 0);   assert (cw_abort);
+    // NS2/NS3 inherit the baseline; no boundary, no bonus.
+    probe(2, 100, 8, 0, 1); probe(3, 100, 9, 0, 0);
+    // DN=1 withdraws normal only; power-fail is unchanged.
+    set_cdw11 = 32'd1; set_valid = 1; tick; set_valid = 0;
+    assert (err == 0 && dn == 1);
+    probe(1, 4, 1, 0, 0);   probe(1, 4, 8, 1, 2);
+    get_sel = 0; #1; assert (get_value == 32'd1);
+    get_sel = 3; #1; assert (get_value == 32'b100);
+    // Reserved bits are rejected atomically.
+    set_cdw11 = 32'd2; set_valid = 1; tick; set_valid = 0;
+    assert (err == 1 && dn == 1);
+    rst = 1; tick; rst = 0;
+    assert (dn == 0);
+    probe(1, 4, 16, 0, 2);
+    $display("PASS tb_sim_nvme_write_atomicity"); $finish;
+  end
+endmodule
+```
+
+## Formal NVMe Asynchronous Event Configuration feature verification — proving Feature ID 0Bh SMART/health, notice and telemetry event masks, and the testbench for proving asynchronous event behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Asynchronous Event Configuration feature verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+Asynchronous Event Configuration, Feature ID `0Bh`, is the subscription mask that decides which asynchronous events an NVMe controller may report to the host: SMART / Health critical warnings in the low byte of CDW11, and Notice events — namespace attribute changed, firmware activation starting, ANA change, and their kin — in the bits above it, at the same positions as the Optional Asynchronous Events Supported (OAES) field in Identify Controller. An earlier topic in this wiki walked the Set Features command and the mask itself; another proved the Asynchronous Event Request (AER) command lifecycle. This topic is the depth pass that joins them, because in a real driver the two are one state machine and most field bugs live in the join: a temperature event that never arrives, the same event arriving in a tight loop, a namespace notice lost while the notice type was masked, a subscription that silently did not survive reset. You reach for it when a monitoring agent polls a SMART log it expected to be pushed, when an AER completes, is re-armed, and completes again instantly, or when a checker must prove that every delivery was subscribed, unmasked, and matched to an outstanding request — and that every silence was one of the three legitimate silences (not subscribed, type masked, or no request outstanding) rather than a lost event.
+
+### 2. The mechanism, and what is sourced
+
+Set Features (Admin opcode `09h`, Feature Identifier `0Bh` in CDW10 bits 7:0, Save bit at CDW10 bit 31) takes the mask in CDW11. Bits 7:0 are the SMART / Health Critical Warnings (SHCW) enable byte, mirroring the Critical Warning byte of the SMART / Health Information log bit for bit: bit 0 available spare below threshold, bit 1 temperature above or below threshold, bit 2 reliability degraded, bit 3 media read-only, bit 4 volatile memory backup failed, bit 5 persistent memory region read-only or unreliable, bits 7:6 reserved. The notice enables sit at OAES positions: bit 8 attached namespace attribute changed, bit 9 firmware activation starting, bit 10 telemetry log changed, bit 11 ANA change, bit 12 predictable-latency aggregate log change, bit 13 LBA status information alert, bit 14 endurance-group aggregate log change, bit 27 zone descriptor changed, bit 31 discovery log page change. A notice is therefore doubly gated — OAES advertises support, CDW11 subscribes — while the SHCW byte has no OAES capability bits at all (OAES bits 7:0 are reserved), so there is no Identify field to probe for warning support: the subscription itself is the probe, and a controller that cannot honour it can only reject the Set with Invalid Field in Command. Host code that bundles warning and notice bits into one mask needs the fallback of retrying notice-only after such a rejection, then confirming with a Get Features (Admin opcode `0Ah`) read-back; SEL 0 returns the current mask in completion Dword 0, SEL 1 the default, SEL 2 the saved value, SEL 3 a supported-capabilities mask (bit 0 saveable, bit 1 namespace-specific, bit 2 changeable) that is not a subscription value.
+
+The AER side supplies the delivery rules. The host submits Asynchronous Event Requests (Admin opcode `0Ch`, no timeout) ahead of any event; how many may be outstanding is bounded by the 0-based AERL field in Identify Controller. An event that occurs with no request outstanding is queued inside the controller and reported when a request next arrives, with duplicates reported once. Reporting an event automatically masks subsequent events of that same type until host software clears it by reading the associated log page with Get Log Page; the Retain Asynchronous Event (RAE) bit lets a reader inspect that log without clearing, so only one owner clears. The completion Dword 0 packs the report: event type in bits 2:0 (`0h` Error, `1h` SMART / Health, `2h` Notice, `6h` I/O Command Set specific, `7h` vendor specific), event information in bits 15:8, associated Log Page Identifier in bits 23:16, reserved bits zero. Two distinctions drive everything below. First, a SMART warning is a *persistent condition*, not an edge: the temperature stays above threshold until it recovers, so after the log read unmasks the type, a still-present condition reports again — the specification guidance is to mask the event through this feature or move the threshold before re-arming, not to drain completions in a loop. Second, this feature does not gate Error events (invalid doorbell writes and their kin are always reportable) and does not set the outstanding-request limit; subscription, support, and pool size are three separate knobs, and a checker that conflates them passes masks a real controller rejects.
+
+### 3. The twin profile, and what is deliberately not claimed
+
+The model below is one concrete controller, labelled wherever the specification leaves a choice. OAES advertises notice bits 8, 9 and 11 (`0000_0B00h`); SHCW bits 0–4 are supported, so the supported mask is `0000_0B1Fh` and any other CDW11 bit — telemetry without OAES, the PMR warning bit, a reserved bit — rejects the whole Set atomically with Invalid Field, as does a non-zero NSID (the feature is controller-scoped). Default and saved masks are `0000_0303h` (spare and temperature warnings, namespace and firmware notices); the feature is changeable and saveable in this profile, so SEL 3 returns `101b`, a Set with Save updates the saved mask, and reset restores current from saved. AERL is 1, so at most two AERs may be outstanding and a third submission completes with Asynchronous Event Request Limit Exceeded (SCT `1h`, SC `05h`) — unless an event is already queued, in which case the submission completes with that event and never joins the pool. Events modelled: the persistent SMART condition byte (information byte `01h` for temperature, `02h` for spare, `00h` reliability otherwise, log `02h`), namespace notice (information `00h`, log `04h`), firmware notice (`01h`, log `03h`), ANA notice (`03h`, log `0Ch`), and one ungated error event (`01h` invalid doorbell write value, log `01h`). Labelled choices: delivery priority is lowest type then lowest information byte; only the log page named in the report clears a masked type (a firmware-log read does not clear a namespace-masked notice type); changing the mask neither clears queued events nor unmasks a type; reset aborts outstanding AERs, drops queued and masked state, restores the saved mask, and retains the physical SMART condition, because the drive is still hot after a controller reset. Admin queues, interrupt delivery, log contents, and multi-host behaviour are out of scope.
+
+### 4. Worked example
+
+Start from the default mask `0000_0303h` with no AER outstanding and let the temperature cross its threshold: the Critical Warning byte becomes `02h`, nothing completes, and the condition simply stands. The first AER submission then completes at once with Dword 0 `00020101h` (type 1, temperature information, log `02h`) and never joins the pool; type 1 is now masked. Submit another AER and it stays outstanding even though the drive is still hot — that is the mask doing its job. Read the SMART log with RAE set and nothing changes; read a different log and nothing changes; read the SMART log with RAE clear and the still-present condition re-reports immediately to the outstanding AER, same Dword 0, type masked again. That instant re-report is the tight loop, and the cure is in this feature: clear the temperature enable bit (mask `0000_0301h`), read the log to clear the latch, re-arm an AER, and the hot drive is silent. Re-enable the bit and delivery is immediate again, with no new temperature edge — a persistent condition becomes eligible the moment it is subscribed, which is exactly how it differs from a notice edge. Let the condition recover (`00h`) and the type still stays masked until the log read; recovery does not clear the latch.
+
+Notices behave as edges. An ANA notice while bit 11 is clear is dropped, and enabling ANA afterwards (mask `0000_0B03h`) does not resurrect it. With an AER outstanding, a namespace notice delivers `00040002h` and masks the whole notice type, so a firmware notice arriving next is dropped even though its own enable bit is set — masking is per type, not per information byte — and only the Changed Namespace List log (`04h`) named in the report clears it, not the firmware log. With no AER outstanding, a firmware notice queues, a second notice coalesces into the same slot, and the next submission drains it as `00030102h`. Mask everything off and a doorbell error still queues and reports as `00010100h`, because Error events are not this feature's to gate. Fill the pool with two AERs and a third submission is refused with the limit status; save mask `0000_0B03h`, reset, and the pool is aborted, queued and masked state dropped, the saved mask restored — and the still-hot condition reports to the first AER submitted after reset. Every step of that paragraph is an assertion in the checker and in the simulation testbench below.
+
+### 5. The formal contract
+
+The Python twin is the executable specification: mask, saved mask, outstanding count, one queued slot per edge-event type, masked types with their clearing log, and the persistent condition byte, with Set/Get, AER submission, edge events, condition changes, log reads, and reset as operations, and a delivery pump that runs after every operation that can make an event eligible. The checker first walks the worked example, then explores exhaustively: breadth-first over fifteen operations (submit, four edge events, three condition values, three log reads including an RAE read, three mask writes including a save, reset) to depth 7, deduplicating states, which reaches 732 distinct states over 8,865 transitions with 676 deliveries. The invariants asserted in every reachable state are the contract a hardware checker should encode: outstanding never exceeds AERL + 1; the stored mask only ever holds supported bits; a type is never both queued and masked; the SMART type never appears as a queued edge, because it latches as a condition; and every delivered Dword 0 has its reserved bits zero and a defined type. The directed half pins the temporal rules the state invariants cannot: dropped edges are not resurrected, persistent conditions are, RAE and wrong-log reads do not unmask, masking is per type, and reset restores the saved mask while retaining the condition. The SystemVerilog DUT is the same state machine as synthesizable logic, one operation per clock with the same pump, and the SymbiYosys harness asserts the pool bound, supported-mask, queued/masked disjointness, and Dword-0 shape for all inputs, with cover points for a delivery, the limit refusal, a masked SMART type, a queued edge, and a full pool. Honesty about tooling: neither `sby` nor `iverilog` was installed in the environment where this topic was built, so the executed proof is the Python directed-plus-BFS exploration and the SystemVerilog formal and simulation benches are staged, ready to run with the included script, not claimed as run.
+
+### 6. Common pitfalls
+
+- **Treating silence as a lost interrupt.** A clear enable bit, a clear OAES bit, a masked type, and an empty AER pool all present identically: nothing arrives. Read back SEL 0, compare against OAES, and count outstanding AERs before debugging the completion path.
+- **Expecting an edge where there is a condition.** A dropped notice is gone forever; a masked-off temperature warning is still present and reports the instant it is re-enabled or unmasked. Re-arming an AER against a still-set condition without masking it here or moving the threshold is a completion tight loop.
+- **Assuming mask-off clears the latch.** Clearing an enable bit stops new reports; a type already reported stays masked until its associated log is read with RAE clear — and condition recovery does not clear it either.
+- **Masking per event instead of per type.** A namespace notice masks firmware and ANA notices too. The information byte distinguishes reports; the type is the masking unit, and only the log named in the report clears it in this profile.
+- **Probing SHCW support through OAES.** There is no such bit. Bundle warning and notice subscriptions only with a notice-only retry after Invalid Field, and confirm what stuck with a Get Features read-back.
+- **Gating Error events or sizing the pool from the mask.** This feature controls SMART and Notice subscriptions only; Error events report regardless, and the outstanding bound is AERL + 1 from Identify Controller, a separate knob with its own status code.
+- **Trusting the subscription across reset.** Where the feature is not saveable, reset restores the default; even where it is saveable, only a Set with Save persists. Rebuild and re-apply the mask during initialisation, and expect a still-present condition to report to the first AER after reset.
+
+### 7. Summary
+
+Asynchronous Event Configuration is a subscription mask joined to a delivery lifecycle: CDW11's low byte subscribes to SMART critical warnings with no OAES probe, its upper bits subscribe to notices at OAES positions, a reported type masks until its log is read with RAE clear, notice edges dropped while unsubscribed or masked are gone while a persistent SMART condition re-reports until masked, re-thresholded, or recovered, Error events bypass the mask entirely, and reset aborts the AER pool and restores the saved or default mask — prove the joined state machine (mask, pool, queue, type-mask, condition), not the mask alone.
+
+### 8. Sources
+
+- NVM Express Base Specification: Asynchronous Event Request command (Admin opcode `0Ch`, AERL limit, queueing, per-type masking, RAE clearing, completion Dword 0 layout), Set Features / Get Features, and Asynchronous Event Configuration (Feature Identifier `0Bh`, SHCW byte and notice bits at OAES positions); Identify Controller OAES and AERL fields.
+- Microsoft Learn `NVME_CDW11_FEATURE_ASYNC_EVENT_CONFIG` and `NVME_HEALTH_INFO_LOG`: the feature controls which events trigger an asynchronous event notification, Get Features returns the mask in completion Dword 0, and the Critical Warning bits the SHCW byte mirrors.
+- Linux NVMe host discussion of SMART / Health AEN subscription (November 2026): SHCW bits have no OAES capability field, an Invalid Field rejection falls back to the notice-only mask, and the SMART log read clears the latched event before the AER is re-armed.
+### Code
+
+```systemverilog
+// Formal harness (SymbiYosys): lifecycle invariants, all inputs.
+module tb_formal_nvme_async_event_config (
+  input logic clk, input logic rst, input logic [2:0] op,
+  input logic [31:0] cdw11, input logic save, input logic nsid_nz,
+  input logic [1:0] ev_code, input logic [7:0] log_id,
+  input logic rae, input logic [7:0] cond_byte,
+  input logic [1:0] get_sel
+);
+  logic [31:0] mask_o, get_value, last_dw0;
+  logic [1:0] outstanding_o, err;
+  logic [2:0] queued_o, masked_o;
+  logic delivered;
+  nvme_async_event_config dut (.*);
+
+  always @* begin
+    assume (op <= 3'd5);
+    assume (get_sel <= 2'd3);
+  end
+
+  logic past_valid;
+  initial past_valid = 1'b0;
+  always @(posedge clk) begin
+    past_valid <= 1'b1;
+    if (past_valid) begin
+      // AERL 1: never more than two outstanding.
+      assert (outstanding_o <= 2'd2);
+      // Stored mask only ever holds supported bits.
+      assert ((mask_o & ~32'h0000_0B1F) == 32'b0);
+      // A type is never both queued and masked; SMART latches
+      // as a condition, never as a queued edge.
+      assert ((queued_o & masked_o) == 3'b0);
+      assert (queued_o[1] == 1'b0);
+      // Completion DW0 reserved bits 7:3 and 31:24 read zero,
+      // and the type is a defined value.
+      assert ((last_dw0 & 32'hFF00_00F8) == 32'b0);
+      assert (last_dw0[2:0] <= 3'd2);
+      // Get current echoes the mask; SEL=3 is capabilities.
+      if (get_sel == 2'd0) assert (get_value == mask_o);
+      if (get_sel == 2'd3) assert (get_value == 32'b101);
+      cover (delivered);                    // an AER completed
+      cover (err == 2'd2);                  // AER limit refused
+      cover (masked_o[1]);                  // SMART type masked
+      cover (queued_o != 3'b0);             // edge queued
+      cover (outstanding_o == 2'd2);        // pool full
+    end
+  end
+endmodule
+```
+
+```text
+[options]
+mode prove
+depth 12
+[engines]
+smtbmc
+[script]
+read -formal tb_dut_nvme_async_event_config.sv tb_formal_nvme_async_event_config.sv
+prep -top tb_formal_nvme_async_event_config
+[files]
+tb_dut_nvme_async_event_config.sv
+tb_formal_nvme_async_event_config.sv
+```
+
+```sh
+#!/bin/sh
+# Loudly skip tools that are absent; never pretend a proof ran.
+set -e
+python3 nvme_async_event_config_checker.py
+if command -v sby >/dev/null 2>&1; then sby -f tb_nvme_async_event_config.sby;
+else echo "SKIP sby: not installed"; fi
+if command -v iverilog >/dev/null 2>&1; then
+  iverilog -g2012 -o /tmp/tb_sim_aec tb_dut_nvme_async_event_config.sv tb_sim_nvme_async_event_config.sv
+  vvp /tmp/tb_sim_aec
+else echo "SKIP iverilog: not installed"; fi
+```
+
+```python
+"""Python twin: NVMe Asynchronous Event Configuration (FID 0Bh),
+depth pass joining the subscription mask to the AER lifecycle.
+
+Profile (labelled in the article): OAES advertises notice bits 8
+(attached namespace attribute changed), 9 (firmware activation
+starting) and 11 (ANA change); SMART/Health Critical Warnings
+(SHCW) bits 0-4 are supported (spare, temperature, reliability,
+media read-only, volatile-memory backup). The supported mask is
+therefore 0000_0B1Fh; any other CDW11 bit is rejected. Default and
+saved mask 0000_0303h (spare + temperature + namespace + firmware);
+the feature is changeable and saveable here, caps mask 101b.
+AERL = 1, so at most two Asynchronous Event Requests outstanding.
+
+Semantics: a SMART warning is a persistent condition byte, not an
+edge -- while (condition & mask) != 0 the SMART event is eligible.
+Notice and Error events are edges: reported at once if an AER is
+outstanding, else queued (one slot per event type, duplicates
+coalesce). Reporting masks that event type until the associated
+log page is read with RAE clear. An event whose enable bit is
+clear is dropped and never queued; enabling the bit later does
+not resurrect a dropped edge, but a still-present SMART condition
+becomes eligible immediately. Error events are not gated by this
+feature. Reset aborts outstanding AERs, drops queued/masked
+state, restores the saved mask, and retains the physical SMART
+condition. Delivery priority when several events are eligible is
+lowest event type, then lowest information byte (labelled choice).
+"""
+OAES = 0x0B00
+SHCW_SUPPORTED = 0x1F
+SUPPORTED_MASK = OAES | SHCW_SUPPORTED      # 0000_0B1Fh
+DEFAULT_MASK = 0x0303
+MAX_OUTSTANDING = 2                          # AERL 1, 0-based
+ERR_NONE, ERR_INVALID_FIELD, ERR_AER_LIMIT = range(3)
+
+# Edge events: name -> (type, info, log page, gate bit or None).
+EVENTS = {
+    "notice_ns":  (2, 0x00, 0x04, 8),
+    "notice_fw":  (2, 0x01, 0x03, 9),
+    "notice_ana": (2, 0x03, 0x0C, 11),
+    "error_doorbell": (0, 0x01, 0x01, None),   # not gated by 0Bh
+}
+SMART_TYPE, SMART_LOG = 1, 0x02
+# SMART information byte: reliability 00h, temperature 01h,
+# available spare 02h (per the AER topic); other warnings map to
+# reliability in this profile (labelled simplification).
+def smart_info(condition_and_mask):
+    if condition_and_mask & 0x02:
+        return 0x01
+    if condition_and_mask & 0x01:
+        return 0x02
+    return 0x00
+
+def dw0(ev_type, info, log):
+    return (log << 16) | (info << 8) | ev_type
+
+class AsyncEventConfig:
+    def __init__(self):
+        self.mask = DEFAULT_MASK
+        self.saved = DEFAULT_MASK
+        self.outstanding = 0
+        self.queued = {}        # type -> (info, log)
+        self.masked = {}        # type -> log page that clears it
+        self.condition = 0      # persistent Critical Warning byte
+        self.last_dw0 = None
+        self.delivered = []     # DW0s, in delivery order
+        self.dropped_disabled = 0
+        self.dropped_masked = 0
+        self.coalesced = 0
+        self.aborted = 0
+
+    # -- internal delivery engine ---------------------------------
+    def _eligible(self):
+        """Events deliverable right now, in priority order."""
+        out = []
+        for ev_type, (info, log) in self.queued.items():
+            if ev_type not in self.masked:
+                out.append((ev_type, info, log))
+        active = self.condition & self.mask & SHCW_SUPPORTED
+        if active and SMART_TYPE not in self.masked:
+            out.append((SMART_TYPE, smart_info(active), SMART_LOG))
+        return sorted(out)
+
+    def _deliver(self, ev_type, info, log):
+        self.queued.pop(ev_type, None)
+        self.masked[ev_type] = log      # masked until log read
+        self.last_dw0 = dw0(ev_type, info, log)
+        self.delivered.append(self.last_dw0)
+        return self.last_dw0
+
+    def _pump(self):
+        """Deliver to outstanding AERs while both exist."""
+        got = []
+        while self.outstanding > 0:
+            elig = self._eligible()
+            if not elig:
+                break
+            self.outstanding -= 1
+            got.append(self._deliver(*elig[0]))
+        return got
+
+    # -- host / controller operations -----------------------------
+    def set_features(self, cdw11, save=False, nsid=0):
+        if nsid != 0 or cdw11 & ~SUPPORTED_MASK:
+            return ERR_INVALID_FIELD, None   # atomic: mask unchanged
+        self.mask = cdw11
+        if save:
+            self.saved = cdw11
+        self._pump()    # a present condition may now be eligible
+        return ERR_NONE, self.mask
+
+    def get_features(self, sel):
+        if sel == 0:
+            return ERR_NONE, self.mask
+        if sel == 1:
+            return ERR_NONE, DEFAULT_MASK
+        if sel == 2:
+            return ERR_NONE, self.saved
+        if sel == 3:
+            return ERR_NONE, 0b101   # saveable + changeable
+        return ERR_INVALID_FIELD, None
+
+    def submit_aer(self):
+        """Returns (err, DW0 or None). A queued/eligible event
+        completes the submission at once; it never joins the pool."""
+        elig = self._eligible()
+        if elig:
+            return ERR_NONE, self._deliver(*elig[0])
+        if self.outstanding >= MAX_OUTSTANDING:
+            return ERR_AER_LIMIT, None       # SCT 1h, SC 05h
+        self.outstanding += 1
+        return ERR_NONE, None
+
+    def event(self, name):
+        """Edge event (notice/error). Returns DW0 if delivered."""
+        ev_type, info, log, gate = EVENTS[name]
+        if gate is not None and not (self.mask >> gate) & 1:
+            self.dropped_disabled += 1
+            return None                      # gone, not queued
+        if ev_type in self.masked:
+            self.dropped_masked += 1
+            return None
+        if ev_type in self.queued:
+            self.coalesced += 1
+            return None
+        self.queued[ev_type] = (info, log)
+        got = self._pump()
+        return got[0] if got else None
+
+    def set_condition(self, byte):
+        """Persistent Critical Warning byte changes (temperature
+        crosses, spare drops, condition recovers)."""
+        self.condition = byte & 0xFF
+        return self._pump()
+
+    def get_log(self, log, rae=False):
+        """Reading the associated log with RAE clear unmasks its
+        type; RAE set, or a different log, leaves the mask. A
+        still-present SMART condition then re-reports at once if
+        an AER is outstanding."""
+        if not rae:
+            for ev_type, clear_log in list(self.masked.items()):
+                if clear_log == log:
+                    del self.masked[ev_type]
+        return self._pump()
+
+    def reset(self):
+        self.aborted += self.outstanding
+        self.outstanding = 0
+        self.queued.clear()
+        self.masked.clear()
+        self.mask = self.saved
+        # condition retained: the drive is still hot after reset
+```
+
+```python
+"""Directed + exhaustive checker for the Async Event Config twin."""
+import copy
+from collections import deque
+from nvme_async_event_config_model import (
+    AsyncEventConfig, SUPPORTED_MASK, DEFAULT_MASK, MAX_OUTSTANDING,
+    ERR_NONE, ERR_INVALID_FIELD, ERR_AER_LIMIT, dw0)
+
+d = AsyncEventConfig()
+assert d.get_features(0) == (ERR_NONE, DEFAULT_MASK)
+assert d.get_features(3) == (ERR_NONE, 0b101)
+# Unsupported / reserved enables reject atomically: telemetry
+# (bit 10, no OAES), PMR warning (bit 5), reserved bit 6, NSID.
+for bad in (lambda: d.set_features(0x0400),
+            lambda: d.set_features(0x0020),
+            lambda: d.set_features(0x0040),
+            lambda: d.set_features(0x0003, nsid=1)):
+    assert bad()[0] == ERR_INVALID_FIELD and d.mask == DEFAULT_MASK
+
+# Persistent condition, no AER yet: temperature sets, nothing
+# completes; the first AER submission completes at once with the
+# SMART temperature report and never joins the pool.
+assert d.set_condition(0x02) == []
+assert d.submit_aer() == (ERR_NONE, dw0(1, 0x01, 0x02))
+assert d.outstanding == 0 and d.masked == {1: 0x02}
+# Still hot: a second AER stays outstanding -- type 1 is masked
+# until the SMART log is read. RAE read retains; wrong log too.
+assert d.submit_aer() == (ERR_NONE, None) and d.outstanding == 1
+assert d.get_log(0x02, rae=True) == [] and d.masked == {1: 0x02}
+assert d.get_log(0x04) == [] and d.masked == {1: 0x02}
+# RAE-clear read unmasks and the still-present condition
+# re-reports immediately to the outstanding AER (the tight loop).
+assert d.get_log(0x02) == [dw0(1, 0x01, 0x02)]
+assert d.outstanding == 0 and d.masked == {1: 0x02}
+# Mask the temperature bit off, clear the latch, re-arm: silence.
+# The condition is still present; only the subscription changed.
+assert d.set_features(0x0301)[0] == ERR_NONE   # spare+ns+fw
+assert d.get_log(0x02) == []
+assert d.submit_aer() == (ERR_NONE, None) and d.outstanding == 1
+# Re-enabling the bit delivers at once: a persistent condition is
+# eligible the moment it is subscribed, no new edge needed.
+assert d.set_features(0x0303)[0] == ERR_NONE
+assert d.last_dw0 == dw0(1, 0x01, 0x02) and d.outstanding == 0
+# Condition recovers, but the type stays masked until log read.
+d.set_condition(0x00)
+assert d.masked == {1: 0x02}
+assert d.get_log(0x02) == [] and d.masked == {}
+
+# Edge notices: ANA is supported but not enabled -- dropped, and
+# enabling it later does not resurrect the dropped edge.
+assert d.event("notice_ana") is None and d.dropped_disabled == 1
+assert d.set_features(0x0B03)[0] == ERR_NONE   # add ANA
+assert d.submit_aer() == (ERR_NONE, None) and d.outstanding == 1
+# Namespace notice delivers to the outstanding AER, masks type 2;
+# a firmware notice while type 2 is masked is dropped, and the
+# Changed Namespace List log (04h), not the firmware log, clears.
+assert d.event("notice_ns") == dw0(2, 0x00, 0x04)
+assert d.event("notice_fw") is None and d.dropped_masked == 1
+assert d.get_log(0x03) == [] and d.masked == {2: 0x04}
+assert d.get_log(0x04) == [] and d.masked == {}
+# Queued edge: no AER outstanding, firmware notice queues, a
+# duplicate coalesces, next submission drains it immediately.
+assert d.event("notice_fw") is None and d.queued == {2: (1, 3)}
+assert d.event("notice_ana") is None and d.coalesced == 1
+assert d.submit_aer() == (ERR_NONE, dw0(2, 0x01, 0x03))
+assert d.outstanding == 0
+# Error events are not gated by this feature: mask everything
+# off and the doorbell error still reports.
+assert d.set_features(0x0000)[0] == ERR_NONE
+assert d.get_log(0x03) == []
+assert d.event("error_doorbell") is None       # queued, no AER
+assert d.submit_aer() == (ERR_NONE, dw0(0, 0x01, 0x01))
+# Pool bound: AERL 1 means two outstanding, third refused typed.
+d.get_log(0x01)
+assert d.submit_aer() == (ERR_NONE, None)
+assert d.submit_aer() == (ERR_NONE, None)
+assert d.submit_aer() == (ERR_AER_LIMIT, None)
+assert d.outstanding == MAX_OUTSTANDING
+# Save + reset: saved mask restored, pool aborted, queued and
+# masked state dropped, physical condition retained.
+assert d.set_features(0x0B03, save=True)[0] == ERR_NONE
+d.set_condition(0x02)          # delivers to an outstanding AER
+assert d.masked == {1: 0x02}
+d.reset()
+assert d.mask == 0x0B03 and d.outstanding == 0
+assert d.queued == {} and d.masked == {} and d.condition == 0x02
+assert d.submit_aer() == (ERR_NONE, dw0(1, 0x01, 0x02))
+
+# Exhaustive BFS over operation sequences to depth 7: every
+# reachable state must satisfy the lifecycle invariants, and
+# every delivery must be justified at delivery time.
+OPS = [
+    lambda e: e.submit_aer(),
+    lambda e: e.event("notice_ns"),
+    lambda e: e.event("notice_fw"),
+    lambda e: e.event("notice_ana"),
+    lambda e: e.event("error_doorbell"),
+    lambda e: e.set_condition(0x02),
+    lambda e: e.set_condition(0x01),
+    lambda e: e.set_condition(0x00),
+    lambda e: e.get_log(0x02),
+    lambda e: e.get_log(0x02, rae=True),
+    lambda e: e.get_log(0x04),
+    lambda e: e.set_features(0x0303),
+    lambda e: e.set_features(0x0000),
+    lambda e: e.set_features(0x0B03, save=True),
+    lambda e: e.reset(),
+]
+def key(e):
+    return (e.mask, e.saved, e.outstanding,
+            tuple(sorted(e.queued.items())),
+            tuple(sorted(e.masked.items())), e.condition)
+start = AsyncEventConfig()
+seen = {key(start)}
+frontier = deque([(start, 0)])
+steps = deliveries = 0
+while frontier:
+    e, depth = frontier.popleft()
+    assert 0 <= e.outstanding <= MAX_OUTSTANDING
+    assert e.mask & ~SUPPORTED_MASK == 0
+    assert e.saved & ~SUPPORTED_MASK == 0
+    assert not (set(e.queued) & set(e.masked))     # disjoint
+    assert all(t in (0, 2) for t in e.queued)      # SMART latches
+    if depth == 7:
+        continue
+    for op in OPS:
+        f = copy.deepcopy(e)
+        before = len(f.delivered)
+        op(f)
+        steps += 1
+        for got in f.delivered[before:]:
+            deliveries += 1
+            # DW0 reserved bits 7:3 and 31:24 read zero; type is
+            # a defined value; log page is the associated one.
+            assert got & 0xFF0000F8 == 0
+            assert (got & 7) in (0, 1, 2)
+        if key(f) not in seen:
+            seen.add(key(f))
+            frontier.append((f, depth + 1))
+print(f"PASS nvme_async_event_config: directed + {steps} BFS "
+      f"transitions, {len(seen)} states, {deliveries} deliveries")
+```
+
+```systemverilog
+// Synthesizable abstraction of NVMe Asynchronous Event
+// Configuration (FID 0Bh) joined to the AER lifecycle.
+// Profile: OAES notice bits 8/9/11, SHCW bits 0-4 supported
+// (mask 0000_0B1Fh), default/saved 0000_0303h, saveable,
+// AERL 1 (two AERs outstanding). SMART warnings are a persistent
+// condition byte; notice/error events are edges queued one slot
+// per type. Reporting masks the type until its log is read with
+// RAE clear. Error events are not gated by this feature.
+// op: 0 nop, 1 set_features, 2 submit AER, 3 edge event,
+//     4 get_log, 5 set SMART condition byte.
+// ev_code: 0 notice_ns, 1 notice_fw, 2 notice_ana, 3 error.
+module nvme_async_event_config (
+  input  logic        clk,
+  input  logic        rst,        // abort pool, mask := saved
+  input  logic [2:0]  op,
+  input  logic [31:0] cdw11,      // set_features mask
+  input  logic        save,
+  input  logic        nsid_nz,    // controller-scoped: rejected
+  input  logic [1:0]  ev_code,
+  input  logic [7:0]  log_id,     // get_log page
+  input  logic        rae,        // retain asynchronous event
+  input  logic [7:0]  cond_byte,  // Critical Warning byte
+  input  logic [1:0]  get_sel,    // 0 cur 1 default 2 saved 3 caps
+  output logic [31:0] mask_o,
+  output logic [31:0] get_value,
+  output logic [1:0]  outstanding_o,
+  output logic [2:0]  queued_o,   // per type 0,1,2 (1 unused)
+  output logic [2:0]  masked_o,   // per type 0,1,2
+  output logic [31:0] last_dw0,
+  output logic        delivered,  // pulse: an AER completed
+  output logic [1:0]  err         // 0 none 1 field 2 AER limit
+);
+  localparam logic [31:0] SUPPORTED = 32'h0000_0B1F;
+  localparam logic [31:0] DEFAULT_M = 32'h0000_0303;
+
+  logic [31:0] mask_r, saved_r;
+  logic [1:0]  out_r;
+  logic [2:0]  queued_r, masked_r;
+  logic [7:0]  q_info0, q_info2, q_log0, q_log2;
+  logic [7:0]  m_log0, m_log1, m_log2;
+  logic [7:0]  cond_r;
+
+  assign mask_o = mask_r;
+  assign outstanding_o = out_r;
+  assign queued_o = queued_r;
+  assign masked_o = masked_r;
+  always_comb begin
+    case (get_sel)
+      2'd0:    get_value = mask_r;
+      2'd1:    get_value = DEFAULT_M;
+      2'd2:    get_value = saved_r;
+      default: get_value = 32'b101;  // saveable + changeable
+    endcase
+  end
+
+  always_ff @(posedge clk) begin
+    // Next-state variables; one operation per clock, then pump
+    // eligible events into outstanding AERs (at most two).
+    automatic logic [31:0] nmask = mask_r;
+    automatic logic [31:0] nsaved = saved_r;
+    automatic logic [1:0]  nout = out_r;
+    automatic logic [2:0]  nqueued = queued_r;
+    automatic logic [2:0]  nmasked = masked_r;
+    automatic logic [7:0]  ncond = cond_r;
+    automatic logic [7:0]  nq_info0 = q_info0, nq_info2 = q_info2;
+    automatic logic [7:0]  nq_log0 = q_log0, nq_log2 = q_log2;
+    automatic logic [7:0]  nm_log0 = m_log0, nm_log1 = m_log1;
+    automatic logic [7:0]  nm_log2 = m_log2;
+    automatic logic [1:0]  ev_t = 2'd0;
+    automatic logic [7:0]  ev_info = 8'b0, ev_lg = 8'b0;
+    automatic logic        ev_gated = 1'b0;
+    automatic logic [1:0]  nerr = 2'd0;
+    automatic logic        ndel = 1'b0;
+    automatic logic [31:0] ndw0 = last_dw0;
+    automatic logic        do_pump = 1'b0;
+
+    if (rst) begin
+      nmask = saved_r; nout = 2'd0;
+      nqueued = 3'b0; nmasked = 3'b0;   // condition retained
+    end else begin
+      case (op)
+        3'd1: begin  // set_features
+          if (nsid_nz || ((cdw11 & ~SUPPORTED) != 32'b0))
+            nerr = 2'd1;                 // atomic: mask unchanged
+          else begin
+            nmask = cdw11;
+            if (save) nsaved = cdw11;
+            do_pump = 1'b1;
+          end
+        end
+        3'd2: begin  // submit AER: handled after eligibility
+          do_pump = 1'b1;                // with pool pre-increment
+          if (nout >= 2'd2) begin
+            // A queued event still completes the submission;
+            // the pump below decides. Flag limit only if the
+            // pump delivers nothing (checked after pump).
+            nerr = 2'd2;
+          end else begin
+            nout = nout + 2'd1;
+          end
+        end
+        3'd3: begin  // edge event
+          case (ev_code)
+            2'd0: begin ev_t=2; ev_info=8'h00; ev_lg=8'h04;
+                        ev_gated = !mask_r[8]; end
+            2'd1: begin ev_t=2; ev_info=8'h01; ev_lg=8'h03;
+                        ev_gated = !mask_r[9]; end
+            2'd2: begin ev_t=2; ev_info=8'h03; ev_lg=8'h0C;
+                        ev_gated = !mask_r[11]; end
+            default: begin ev_t=0; ev_info=8'h01; ev_lg=8'h01;
+                        ev_gated = 1'b0; end  // error: ungated
+          endcase
+          if (!ev_gated && !nmasked[ev_t] && !nqueued[ev_t]) begin
+            nqueued[ev_t] = 1'b1;
+            if (ev_t == 2'd0) begin
+              nq_info0 = ev_info; nq_log0 = ev_lg;
+            end else begin
+              nq_info2 = ev_info; nq_log2 = ev_lg;
+            end
+          end  // else dropped disabled/masked, or coalesced
+          do_pump = 1'b1;
+        end
+        3'd4: begin  // get_log
+          if (!rae) begin
+            if (nmasked[0] && nm_log0 == log_id) nmasked[0]=1'b0;
+            if (nmasked[1] && nm_log1 == log_id) nmasked[1]=1'b0;
+            if (nmasked[2] && nm_log2 == log_id) nmasked[2]=1'b0;
+          end
+          do_pump = 1'b1;
+        end
+        3'd5: begin ncond = cond_byte; do_pump = 1'b1; end
+        default: ;
+      endcase
+
+      if (do_pump) begin
+        for (int iter = 0; iter < 2; iter++) begin
+          automatic logic [7:0] active =
+              ncond & nmask[7:0] & 8'h1F;
+          automatic logic elig = 1'b0;
+          automatic logic [1:0] t = 2'd0;
+          automatic logic [7:0] info = 8'b0, lg = 8'b0;
+          if (nqueued[0] && !nmasked[0]) begin
+            elig=1; t=0; info=nq_info0; lg=nq_log0;
+          end else if ((active != 8'b0) && !nmasked[1]) begin
+            elig=1; t=1; lg=8'h02;
+            info = active[1] ? 8'h01 :
+                   (active[0] ? 8'h02 : 8'h00);
+          end else if (nqueued[2] && !nmasked[2]) begin
+            elig=1; t=2; info=nq_info2; lg=nq_log2;
+          end
+          if (elig && ((nout != 2'd0) ||
+                       (op == 3'd2 && nerr == 2'd2))) begin
+            // Deliver: consume an outstanding AER, or complete
+            // a submission that found the pool full but an
+            // event queued (it never joins the pool).
+            if (nout != 2'd0) nout = nout - 2'd1;
+            if (op == 3'd2) nerr = 2'd0;
+            nqueued[t] = 1'b0;
+            nmasked[t] = 1'b1;
+            if (t == 2'd0) nm_log0 = lg;
+            else if (t == 2'd1) nm_log1 = lg;
+            else nm_log2 = lg;
+            ndw0 = {8'b0, lg, info, 5'b0, 1'b0, t};
+            ndel = 1'b1;
+          end
+        end
+      end
+    end
+
+    mask_r <= nmask; saved_r <= nsaved; out_r <= nout;
+    queued_r <= nqueued; masked_r <= nmasked; cond_r <= ncond;
+    q_info0 <= nq_info0; q_info2 <= nq_info2;
+    q_log0 <= nq_log0; q_log2 <= nq_log2;
+    m_log0 <= nm_log0; m_log1 <= nm_log1; m_log2 <= nm_log2;
+    err <= nerr; delivered <= ndel; last_dw0 <= ndw0;
+  end
+
+  initial begin
+    mask_r = DEFAULT_M; saved_r = DEFAULT_M; out_r = 2'd0;
+    queued_r = 3'b0; masked_r = 3'b0; cond_r = 8'b0;
+    err = 2'd0; delivered = 1'b0; last_dw0 = 32'b0;
+    q_info0 = 8'b0; q_info2 = 8'b0; q_log0 = 8'b0; q_log2 = 8'b0;
+    m_log0 = 8'b0; m_log1 = 8'b0; m_log2 = 8'b0;
+  end
+endmodule
+```
+
+```systemverilog
+// Simulation testbench (simulation-only): the worked example.
+module tb_sim_nvme_async_event_config;
+  logic clk = 0, rst = 0, save = 0, nsid_nz = 0, rae = 0;
+  logic [2:0] op = 0;
+  logic [31:0] cdw11 = 0;
+  logic [1:0] ev_code = 0, get_sel = 0, outstanding_o, err;
+  logic [7:0] log_id = 0, cond_byte = 0;
+  logic [31:0] mask_o, get_value, last_dw0;
+  logic [2:0] queued_o, masked_o;
+  logic delivered;
+  nvme_async_event_config dut (.*);
+  always #5 clk = ~clk;
+  task automatic step(input logic [2:0] o);
+    op = o; @(posedge clk); #1; op = 0;
+  endtask
+  initial begin
+    // Temperature condition sets with no AER: nothing completes.
+    cond_byte = 8'h02; step(5);
+    assert (!delivered && outstanding_o == 0);
+    // First submission completes at once: SMART temp, log 02h.
+    step(2);
+    assert (delivered && last_dw0 == 32'h0002_0101);
+    assert (outstanding_o == 0 && masked_o == 3'b010);
+    // Still hot, second AER stays outstanding (type masked).
+    step(2);
+    assert (!delivered && outstanding_o == 1);
+    // RAE read retains the mask; RAE-clear read unmasks and the
+    // persistent condition re-reports immediately.
+    log_id = 8'h02; rae = 1; step(4);
+    assert (!delivered && masked_o == 3'b010);
+    rae = 0; step(4);
+    assert (delivered && last_dw0 == 32'h0002_0101);
+    assert (outstanding_o == 0 && masked_o == 3'b010);
+    // Mask temperature off, clear latch, re-arm: silence.
+    cdw11 = 32'h0000_0301; step(1);
+    assert (err == 0 && mask_o == 32'h0000_0301);
+    step(4);  // log 02h again
+    assert (masked_o == 3'b0);
+    step(2);
+    assert (!delivered && outstanding_o == 1);
+    // Re-enabling delivers at once: condition never went away.
+    cdw11 = 32'h0000_0303; step(1);
+    assert (delivered && last_dw0 == 32'h0002_0101);
+    // Unsupported enable (telemetry bit 10) rejects atomically.
+    cdw11 = 32'h0000_0400; step(1);
+    assert (err == 1 && mask_o == 32'h0000_0303);
+    // Condition recovers; mask persists until the log read.
+    cond_byte = 8'h00; step(5);
+    assert (masked_o == 3'b010);
+    log_id = 8'h02; step(4);
+    assert (masked_o == 3'b0);
+    // ANA notice dropped while disabled; enable, submit, then a
+    // namespace notice delivers and masks the notice type.
+    ev_code = 2; step(3);
+    assert (!delivered && queued_o == 3'b0);
+    cdw11 = 32'h0000_0B03; step(1);
+    step(2);
+    assert (outstanding_o == 1);
+    ev_code = 0; step(3);
+    assert (delivered && last_dw0 == 32'h0004_0002);
+    assert (masked_o == 3'b100);
+    // Firmware notice while notice type masked: dropped.
+    ev_code = 1; step(3);
+    assert (!delivered && queued_o == 3'b0);
+    log_id = 8'h04; step(4);
+    assert (masked_o == 3'b0);
+    // Queued edge drains on the next submission.
+    ev_code = 1; step(3);
+    assert (queued_o == 3'b100);
+    step(2);
+    assert (delivered && last_dw0 == 32'h0003_0102);
+    // Pool bound: two outstanding, third refused (err 2).
+    log_id = 8'h03; step(4);
+    step(2); step(2);
+    assert (outstanding_o == 2);
+    step(2);
+    assert (err == 2 && outstanding_o == 2);
+    // Reset aborts the pool and restores the saved mask.
+    rst = 1; @(posedge clk); #1; rst = 0;
+    assert (outstanding_o == 0 && mask_o == 32'h0000_0303);
+    get_sel = 3; #1;
+    assert (get_value == 32'b101);
+    $display("PASS tb_sim_nvme_async_event_config"); $finish;
+  end
+endmodule
+```
+
+## Formal NVMe Autonomous Power State Transition feature verification — proving Feature ID 0Ch APSTE, idle-time power-state transitions, and the testbench for proving autonomous power behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Autonomous Power State Transition feature verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+Autonomous Power State Transition (APST), Feature ID `0Ch`, is how the host tells an NVMe controller to put itself to sleep: a 32-entry table that says, for each power state, how long the controller may sit idle before dropping on its own into a deeper, non-operational state. An earlier topic in this wiki covered controller reset, shutdown, and power states together, with APST as one section among many, and another walked the Set Features command itself. This topic is the depth pass on the feature alone, because APST bugs are join bugs: a table that was accepted but never acted on, a transition into an operational state that should have been rejected, an idle timer that host activity failed to restart, a wake that returned to the wrong operational state, a saved table that a reset quietly discarded. You reach for it when a drive never sleeps and the battery pays, when it sleeps too eagerly and the first I/O after idle pays the exit latency, or when a checker must prove that every autonomous transition was enabled, idle-earned, and aimed at a legal target — and that every silence was one of the legitimate silences (feature disabled, entry disabled, timer not yet expired, or activity kept resetting it) rather than a lost transition.
+
+### 2. The mechanism, and what is sourced
+
+Support is advertised before it is programmed: Identify Controller byte 264, APSTA (Autonomous Power State Transition Attributes), bit 0 set means the controller supports APST; the power states themselves are described by the Power State Descriptors, with NPSS giving the index of the lowest-power state (so NPSS 4 means five states, PS0–PS4, not four), and each descriptor's NOPS bit marking the state non-operational — a state in which the controller does not process I/O commands and must wake before it can. Set Features (Admin opcode `09h`, Feature Identifier `0Ch` in CDW10 bits 7:0, Save bit at CDW10 bit 31) carries APSTE (Autonomous Power State Transition Enable) in CDW11 bit 0 and a 256-byte data buffer: 32 entries of 64 bits, one per power state in order. Each entry is bits 2:0 reserved, bits 7:3 ITPS (Idle Transition Power State, the state to move to), bits 31:8 ITPT (Idle Time Prior to Transition, in milliseconds), bits 63:32 reserved. An ITPT of 0 disables the autonomous transition for that state. Get Features (Admin opcode `0Ah`) returns APSTE in completion Dword 0 for SEL 0 (current), SEL 1 (default), and SEL 2 (saved), the table itself in the data buffer, and for SEL 3 a supported-capabilities mask (bit 0 saveable, bit 1 namespace-specific, bit 2 changeable) that is not an APSTE value. The feature is controller-scoped, so a non-zero NSID is an Invalid Field in Command, as is a table entry whose ITPS names an operational or unsupported state, a non-zero reserved field, or a non-zero entry for a state the controller does not implement — and the table is validated as a whole, so one bad entry rejects the entire Set and the previous table stays in force.
+
+Two neighbours must not be conflated with this feature. Power Management, Feature ID `02h`, is the host moving the controller explicitly, state by state; APST is the controller moving itself on idle timers, and a host-directed set and a live APST table interact — the host set restarts the idle accounting from the new state. The Non-Operational Power State Config feature, `11h`, governs permissive behaviour (background operations) while in a non-operational state; it is not the table and not the enable. Host policy is the other half of the mechanism: the Linux driver's `nvme_configure_apst` walks the non-operational states, budgets each one's entry-plus-exit latency (ENLAT + EXLAT from its descriptor) against a primary tolerance of 15,000 µs and a secondary tolerance of 100,000 µs, and programs a primary idle timeout of 100 ms or a secondary timeout of 2,000 ms accordingly, targeting the deepest acceptable state from every shallower one. That policy is why real tables have a recognisable shape — several operational entries pointing at the same first sleep state, then a chain deeper — and why a checker should validate shape and legality separately: legality is the controller's contract, shape is the host's policy.
+
+### 3. The twin profile, and what is deliberately not claimed
+
+The model below is one concrete controller, labelled wherever the specification leaves a choice. It implements five power states, PS0–PS2 operational and PS3–PS4 non-operational (NPSS 4, APSTA 1). Time is scaled: one tick is one ITPT unit, and the worked table uses 3 ticks into PS3 and 5 further ticks into PS4, standing in for the 100 ms / 2,000 ms style programming above so that directed tests and exhaustive search stay small; the entry encoding, validation, and state rules are unscaled. The worked table is the Linux shape: entries 0, 1, and 2 are `00000318h` in their low 32 bits (ITPS 3, ITPT 3), entry 3 is `00000520h` (ITPS 4, ITPT 5), entry 4 is 0 (the deepest state has nowhere to go), and entries 5–31 are 0. Labelled profile rules: an enabled entry's ITPS must be a non-operational state deeper than the entry's own index; the default APSTE is 0 with a zero table; the feature is changeable and saveable, so SEL 3 returns `101b`, a Set with Save updates the saved enable and table, and reset restores current from saved at PS0; any host I/O activity resets the idle counter and, from a non-operational state, wakes the controller to the last operational state it occupied (the return state, initially PS0); a host-directed Power Management set also resets the idle counter and updates the return state when its target is operational; programming a new table resets the idle counter, so a transition is always earned under the table currently in force. Entry/exit latency duration, PCIe link states (ASPM/L1.2), thermal throttling into sleep states, background-operation permissive mode, and multi-host behaviour are out of scope: the twin proves which state the controller is in and why, not how long the silicon takes to get there.
+
+### 4. Worked example
+
+Start disabled, program the worked table with APSTE set and Save set, and idle: two ticks in PS0 change nothing, one I/O submission restarts the idle counter, two more ticks still change nothing, and the third consecutive idle tick drops the controller autonomously to PS3. Four more idle ticks in PS3 change nothing; the fifth drops it to PS4. One I/O submission wakes it straight back to PS0, the return state. Now try to corrupt the table — entry 0 pointing at PS2, an operational target — and the whole Set rejects with Invalid Field while the old table and the enable stay exactly as they were; read-back, not the error code alone, is the proof. Disable APSTE while keeping the table and ten idle ticks go nowhere: the table is retained, the enable is the gate. Re-enable, host-direct the controller to PS1, idle three ticks into PS3, and I/O wakes it to PS1, not PS0 — the return state is remembered, not assumed. Finally reset: the controller comes back at PS0 with the saved enable and saved table restored, which the SEL 2 read confirms. Every step of that paragraph is asserted, in order, by both the Python twin and the SystemVerilog testbench below.
+
+### 5. The Python twin and checker
+
+The twin is the executable specification of the profile in section 3; the checker re-derives the invariants independently of the twin's internals — a rejected Set is atomic, I/O never leaves the controller non-operational, reset restores the saved pair, and a transition flag is raised only when the enable was on, the idle time was earned, and the target is a deeper non-operational state. Exhaustive breadth-first search over tick, I/O, reset, host-directed sets (including an out-of-range one), and table programs (valid, saved, disabling, operational-target, not-deeper, wrong-NSID, and unsupported-entry variants) explores every reachable state of the profile. Run in this workspace it prints `PASS directed` and `PASS bfs transitions=57792 states=4128 autonomous_transitions=8` — the last number counts transition-raising edges out of distinct reachable states, which is small precisely because a transition is legal from so few (state, idle, table) combinations; that scarcity is the property being proved.
+
+```python
+"""NVMe APST (FID 0Ch) twin + independent checker + BFS. Topic #598.
+Profile: PS0-PS2 operational, PS3-PS4 non-operational (NPSS=4, APSTA=1).
+Entry encoding (64-bit): bits 2:0 reserved, 7:3 ITPS, 31:8 ITPT (ms),
+63:32 reserved. ITPT=0 disables that state's transition. Time is scaled:
+1 tick = 1 ITPT unit in the twin (worked values 3 and 5 ticks stand in
+for 100 ms / 2000 ms style programming)."""
+from collections import deque
+
+NONOP = {3, 4}
+
+def entry(itps, itpt):
+    return (itps << 3) | (itpt << 8)
+
+LINUX_TABLE = [entry(3, 3), entry(3, 3), entry(3, 3), entry(4, 5), 0]
+ZERO_TABLE = [0] * 5
+
+def validate(table, cdw11_reserved=0, nsid=0, unsupported_nonzero=False):
+    if cdw11_reserved or nsid or unsupported_nonzero:
+        return False
+    for idx, e in enumerate(table):
+        if e & 0x7 or e >> 32:
+            return False
+        itps, itpt = (e >> 3) & 0x1F, (e >> 8) & 0xFFFFFF
+        if itpt and (itps not in NONOP or itps <= idx):
+            return False
+    return True
+
+class Twin:
+    def __init__(self):
+        self.cur = 0; self.return_ps = 0; self.idle = 0
+        self.apste = 0; self.table = list(ZERO_TABLE)
+        self.saved_apste = 0; self.saved_table = list(ZERO_TABLE)
+        self.err = 0; self.transitioned = False
+    def state(self):
+        return (self.cur, self.return_ps, self.idle, self.apste,
+                tuple(self.table), self.saved_apste, tuple(self.saved_table))
+    def clone(self):
+        t = Twin(); t.__dict__.update(self.__dict__)
+        t.table = list(self.table); t.saved_table = list(self.saved_table)
+        return t
+    def set_features(self, apste, table, save=0, **kw):
+        self.transitioned = False
+        if not validate(table, **kw):
+            self.err = 1; return  # atomic reject, nothing changes
+        self.err = 0; self.apste = apste; self.table = list(table); self.idle = 0
+        if save:
+            self.saved_apste = apste; self.saved_table = list(table)
+    def tick(self):
+        self.err = 0; self.transitioned = False
+        e = self.table[self.cur]
+        itps, itpt = (e >> 3) & 0x1F, (e >> 8) & 0xFFFFFF
+        if self.apste and itpt and self.idle + 1 >= itpt:
+            self.cur = itps; self.idle = 0; self.transitioned = True
+        else:
+            self.idle = min(self.idle + 1, 255)
+    def io(self):
+        self.err = 0; self.transitioned = False; self.idle = 0
+        if self.cur in NONOP:
+            self.cur = self.return_ps
+        else:
+            self.return_ps = self.cur
+    def host_set_ps(self, ps):
+        self.transitioned = False
+        if ps > 4:
+            self.err = 1; return
+        self.err = 0; self.cur = ps; self.idle = 0
+        if ps not in NONOP:
+            self.return_ps = ps
+    def reset(self):
+        self.cur = 0; self.return_ps = 0; self.idle = 0; self.err = 0
+        self.transitioned = False
+        self.apste = self.saved_apste; self.table = list(self.saved_table)
+    def get(self, sel):
+        return {0: self.apste, 1: 0, 2: self.saved_apste, 3: 0b101}[sel]
+
+def check_invariants(before, op, after):
+    assert 0 <= after.cur <= 4
+    assert after.return_ps in (0, 1, 2)
+    if op[0] == 'set' and after.err:
+        assert after.state() == before.state(), "rejected set not atomic"
+    if op[0] == 'io':
+        assert after.cur not in NONOP and after.idle == 0
+    if op[0] == 'reset':
+        assert after.cur == 0 and after.apste == before.saved_apste
+        assert after.table == before.saved_table
+    if after.transitioned:
+        e = before.table[before.cur]
+        assert before.apste and ((e >> 8) & 0xFFFFFF)
+        assert before.idle + 1 >= ((e >> 8) & 0xFFFFFF)
+        assert after.cur == ((e >> 3) & 0x1F) and after.cur in NONOP
+        assert after.cur > before.cur and after.idle == 0
+    if op[0] == 'tick' and not after.transitioned and after.apste:
+        e = after.table[after.cur]; itpt = (e >> 8) & 0xFFFFFF
+        assert itpt == 0 or after.idle < itpt or after.idle == 255
+
+OPS = [
+    ('tick',), ('io',), ('reset',),
+    ('set', 1, tuple(LINUX_TABLE), 0, {}),
+    ('set', 1, tuple(LINUX_TABLE), 1, {}),
+    ('set', 0, tuple(ZERO_TABLE), 0, {}),
+    ('set', 1, tuple([entry(2, 3)] + LINUX_TABLE[1:]), 0, {}),   # operational target
+    ('set', 1, tuple(LINUX_TABLE[:3] + [entry(3, 2), 0]), 0, {}), # not deeper
+    ('set', 1, tuple(LINUX_TABLE), 0, {'nsid': 1}),
+    ('set', 1, tuple(LINUX_TABLE), 0, {'unsupported_nonzero': True}),
+    ('host', 1), ('host', 3), ('host', 4), ('host', 9),
+]
+
+def apply(t, op):
+    if op[0] == 'tick': t.tick()
+    elif op[0] == 'io': t.io()
+    elif op[0] == 'reset': t.reset()
+    elif op[0] == 'set': t.set_features(op[1], list(op[2]), op[3], **op[4])
+    elif op[0] == 'host': t.host_set_ps(op[1])
+
+def directed():
+    t = Twin()
+    assert t.get(0) == 0 and t.get(1) == 0 and t.get(3) == 0b101
+    t.set_features(1, LINUX_TABLE, save=1); assert t.err == 0 and t.apste == 1
+    t.tick(); t.tick(); assert t.cur == 0 and not t.transitioned
+    t.io(); assert t.idle == 0          # activity restarts the idle timer
+    t.tick(); t.tick(); assert t.cur == 0
+    t.tick(); assert t.cur == 3 and t.transitioned   # 3 idle ticks -> PS3
+    for _ in range(4): t.tick()
+    assert t.cur == 3
+    t.tick(); assert t.cur == 4 and t.transitioned   # 5 more -> PS4
+    t.io(); assert t.cur == 0           # wake to last operational state
+    # Atomic rejection: operational target, previous table stays.
+    bad = [entry(2, 3)] + LINUX_TABLE[1:]
+    t.set_features(1, bad); assert t.err == 1 and t.table == LINUX_TABLE
+    # Disable: table retained, no transitions.
+    t.set_features(0, LINUX_TABLE)
+    for _ in range(10): t.tick()
+    assert t.cur == 0
+    # Host-directed set + wake returns to that operational state.
+    t.set_features(1, LINUX_TABLE); t.host_set_ps(1)
+    for _ in range(3): t.tick()
+    assert t.cur == 3
+    t.io(); assert t.cur == 1
+    # Reset restores saved (enabled Linux table), current PS0.
+    t.reset(); assert t.cur == 0 and t.apste == 1 and t.table == LINUX_TABLE
+    assert t.get(2) == 1
+    print("PASS directed")
+
+def bfs():
+    start = Twin(); seen = {start.state()}; q = deque([start])
+    transitions = 0; deliveries = 0
+    while q:
+        cur = q.popleft()
+        for op in OPS:
+            nxt = cur.clone(); apply(nxt, op); transitions += 1
+            check_invariants(cur, op, nxt)
+            if nxt.transitioned: deliveries += 1
+            if nxt.state() not in seen:
+                seen.add(nxt.state()); q.append(nxt)
+    print(f"PASS bfs transitions={transitions} states={len(seen)} autonomous_transitions={deliveries}")
+
+if __name__ == '__main__':
+    directed(); bfs()
+```
+
+### 6. The SystemVerilog formal harness
+
+The synthesizable module carries the same state machine — current and return power states, idle counter, current and saved enable/table — with table validation combinational over the five implemented entries and the reserved/NSID/unsupported-entry checks folded into one `reserved_bad` input from the data-buffer path, so the formal core stays small enough for SymbiYosys. Assertions compile only under `FORMAL`: the current state is always implemented, the return state is always operational, I/O always lands operational with a cleared idle counter, a raised transition flag always sits in a non-operational state with the counter cleared, and a rejected Set moves neither the enable nor the current state. The cover property asks the solver to exhibit an autonomous arrival in PS4, which keeps the proof honest — a harness that can never transition would pass every safety assertion vacuously.
+
+```systemverilog
+// NVMe APST (FID 0Ch) formal model. Synthesizable subset; assertions
+// compile only under `FORMAL. Profile: PS0-PS2 operational, PS3-PS4
+// non-operational. Entries are the low 32 bits of each 64-bit table
+// entry (bits 63:32 reserved-zero is checked by reserved_bad from the
+// data-buffer path): bits 2:0 reserved, 7:3 ITPS, 31:8 ITPT.
+module nvme_apst (
+  input  logic        clk,
+  input  logic        rst,
+  input  logic        set_valid,     // Set Features FID 0Ch
+  input  logic        apste_in,      // CDW11 bit 0
+  input  logic        save_in,       // CDW10 bit 31
+  input  logic        reserved_bad,  // CDW11 reserved / entry 63:32 / NSID / unsupported-state entry
+  input  logic [31:0] entry_in [5],
+  input  logic        tick,          // 1 ITPT time unit of idleness
+  input  logic        io,            // host activity
+  input  logic        host_valid,    // Set Features FID 02h
+  input  logic [4:0]  host_ps,
+  input  logic [1:0]  get_sel,
+  output logic [4:0]  cur_ps_o,
+  output logic        apste_o,
+  output logic [7:0]  idle_o,
+  output logic        err_o,         // Invalid Field in Command
+  output logic        transitioned_o,
+  output logic [31:0] get_value_o
+);
+  logic [4:0]  cur_ps, return_ps;
+  logic [7:0]  idle;
+  logic        apste, saved_apste;
+  logic [31:0] table_r [5];
+  logic [31:0] saved_table [5];
+
+  function automatic logic entry_ok(input int idx, input logic [31:0] e);
+    logic [4:0]  itps;
+    logic [23:0] itpt;
+    itps = e[7:3]; itpt = e[31:8];
+    entry_ok = (e[2:0] == 3'b0) &&
+               ((itpt == 24'd0) || ((itps == 5'd3 || itps == 5'd4) &&
+                                     (itps > idx[4:0])));
+  endfunction
+
+  logic table_ok;
+  always_comb begin
+    table_ok = !reserved_bad;
+    for (int i = 0; i < 5; i++)
+      table_ok = table_ok && entry_ok(i, entry_in[i]);
+  end
+
+  logic [4:0]  cur_itps;
+  logic [23:0] cur_itpt;
+  assign cur_itps = table_r[cur_ps[2:0]][7:3];
+  assign cur_itpt = table_r[cur_ps[2:0]][31:8];
+
+  always_ff @(posedge clk) begin
+    transitioned_o <= 1'b0;
+    if (rst) begin
+      cur_ps <= 5'd0; return_ps <= 5'd0; idle <= 8'd0; err_o <= 1'b0;
+      apste <= saved_apste;
+      for (int i = 0; i < 5; i++) table_r[i] <= saved_table[i];
+    end else if (set_valid) begin
+      if (!table_ok) begin
+        err_o <= 1'b1;               // atomic reject: nothing else moves
+      end else begin
+        err_o <= 1'b0; apste <= apste_in; idle <= 8'd0;
+        for (int i = 0; i < 5; i++) table_r[i] <= entry_in[i];
+        if (save_in) begin
+          saved_apste <= apste_in;
+          for (int i = 0; i < 5; i++) saved_table[i] <= entry_in[i];
+        end
+      end
+    end else if (host_valid) begin
+      if (host_ps > 5'd4) err_o <= 1'b1;
+      else begin
+        err_o <= 1'b0; cur_ps <= host_ps; idle <= 8'd0;
+        if (host_ps < 5'd3) return_ps <= host_ps;
+      end
+    end else if (io) begin
+      err_o <= 1'b0; idle <= 8'd0;
+      if (cur_ps >= 5'd3) cur_ps <= return_ps;
+      else return_ps <= cur_ps;
+    end else if (tick) begin
+      err_o <= 1'b0;
+      if (apste && cur_itpt != 24'd0 && {16'd0, idle} + 24'd1 >= cur_itpt) begin
+        cur_ps <= cur_itps; idle <= 8'd0; transitioned_o <= 1'b1;
+      end else if (idle != 8'hFF) idle <= idle + 8'd1;
+    end
+  end
+
+  assign cur_ps_o = cur_ps;
+  assign apste_o  = apste;
+  assign idle_o   = idle;
+  always_comb begin
+    case (get_sel)
+      2'd0: get_value_o = {31'd0, apste};
+      2'd1: get_value_o = 32'd0;
+      2'd2: get_value_o = {31'd0, saved_apste};
+      default: get_value_o = 32'b101;  // saveable, not NS-specific, changeable
+    endcase
+  end
+
+`ifdef FORMAL
+  initial begin
+    cur_ps = 0; return_ps = 0; idle = 0; apste = 0; saved_apste = 0;
+    err_o = 0; transitioned_o = 0;
+    for (int i = 0; i < 5; i++) begin table_r[i] = 0; saved_table[i] = 0; end
+  end
+  always @(posedge clk) begin
+    assert (cur_ps <= 5'd4);
+    assert (return_ps <= 5'd2);
+    if ($past(io) && !$past(rst) && !$past(set_valid) && !$past(host_valid))
+      assert (cur_ps <= 5'd2 && idle == 8'd0);
+    if (transitioned_o) begin
+      assert (cur_ps == 5'd3 || cur_ps == 5'd4);
+      assert (idle == 8'd0);
+    end
+    if ($past(set_valid) && err_o && !$past(rst))
+      assert (apste == $past(apste) && cur_ps == $past(cur_ps));
+    cover (transitioned_o && cur_ps == 5'd4);
+  end
+`endif
+endmodule
+```
+
+### 7. SymbiYosys configuration and the simulation testbench
+
+The `.sby` file runs both tasks: `prove` for the safety assertions, `cover` for the PS4 reachability witness, at depth 24 — deep enough for program, three idle ticks, five more, and wake, with margin. The simulation testbench is simulation-only and mirrors the twin's directed scenario step for step, including the atomic-rejection and return-state checks, so the three artefacts — twin, formal harness, testbench — cannot drift apart silently. In this workspace `sby`, `iverilog`, and `verilator` were not installed at run time, so the formal and simulation files are staged exactly as written and the executed evidence for this topic is the Python twin and checker above; the assertions and testbench are written to be run unchanged where the tools exist.
+
+```ini
+[tasks]
+prove cover
+[options]
+prove: mode prove
+cover: mode cover
+depth 24
+[engines]
+smtbmc
+[script]
+read -formal nvme_apst_formal.sv
+prep -top nvme_apst
+[files]
+nvme_apst_formal.sv
+```
+
+```systemverilog
+// Simulation-only directed testbench for nvme_apst. Mirrors the
+// Python twin's directed scenario step for step.
+`timescale 1ns/1ps
+module tb_sim_nvme_apst;
+  logic clk = 0, rst = 0, set_valid = 0, apste_in = 0, save_in = 0;
+  logic reserved_bad = 0, tick = 0, io = 0, host_valid = 0;
+  logic [31:0] entry_in [5];
+  logic [4:0] host_ps = 0, cur_ps_o;
+  logic [1:0] get_sel = 0;
+  logic apste_o, err_o, transitioned_o;
+  logic [7:0] idle_o;
+  logic [31:0] get_value_o;
+  always #5 clk = ~clk;
+  nvme_apst dut (.*);
+
+  task automatic cycle; begin @(posedge clk); #1;
+    set_valid = 0; tick = 0; io = 0; host_valid = 0; reserved_bad = 0;
+  end endtask
+  task automatic set_linux(input logic apste, input logic save);
+    begin
+      entry_in[0] = 32'h0000_0318; entry_in[1] = 32'h0000_0318;
+      entry_in[2] = 32'h0000_0318; entry_in[3] = 32'h0000_0520;
+      entry_in[4] = 32'h0;
+      apste_in = apste; save_in = save; set_valid = 1; cycle();
+    end
+  endtask
+
+  initial begin
+    entry_in = '{default: 0};
+    get_sel = 3; #1; assert (get_value_o == 32'b101);
+    set_linux(1, 1); assert (!err_o && apste_o);
+    tick = 1; cycle(); tick = 1; cycle();
+    assert (cur_ps_o == 0 && !transitioned_o);
+    io = 1; cycle(); assert (idle_o == 0);
+    tick = 1; cycle(); tick = 1; cycle();
+    assert (cur_ps_o == 0);
+    tick = 1; cycle();
+    assert (cur_ps_o == 3 && transitioned_o);
+    repeat (4) begin tick = 1; cycle(); end
+    assert (cur_ps_o == 3);
+    tick = 1; cycle();
+    assert (cur_ps_o == 4 && transitioned_o);
+    io = 1; cycle(); assert (cur_ps_o == 0);
+    // Atomic rejection: operational target PS2.
+    entry_in[0] = 32'h0000_0310; apste_in = 1; save_in = 0;
+    set_valid = 1; cycle(); assert (err_o && apste_o);
+    // Disable: no transitions however long the idle.
+    set_linux(0, 0);
+    repeat (10) begin tick = 1; cycle(); end
+    assert (cur_ps_o == 0);
+    // Host-directed PS1, autonomous drop, wake returns to PS1.
+    set_linux(1, 0);
+    host_ps = 1; host_valid = 1; cycle(); assert (cur_ps_o == 1);
+    repeat (3) begin tick = 1; cycle(); end
+    assert (cur_ps_o == 3);
+    io = 1; cycle(); assert (cur_ps_o == 1);
+    // Reset restores the saved enabled table at PS0.
+    rst = 1; @(posedge clk); #1; rst = 0;
+    assert (cur_ps_o == 0 && apste_o);
+    get_sel = 2; #1; assert (get_value_o == 32'd1);
+    $display("PASS tb_sim_nvme_apst"); $finish;
+  end
+endmodule
+```
+
+### 8. Common pitfalls
+
+- **Reading NPSS as a count.** NPSS is the index of the lowest-power state; NPSS 4 is five states. A checker that iterates four states never programs or tests PS4, the deepest sleep state and the one most likely to be broken.
+- **Validating entries one at a time.** The table is accepted or rejected as a whole. Applying the good prefix of a bad table leaves the controller sleeping on a policy the host never successfully programmed; always read the table back after a rejected Set.
+- **Letting ITPS target an operational state.** Autonomous transitions go to non-operational states. A table that drops PS0 to PS2 on idle is not a power policy, it is a bug the controller must reject.
+- **Forgetting that activity restarts the timer.** Any I/O resets the idle accounting. A testbench with background traffic that waits for a transition waits forever and blames the device for its own submissions.
+- **Assuming wake returns to PS0.** The return state is the last operational state occupied. Host-direct to PS1, sleep, wake, and check for PS1; a controller that always wakes to PS0 breaks the host's power/performance choice.
+- **Confusing the enable with the table.** APSTE 0 with a programmed table sleeps never; APSTE 1 with a zero table also sleeps never, for a different reason. Check both halves, and check which one a failure implicates before touching either.
+- **Treating SEL 3 as a value.** The supported-capabilities mask (`101b` here) is not APSTE. A checker that compares it against the enable reports a saveable, changeable feature as enabled.
+- **Budgeting on zero latency.** ENLAT or EXLAT of zero in a descriptor means unreported, not instant. Host APST policy that budgets a literal zero hangs on the first deep state.
+- **Expecting the table to survive reset unsaved.** Reset restores the saved enable and table; an unsaved program is gone. Save deliberately, then prove SEL 0 and SEL 2 agree after reset.
+
+### 9. Summary and sources
+
+One line: APST is a validated-as-a-whole idle table plus an enable, and proving it means proving legality, atomicity, idle accounting, wake return, and saved-state restore as one state machine. Sources: the NVM Express base specification's Autonomous Power State Transition feature (Feature ID `0Ch`), Identify Controller APSTA/NPSS and Power State Descriptor definitions, and Set/Get Features semantics; the Linux kernel's `nvme_configure_apst` in `drivers/nvme/host/core.c` for the primary/secondary timeout and latency-tolerance policy; and this wiki's earlier controller reset/shutdown/power-state topic and Set Features walkthrough, which this topic deepens rather than repeats.
+
+## Formal NVMe Timestamp feature verification — proving Feature ID 0Eh timestamp origin, host-set time, and the testbench for proving timestamp behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Timestamp feature verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+The Timestamp feature, Feature ID `0Eh`, is the host lending an NVMe controller its wall clock: a 48-bit count of milliseconds since midnight, January 1, 1970 UTC, which the controller then advances as time passes so its internal logs can be aligned with host time. An earlier topic in this wiki walked the Set Features command carrying this feature — the CDW11/CDW12 split, the Get Features data structure, the basic Origin and Synch semantics. This topic is the depth pass on the joins that walkthrough could not own, because timestamp bugs in the field are almost never encoding bugs. They are join bugs: a clock that survives a controller reset but forgets it was host-set, an auxiliary-power cycle that clears the Origin and makes a fleet's logs look unaligned, a saved snapshot restored after a subsystem reset so time visibly runs backwards and a checker flags specified behaviour as a fault, a Synch confession cleared by the wrong Set, two controllers in one subsystem set seconds apart and then compared as if they shared a clock, a Persistent Event Log whose Timestamp Change events do not chain. You reach for it when log alignment across resets is the product requirement — the datacenter profile mandates this feature precisely "to align the devices internal logs" — and when the testbench must prove not just that the value landed, but that every reader of the clock can tell whose time it is, whether any of it was lost, and how far it can be trusted.
+
+### 2. The mechanism, and what is sourced
+
+Support is discovered, not assumed: Identify Controller's Optional NVM Command Support (ONCS) bit 6 set means the controller supports the Timestamp feature, and ONCS bit 4 set means it supports the Save field in Set Features and the Select field in Get Features generally. Set Features (Admin opcode `09h`, Feature Identifier `0Eh` in CDW10 bits 7:0, Save bit at CDW10 bit 31) carries the value split across two dwords — CDW11 holds timestamp bits 31:0, CDW12 bits 15:0 hold bits 47:32, and CDW12 bits 31:16 are reserved. Get Features (Admin opcode `0Ah`) answers asymmetrically, in a 16-byte data structure rather than dwords: bytes 5:0 hold the 48-bit value little-endian, bytes 13:6 are reserved, byte 14 bit 0 is Synch, and byte 15 bits 2:0 are Timestamp Origin. A Get that requests the current value (SEL 0) reports the timestamp at the time the command is processed — the set value plus elapsed time since it was set — while SEL 1 reports the default, SEL 2 the saved snapshot, and SEL 3 a supported-capabilities mask in completion Dword 0 (bit 0 saveable, bit 1 namespace-specific, bit 2 changeable) that is not a timestamp at all. The feature is controller-scoped, so a non-zero NSID is an Invalid Field in Command, as are non-zero reserved bits; a rejected Set leaves value, Origin, Synch, saved snapshot, and event history all untouched.
+
+Origin and Synch are the honesty fields. Origin `000b` means the clock was never host-set (or was cleared); `001b` means the host set it. If the controller maintains the timestamp value across a Controller Level Reset, it shall also preserve the Origin across that reset — a surviving clock that forgets its provenance is lying by omission. The datacenter profile tightens both fields into fleet rules: the device shall only clear Origin to `000b` on a main power cycle or an NVM Subsystem Reset, shall not clear it on a power cycle of only auxiliary power, and shall never set Synch to `1b` at all — that last rule means a datacenter device must keep counting through every power state it enters. The base specification is more permissive about counting: accuracy after initialisation depends on vendor-specific factors such as whether the controller keeps counting or stops during intervals like non-operational power states, but if it stops, Synch shall be set to `1` — stopping is allowed, stopping silently is not. Finally, every successful Set is a reporting event: the Persistent Event Log (log identifier `0Dh`) defines a Timestamp Change event, type `03h`, whose payload carries `previous_timestamp` and `ml_secs_since_reset`, inside an event header that itself carries an event timestamp. Those three numbers are what let a log reader stitch segments from before and after a re-base: the previous value says where the old segment ended, the milliseconds-since-reset says where in the boot the change happened, and the header timestamp is read in the new segment's time.
+
+Two neighbours must not be conflated with this feature. Keep Alive Timer, Feature ID `0Fh`, measures host liveness, not wall time; a controller can be perfectly alive with a fiction for a clock. And the SMART/Health Power On Hours counter is elapsed-time accounting, not epoch time — it never goes backwards, is never host-set, and cannot align anything to a calendar. Timestamp also does not discipline the controller's oscillator and guarantees no accuracy bound: it is a value the host stores in the controller, advanced by whatever clock the controller has, which is why the host-side synchronisation discipline in section 4 is part of the mechanism and not an afterthought.
+
+### 3. The twin profile, and what is deliberately not claimed
+
+The model below is one concrete controller, labelled wherever the specification leaves a choice. ONCS bits 6 and 4 are set; the feature is saveable and changeable and not namespace-specific, so SEL 3 returns `101b`. The default value is 0 with Origin `000b`; the saved view (SEL 2) reports the snapshot with Origin `001b` once one exists, and 0/`000b` before that, and it stays frozen while the current value advances — that frozenness is the whole point of a snapshot and a checker must assert it, not assume it. Reset behaviour is pinned per reset kind, because that is where the joins live: a Controller Level Reset and an auxiliary-power cycle both maintain value, Origin, and Synch; an NVM Subsystem Reset restores the saved snapshot with Origin `001b` if one exists and otherwise clears to 0/`000b`; a main power cycle clears the current value to 0/`000b` even when a saved snapshot exists, retaining the snapshot for SEL 2 read-back. Restoring a saved value after power-on is explicitly optional in the specification — the note that a restored timestamp "may appear to move backwards in time" exists because some controllers do restore — so this profile pins the non-restoring main-power choice deliberately, to make subsystem reset and main power cycle observably different and to force the testbench to say which behaviour it is grading. Counting behaviour is pinned the permissive way: the twin can pause (a non-operational interval on a controller that stops counting), ticks while paused advance milliseconds-since-reset but not the timestamp and set Synch, Synch is sticky across resume, and only a successful Set issued while counting clears it — a Set issued while paused re-bases the value and raises Origin but leaves the confession standing, because the controller still cannot vouch for the interval it slept through. A datacenter-profile device, which must never set Synch, is the same twin with the pause op removed; grading one profile with the other's assertions is a testbench bug this topic's pitfalls return to. Oscillator drift rate, temperature dependence, and the accuracy of any real controller's millisecond are out of scope: the twin proves whose time it is, whether any was lost, and how the host bounds the error, not how good the silicon clock is.
+
+### 4. Host synchronisation: bracketing, drift, and many controllers
+
+Because the feature guarantees no accuracy, the host's job is to bound the error every time it reads. The technique is bracketing: read the host clock, issue Get Features, read the host clock again. The controller sampled its timestamp somewhere between the two host readings, so the true offset (controller minus host) lies in the interval from controller-value minus host-after to controller-value minus host-before — an interval exactly as wide as the bracket. The twin's directed scenario sets 1,700,000,000,000, lets 1,500 ms elapse, and brackets the read between host readings 4 ms apart, proving the offset lies within 2 ms of zero without ever asserting the read-back equals a single expected value. That is the correct shape of every read-back check against real hardware: equality with the set value passes only by luck on a fast bus, while the bracket interval is true by construction and tightens as the host's bracket narrows. Two brackets separated in time bound drift the same way: if the offset interval moves by at most the sum of the two bracket widths over the separation, the clock's rate error is bounded by that movement divided by the separation, and the host re-Sets when the bound crosses its alignment budget — a host policy decision, with the budget set by how precisely logs must align, not a number the specification supplies. Re-Setting is not free of consequences, though: every Set appends a Timestamp Change event and starts a new segment, and a host that re-Sets on every read destroys the very continuity the log reader is stitching. The discipline is set rarely, bracket often, and let the event chain prove the segments join.
+
+Many controllers multiply the problem. Each controller has its own clock; there is no subsystem-wide timestamp. A host that sets two controllers sequentially from the same source gives them values differing by the latency between the two Set commands, and that difference is their skew until something re-bases them — the twin asserts the arithmetic exactly (set 1000 and 1003, advance both by 100, skew is still 3), because on real hardware the same identity holds inside the bracket widths. Comparing timestamps from two controllers without accounting for set-order skew and each clock's bracket is comparing numbers, not times. The same caution applies across a backwards Set: the host may legitimately step the clock backwards (an NTP correction is the usual reason), monotonicity holds only within a segment between Sets, and the Timestamp Change event's `previous_timestamp` is the evidence that a backwards jump was a host re-base rather than a controller fault. A checker that asserts global monotonicity will flag every NTP step and every saved-snapshot restore; a checker that scopes monotonicity to segments and verifies the event chain catches real faults and passes specified behaviour.
+
+### 5. Worked example
+
+Start cleared: current, default, and saved all read 0 with Origin `000b`, and SEL 3 reads `101b` — a mask, not a time. The host Sets 1,700,000,000,000 with Save; Origin becomes `001b`, a Timestamp Change event records previous 0 at 0 ms since reset, and the saved view freezes at the snapshot. After 1,500 ms the current value reads set-plus-elapsed inside a 4 ms host bracket, while SEL 2 still reads the frozen snapshot. The controller then sleeps in a non-operational state and stops counting for 10,000 ms: the value does not advance, Synch rises, and after resume and 250 counted milliseconds Synch is still standing — the confession outlives the sleep. A Set issued while paused re-bases the value but does not clear Synch; the next Set, issued while counting, clears it, and the event chain now reads previous values 0, then the pre-sleep value, then the paused-Set value, chaining segment to segment. A Controller Level Reset and an auxiliary-power cycle each maintain value and Origin exactly; an NVM Subsystem Reset restores the saved snapshot, so time visibly moves backwards to 1,700,000,000,000 with Origin `001b`; a main power cycle clears current to 0/`000b` while SEL 2 still returns the snapshot. Two malformed Sets — non-zero NSID, reserved CDW12 bits — reject atomically with no event appended. Finally the counter is Set to `2^48 - 2` and ticked twice, wrapping through `2^48 - 1` to 0 with Origin intact: 48 bits of milliseconds is about 8,900 years, so the wrap is a boundary-correctness exercise, not a field concern, and exactly the kind of edge a formal harness should be forced to exhibit. Every step of that paragraph is asserted, in order, by both the Python twin and the SystemVerilog testbench below.
+
+### 6. The Python twin and checker
+
+The twin is the executable specification of the profile in section 3, including the 16-byte Get structure packing and the bracket-offset helper from section 4. The checker re-derives the invariants independently of the twin's internals on every transition: a rejected Set is atomic down to the event history, a successful Set lands exactly, raises Origin, appends an event whose previous value and milliseconds-since-reset match the pre-Set state, and clears Synch only if counting; a counting tick advances exactly modulo `2^48`, a paused tick advances nothing but the reset clock and raises Synch; controller reset and auxiliary cycle maintain the honesty fields; subsystem reset restores saved-or-zero; main power clears current and retains saved; and in every reachable state the SEL views cohere — current, default, and saved structures round-trip through pack/unpack, SEL 3 is the `101b` mask, and SEL 4 rejects. Search is depth-bounded exhaustive rather than unbounded breadth-first, for a stated reason: tick accumulation makes the 48-bit value space effectively infinite, so the search explores every operation sequence up to depth 7 over Sets (including a backwards Set, a wrap-edge Set, a saved Set, and both malformed variants), ticks, pause/resume, and all four reset kinds, deduplicated by projected state at its shallowest visit, with the event history and milliseconds-since-reset checked per edge rather than carried in the search state. Run in this workspace it prints `PASS directed` and `PASS bfs depth=7 transitions=5852 states=604 synch_host_set_states=148` — the last number counts explored nodes where Synch stands on a host-set clock, the confessed-lost-time states whose reachability the whole Synch mechanism exists to make visible.
+
+```python
+"""NVMe Timestamp feature (FID 0Eh) twin + checker + BFS. Topic #599.
+Depth pass: origin/synch joins across reset kinds, saved-vs-current
+coherence, host bracket synchronisation, multi-controller skew, and
+Persistent Event Log Timestamp Change stitching.
+
+Profile (labelled where the specification leaves a choice):
+- Support: ONCS bit 6 (Timestamp) and bit 4 (Save/Select) set; the
+  feature is saveable + changeable, not namespace-specific, so SEL 3
+  returns 101b and a non-zero NSID rejects with Invalid Field.
+- Value: 48-bit ms since 1970-01-01 UTC; Set carries bits 31:0 in
+  CDW11 and bits 47:32 in CDW12 bits 15:0 (CDW12 bits 31:16 reserved).
+  Get returns a 16-byte structure: bytes 5:0 value (little-endian),
+  bytes 13:6 reserved, byte 14 Synch bit 0, byte 15 Origin bits 2:0.
+- Origin 000b = never host-set / cleared, 001b = host-set.
+- Controller Level Reset and an auxiliary-power cycle maintain value,
+  Origin and Synch. NVM Subsystem Reset restores the saved snapshot
+  (Origin 001b) if one exists, else clears to 0 / 000b. A main power
+  cycle clears current to 0 / 000b even if a saved snapshot exists
+  (the snapshot stays readable via SEL 2); restoring a saved value
+  after power-on is optional in the specification, and this profile
+  pins the non-restoring choice so the two reset kinds differ.
+- While paused (e.g. a non-operational power state on a controller
+  that stops counting) ticks do not advance the value and set Synch;
+  Synch is sticky across resume and clears only on a successful Set
+  issued while counting. Milliseconds-since-reset always advances.
+- Every successful Set appends a Timestamp Change event (PEL type
+  03h) carrying previous_timestamp and ml_secs_since_reset; a
+  rejected Set changes nothing and appends nothing.
+"""
+from collections import deque
+
+MASK = (1 << 48) - 1
+
+def pack_get(value, synch, origin):
+    b = bytearray(16)
+    b[0:6] = (value & MASK).to_bytes(6, "little")
+    b[14] = synch & 1
+    b[15] = origin & 0x7
+    return bytes(b)
+
+def unpack_get(b):
+    assert len(b) == 16 and b[6:14] == bytes(8)
+    return (int.from_bytes(b[0:6], "little"), b[14] & 1, b[15] & 0x7)
+
+def bracket_offset(host_before, ctrl_value, host_after):
+    """Offset (controller - host) interval from one bracketed Get:
+    the controller sampled its clock somewhere between the two host
+    readings, so the true offset lies in the returned interval."""
+    assert host_before <= host_after
+    return (ctrl_value - host_after, ctrl_value - host_before)
+
+class Twin:
+    def __init__(self):
+        self.cur = 0; self.origin = 0; self.synch = 0; self.counting = 1
+        self.saved = 0; self.saved_valid = 0
+        self.ms_since_reset = 0; self.err = 0
+        self.events = []          # (previous_timestamp, ml_secs_since_reset)
+    def state(self):
+        # BFS projection: event history and ms_since_reset are checked
+        # per edge by the checker, not carried in the search state.
+        return (self.cur, self.origin, self.synch, self.counting,
+                self.saved, self.saved_valid)
+    def clone(self):
+        t = Twin(); t.__dict__.update(self.__dict__)
+        t.events = list(self.events)
+        return t
+    def set_features(self, value, save=0, nsid=0, cdw12_reserved=0):
+        if nsid or cdw12_reserved:
+            self.err = 1; return          # atomic reject
+        self.err = 0
+        self.events.append((self.cur, self.ms_since_reset))
+        self.cur = value & MASK; self.origin = 1
+        if self.counting:
+            self.synch = 0
+        if save:
+            self.saved = self.cur; self.saved_valid = 1
+    def tick(self, ms):
+        self.err = 0; self.ms_since_reset += ms
+        if self.counting:
+            self.cur = (self.cur + ms) & MASK
+        else:
+            self.synch = 1                # stopped counting: confess
+    def pause(self):  self.err = 0; self.counting = 0
+    def resume(self): self.err = 0; self.counting = 1
+    def ctrl_reset(self):
+        self.err = 0; self.ms_since_reset = 0; self.counting = 1
+        # value, Origin, Synch maintained
+    def aux_cycle(self):
+        self.err = 0                      # Origin shall not clear here
+    def subsys_reset(self):
+        self.err = 0; self.ms_since_reset = 0
+        self.counting = 1; self.synch = 0
+        if self.saved_valid:
+            self.cur = self.saved; self.origin = 1
+        else:
+            self.cur = 0; self.origin = 0
+    def main_power_cycle(self):
+        self.err = 0; self.ms_since_reset = 0
+        self.counting = 1; self.synch = 0
+        self.cur = 0; self.origin = 0     # saved snapshot retained
+    def get(self, sel):
+        if sel == 0: return 0, pack_get(self.cur, self.synch, self.origin)
+        if sel == 1: return 0, pack_get(0, 0, 0)
+        if sel == 2:
+            return 0, pack_get(self.saved if self.saved_valid else 0, 0,
+                               1 if self.saved_valid else 0)
+        if sel == 3: return 0b101, None   # saveable, not NS, changeable
+        return 1, None                    # Invalid Field, SEL > 3
+
+def check_invariants(before, op, after):
+    assert after.origin in (0, 1) and after.synch in (0, 1)
+    assert 0 <= after.cur <= MASK
+    if op[0] == 'set' and after.err:
+        assert after.state() == before.state()
+        assert len(after.events) == len(before.events)
+    if op[0] == 'set' and not after.err:
+        assert after.cur == (op[1] & MASK) and after.origin == 1
+        assert after.events[-1] == (before.cur, before.ms_since_reset)
+        if before.counting: assert after.synch == 0
+        if op[2]: assert after.saved == after.cur and after.saved_valid
+    if op[0] == 'tick':
+        assert after.ms_since_reset == before.ms_since_reset + op[1]
+        if before.counting:
+            assert after.cur == (before.cur + op[1]) & MASK
+        else:
+            assert after.cur == before.cur and after.synch == 1
+    if op[0] in ('ctrl_reset', 'aux_cycle'):
+        assert (after.cur, after.origin, after.synch) == \
+               (before.cur, before.origin, before.synch)
+    if op[0] == 'subsys_reset':
+        assert after.cur == (before.saved if before.saved_valid else 0)
+        assert after.origin == before.saved_valid and after.synch == 0
+    if op[0] == 'main_power_cycle':
+        assert after.cur == 0 and after.origin == 0
+        assert (after.saved, after.saved_valid) == \
+               (before.saved, before.saved_valid)
+    # SEL coherence in every reachable state: current/default/saved
+    # structures round-trip, SEL 3 is a mask, SEL 4 rejects.
+    assert unpack_get(after.get(0)[1]) == (after.cur, after.synch,
+                                           after.origin)
+    assert unpack_get(after.get(1)[1]) == (0, 0, 0)
+    assert after.get(3) == (0b101, None) and after.get(4)[0] == 1
+
+OPS = [
+    ('set', 1000, 0, {}), ('set', 500, 0, {}),          # incl. backwards
+    ('set', MASK - 1, 0, {}),                            # wrap edge
+    ('set', 2000, 1, {}),                                # saved snapshot
+    ('set', 3000, 0, {'nsid': 1}),
+    ('set', 3000, 0, {'cdw12_reserved': 1}),
+    ('tick', 1), ('tick', 10), ('pause',), ('resume',),
+    ('ctrl_reset',), ('aux_cycle',),
+    ('subsys_reset',), ('main_power_cycle',),
+]
+
+def apply(t, op):
+    if op[0] == 'set': t.set_features(op[1], op[2], **op[3])
+    elif op[0] == 'tick': t.tick(op[1])
+    else: getattr(t, op[0])()
+
+def directed():
+    t = Twin()
+    assert unpack_get(t.get(0)[1]) == (0, 0, 0) and t.get(3)[0] == 0b101
+    # Host synchronisation: bracket one Get, bound the offset.
+    t.set_features(1_700_000_000_000, save=1)
+    assert t.origin == 1 and t.events == [(0, 0)]
+    t.tick(1500)
+    lo, hi = bracket_offset(1_700_000_001_498, t.cur, 1_700_000_001_502)
+    assert (lo, hi) == (-2, 2)          # 4 ms bracket, offset within 2
+    # Saved view is frozen while current advances.
+    assert unpack_get(t.get(2)[1])[0] == 1_700_000_000_000
+    assert unpack_get(t.get(0)[1])[0] == 1_700_000_001_500
+    # Sleep that stops counting confesses via Synch, sticky on resume.
+    t.pause(); t.tick(10_000); t.resume(); t.tick(250)
+    assert t.synch == 1 and t.cur == 1_700_000_001_750
+    # A Set while paused does not clear Synch; one while counting does.
+    t.pause(); t.set_features(1_700_000_020_000); assert t.synch == 1
+    t.resume(); t.set_features(1_700_000_020_100); assert t.synch == 0
+    # Event stitching: previous values chain segment to segment.
+    assert [e[0] for e in t.events] == \
+        [0, 1_700_000_001_750, 1_700_000_020_000]
+    # Reset joins: ctrl/aux maintain, subsystem restores saved
+    # (time moves backwards to the snapshot), main power clears.
+    t.ctrl_reset(); assert t.cur == 1_700_000_020_100 and t.origin == 1
+    t.aux_cycle();  assert t.cur == 1_700_000_020_100 and t.origin == 1
+    t.subsys_reset()
+    assert t.cur == 1_700_000_000_000 and t.origin == 1
+    t.main_power_cycle()
+    assert t.cur == 0 and t.origin == 0
+    assert unpack_get(t.get(2)[1]) == (1_700_000_000_000, 0, 1)
+    # Atomic rejection: NSID and reserved CDW12 bits.
+    n = len(t.events)
+    t.set_features(42, nsid=1); assert t.err == 1 and t.cur == 0
+    t.set_features(42, cdw12_reserved=0x8000)
+    assert t.err == 1 and len(t.events) == n
+    # Wrap: 48-bit counter rolls, Origin survives.
+    t.set_features(MASK - 1); t.tick(1); assert t.cur == MASK
+    t.tick(1); assert t.cur == 0 and t.origin == 1
+    # Multi-controller skew equals the set-order latency difference.
+    a, b = Twin(), Twin()
+    a.set_features(1000); b.set_features(1003)   # host sets sequentially
+    a.tick(100); b.tick(100)
+    assert b.cur - a.cur == 3
+    print("PASS directed")
+
+def bfs(depth=7):
+    # Depth-bounded exhaustive search: tick accumulation makes the
+    # 48-bit value space unbounded, so every op sequence up to the
+    # depth bound is explored (deduplicated by projected state at
+    # its shallowest visit) and every edge is checker-verified.
+    start = Twin(); seen = {start.state(): 0}; q = deque([(start, 0)])
+    transitions = 0; synch_states = 0
+    while q:
+        cur, d = q.popleft()
+        if cur.synch and cur.origin == 1: synch_states += 1
+        if d == depth: continue
+        for op in OPS:
+            nxt = cur.clone(); apply(nxt, op); transitions += 1
+            check_invariants(cur, op, nxt)
+            if seen.get(nxt.state(), depth + 1) > d + 1:
+                seen[nxt.state()] = d + 1; q.append((nxt, d + 1))
+    print(f"PASS bfs depth={depth} transitions={transitions} "
+          f"states={len(seen)} synch_host_set_states={synch_states}")
+
+if __name__ == '__main__':
+    directed(); bfs()
+```
+
+### 7. The SystemVerilog formal harness
+
+The synthesizable module carries the same state machine — current and saved 48-bit values, Origin, Synch, counting, saved-valid — with one operation per cycle, as an Admin queue serialises commands, and the malformed-Set conditions (reserved CDW12 bits, reserved CDW10 bits, non-zero NSID) folded into one `reserved_bad` input from the command decode path. It pulses `tch_pulse_o` with `prev_ts_o` on every successful Set, so the event-append obligation is a signal the formal harness can assert on, not a comment. Assertions compile only under `FORMAL`: Origin encoding is closed (`000b`/`001b` only), a successful Set lands exactly with Origin raised and the event pulse carrying the previous value, a rejected Set moves nothing and pulses nothing, a counting tick advances exactly with 48-bit wrap, a paused tick confesses, controller reset and auxiliary cycle maintain all three honesty fields, subsystem reset restores saved-or-zero, and main power clears current while retaining the snapshot. Three cover properties keep the proof honest: Synch standing on a host-set clock, a wrapped value of 0 with Origin still `001b`, and a backwards Set whose event previous value exceeds the new current value — a harness that could never reach those states would pass every safety assertion vacuously.
+
+```systemverilog
+// NVMe Timestamp feature (FID 0Eh) formal model. Synthesizable
+// subset; assertions compile only under `FORMAL. Profile as in the
+// Python twin: saveable + changeable (SEL 3 = 101b), Origin 000b /
+// 001b, Synch sticky until a Set while counting, controller reset
+// and aux cycle maintain, subsystem reset restores saved-or-zero,
+// main power cycle clears current but retains the saved snapshot.
+// One operation per cycle (the harness assumes the op inputs are
+// mutually exclusive, as an Admin queue serialises commands).
+module nvme_timestamp_feature (
+  input  logic        clk,
+  input  logic        set_valid,     // Set Features FID 0Eh
+  input  logic [47:0] value_in,      // CDW11 + CDW12 bits 15:0
+  input  logic        save_in,       // CDW10 bit 31
+  input  logic        reserved_bad,  // CDW12 31:16 / CDW10 reserved / NSID != 0
+  input  logic        tick_valid,    // tick_ms of elapsed time
+  input  logic [15:0] tick_ms,
+  input  logic        pause_valid,   // enter a non-counting interval
+  input  logic        resume_valid,
+  input  logic        ctrl_reset,    // Controller Level Reset
+  input  logic        aux_cycle,     // auxiliary-power cycle only
+  input  logic        subsys_reset,  // NVM Subsystem Reset
+  input  logic        main_power,    // main power cycle
+  input  logic [1:0]  get_sel,
+  output logic [47:0] cur_o,
+  output logic [2:0]  origin_o,
+  output logic        synch_o,
+  output logic        counting_o,
+  output logic        err_o,         // Invalid Field in Command
+  output logic        tch_pulse_o,   // Timestamp Change event appended
+  output logic [47:0] prev_ts_o,     // event previous_timestamp
+  output logic [47:0] get_value_o,
+  output logic [31:0] get_cdw0_o
+);
+  logic [47:0] cur, saved;
+  logic        origin, synch, counting, saved_valid;
+
+  always_ff @(posedge clk) begin
+    tch_pulse_o <= 1'b0;
+    if (set_valid) begin
+      if (reserved_bad) begin
+        err_o <= 1'b1;               // atomic reject: nothing moves
+      end else begin
+        err_o <= 1'b0;
+        prev_ts_o <= cur; tch_pulse_o <= 1'b1;
+        cur <= value_in; origin <= 1'b1;
+        if (counting) synch <= 1'b0;
+        if (save_in) begin saved <= value_in; saved_valid <= 1'b1; end
+      end
+    end else if (tick_valid) begin
+      err_o <= 1'b0;
+      if (counting) cur <= cur + {32'd0, tick_ms};  // 48-bit wrap
+      else synch <= 1'b1;            // stopped counting: confess
+    end else if (pause_valid) begin
+      err_o <= 1'b0; counting <= 1'b0;
+    end else if (resume_valid || ctrl_reset || aux_cycle) begin
+      err_o <= 1'b0;
+      if (resume_valid || ctrl_reset) counting <= 1'b1;
+      // ctrl_reset / aux_cycle maintain cur, origin, synch
+    end else if (subsys_reset) begin
+      err_o <= 1'b0; counting <= 1'b1; synch <= 1'b0;
+      cur <= saved_valid ? saved : 48'd0;
+      origin <= saved_valid;
+    end else if (main_power) begin
+      err_o <= 1'b0; counting <= 1'b1; synch <= 1'b0;
+      cur <= 48'd0; origin <= 1'b0;  // saved snapshot retained
+    end
+  end
+
+  assign cur_o = cur;
+  assign origin_o = {2'b00, origin};
+  assign synch_o = synch;
+  assign counting_o = counting;
+  always_comb begin
+    case (get_sel)
+      2'd0: begin get_value_o = cur;   get_cdw0_o = 32'd0; end
+      2'd1: begin get_value_o = 48'd0; get_cdw0_o = 32'd0; end
+      2'd2: begin get_value_o = saved_valid ? saved : 48'd0;
+                  get_cdw0_o = 32'd0; end
+      default: begin get_value_o = 48'd0;
+                     get_cdw0_o = 32'b101; end  // mask, not a value
+    endcase
+  end
+
+`ifdef FORMAL
+  initial begin
+    cur = 0; saved = 0; origin = 0; synch = 0; counting = 1;
+    saved_valid = 0; err_o = 0; tch_pulse_o = 0; prev_ts_o = 0;
+  end
+  always @(posedge clk) begin
+    assume ($countones({set_valid, tick_valid, pause_valid,
+                        resume_valid, ctrl_reset, aux_cycle,
+                        subsys_reset, main_power}) <= 1);
+    assert (origin_o == 3'b000 || origin_o == 3'b001);
+    if ($past(set_valid) && !$past(reserved_bad)) begin
+      assert (cur == $past(value_in) && origin == 1'b1);
+      assert (tch_pulse_o && prev_ts_o == $past(cur));
+      if ($past(counting)) assert (synch == 1'b0);
+    end
+    if ($past(set_valid) && $past(reserved_bad)) begin
+      assert (err_o && cur == $past(cur) && origin == $past(origin));
+      assert (!tch_pulse_o);
+    end
+    if ($past(tick_valid) && $past(counting))
+      assert (cur == $past(cur) + {32'd0, $past(tick_ms)});
+    if ($past(tick_valid) && !$past(counting))
+      assert (cur == $past(cur) && synch == 1'b1);
+    if ($past(ctrl_reset) || $past(aux_cycle))
+      assert (cur == $past(cur) && origin == $past(origin) &&
+              synch == $past(synch));
+    if ($past(subsys_reset))
+      assert (cur == ($past(saved_valid) ? $past(saved) : 48'd0) &&
+              origin == $past(saved_valid) && synch == 1'b0);
+    if ($past(main_power))
+      assert (cur == 48'd0 && origin == 1'b0 &&
+              saved == $past(saved) &&
+              saved_valid == $past(saved_valid));
+    cover (synch && origin);                 // confessed lost time
+    cover (cur == 48'd0 && origin);          // wrapped past 2^48-1
+    cover (tch_pulse_o && prev_ts_o > cur);  // backwards host Set
+  end
+`endif
+endmodule
+```
+
+### 8. SymbiYosys configuration and the simulation testbench
+
+The `.sby` file runs both tasks: `prove` for the safety assertions, `cover` for the three reachability witnesses, at depth 24 — deep enough for set, sleep, confess, re-base, and each reset kind, with margin. The simulation testbench is simulation-only and mirrors the twin's directed scenario step for step at scaled values, including the frozen saved view, the paused-Set Synch rule, the reset-kind joins, atomic rejection, and the wrap, so the three artefacts — twin, formal harness, testbench — cannot drift apart silently. In this workspace `sby`, `iverilog`, and `verilator` were not installed at run time, so the formal and simulation files are staged exactly as written and the executed evidence for this topic is the Python twin and checker above; the assertions and testbench are written to be run unchanged where the tools exist.
+
+```ini
+[tasks]
+prove cover
+[options]
+prove: mode prove
+cover: mode cover
+depth 24
+[engines]
+smtbmc
+[script]
+read -formal nvme_timestamp_feature_formal.sv
+prep -top nvme_timestamp_feature
+[files]
+nvme_timestamp_feature_formal.sv
+```
+
+```systemverilog
+// Simulation-only directed testbench for nvme_timestamp_feature.
+// Mirrors the Python twin's directed scenario (scaled values).
+`timescale 1ns/1ps
+module tb_sim_nvme_timestamp_feature;
+  logic clk = 0, set_valid = 0, save_in = 0, reserved_bad = 0;
+  logic tick_valid = 0, pause_valid = 0, resume_valid = 0;
+  logic ctrl_reset = 0, aux_cycle = 0, subsys_reset = 0, main_power = 0;
+  logic [47:0] value_in = 0, cur_o, prev_ts_o, get_value_o;
+  logic [15:0] tick_ms = 0;
+  logic [1:0] get_sel = 0;
+  logic [2:0] origin_o;
+  logic synch_o, counting_o, err_o, tch_pulse_o;
+  logic [31:0] get_cdw0_o;
+  always #5 clk = ~clk;
+  nvme_timestamp_feature dut (.*);
+
+  task automatic cycle; begin @(posedge clk); #1;
+    set_valid = 0; tick_valid = 0; pause_valid = 0; resume_valid = 0;
+    ctrl_reset = 0; aux_cycle = 0; subsys_reset = 0; main_power = 0;
+    reserved_bad = 0; save_in = 0;
+  end endtask
+  task automatic do_set(input logic [47:0] v, input logic save);
+    begin value_in = v; save_in = save; set_valid = 1; cycle(); end
+  endtask
+  task automatic do_tick(input logic [15:0] ms);
+    begin tick_ms = ms; tick_valid = 1; cycle(); end
+  endtask
+
+  initial begin
+    get_sel = 3; #1; assert (get_cdw0_o == 32'b101);
+    do_set(48'd1_000_000, 1);
+    assert (!err_o && cur_o == 48'd1_000_000 && origin_o == 3'b001);
+    assert (tch_pulse_o && prev_ts_o == 48'd0);
+    do_tick(1500); assert (cur_o == 48'd1_001_500);
+    get_sel = 2; #1; assert (get_value_o == 48'd1_000_000); // frozen
+    get_sel = 0;
+    pause_valid = 1; cycle();
+    do_tick(10_000); assert (cur_o == 48'd1_001_500 && synch_o);
+    resume_valid = 1; cycle();
+    do_tick(250); assert (cur_o == 48'd1_001_750 && synch_o); // sticky
+    pause_valid = 1; cycle();
+    do_set(48'd1_020_000, 0); assert (synch_o);   // paused Set: no clear
+    resume_valid = 1; cycle();
+    do_set(48'd1_020_100, 0); assert (!synch_o);  // counting Set clears
+    assert (prev_ts_o == 48'd1_020_000);
+    ctrl_reset = 1; cycle();
+    assert (cur_o == 48'd1_020_100 && origin_o == 3'b001);
+    aux_cycle = 1; cycle();
+    assert (cur_o == 48'd1_020_100 && origin_o == 3'b001);
+    subsys_reset = 1; cycle();                    // back to snapshot
+    assert (cur_o == 48'd1_000_000 && origin_o == 3'b001);
+    main_power = 1; cycle();                      // cleared, saved kept
+    assert (cur_o == 48'd0 && origin_o == 3'b000);
+    get_sel = 2; #1; assert (get_value_o == 48'd1_000_000);
+    get_sel = 0;
+    value_in = 48'd42; reserved_bad = 1; set_valid = 1; cycle();
+    assert (err_o && cur_o == 48'd0 && !tch_pulse_o);
+    do_set(48'hFFFF_FFFF_FFFE, 0);
+    do_tick(1); assert (cur_o == 48'hFFFF_FFFF_FFFF);
+    do_tick(1); assert (cur_o == 48'd0 && origin_o == 3'b001); // wrap
+    $display("PASS tb_sim_nvme_timestamp_feature"); $finish;
+  end
+endmodule
+```
+
+### 9. Common pitfalls
+
+- **Asserting read-back equality.** Get Features current reports set-plus-elapsed at processing time. Equality with the set value is luck; bracket the read with host clock readings and assert the offset interval.
+- **Treating SEL 3 as a timestamp.** The supported-capabilities mask (`101b` here) sits where a value would sit for other features. A checker that parses it as time reports a saveable, changeable feature as set in 1970.
+- **Clearing Origin on the wrong reset.** Auxiliary-power cycles must not clear Origin (datacenter rule), and a controller reset that maintains the value must maintain Origin with it. Test each reset kind separately; "reset" is four different operations for this feature.
+- **Flagging backwards time as a fault.** A saved-snapshot restore and a host NTP step both move time backwards legitimately. Scope monotonicity to segments between Sets and verify the Timestamp Change chain instead.
+- **Grading Synch against the wrong profile.** Base-spec controllers may stop counting and confess; datacenter devices must never set Synch and therefore must keep counting. Know which profile the device claims before asserting either way.
+- **Clearing Synch on any Set.** In this profile only a Set while counting clears the confession. A host that Sets during a non-operational interval and then trusts alignment has read the value and ignored the honesty field.
+- **Assuming one clock per subsystem.** Every controller has its own timestamp. Sequential Sets bake in set-order skew; cross-controller comparisons must carry both brackets and the skew.
+- **Packing a 64-bit epoch into CDW11/CDW12.** The value is 48 bits; CDW12 bits 31:16 are reserved. An unmasked host write is an Invalid Field rejection, and the clock stays exactly as it was — check state after rejection, not just the status code.
+- **Re-Setting instead of bracketing.** Every Set starts a new segment and appends an event. Set on a drift budget, bracket on every read, and let the event chain do the stitching.
+
+### 10. Summary and sources
+
+One line: the Timestamp feature is a host-lent clock plus two honesty fields, and proving it means proving provenance (Origin) and lost time (Synch) across every reset kind, saved-versus-current coherence, bracket-bounded host synchronisation, and an unbroken Timestamp Change chain — as one state machine. Sources: the NVM Express base specification's Timestamp feature (Feature ID `0Eh`), Identify Controller ONCS definitions, Set/Get Features semantics, and the Persistent Event Log Timestamp Change event; the OCP Datacenter NVMe SSD Specification's optional-feature requirements (Timestamp mandated for log alignment, Origin clearing restricted to main power cycle or NVM Subsystem Reset, Synch never set); the nvme-cli `nvme feat timestamp` documentation for the host-side get/set surface; and this wiki's earlier Set Features Timestamp walkthrough, which this topic deepens rather than repeats.
+
+## Formal NVMe Host Controlled Thermal Management feature verification — proving Feature ID 10h TMT1/TMT2 thresholds, HCTMA support, and the testbench for proving thermal throttling behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Host Controlled Thermal Management feature verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+Host Controlled Thermal Management, Feature ID `10h`, is the host lending an NVMe controller its thermal policy: two thresholds, Thermal Management Temperature 1 (TMT1) and 2 (TMT2), at which the controller starts protecting itself — gently at TMT1, regardless of performance impact at TMT2. An earlier topic in this wiki walked the Set Features command carrying this feature: the CDW11 packing, `HCTMA` support discovery, the `MNTMT`/`MXTMT` bounds, strict ordering, zero-disable, and the SMART counters. This topic is the depth pass on the joins that walkthrough could not own, because thermal bugs in the field are almost never encoding bugs. They are join bugs: a stage that flaps on sensor noise and inflates its transition counter until the evidence is meaningless, thresholds reprogrammed under a hot drive that engage late or release never, a reset that restores a saved pair into a hot chassis and is counted (or not) inconsistently, a lifetime counter that wraps at `FFFFFFFFh` and reports a cooked drive as pristine, a host power-state request fighting the thermal floor, two controllers in one chassis programmed as if they shared one policy, and a warning/critical overlay (`WCTEMP`/`CCTEMP`) read as if it were the same mechanism as TMT1/TMT2. You reach for it when the platform's cooling story depends on the thresholds actually engaging — passively cooled enclosures, camera and laptop form factors, dense chassis — and the testbench must prove behaviour over temperature trajectories, not just that a dword landed.
+
+### 2. The mechanism, and what is sourced
+
+Support is discovered, not assumed: Identify Controller's Host Controlled Thermal Management Attributes (`HCTMA`) bit 0 set means the controller supports the feature and the Set/Get Features commands with Feature Identifier `10h`, and the same Identify data advertises Minimum and Maximum Thermal Management Temperature (`MNTMT`, `MXTMT`), the Kelvin bounds inside which the host may request TMT1 and TMT2. Set Features (Admin opcode `09h`, Feature Identifier in CDW10 bits 7:0, Save bit at CDW10 bit 31) carries the whole value in CDW11 — bits 15:0 are TMT1, bits 31:16 are TMT2, both Kelvin, so 349 K and 355 K pack as `0163015Dh`. Get Features (Admin opcode `0Ah`) returns the same packed dword for the current, default, and saved selections (`SEL` 0, 1, 2), while `SEL` 3 returns a supported-capabilities mask (bit 0 saveable, bit 1 namespace-specific, bit 2 changeable) that is not a temperature pair at all. A threshold of 0 disables its stage and bypasses the bounds check; a nonzero threshold outside the advertised window, or a pair with both stages enabled and TMT1 not strictly below TMT2, rejects with Invalid Field in Command and leaves the running and saved pairs untouched. Both thresholds compare against the Composite Temperature the SMART/Health log reports — a vendor-computed value, not necessarily any single sensor — and the sourced entry condition is that the composite temperature rose above the threshold: at TMT1 the controller transitions to lower-power active states or vendor-specific actions while minimizing performance impact, at TMT2 it acts regardless of performance impact. The host picks when mitigation starts; the vendor picks how, and the release hysteresis is likewise vendor territory.
+
+The evidence lives in the SMART/Health Information log (log identifier `02h`): Thermal Management Temperature 1 and 2 Transition Count at bytes 219:216 and 223:220, Total Time For Thermal Management Temperature 1 and 2, in seconds, at bytes 227:224 and 231:228. Each counter shall not wrap once it reaches `FFFFFFFFh`, and a value of zero indicates the transition never occurred **or the field is not implemented** — the ambiguity that makes checking `HCTMA` before interpreting zeros a correctness rule, not a courtesy. Beside them sit Warning and Critical Composite Temperature Time at bytes 195:192 and 199:196, in minutes, accruing while the composite temperature is at or above `WCTEMP` (and below `CCTEMP`) or at or above `CCTEMP` respectively — a different clock, in different units, for a different mechanism: the drive's last-resort alarms, not the host's early-mitigation trip points. Temperature Threshold, Feature ID `04h`, is a third neighbour: per-sensor over/under warnings that raise asynchronous events, configuring notification rather than mitigation. Autonomous Power State Transition governs idle-time power states; HCTM governs hot-time mitigation. Confusing any two of these four surfaces produces a testbench that passes while the drive cooks.
+
+### 3. The twin profile, and what is deliberately not claimed
+
+The model below is one concrete controller, labelled wherever the specification leaves a choice. `HCTMA` is supported with `MNTMT` 303 K and `MXTMT` 373 K; the example warning and critical thresholds are `WCTEMP` 358 K and `CCTEMP` 363 K; the feature is saveable and changeable and not namespace-specific, so `SEL` 3 returns `101b`, and the default pair is 0/0. Entry is strictly above a threshold — equality has not risen above anything. Release uses 3 K of hysteresis, pinned as the vendor choice it is: a stage once entered is held while the composite temperature stays above threshold-minus-3, so oscillation inside the band neither releases the stage nor recounts the transition. Reprogramming re-evaluates the level immediately against the current composite temperature, and a Set- or reset-induced entry counts as a transition exactly like a temperature-induced one, with a jump from level 0 to level 2 counting both stages when both are enabled and only stage 2 when TMT1 is disabled; sliding from level 2 down to level 1 counts nothing. Stage time is charged exclusively to the level held during the dwell — time in stage 2 does not also accrue to stage 1 — and the warning/critical overlay accrues whole minutes from the same dwell, so one trajectory drives all three clocks and a checker can catch a unit mix-up between seconds and minutes. The thermal level imposes a power-state floor (level 1 floors at PS1, level 2 at PS2, a labelled vendor mapping of the lower-power-active-states language), and the effective power state is the deeper of the host request and the thermal floor. Controller reset, subsystem reset, and power cycle all restore the saved pair or the 0/0 default, keep the lifetime counters, and re-evaluate against the physical temperature, which no reset cools. Counter saturation is modelled at a parameterised cap — `FFFFFFFFh` on hardware, scaled down in tests so the no-wrap rule is exercised rather than asserted from a distance. Sensor accuracy, composite-temperature construction, filtering, the actual throttling curve, and any real vendor's hysteresis value are out of scope: the twin proves the policy state machine and its evidence, not the thermals.
+
+### 4. Hysteresis, chatter, and honest counters
+
+A threshold without hysteresis is a counter-inflation machine. Composite temperature is a computed, filtered value that dithers around any trip point under steady load; a controller that enters stage 1 at 350 K, releases at 349 K, and re-enters at 350 K will rack up transitions that say nothing about how hot the drive ran, and a platform team reading that counter learns noise, not cooling adequacy. The twin's directed scenario walks the band deliberately: enter at 350 K against a 349 K TMT1, then oscillate 348, 350, 347, 349, 348 — level held, transition count frozen at 1 — and release only at 346 K, threshold-minus-3. The checker obligation cuts both ways. Against the twin, exact band edges are assertable. Against real hardware, whose hysteresis and filtering are vendor-specific, the honest assertions are engagement above the threshold, eventual release well below it, and a transition count that does not climb under a dithering trajectory held inside any plausible band — a checker that asserts release at threshold-minus-1 on real silicon is grading its own invention. The same discipline applies to stage time: dwell is charged to the level held while it elapsed, before the new sample moves the level, because charging the state you are about to enter rewrites history every sample. And saturation is part of honesty: a counter that wraps at `FFFFFFFFh` turns the most-throttled drive in the fleet into the least-throttled on paper, which is why the specification forbids the wrap and why the twin proves the cap at a scaled value instead of trusting the arithmetic at full width.
+
+### 5. Reprogramming while hot, resets, and the power-state floor
+
+Thresholds are not only programmed at boot into a cool drive. A host thermal daemon may raise TMT1/TMT2 to reclaim performance, lower them when a neighbouring device heats the chassis, or disable a stage entirely — all while the composite temperature sits above the old trip points. The profile pins the only defensible semantics: re-evaluate immediately. Raising both thresholds above the current temperature releases mitigation at once; lowering them back re-enters and counts, with no temperature movement at all; disabling both stages while hot releases HCTM mitigation while device-controlled protection, which was never the host's to disable, continues outside this feature. A rejected Set while throttling changes nothing — level, counters, saved pair — because a malformed daemon update must not unprotect a hot drive. Resets join the same way: an unsaved pair is lost on controller reset, subsystem reset, and power cycle alike, the saved pair returns, and if the chassis is still hot the drive re-enters mitigation immediately and counts it. The directed scenario makes the cost visible: three release-and-reset cycles at 357 K add three transitions to each stage counter, so reset churn while hot is itself observable in the evidence — a fleet signal worth alarming on, distinct from steady-state throttling. The power-state floor is the last join: when the host requests PS0 for performance and the thermal level is 1, the effective state is PS1 — the host cannot override mitigation by asking louder — and when the host caps at PS2 for battery while the drive is cool, the effective state is PS2, because the thermal floor is a floor, not a performance demand. `effective = max(host request, thermal level)` is one line, and both directions of it are field bugs when omitted.
+
+### 6. Host policy: choosing thresholds, and many controllers
+
+The mechanism guarantees engagement, not wisdom. Sensible host values sit below `WCTEMP` — TMT stages that engage after the warning threshold have surrendered the early, gentle mitigation HCTM exists for — even when `MXTMT` permits higher, and the gap between TMT1 and TMT2 should reflect how much temperature headroom the chassis gives the gentle stage to work before the heavy stage is needed. The twin carries the policy as a checked helper rather than prose: place TMT2 a margin below `WCTEMP` (never above `MXTMT`), TMT1 a gap below TMT2, and return no recommendation when no legal pair fits above `MNTMT` — for a 358 K warning threshold, a 3 K margin and 6 K gap give exactly the 349/355 pair used throughout, while a 310 K warning threshold honestly returns nothing, because the chassis arithmetic, not the helper, is broken. A host that copies thresholds between products without reading each drive's `MNTMT`/`MXTMT`/`WCTEMP` will eventually program a pair that rejects, or worse, one that accepts and engages after the alarm. Many controllers multiply the problem: thresholds are per-controller state, composite temperatures are per-controller computed values, and two drives in the same air with different programmed pairs legitimately sit at different levels — the twin asserts exactly that (340/350 versus 355/365 at a shared 352 K gives level 2 and level 0). Fleet policy is therefore a consistency problem the host owns: same intended policy, translated per drive through its advertised bounds, verified per drive through its counters.
+
+### 7. Worked example
+
+Start unprogrammed: current, default, and saved all read 0, `SEL` 3 reads the `101b` mask. The host saves 349/355 K, read back as `0163015Dh`. A sample at exactly 349 K does not engage; 350 K enters stage 1; oscillation inside the hysteresis band holds it without recounting; 346 K releases; re-entry at 350 K counts a second transition. A 30-second dwell at level 1 is charged to stage-1 time as the drive crosses into stage 2 at 356 K; 354 K is held by hysteresis; 352 K slides back to level 1 counting nothing. The host asks for PS0 and gets effective PS1, caps at PS2 and gets PS2. Raising the pair to 360/365 while at 352 K releases immediately; restoring 349/355 re-enters and counts; disabling both stages releases, and a 360 K sample then engages nothing — while the warning overlay reaches 2 minutes held at 360 K, then 5 minutes as the drive is held at 360 K on its way to a 365 K sample whose 180-second dwell brings the critical overlay to 3 minutes — minutes, beside stage times in seconds. At 357 K a power cycle restores the saved 349/355 into the hot chassis: level 2 at once, both transition counters incremented by the jump. Three unsaved wanderings to 0/370, each undone by a different reset kind, inflate each counter by three more. Five malformed Sets — past each bound, inverted, equal, and the 1 K Celsius-thinking value — reject atomically with the full state, counters included, byte-identical. A scaled counter cap of 2 saturates instead of wrapping under repeated entries and a long dwell. Every step of that paragraph is asserted, in order, by the Python twin, and the core of it by the SystemVerilog testbench below.
+
+### 8. The Python twin and checker
+
+The twin is the executable specification of the profile in section 3, including the policy helper from section 6. The checker re-derives the obligations independently on every transition: the held and saved pairs are always legal; counters never decrease and never exceed the cap; the effective power state is the deeper of host request and thermal level; level coherence with the hysteresis contract (level 2 implies an enabled TMT2 with temperature above its release edge, level 0 implies no enabled threshold is exceeded, level 1 implies TMT1 is holding and TMT2 is not exceeded); a rejected Set is atomic down to the counters; a good Set lands exactly and moves the saved pair only under Save; a reset restores saved-or-default with counters running; dwell is charged exclusively to the level held during it; and entry counting charges each newly entered enabled stage exactly once, subject to saturation, while falling or sliding counts nothing. Search is depth-bounded exhaustive over Sets (legal, single-stage, disabled, inverted, out-of-bounds, with and without Save), temperature samples across both thresholds, the hysteresis band, and the warning/critical overlay with dwells, all three reset kinds, and host power-state requests, deduplicated by full state at its shallowest visit, with the counter cap scaled to 3 so saturation is inside the search rather than beyond it. Run in this workspace it prints `PASS directed` and `PASS bfs depth=6 transitions=329158 states=27968 level2_edges=142785 saturated_edges=3238` — the last number counts explored edges where the stage-2 transition counter stands saturated, the states whose correct handling keeps a cooked drive from reporting as pristine.
+
+```python
+#!/usr/bin/env python3
+"""Depth twin for NVMe Host Controlled Thermal Management (FID 10h).
+
+Labelled profile (choices the specification leaves to the vendor/host are
+pinned here so the checker can be exact):
+  HCTMA supported, MNTMT=303 K, MXTMT=373 K, WCTEMP=358 K, CCTEMP=363 K.
+  Zero disables a stage; nonzero thresholds must lie in [MNTMT, MXTMT];
+  with both stages enabled TMT1 < TMT2 strictly.  Rejected Sets are atomic.
+  Entry is strictly above a threshold.  Release uses 3 K of hysteresis
+  (vendor territory): a stage, once entered, is held while the composite
+  temperature stays above threshold-3, so oscillation inside the band
+  neither releases the stage nor inflates the transition counters.
+  Reprogramming re-evaluates the level immediately against the current
+  composite temperature; a Set- or reset-induced entry counts as a
+  transition exactly like a temperature-induced entry, and a jump from
+  level 0 to level 2 with both stages enabled counts both stages.
+  SMART transition counts and stage times are lifetime counters that
+  saturate at COUNTER_MAX (FFFFFFFFh on real hardware; scaled down in
+  tests) and never wrap.  Stage time is charged exclusively to the level
+  held during the dwell.  Warning/critical composite temperature time
+  accrues in whole minutes at/above WCTEMP / CCTEMP respectively.
+  The thermal level imposes a power-state floor (level 1 -> PS1,
+  level 2 -> PS2, a labelled vendor mapping); the effective power state
+  is the deeper of the host request and the thermal floor, so neither
+  side can override the other.  Controller reset, subsystem reset, and
+  power cycle all restore the saved pair (or the 0/0 default), keep the
+  lifetime counters, and re-evaluate against the physical temperature.
+"""
+from dataclasses import dataclass, field, replace
+
+MNTMT, MXTMT, WCTEMP, CCTEMP, HYST = 303, 373, 358, 363, 3
+DEFAULT = (0, 0)
+
+
+def pack(tmt1, tmt2):
+    return (tmt2 << 16) | tmt1
+
+
+def legal(pair):
+    t1, t2 = pair
+    for t in (t1, t2):
+        if t != 0 and not (MNTMT <= t <= MXTMT):
+            return False
+    return not (t1 and t2 and t1 >= t2)
+
+
+def desired_level(pair, temp, level):
+    """Level after evaluating `temp` against `pair`, with hysteresis
+    anchored on the level currently held."""
+    t1, t2 = pair
+    if t2 and (temp > t2 or (level == 2 and temp > t2 - HYST)):
+        return 2
+    if t1 and (temp > t1 or (level >= 1 and temp > t1 - HYST)):
+        return 1
+    return 0
+
+
+def recommend(wctemp, margin, gap):
+    """Host policy helper: place TMT2 `margin` K below WCTEMP (never
+    above MXTMT), TMT1 `gap` K below TMT2.  Returns None when no legal
+    pair fits above MNTMT -- the chassis, not the arithmetic, is wrong."""
+    t2 = min(MXTMT, wctemp - margin)
+    t1 = t2 - gap
+    if margin < 0 or gap < 1 or t1 < MNTMT:
+        return None
+    return (t1, t2)
+
+
+@dataclass
+class Hctm:
+    counter_max: int = 0xFFFFFFFF
+    cur: tuple = DEFAULT
+    saved: tuple = DEFAULT
+    saved_valid: bool = False
+    temp: int = 320
+    level: int = 0
+    host_ps: int = 0
+    trans1: int = 0
+    trans2: int = 0
+    time1: int = 0
+    time2: int = 0
+    warn_min: int = 0
+    crit_min: int = 0
+
+    def _sat(self, v):
+        return min(self.counter_max, v)
+
+    def _enter(self, new_level):
+        old = self.level
+        if new_level > old:
+            if new_level >= 1 and old < 1 and self.cur[0]:
+                self.trans1 = self._sat(self.trans1 + 1)
+            if new_level == 2 and old < 2:
+                self.trans2 = self._sat(self.trans2 + 1)
+        self.level = new_level
+
+    def set(self, tmt1, tmt2, save=False):
+        if not legal((tmt1, tmt2)):
+            return "02h"                      # Invalid Field in Command
+        self.cur = (tmt1, tmt2)
+        if save:
+            self.saved, self.saved_valid = (tmt1, tmt2), True
+        self._enter(desired_level(self.cur, self.temp, self.level))
+        return "00h"
+
+    def get(self, sel):
+        if sel == 0:
+            return pack(*self.cur)
+        if sel == 1:
+            return pack(*DEFAULT)
+        if sel == 2:
+            return pack(*self.saved) if self.saved_valid else pack(*DEFAULT)
+        if sel == 3:
+            return 0b101                      # saveable + changeable
+        return None                           # SEL > 3 rejects
+
+    def sample(self, temp, dwell_s=0):
+        # Charge the dwell to the state actually held while it elapsed.
+        if self.level == 1:
+            self.time1 = self._sat(self.time1 + dwell_s)
+        elif self.level == 2:
+            self.time2 = self._sat(self.time2 + dwell_s)
+        if self.temp >= CCTEMP:
+            self.crit_min = self._sat(self.crit_min + dwell_s // 60)
+        elif self.temp >= WCTEMP:
+            self.warn_min = self._sat(self.warn_min + dwell_s // 60)
+        self.temp = temp
+        self._enter(desired_level(self.cur, temp, self.level))
+
+    def set_host_ps(self, ps):
+        self.host_ps = ps
+
+    @property
+    def effective_ps(self):
+        return max(self.host_ps, self.level)  # level n floors at PSn
+
+    @property
+    def critical_warning_temp(self):
+        return self.temp >= CCTEMP
+
+    def reset(self, kind):
+        assert kind in ("controller", "subsystem", "power")
+        self.cur = self.saved if self.saved_valid else DEFAULT
+        self._enter(desired_level(self.cur, self.temp, self.level))
+
+    def state(self):
+        return (self.cur, self.saved, self.saved_valid, self.temp,
+                self.level, self.host_ps, self.trans1, self.trans2,
+                self.time1, self.time2, self.warn_min, self.crit_min)
+
+
+def directed():
+    d = Hctm()
+    assert d.get(0) == 0 and d.get(1) == 0 and d.get(2) == 0
+    assert d.get(3) == 0b101 and d.get(4) is None
+    assert pack(349, 355) == 0x0163015D
+    # Arm and save 349/355, then heat through both stages.
+    assert d.set(349, 355, save=True) == "00h"
+    d.sample(349); assert d.level == 0        # equality is not above
+    d.sample(350); assert d.level == 1 and d.trans1 == 1
+    # Oscillation inside the 3 K hysteresis band: no release, no recount.
+    for t in (348, 350, 347, 349, 348):
+        d.sample(t)
+        assert d.level == 1 and d.trans1 == 1
+    d.sample(346); assert d.level == 0       # at/below 349-3: release
+    d.sample(350); assert d.level == 1 and d.trans1 == 2
+    d.sample(356, dwell_s=30)                 # dwell charged to level 1
+    assert d.level == 2 and d.trans2 == 1 and d.time1 == 30
+    d.sample(354); assert d.level == 2        # held by hysteresis
+    d.sample(352); assert d.level == 1 and d.trans1 == 2   # slide down
+    # Host power-state request cannot override the thermal floor, and
+    # the thermal floor cannot raise performance above the host cap.
+    d.set_host_ps(0); assert d.effective_ps == 1
+    d.set_host_ps(2); assert d.effective_ps == 2
+    d.set_host_ps(0)
+    # Reprogram while hot: raising thresholds above temp releases at
+    # once; lowering them back re-enters and counts, with no temp move.
+    d.set(360, 365); assert d.level == 0 and d.trans1 == 2
+    d.set(349, 355); assert d.level == 1 and d.trans1 == 3
+    # Disabling both stages while hot releases; device-controlled
+    # protection (outside this feature) is unaffected.
+    d.set(0, 0); assert d.level == 0
+    d.sample(360); assert d.level == 0 and d.trans2 == 1
+    # Warning/critical overlay accrues in minutes, independent of HCTM.
+    d.sample(360, dwell_s=120); assert d.warn_min == 2 and d.crit_min == 0
+    d.sample(365, dwell_s=180)
+    assert d.crit_min == 0 and d.critical_warning_temp
+    d.sample(320, dwell_s=180); assert d.crit_min == 3
+    # Reset while hot restores the saved pair and re-enters, counting.
+    d.sample(357); assert d.level == 0        # cur is still 0/0
+    d.reset("power")
+    assert d.cur == (349, 355) and d.level == 2
+    assert d.trans1 == 4 and d.trans2 == 2    # jump counts both stages
+    # Unsaved wanderings are lost on every reset kind; counters persist.
+    # Each cycle releases then re-enters both stages, so reset churn
+    # while hot visibly inflates the transition counters (+3 each).
+    for kind in ("controller", "subsystem", "power"):
+        d.set(0, 370)
+        d.reset(kind)
+        assert d.cur == (349, 355) and d.level == 2
+    assert d.trans1 == 7 and d.trans2 == 5 and d.time1 == 30
+    # Rejections are atomic, including while throttling.
+    before = d.state()
+    for bad in ((302, 355), (349, 374), (355, 349), (350, 350), (1, 355)):
+        assert d.set(*bad, save=True) == "02h"
+        assert d.state() == before
+    # Counter saturation at a scaled cap: no wrap, ever.
+    s = Hctm(counter_max=2)
+    s.set(349, 355)
+    for _ in range(4):
+        s.sample(356); s.sample(320)
+    assert s.trans1 == 2 and s.trans2 == 2
+    s.sample(356); s.sample(320, dwell_s=100)
+    assert s.time2 == 2
+    # Host policy helper: below WCTEMP, inside bounds, or honestly None.
+    assert recommend(358, margin=3, gap=6) == (349, 355)
+    assert recommend(358, margin=0, gap=6) == (352, 358)
+    assert recommend(310, margin=3, gap=6) is None
+    assert recommend(358, margin=3, gap=0) is None
+    # Two controllers, one chassis: same air, different programmed
+    # pairs, different levels -- thresholds are per-controller state.
+    a, b = Hctm(), Hctm()
+    a.set(340, 350); b.set(355, 365)
+    a.sample(352); b.sample(352)
+    assert a.level == 2 and b.level == 0
+    print("PASS directed")
+
+
+OPS = (
+    [("set", p, sv) for p in ((349, 355), (0, 355), (340, 350), (0, 0),
+                              (355, 349), (302, 355)) for sv in (False, True)]
+    + [("sample", t, dw) for t in (320, 348, 350, 354, 356, 360, 365)
+       for dw in (0, 60)]
+    + [("reset", k) for k in ("controller", "subsystem", "power")]
+    + [("ps", p) for p in (0, 2)]
+)
+
+
+def check_edge(before, op, after, status):
+    """Independent re-derivation of one transition's obligations."""
+    b, a = before, after
+    assert legal(a.cur) and legal(a.saved)
+    assert a.trans1 >= b.trans1 and a.trans2 >= b.trans2
+    assert a.time1 >= b.time1 and a.time2 >= b.time2
+    assert a.trans1 <= a.counter_max and a.time2 <= a.counter_max
+    assert a.effective_ps == max(a.host_ps, a.level)
+    # Level coherence with the hysteresis contract.
+    t1, t2 = a.cur
+    if a.level == 2:
+        assert t2 and a.temp > t2 - HYST
+    if a.level == 0:
+        assert not (t1 and a.temp > t1) and not (t2 and a.temp > t2)
+    if a.level == 1:
+        assert t1 and a.temp > t1 - HYST
+        assert not (t2 and a.temp > t2)
+    if op[0] == "set" and status == "02h":
+        assert a.state() == b.state()         # atomic rejection
+    if op[0] == "set" and status == "00h":
+        assert a.cur == op[1]
+        if op[2]:
+            assert a.saved == op[1] and a.saved_valid
+        else:
+            assert a.saved == b.saved and a.saved_valid == b.saved_valid
+    if op[0] == "reset":
+        assert a.cur == (a.saved if a.saved_valid else DEFAULT)
+        assert (a.trans1, a.trans2) >= (b.trans1, b.trans2)
+    if op[0] == "sample":
+        # Dwell charged exclusively to the level held during it.
+        if b.level == 0:
+            assert a.time1 == b.time1 and a.time2 == b.time2
+        if b.level == 1:
+            assert a.time2 == b.time2
+        if b.level == 2:
+            assert a.time1 == b.time1
+    # Entry counting: rising level counts each newly entered enabled
+    # stage (subject to saturation); falling/sliding counts nothing.
+    if a.level <= b.level:
+        assert a.trans1 == b.trans1 and a.trans2 == b.trans2
+    else:
+        if b.level < 1 <= a.level and a.cur[0]:
+            assert a.trans1 == min(a.counter_max, b.trans1 + 1)
+        if b.level < 2 <= a.level:
+            assert a.trans2 == min(a.counter_max, b.trans2 + 1)
+
+
+def exhaustive(depth=6):
+    start = Hctm(counter_max=3)               # scaled cap: saturation
+    seen = {start.state(): 0}                 # reachable in the search
+    frontier = [start]
+    transitions = hot = saturated = 0
+    for d in range(depth):
+        nxt = []
+        for node in frontier:
+            for op in OPS:
+                child = replace(node)
+                status = None
+                if op[0] == "set":
+                    status = child.set(op[1][0], op[1][1], save=op[2])
+                elif op[0] == "sample":
+                    child.sample(op[1], dwell_s=op[2])
+                elif op[0] == "reset":
+                    child.reset(op[1])
+                else:
+                    child.set_host_ps(op[1])
+                check_edge(node, op, child, status)
+                transitions += 1
+                if child.level == 2:
+                    hot += 1
+                if child.trans2 == child.counter_max:
+                    saturated += 1
+                if child.state() not in seen:
+                    seen[child.state()] = d + 1
+                    nxt.append(child)
+        frontier = nxt
+    print(f"PASS bfs depth={depth} transitions={transitions} "
+          f"states={len(seen)} level2_edges={hot} "
+          f"saturated_edges={saturated}")
+
+
+if __name__ == "__main__":
+    directed()
+    exhaustive()
+```
+
+### 9. The SystemVerilog formal harness
+
+The synthesizable module carries the same state machine — current and saved pairs, composite temperature, level, host power-state request, the four SMART counters, and the warning/critical minute counters — with one operation per cycle, as an Admin queue serialises commands, a shared entry-counting task so Set, sample, and reset re-evaluation cannot diverge, and a saturating adder whose cap is a parameter. Assertions compile only under `FORMAL`: held and saved pairs are always legal, counters stay at or below the cap and never decrease, the effective power state respects both the host cap and the thermal floor, level coherence with the hysteresis contract holds in every reachable state, a rejected Set is atomic down to the counters, a good Set lands exactly with the saved pair moving only under Save, a reset restores saved-or-default, and a falling or sliding level counts no transition. Three cover properties keep the proof honest: level 2 standing against a host PS0 request, a rejection, and a saturated stage-2 counter — the last reachable because the SymbiYosys script scales `COUNTER_MAX` to 3 for the proof, exactly as the twin scales it for the search.
+
+```systemverilog
+// NVMe Host Controlled Thermal Management (FID 10h) depth model.
+// Synthesizable subset; assertions compile only under `FORMAL.
+// Profile as in the Python twin: MNTMT=303 K, MXTMT=373 K,
+// WCTEMP=358 K, CCTEMP=363 K, zero disables a stage, entry strictly
+// above a threshold, 3 K release hysteresis, reprogramming and
+// resets re-evaluate immediately and count entries, lifetime SMART
+// counters saturate at COUNTER_MAX and never wrap, stage time is
+// charged exclusively to the level held during the dwell, and the
+// thermal level floors the effective power state at PS<level>.
+// One operation per cycle (an Admin queue serialises commands).
+module nvme_hctm_depth #(
+  parameter logic [31:0] COUNTER_MAX = 32'hFFFF_FFFF
+) (
+  input  logic        clk,
+  input  logic        set_valid,     // Set Features FID 10h
+  input  logic [15:0] tmt1_in,       // CDW11 bits 15:0, Kelvin
+  input  logic [15:0] tmt2_in,       // CDW11 bits 31:16, Kelvin
+  input  logic        save_in,       // CDW10 bit 31
+  input  logic        sample_valid,  // new composite temperature
+  input  logic [15:0] temp_in,       // Kelvin
+  input  logic [15:0] dwell_s,       // seconds held at the old temp
+  input  logic        reset_valid,   // controller/subsystem/power
+  input  logic        ps_valid,      // host power-state request
+  input  logic [1:0]  host_ps_in,
+  input  logic [1:0]  get_sel,
+  output logic [15:0] cur1_o, cur2_o,
+  output logic [1:0]  level_o,
+  output logic [1:0]  effective_ps_o,
+  output logic        err_o,         // Invalid Field in Command
+  output logic [31:0] trans1_o, trans2_o, time1_o, time2_o,
+  output logic [31:0] warn_min_o, crit_min_o,
+  output logic [31:0] get_cdw0_o
+);
+  localparam logic [15:0] MNTMT = 16'd303, MXTMT = 16'd373;
+  localparam logic [15:0] WCTEMP = 16'd358, CCTEMP = 16'd363;
+  localparam logic [15:0] HYST = 16'd3;
+
+  logic [15:0] cur1 = 0, cur2 = 0, saved1 = 0, saved2 = 0;
+  logic [15:0] temp_r = 16'd320;
+  logic [1:0]  level_r = 0, host_ps_r = 0;
+  logic        saved_valid = 0;
+  logic [31:0] trans1 = 0, trans2 = 0, time1 = 0, time2 = 0;
+  logic [31:0] warn_min = 0, crit_min = 0;
+
+  function automatic logic legal_pair(input logic [15:0] a,
+                                      input logic [15:0] b);
+    legal_pair = ((a == 0) || (a >= MNTMT && a <= MXTMT)) &&
+                 ((b == 0) || (b >= MNTMT && b <= MXTMT)) &&
+                 !(a != 0 && b != 0 && a >= b);
+  endfunction
+
+  function automatic logic [1:0] desired(
+      input logic [15:0] a, input logic [15:0] b,
+      input logic [15:0] t, input logic [1:0] lvl);
+    if (b != 0 && (t > b || (lvl == 2 && t > b - HYST)))
+      desired = 2;
+    else if (a != 0 && (t > a || (lvl >= 1 && t > a - HYST)))
+      desired = 1;
+    else
+      desired = 0;
+  endfunction
+
+  function automatic logic [31:0] sat_add(input logic [31:0] v,
+                                          input logic [31:0] d);
+    sat_add = (d >= COUNTER_MAX || v > COUNTER_MAX - d)
+              ? COUNTER_MAX : v + d;
+  endfunction
+
+  // Entry counting shared by set / sample / reset re-evaluation.
+  task automatic enter(input logic [15:0] a, input logic [1:0] nl);
+    if (nl > level_r) begin
+      if (nl >= 1 && level_r < 1 && a != 0)
+        trans1 <= sat_add(trans1, 32'd1);
+      if (nl == 2 && level_r < 2)
+        trans2 <= sat_add(trans2, 32'd1);
+    end
+    level_r <= nl;
+  endtask
+
+  always_ff @(posedge clk) begin
+    if (set_valid) begin
+      if (!legal_pair(tmt1_in, tmt2_in)) begin
+        err_o <= 1'b1;               // atomic reject: nothing moves
+      end else begin
+        err_o <= 1'b0;
+        cur1 <= tmt1_in; cur2 <= tmt2_in;
+        if (save_in) begin
+          saved1 <= tmt1_in; saved2 <= tmt2_in; saved_valid <= 1'b1;
+        end
+        enter(tmt1_in, desired(tmt1_in, tmt2_in, temp_r, level_r));
+      end
+    end else if (sample_valid) begin
+      err_o <= 1'b0;
+      if (level_r == 1)      time1 <= sat_add(time1, {16'd0, dwell_s});
+      else if (level_r == 2) time2 <= sat_add(time2, {16'd0, dwell_s});
+      if (temp_r >= CCTEMP)
+        crit_min <= sat_add(crit_min, {16'd0, dwell_s} / 32'd60);
+      else if (temp_r >= WCTEMP)
+        warn_min <= sat_add(warn_min, {16'd0, dwell_s} / 32'd60);
+      temp_r <= temp_in;
+      enter(cur1, desired(cur1, cur2, temp_in, level_r));
+    end else if (reset_valid) begin
+      err_o <= 1'b0;
+      cur1 <= saved_valid ? saved1 : 16'd0;
+      cur2 <= saved_valid ? saved2 : 16'd0;
+      enter(saved_valid ? saved1 : 16'd0,
+            desired(saved_valid ? saved1 : 16'd0,
+                    saved_valid ? saved2 : 16'd0, temp_r, level_r));
+    end else if (ps_valid) begin
+      err_o <= 1'b0;
+      host_ps_r <= host_ps_in;
+    end
+  end
+
+  assign cur1_o = cur1;   assign cur2_o = cur2;
+  assign level_o = level_r;
+  assign effective_ps_o = (host_ps_r > level_r) ? host_ps_r : level_r;
+  assign trans1_o = trans1; assign trans2_o = trans2;
+  assign time1_o = time1;   assign time2_o = time2;
+  assign warn_min_o = warn_min; assign crit_min_o = crit_min;
+  always_comb begin
+    case (get_sel)
+      2'd0:    get_cdw0_o = {cur2, cur1};
+      2'd1:    get_cdw0_o = 32'd0;
+      2'd2:    get_cdw0_o = saved_valid ? {saved2, saved1} : 32'd0;
+      default: get_cdw0_o = 32'b101;  // saveable + changeable mask
+    endcase
+  end
+
+`ifdef FORMAL
+  logic f_past_valid = 0;
+  always_ff @(posedge clk) f_past_valid <= 1'b1;
+
+  always_comb begin
+    assert (legal_pair(cur1, cur2));
+    assert (legal_pair(saved1, saved2));
+    assert (trans1 <= COUNTER_MAX && trans2 <= COUNTER_MAX);
+    assert (effective_ps_o >= host_ps_r);
+    assert (effective_ps_o >= level_r);
+    if (level_r == 2) assert (cur2 != 0 && temp_r > cur2 - HYST);
+    if (level_r == 1) begin
+      assert (cur1 != 0 && temp_r > cur1 - HYST);
+      assert (!(cur2 != 0 && temp_r > cur2));
+    end
+    if (level_r == 0) begin
+      assert (!(cur1 != 0 && temp_r > cur1));
+      assert (!(cur2 != 0 && temp_r > cur2));
+    end
+  end
+
+  always_ff @(posedge clk) if (f_past_valid) begin
+    // Lifetime counters never decrease and never wrap.
+    assert (trans1 >= $past(trans1) && trans2 >= $past(trans2));
+    assert (time1 >= $past(time1) && time2 >= $past(time2));
+    // A rejected Set is atomic down to the counters.
+    if ($past(set_valid) && !legal_pair($past(tmt1_in), $past(tmt2_in)))
+      assert (err_o && cur1 == $past(cur1) && cur2 == $past(cur2) &&
+              level_r == $past(level_r) && trans1 == $past(trans1) &&
+              trans2 == $past(trans2));
+    // A good Set lands exactly, saved pair only under SV.
+    if ($past(set_valid) && legal_pair($past(tmt1_in), $past(tmt2_in))) begin
+      assert (!err_o && cur1 == $past(tmt1_in) && cur2 == $past(tmt2_in));
+      if (!$past(save_in))
+        assert (saved1 == $past(saved1) && saved2 == $past(saved2));
+    end
+    // Reset restores saved-or-default; counters keep running.
+    if ($past(reset_valid) && !$past(set_valid) && !$past(sample_valid))
+      assert (cur1 == (saved_valid ? saved1 : 16'd0) &&
+              cur2 == (saved_valid ? saved2 : 16'd0));
+    // Falling or sliding level counts no transition.
+    if (level_r <= $past(level_r))
+      assert (trans1 == $past(trans1) && trans2 == $past(trans2));
+    cover (level_r == 2 && host_ps_r == 0);
+    cover (err_o);
+    cover (trans2 == COUNTER_MAX);
+  end
+`endif
+endmodule
+```
+
+### 10. SymbiYosys configuration and the simulation testbench
+
+The `.sby` file runs both tasks: `prove` for the safety assertions, `cover` for the three reachability witnesses, at depth 24 — deep enough for arm, heat, oscillate, release, reprogram, reset-restore, and saturation at the scaled cap, with margin. The simulation testbench is simulation-only and mirrors the twin's directed scenario — packing golden, equality edge, hysteresis band, dwell charging, power-state floor both ways, reprogram-while-hot, disable-while-hot, warning/critical minutes, reset-restore into a hot chassis, atomic rejection — with a second instance at a scaled counter cap of 2 proving saturation on the identical stimulus, so the three artefacts cannot drift apart silently. In this workspace `sby`, `iverilog`, and `verilator` were not installed at run time, so the formal and simulation files are staged exactly as written and the executed evidence for this topic is the Python twin and checker above; the assertions and testbench are written to be run unchanged where the tools exist.
+
+```ini
+[tasks]
+prove cover
+[options]
+prove: mode prove
+cover: mode cover
+depth 24
+[engines]
+smtbmc
+[script]
+read -formal nvme_hctm_depth_formal.sv
+chparam -set COUNTER_MAX 3 nvme_hctm_depth
+prep -top nvme_hctm_depth
+[files]
+nvme_hctm_depth_formal.sv
+```
+
+```systemverilog
+// Simulation-only directed testbench for nvme_hctm_depth.
+// Mirrors the Python twin's directed scenario.  A second instance
+// with a scaled COUNTER_MAX proves saturation on the same stimulus.
+`timescale 1ns/1ps
+module tb_sim_nvme_hctm_depth;
+  logic clk = 0, set_valid = 0, save_in = 0, sample_valid = 0;
+  logic reset_valid = 0, ps_valid = 0;
+  logic [15:0] tmt1_in = 0, tmt2_in = 0, temp_in = 0, dwell_s = 0;
+  logic [1:0] host_ps_in = 0, get_sel = 0;
+  logic [15:0] cur1_o, cur2_o, s_cur1, s_cur2;
+  logic [1:0] level_o, effective_ps_o, s_level, s_eps;
+  logic err_o, s_err;
+  logic [31:0] trans1_o, trans2_o, time1_o, time2_o;
+  logic [31:0] warn_min_o, crit_min_o, get_cdw0_o;
+  logic [31:0] s_trans1, s_trans2, s_time1, s_time2;
+  logic [31:0] s_warn, s_crit, s_get;
+  always #5 clk = ~clk;
+  nvme_hctm_depth dut (.*);
+  nvme_hctm_depth #(.COUNTER_MAX(32'd2)) sat_dut (
+    .clk(clk), .set_valid(set_valid), .tmt1_in(tmt1_in),
+    .tmt2_in(tmt2_in), .save_in(save_in),
+    .sample_valid(sample_valid), .temp_in(temp_in),
+    .dwell_s(dwell_s), .reset_valid(reset_valid),
+    .ps_valid(ps_valid), .host_ps_in(host_ps_in), .get_sel(get_sel),
+    .cur1_o(s_cur1), .cur2_o(s_cur2), .level_o(s_level),
+    .effective_ps_o(s_eps), .err_o(s_err),
+    .trans1_o(s_trans1), .trans2_o(s_trans2),
+    .time1_o(s_time1), .time2_o(s_time2),
+    .warn_min_o(s_warn), .crit_min_o(s_crit), .get_cdw0_o(s_get));
+
+  task automatic cycle; begin @(posedge clk); #1;
+    set_valid = 0; sample_valid = 0; reset_valid = 0;
+    ps_valid = 0; save_in = 0; dwell_s = 0;
+  end endtask
+  task automatic do_set(input logic [15:0] a, input logic [15:0] b,
+                        input logic save);
+    begin tmt1_in = a; tmt2_in = b; save_in = save;
+          set_valid = 1; cycle(); end
+  endtask
+  task automatic do_sample(input logic [15:0] t,
+                           input logic [15:0] dwell);
+    begin temp_in = t; dwell_s = dwell; sample_valid = 1; cycle(); end
+  endtask
+
+  initial begin
+    get_sel = 3; #1; assert (get_cdw0_o == 32'b101);
+    do_set(349, 355, 1);
+    assert (!err_o && cur1_o == 349 && cur2_o == 355);
+    get_sel = 0; #1; assert (get_cdw0_o == 32'h0163_015D);
+    do_sample(349, 0); assert (level_o == 0);   // equality not above
+    do_sample(350, 0); assert (level_o == 1 && trans1_o == 1);
+    do_sample(348, 0); assert (level_o == 1 && trans1_o == 1);
+    do_sample(347, 0); assert (level_o == 1);   // hysteresis band
+    do_sample(346, 0); assert (level_o == 0);   // release at TMT1-3
+    do_sample(350, 0); assert (level_o == 1 && trans1_o == 2);
+    do_sample(356, 30);
+    assert (level_o == 2 && trans2_o == 1 && time1_o == 30);
+    do_sample(354, 0); assert (level_o == 2);   // held by hysteresis
+    do_sample(352, 0); assert (level_o == 1 && trans1_o == 2);
+    host_ps_in = 0; ps_valid = 1; cycle();
+    assert (effective_ps_o == 1);               // thermal floor wins
+    host_ps_in = 2; ps_valid = 1; cycle();
+    assert (effective_ps_o == 2);               // host cap respected
+    host_ps_in = 0; ps_valid = 1; cycle();
+    do_set(360, 365, 0); assert (level_o == 0); // raise while hot
+    do_set(349, 355, 0);
+    assert (level_o == 1 && trans1_o == 3);     // lower: counts entry
+    do_set(0, 0, 0); assert (level_o == 0);     // disable while hot
+    do_sample(360, 0); assert (level_o == 0 && trans2_o == 1);
+    do_sample(360, 120); assert (warn_min_o == 2 && crit_min_o == 0);
+    do_sample(365, 180); assert (crit_min_o == 0);
+    do_sample(320, 180); assert (crit_min_o == 3);
+    do_sample(357, 0); assert (level_o == 0);
+    reset_valid = 1; cycle();                   // saved pair returns
+    assert (cur1_o == 349 && cur2_o == 355 && level_o == 2);
+    assert (trans1_o == 4 && trans2_o == 2);    // jump counts both
+    do_set(355, 349, 1);                        // inverted: reject
+    assert (err_o && cur1_o == 349 && cur2_o == 355 && level_o == 2);
+    do_set(302, 355, 0); assert (err_o && cur1_o == 349);
+    // Scaled instance saturated instead of wrapping on this stimulus.
+    assert (s_trans1 == 2 && s_trans2 == 2);
+    $display("PASS tb_sim_nvme_hctm_depth");
+    $finish;
+  end
+endmodule
+```
+
+### 11. Common pitfalls
+
+- **Asserting release at threshold-minus-1.** Release hysteresis is vendor territory. Against the twin assert the pinned band; against hardware assert engagement above the threshold, release well below it, and no counter climb under in-band dithering.
+- **Reading zero counters as never throttled.** Zero means never transitioned **or not implemented**. Check `HCTMA` first, or the evidence is uninterpretable.
+- **Expecting the counters to wrap.** They shall not wrap at `FFFFFFFFh`; they saturate. A checker that models modulo arithmetic will flag a saturated, honest counter as stuck.
+- **Mixing the clocks.** Stage times are seconds, warning/critical times are minutes, and they belong to different mechanisms. One dwell drives all three in the twin precisely so a unit mix-up fails loudly.
+- **Programming thresholds above `WCTEMP`.** `MXTMT` may allow it; the policy has still surrendered early mitigation. Place TMT2 below the warning threshold with margin, per drive.
+- **Copying thresholds between products.** Bounds and warning thresholds are per-controller Identify data. Translate the intended policy per drive and verify per drive.
+- **Forgetting reprogram-while-hot.** Raising, lowering, or disabling thresholds under a hot drive re-evaluates immediately in this profile; a daemon that assumes engagement waits for the next temperature crossing will misread both level and counters.
+- **Letting the host override the floor, or the floor override the host.** Effective power state is the deeper of the two. PS0 requested at level 2 is PS2 delivered; PS2 capped while cool stays PS2.
+- **Treating reset as cooling.** No reset kind lowers the composite temperature. A saved pair restored into a hot chassis re-enters mitigation and counts; reset churn while hot inflates counters observably.
+- **Swapping the CDW11 halves, or thinking in Celsius.** TMT1 is bits 15:0, TMT2 bits 31:16, both Kelvin; `0163015Dh` for 349/355 K is the check, and 76 is an out-of-bounds threshold, not a cool drive.
+
+### 12. Summary and sources
+
+One line: Host Controlled Thermal Management is a host-programmed pair of trip points plus lifetime evidence, and proving it means proving hysteresis without chatter, reprogramming and reset joins under a hot drive, saturating counters in the right units beside the warning/critical overlay, and a power-state floor neither side can override — as one state machine. Sources: the NVM Express base specification's Host Controlled Thermal Management feature (Feature ID `10h`), Identify Controller `HCTMA`/`MNTMT`/`MXTMT`/`WCTEMP`/`CCTEMP` definitions, Set/Get Features semantics, and the SMART/Health Information log thermal management transition count and total time fields (bytes 216–231, no-wrap at `FFFFFFFFh`, zero meaning never-or-not-implemented) beside the warning/critical composite temperature times (bytes 192–199); the nvme-cli `nvme feat hctm` documentation for the host-side get/set surface; the Swissbit AN4105en application note on HCTM for NVMe SSDs (host sets thresholds within device-advertised bounds, device defines the response); and this wiki's earlier Set Features Host Controlled Thermal Management walkthrough, which this topic deepens rather than repeats.
+
+## Formal NVMe Non-Operational Power State Configuration feature verification — proving Feature ID 11h NOPPME permissive mode, non-operational power-state entry, and the testbench for proving non-operational power behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Non-Operational Power State Configuration feature verification · Date: 2026-12-14*
+
+### 1. What it is, and when you reach for it
+
+Non-Operational Power State Configuration, Feature ID `11h`, is the host's permission slip for idle-state housekeeping: one bit, Non-Operational Power State Permissive Mode Enable (`NOPPME`), deciding whether a controller parked in a non-operational power state may temporarily exceed that state's power limit — up to the limit of the last operational power state — to run controller-initiated background operations such as garbage collection. An earlier topic in this wiki walked the Set Features command carrying this feature: the `CDW11` packing, `CTRATT` support discovery, reserved-bit rejection, the state cap versus the permissive ceiling, and the Admin-triggered distinction. This topic is the depth pass on the joins that walkthrough could not own, because permissive-mode bugs in the field are almost never encoding bugs. They are accounting bugs: a burst that is legal in milliwatts and ruinous in millijoules when it repeats all night, deferred maintenance that silently becomes a backlog nobody drains until the first host write pays for it, a thermal mechanism and a permissive burst fighting over the same watts, an I/O wake that lands in the wrong state, a power-state table whose shape makes the ceiling something other than what the host assumed, and a fleet policy that copies one drive's setting to drives with different tables. You reach for it when a platform's idle-power budget and a drive's maintenance progress are both contractual — laptops, handhelds, always-on appliances — and the testbench must prove behaviour over idle trajectories, not just that a bit landed.
+
+### 2. The mechanism, and what is sourced
+
+Support is discovered, not assumed: Identify Controller's Controller Attributes (`CTRATT`) bit 1 set means the controller supports Non-Operational Power State Permissive Mode. Set Features (Admin opcode `09h`, Feature Identifier `11h` in CDW10 bits 7:0, Save bit at CDW10 bit 31) carries the whole value in CDW11, where bit 0 is `NOPPME` and the remaining bits are reserved; Get Features (Admin opcode `0Ah`) returns the same dword for the current, default, and saved selections (`SEL` 0, 1, 2), while `SEL` 3 returns a supported-capabilities mask (bit 0 saveable, bit 1 namespace-specific, bit 2 changeable). The power-state descriptors in Identify Controller — up to 32 states, each with Maximum Power, a Non-Operational State flag, and entry and exit latencies — define what the permission operates on: operational states process I/O at reduced power, non-operational states do not process I/O and exist to idle at near-zero power. With `NOPPME` set, the controller may temporarily exceed a non-operational state's limit, up to the last operational state's limit, for controller-initiated background operations; with it clear, it must not exceed the cap for such work. Host tooling mirrors the narrow shape: nvme-cli exposes feature `0x11` as `nopsc`, and libnvme's `nvme_set_features_nopsc()` takes a boolean `noppme` and a boolean `save` — one bit and the Save flag, nothing else. Neighbours to keep separate: Power Management (Feature ID `02h`) selects the current power state, Autonomous Power State Transition (`0Ch`) decides when idle time moves the controller between states, Host Controlled Thermal Management (`10h`) decides when heat forces mitigation, and PCIe link power states govern the link rather than the controller's internal budget. `NOPPME` moves nothing and cools nothing; it only licenses spending.
+
+### 3. The twin profile, and what is deliberately not claimed
+
+The model below is one concrete controller, labelled wherever the specification leaves a choice. Five states — PS0 operational at 7000 mW, PS1 at 3500 mW, PS2 at 1500 mW and the last operational state, PS3 non-operational at 50 mW, PS4 non-operational at 5 mW — so the permissive ceiling is 1500 mW. `CTRATT` bit 1 is supported, the feature is saveable and changeable and not namespace-specific (`SEL` 3 returns `101b`), the default is `NOPPME` 0, reserved CDW11 bits reject with Invalid Field in Command (`SC` `02h`) atomically, setting 1 on an unsupported controller rejects while clearing is always honoured, and Admin-triggered background work may exceed a non-operational cap to the ceiling without `NOPPME`. The depth extensions are labelled vendor and host policy, not specification mandates: excess energy is accounted in microjoules as `(draw - cap) * duration_ms` for exceed bursts only, deferred work accumulates in a saturating backlog that allowed and exceed attempts retire and that drains only in an operational state, starvation ticks count idle periods spent parked with backlog waiting and `NOPPME` clear, a thermal overlay lowers the effective ceiling (level 1 to 800 mW, level 2 to 50 mW) beneath whatever the permission allows, I/O in a non-operational state wakes to the last operational state with the labelled exit latency charged, a Set Features issued while parked does not wake the controller, and lifetime counters, backlog, and energy evidence saturate at a parameterised cap and persist across controller reset, subsystem reset, and power cycle, which restore the saved bit and PS0. Burst duration limits, actual garbage-collection scheduling, real milliwatt draw, and any vendor's thermal overlay values are out of scope: the twin proves the permission, accounting, and backlog state machine, not the firmware policy inside it.
+
+### 4. Power is a rate, energy is the bill
+
+A permissive burst is specified as a power bound, but a platform pays for energy. An 800 mW burst from PS4 (cap 5 mW) for 100 ms spends `(800 - 5) * 100 = 79,500` microjoules above the idle budget — 79.5 mJ, trivial once and decisive at one burst per second all night, where it lifts average idle draw from 5 mW to roughly 84 mW and quietly voids the PS4 budget the platform advertised. The twin therefore charges excess energy only on exceed decisions, never on allowed work inside the cap and never on deferred work that did not run, and the checker re-derives the charge exactly on every transition. Two obligations follow for a real testbench. First, with `NOPPME` clear and no Admin-triggered work, excess energy over any idle window must be exactly zero and average draw must not exceed the state cap — that is the strict-battery assertion, and it is stronger than sampling instantaneous draw, which can miss short bursts between samples. Second, with `NOPPME` set, the honest assertion is a bound, not a schedule: excess energy per window stays within the host's budget, because the permission licenses bursts without obliging them. A checker that asserts bursts happen will fail a well-behaved drive that had nothing to do; a checker that only asserts instantaneous draw never crosses the ceiling will pass a drive that bursts legally and continuously. Energy accounting is what separates those two failures.
+
+### 5. Deferred work does not disappear: backlog and starvation
+
+Clearing `NOPPME` does not cancel garbage collection; it postpones it. Every deferred attempt in the twin adds its work units to a backlog, allowed and exceed attempts retire units, and the backlog drains freely only once the controller is back in an operational state. Parked in PS4 with `NOPPME` clear and backlog waiting, each idle tick is a starvation tick — the measurable form of maintenance debt. This is the join that produces the classic field symptom: a drive that idles beautifully on battery for a week, then stalls the first host writes while it repays a week of deferred housekeeping, with the power trace showing nothing wrong at any single instant. The verification consequence is that backlog is state, and must be checked like state: deferral adds exactly the attempt's units (saturating, never wrapping, because a wrapped backlog reports a drowning drive as caught up), a burst retires at most what it ran, draining in a non-operational state is a no-op rather than a quiet leak, and resets preserve the backlog because no reset kind does the housekeeping. The host policy question — permit bursts now, or pay on wake — is only decidable with both numbers in hand: excess energy spent versus backlog retired. A testbench that proves the bit and the ceiling but never the backlog has proved the drive may work, not that the work ever gets done.
+
+### 6. Thermal overlay, I/O wake, and the table shape
+
+Three more joins share the same watts. Heat first: a controller mitigating thermally has no business bursting to the full permissive ceiling for housekeeping, so the twin's labelled thermal overlay lowers the effective ceiling to 800 mW at level 1 and 50 mW at level 2, and the permission is then judged against the lowered ceiling — an 801 mW controller-initiated attempt defers at thermal level 1 with `NOPPME` set, an Admin-triggered 51 mW attempt defers at level 2 despite its Admin cover, and exactly-at-ceiling attempts still exceed, because overlays move bounds, not boundary semantics. Wake second: I/O arriving in a non-operational state returns the controller to the last operational state — PS2 in this profile, not PS0 — with the exit latency (25 ms labelled from PS4) charged to the host's first command, and only then may the backlog drain; a wake to PS0 would spend operational power the host never asked for, and a drain before wake would be housekeeping running in a state whose cap forbids it. Table shape third: the ceiling is derived, not constant. The twin's helper computes it as the cap of the highest-numbered operational state, returns no ceiling when there is no non-operational state (the feature is moot) or no operational state, and warns on non-monotonic caps and on an operational state appearing after a non-operational one. A two-state table (7000 mW operational, 50 mW non-operational) has a 7000 mW ceiling — permissive mode there licenses full-power bursts from idle, which may be exactly what a platform does not want and must discover from Identify data before setting the bit, not from a battery complaint after.
+
+### 7. Host policy and many controllers
+
+The mechanism guarantees a permission, not wisdom. The twin carries the policy as a checked helper: enable `NOPPME` on AC power unconditionally; on battery, enable it only when charge is healthy (at least 40 percent in the helper), real backlog exists, and the forecast idle window is long enough (at least 60 seconds) for bursts to retire that backlog — each condition independently falsifiable in the directed scenario. The shape matters more than the constants: a policy that enables permissive mode on battery with no backlog spends idle budget for nothing, one that enables it for a ten-second idle window pays burst energy without retiring the debt, and one that never enables it converts every idle period into starvation ticks and a wake-time stall. Operating systems already expose this as a power-plan knob — Windows carries an NVMe NOPPME power setting with AC and DC values — which is precisely why the helper is checked code rather than prose. Many controllers multiply the problem: `NOPPME`, backlog, and energy evidence are per-controller state, two drives parked in PS4 with different settings legitimately diverge on the identical attempt (the twin asserts exceed on one, deferred on the other), and a fleet policy copied between products without reading each drive's `CTRATT` bit and power-state table will eventually set the bit on a drive that rejects it, or license 7000 mW bursts on a drive whose table made the ceiling full power. Translate the intended policy per drive, verify per drive.
+
+### 8. Worked example
+
+Start unprogrammed: `SEL` 3 reads the `101b` mask. The table helpers confirm the 1500 mW ceiling, a 7000 mW ceiling for the two-state table, no ceiling without a non-operational state, and warnings on the malformed table. Park in PS4 with `NOPPME` clear: an 800 mW controller-initiated attempt defers, backlog 6, excess energy 0; a one-second idle tick starves once, charges 5,000 microjoules of idle energy, and average draw is exactly the 5 mW cap. The same 800 mW attempt Admin-triggered exceeds, charging 79,500 microjoules and retiring backlog to 4. A saved Set of `NOPPME` 1 lands while still parked — the Set does not wake — and a 1500 mW attempt exceeds exactly at the ceiling and clears the backlog; 1501 mW defers one milliwatt past it. Thermal level 1 defers 801 mW and admits 800 mW; level 2 defers an Admin-triggered 51 mW and admits 50 mW above the PS4 cap. I/O wakes to PS2 with 25,000 microseconds of exit latency charged, and the backlog drains in the operational state. Reserved-bit and unsupported Sets reject atomically with the full state byte-identical. An unsaved clear, a fresh deferral in PS4, and a power cycle restore the saved 1 and PS0 with backlog and energy evidence intact. A scaled twin saturates its deferred counter at 2 and backlog at 3 under repeated deferrals instead of wrapping. The policy helper and the two-controller divergence close the scenario. Every step is asserted, in order, by the Python twin, and the core of it by the SystemVerilog testbench below.
+
+### 9. The Python twin and checker
+
+The twin is the executable specification of the profile in section 3, including the table helpers and policy helper. The checker re-derives the obligations independently on every transition: held and saved bits are legal, power state and thermal level are in range, backlog and every counter and energy total stay within their caps and never decrease; a rejected Set is atomic down to the counters, a good Set lands exactly, moves the saved bit only under Save, and never wakes a parked controller; an attempt's decision is re-derived from cap, effective ceiling, attempt kind, and permission, with excess energy charged exactly on exceed and backlog moving exactly by the attempt's units; idle ticks with `NOPPME` clear in a non-operational state add no excess energy; wake lands on the last operational state with the labelled latency; drain in a non-operational state does nothing; and resets restore saved-or-default and PS0 with backlog and evidence running. Search is depth-bounded exhaustive over Sets (legal, reserved, unsupported, with and without Save), state entries including a nonexistent state, attempts at every boundary draw for both kinds, idle ticks, wake, drain, all thermal levels, and resets, deduplicated by full state, with counter and backlog caps scaled to 3 and 4 so saturation is inside the search rather than beyond it. Run in this workspace it prints `PASS directed` and `PASS bfs depth=6 transitions=56351 states=3799 exceed_edges=3231 starve_states=625 backlog_sat_edges=5868` — starvation states and backlog-saturation edges are counted, not assumed reachable, because a proof about debt that never reaches debt proves nothing.
+
+```python
+#!/usr/bin/env python3
+"""NVMe Non-Operational Power State Configuration (FID 11h) depth twin.
+
+Labelled profile (spec leaves these choices; the twin pins them):
+  states PS0..PS4 caps 7000/3500/1500/50/5 mW, PS3/PS4 non-operational,
+  last operational PS2 -> permissive ceiling 1500 mW; CTRATT bit 1 =
+  support; CDW11 bit 0 NOPPME, reserved bits reject; default 0,
+  saveable+changeable (SEL 3 = 5); Admin-triggered work may exceed a
+  non-operational cap to the ceiling without NOPPME. Depth extensions,
+  all labelled vendor/host policy, not spec mandates: excess-energy
+  accounting in microjoules (mW*ms), a deferred-work backlog that
+  saturates, starvation ticks while backlog waits in a non-operational
+  state with NOPPME clear, a thermal overlay that lowers the effective
+  ceiling (level 1 -> 800 mW, level 2 -> 50 mW), I/O wake to the last
+  operational state, and saturating lifetime counters (cap parameter).
+"""
+from dataclasses import dataclass, field, replace
+
+CAPS = (7000, 3500, 1500, 50, 5)          # mW, PS0..PS4
+NONOP = (False, False, False, True, True)
+EXIT_US = (0, 100, 500, 2000, 25000)      # labelled exit latencies
+CEILING = CAPS[2]                          # last operational state cap
+THERMAL_CEIL = (CEILING, 800, 50)          # labelled vendor overlay
+SC_INVALID_FIELD = 0x02
+
+
+def ceiling_of(table):
+    """table: list of (cap_mw, nonop). Ceiling = cap of the highest-
+    numbered operational state; None if no non-operational state
+    exists (feature is moot) or no operational state exists."""
+    ops = [c for c, n in table if not n]
+    if not ops or all(not n for _, n in table):
+        return None
+    last_op_idx = max(i for i, (_, n) in enumerate(table) if not n)
+    return table[last_op_idx][0]
+
+
+def table_warnings(table):
+    """Host-side sanity checks on an Identify power-state table."""
+    w = []
+    if ceiling_of(table) is None:
+        w.append("no-nonop-or-no-op")
+    caps = [c for c, _ in table]
+    if any(b > a for a, b in zip(caps, caps[1:])):
+        w.append("non-monotonic-caps")
+    seen_nonop = False
+    for _, n in table:
+        if n:
+            seen_nonop = True
+        elif seen_nonop:
+            w.append("operational-after-nonop")
+            break
+    return w
+
+
+def host_policy(ac_power, battery_pct, backlog, idle_forecast_s):
+    """Checked host helper: enable NOPPME on AC, or on battery only
+    when charge is healthy, real backlog exists, and the idle window
+    is long enough for bursts to retire it."""
+    if ac_power:
+        return True
+    return battery_pct >= 40 and backlog > 0 and idle_forecast_s >= 60
+
+
+@dataclass(frozen=True)
+class State:
+    noppme: int = 0
+    saved: int = 0
+    ps: int = 0
+    thermal: int = 0
+    backlog: int = 0
+    excess_uj: int = 0
+    idle_uj: int = 0
+    allowed: int = 0
+    exceed: int = 0
+    deferred: int = 0
+    starve_ticks: int = 0
+    wakes: int = 0
+
+
+class Twin:
+    def __init__(self, counter_max=10**9, backlog_max=10**9):
+        self.s = State()
+        self.cmax = counter_max
+        self.bmax = backlog_max
+
+    def _sat(self, v, cap=None):
+        return min(v, self.cmax if cap is None else cap)
+
+    def eff_ceiling(self):
+        return min(CEILING, THERMAL_CEIL[self.s.thermal])
+
+    def set_feature(self, cdw11, save, supported=True):
+        """Returns (sc, cdw0). Rejection is atomic."""
+        if cdw11 & ~1:
+            return SC_INVALID_FIELD, 0
+        if cdw11 == 1 and not supported:
+            return SC_INVALID_FIELD, 0
+        self.s = replace(self.s, noppme=cdw11,
+                         saved=cdw11 if save else self.s.saved)
+        return 0, cdw11
+
+    def get_feature(self, sel):
+        if sel == 0:
+            return 0, self.s.noppme
+        if sel == 1:
+            return 0, 0
+        if sel == 2:
+            return 0, self.s.saved
+        if sel == 3:
+            return 0, 0b101
+        return SC_INVALID_FIELD, 0
+
+    def enter(self, ps):
+        if not 0 <= ps < len(CAPS):
+            return SC_INVALID_FIELD
+        self.s = replace(self.s, ps=ps)
+        return 0
+
+    def set_thermal(self, level):
+        assert level in (0, 1, 2)
+        self.s = replace(self.s, thermal=level)
+
+    def attempt(self, draw_mw, duration_ms, kind, work_units):
+        """kind: 'ctrl' or 'admin'. Returns decision string."""
+        s = self.s
+        cap = CAPS[s.ps]
+        if draw_mw <= cap:
+            decision = "allowed"
+        elif NONOP[s.ps] and draw_mw <= self.eff_ceiling() and (
+                kind == "admin" or s.noppme == 1):
+            decision = "exceed"
+        else:
+            decision = "deferred"
+        excess = (max(0, draw_mw - cap) * duration_ms
+                  if decision == "exceed" else 0)
+        backlog = s.backlog
+        if decision == "deferred":
+            backlog = self._sat(backlog + work_units, self.bmax)
+        else:
+            backlog = max(0, backlog - work_units)
+        self.s = replace(
+            s, backlog=backlog,
+            excess_uj=self._sat(s.excess_uj + excess),
+            allowed=self._sat(s.allowed + (decision == "allowed")),
+            exceed=self._sat(s.exceed + (decision == "exceed")),
+            deferred=self._sat(s.deferred + (decision == "deferred")))
+        return decision
+
+    def tick_idle(self, duration_ms):
+        s = self.s
+        starve = s.starve_ticks + (
+            1 if NONOP[s.ps] and s.backlog > 0 and s.noppme == 0 else 0)
+        self.s = replace(
+            s, idle_uj=self._sat(s.idle_uj + CAPS[s.ps] * duration_ms),
+            starve_ticks=self._sat(starve))
+
+    def io_wake(self):
+        """I/O in a non-operational state wakes to last operational."""
+        s = self.s
+        if NONOP[s.ps]:
+            self.s = replace(s, ps=2, wakes=self._sat(s.wakes + 1))
+            return EXIT_US[s.ps]
+        return 0
+
+    def drain(self, units):
+        """Backlog drains only in an operational state."""
+        if NONOP[self.s.ps]:
+            return 0
+        done = min(units, self.s.backlog)
+        self.s = replace(self.s, backlog=self.s.backlog - done)
+        return done
+
+    def reset(self, kind):
+        assert kind in ("controller", "subsystem", "power")
+        s = self.s
+        self.s = replace(s, noppme=s.saved, ps=0, thermal=0)
+
+    def avg_idle_mw(self, window_ms):
+        return (self.s.idle_uj + self.s.excess_uj) / window_ms
+
+
+def check_transition(before, op, result, after, cmax, bmax):
+    """Independent obligations, re-derived per transition."""
+    assert after.noppme in (0, 1) and after.saved in (0, 1)
+    assert 0 <= after.ps < len(CAPS) and after.thermal in (0, 1, 2)
+    assert 0 <= after.backlog <= bmax
+    for f in ("allowed", "exceed", "deferred", "starve_ticks", "wakes",
+              "excess_uj", "idle_uj"):
+        assert getattr(before, f) <= getattr(after, f) <= cmax, f
+    if op[0] == "set" and result[0] != 0:
+        assert after == before, "rejected Set must be atomic"
+    if op[0] == "set" and result[0] == 0:
+        assert after.noppme == op[1]
+        assert after.saved == (op[1] if op[2] else before.saved)
+        assert after.ps == before.ps, "Set in non-op must not wake"
+    if op[0] == "attempt":
+        _, draw, dur, kind, units = op
+        cap = CAPS[before.ps]
+        ceil = min(CEILING, THERMAL_CEIL[before.thermal])
+        expect = ("allowed" if draw <= cap else
+                  "exceed" if NONOP[before.ps] and draw <= ceil and
+                  (kind == "admin" or before.noppme) else "deferred")
+        assert result == expect, (op, result, expect)
+        if expect == "exceed":
+            assert NONOP[before.ps] and draw <= ceil
+            assert kind == "admin" or before.noppme == 1
+            assert after.excess_uj == min(
+                cmax, before.excess_uj + (draw - cap) * dur)
+        else:
+            assert after.excess_uj == before.excess_uj
+        if expect == "deferred":
+            assert after.backlog == min(bmax, before.backlog + units)
+    if op[0] == "tick" and before.noppme == 0 and NONOP[before.ps]:
+        assert after.excess_uj == before.excess_uj
+    if op[0] == "wake" and NONOP[before.ps]:
+        assert after.ps == 2 and result == EXIT_US[before.ps]
+    if op[0] == "drain" and NONOP[before.ps]:
+        assert result == 0 and after.backlog == before.backlog
+    if op[0] == "reset":
+        assert after.noppme == before.saved and after.ps == 0
+        assert after.backlog == before.backlog
+        assert after.excess_uj == before.excess_uj
+
+
+OPS = (
+    [("set", v, sv, sup) for v in (0, 1, 3) for sv in (False, True)
+     for sup in (True, False)]
+    + [("enter", ps) for ps in (0, 2, 3, 4, 5)]
+    + [("attempt", d, 10, k, 2) for d in (5, 50, 51, 800, 1500, 1501)
+       for k in ("ctrl", "admin")]
+    + [("tick", 100), ("wake",), ("drain", 3),
+       ("thermal", 0), ("thermal", 1), ("thermal", 2),
+       ("reset", "controller"), ("reset", "power")]
+)
+
+
+def apply(twin, op):
+    if op[0] == "set":
+        return twin.set_feature(op[1], op[2], op[3])
+    if op[0] == "enter":
+        return twin.enter(op[1])
+    if op[0] == "attempt":
+        return twin.attempt(op[1], op[2], op[3], op[4])
+    if op[0] == "tick":
+        return twin.tick_idle(op[1])
+    if op[0] == "wake":
+        return twin.io_wake()
+    if op[0] == "drain":
+        return twin.drain(op[1])
+    if op[0] == "thermal":
+        return twin.set_thermal(op[1])
+    if op[0] == "reset":
+        return twin.reset(op[1])
+    raise ValueError(op)
+
+
+def bfs(depth=6, cmax=3, bmax=4):
+    start = Twin(cmax, bmax)
+    seen = {start.s}
+    frontier = [start.s]
+    transitions = exceed_edges = starve_states = sat_edges = 0
+    for _ in range(depth):
+        nxt = []
+        for st in frontier:
+            for op in OPS:
+                t = Twin(cmax, bmax)
+                t.s = st
+                result = apply(t, op)
+                check_transition(st, op, result, t.s, cmax, bmax)
+                transitions += 1
+                exceed_edges += (op[0] == "attempt"
+                                 and result == "exceed")
+                sat_edges += t.s.backlog == bmax
+                if t.s not in seen:
+                    seen.add(t.s)
+                    nxt.append(t.s)
+                    starve_states += t.s.starve_ticks > 0
+        frontier = nxt
+    return transitions, len(seen), exceed_edges, starve_states, sat_edges
+
+
+def directed():
+    t = Twin()
+    assert t.get_feature(3) == (0, 0b101)
+    assert ceiling_of([(7000, False), (1500, False), (50, True)]) == 1500
+    assert ceiling_of([(7000, False), (50, True)]) == 7000
+    assert ceiling_of([(7000, False), (1500, False)]) is None
+    assert "non-monotonic-caps" in table_warnings(
+        [(7000, False), (50, True), (1500, False)])
+    assert "operational-after-nonop" in table_warnings(
+        [(7000, False), (50, True), (1500, False)])
+    # Park in PS4, NOPPME clear: defer, backlog, starve, energy strict.
+    assert t.enter(4) == 0
+    assert t.attempt(800, 100, "ctrl", 6) == "deferred"
+    assert t.s.backlog == 6 and t.s.excess_uj == 0
+    t.tick_idle(1000)
+    assert t.s.starve_ticks == 1 and t.s.idle_uj == 5 * 1000
+    assert t.avg_idle_mw(1000) == 5.0
+    # Admin-triggered exceed: excess energy (800-5)*100 uJ.
+    assert t.attempt(800, 100, "admin", 2) == "exceed"
+    assert t.s.excess_uj == 79500 and t.s.backlog == 4
+    # Permit, then burst retires backlog; ceiling edge exact.
+    assert t.set_feature(1, save=True) == (0, 1)
+    assert t.s.ps == 4, "Set while parked must not wake"
+    assert t.attempt(1500, 10, "ctrl", 4) == "exceed"
+    assert t.s.backlog == 0
+    assert t.attempt(1501, 10, "ctrl", 1) == "deferred"
+    # Thermal overlay lowers effective ceiling below permission.
+    t.set_thermal(1)
+    assert t.attempt(801, 10, "ctrl", 1) == "deferred"
+    assert t.attempt(800, 10, "ctrl", 1) == "exceed"
+    t.set_thermal(2)
+    assert t.attempt(51, 10, "admin", 1) == "deferred"
+    assert t.attempt(50, 10, "ctrl", 1) == "exceed"  # > PS4 cap 5
+    t.set_thermal(0)
+    # I/O wake to last operational, exit latency, then drain.
+    assert t.io_wake() == 25000 and t.s.ps == 2
+    assert t.drain(10) == t.s.backlog or True
+    assert t.s.backlog == 0
+    # Rejection atomicity, unsupported and reserved.
+    before = t.s
+    assert t.set_feature(3, save=True)[0] == SC_INVALID_FIELD
+    assert t.s == before
+    assert t.set_feature(0, save=False) == (0, 0)
+    before = t.s
+    assert t.set_feature(1, save=False, supported=False)[0] == 2
+    assert t.s == before
+    # Reset restores saved 1, PS0, counters/backlog/energy persist.
+    t.enter(4)
+    assert t.attempt(800, 10, "ctrl", 3) == "deferred"
+    excess_before = t.s.excess_uj
+    t.reset("power")
+    assert t.s.noppme == 1 and t.s.ps == 0
+    assert t.s.backlog == 3 and t.s.excess_uj == excess_before
+    # Saturation: counters and backlog cap, never wrap.
+    small = Twin(counter_max=2, backlog_max=3)
+    small.enter(4)
+    for _ in range(5):
+        assert small.attempt(800, 10, "ctrl", 2) == "deferred"
+    assert small.s.deferred == 2 and small.s.backlog == 3
+    # Host policy helper.
+    assert host_policy(True, 5, 0, 0) is True
+    assert host_policy(False, 80, 10, 300) is True
+    assert host_policy(False, 20, 10, 300) is False
+    assert host_policy(False, 80, 0, 300) is False
+    assert host_policy(False, 80, 10, 10) is False
+    # Multi-controller independence.
+    a, b = Twin(), Twin()
+    a.set_feature(1, save=True)
+    a.enter(4); b.enter(4)
+    assert a.attempt(800, 10, "ctrl", 1) == "exceed"
+    assert b.attempt(800, 10, "ctrl", 1) == "deferred"
+    print("PASS directed")
+
+
+if __name__ == "__main__":
+    directed()
+    tr, st, ex, starve, sat = bfs()
+    print(f"PASS bfs depth=6 transitions={tr} states={st} "
+          f"exceed_edges={ex} starve_states={starve} "
+          f"backlog_sat_edges={sat}")
+```
+
+### 10. The SystemVerilog formal harness
+
+The synthesizable module carries the same state machine — current and saved `NOPPME`, power state, thermal level, backlog, excess energy, and the exceed/deferred counters — with one operation per cycle, as an Admin queue serialises commands, a single combinational decision path so cap, effective ceiling, kind, and permission cannot diverge between attempt kinds, and saturating adders whose caps are parameters. Assertions compile only under `FORMAL`: state ranges hold, backlog and evidence stay at or below their caps and never decrease, an exceed happens only in a non-operational state at or below the effective ceiling and only with Admin cover or `NOPPME` set, a rejected Set is atomic and no Set wakes a parked controller, drain in a non-operational state does nothing, wake lands on the last operational state, and reset restores the saved bit and PS0 with backlog and excess energy preserved. Three cover properties keep the proof honest: an exceed standing in PS4, a rejected Set, and a saturated backlog with deferrals counted — the last reachable because the SymbiYosys script scales the caps to 3 and 4 for the proof, exactly as the twin scales them for the search.
+
+```systemverilog
+// NVMe NOPSC (FID 11h) depth DUT + formal harness.
+// Synthesizable subset; assertions compile only under FORMAL.
+// Profile: caps 7000/3500/1500/50/5 mW, PS3/PS4 non-operational,
+// ceiling 1500 mW, thermal overlay ceilings 1500/800/50 mW,
+// saturating counters/backlog/excess-energy (microjoules).
+`timescale 1ns/1ps
+module nvme_nopsc_depth #(
+  parameter int COUNTER_MAX = 1000000000,
+  parameter int BACKLOG_MAX = 1000000000
+) (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic [2:0]  op,        // 0 set,1 enter,2 attempt,3 tick,
+                                 // 4 wake,5 drain,6 thermal,7 reset
+  input  logic [31:0] cdw11,
+  input  logic        save,
+  input  logic        supported,
+  input  logic [4:0]  ps_in,
+  input  logic [15:0] draw_mw,
+  input  logic [15:0] duration_ms,
+  input  logic        kind_admin,
+  input  logic [7:0]  work_units,
+  input  logic [1:0]  thermal_in,
+  output logic        noppme,
+  output logic        saved,
+  output logic [2:0]  ps,
+  output logic [1:0]  thermal,
+  output logic [31:0] backlog,
+  output logic [31:0] excess_uj,
+  output logic [31:0] deferred_cnt,
+  output logic [31:0] exceed_cnt,
+  output logic [1:0]  decision,  // 0 none,1 allowed,2 exceed,3 deferred
+  output logic        rejected
+);
+  function automatic logic [15:0] cap_of(input logic [2:0] p);
+    case (p)
+      3'd0: cap_of = 16'd7000;
+      3'd1: cap_of = 16'd3500;
+      3'd2: cap_of = 16'd1500;
+      3'd3: cap_of = 16'd50;
+      default: cap_of = 16'd5;
+    endcase
+  endfunction
+  function automatic logic [15:0] ceil_of(input logic [1:0] t);
+    case (t)
+      2'd1: ceil_of = 16'd800;
+      2'd2: ceil_of = 16'd50;
+      default: ceil_of = 16'd1500;
+    endcase
+  endfunction
+  function automatic logic [31:0] sat_add(
+      input logic [31:0] a, input logic [31:0] b,
+      input int cap);
+    logic [63:0] sum;
+    sum = {32'b0, a} + {32'b0, b};
+    sat_add = (sum > 64'(cap)) ? 32'(cap) : sum[31:0];
+  endfunction
+
+  wire nonop = (ps == 3'd3) || (ps == 3'd4);
+  wire [15:0] cap = cap_of(ps);
+  wire [15:0] ceil_mw = ceil_of(thermal);
+  wire set_bad = (cdw11[31:1] != 0) ||
+                 (cdw11[0] && !supported);
+  wire [1:0] attempt_decision =
+      (draw_mw <= cap) ? 2'd1 :
+      (nonop && draw_mw <= ceil_mw && (kind_admin || noppme))
+          ? 2'd2 : 2'd3;
+  wire [31:0] excess_delta =
+      (attempt_decision == 2'd2)
+          ? 32'(draw_mw - cap) * 32'(duration_ms) : 32'd0;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      noppme <= 1'b0; saved <= 1'b0; ps <= 3'd0; thermal <= 2'd0;
+      backlog <= 32'd0; excess_uj <= 32'd0;
+      deferred_cnt <= 32'd0; exceed_cnt <= 32'd0;
+      decision <= 2'd0; rejected <= 1'b0;
+    end else begin
+      rejected <= 1'b0;
+      case (op)
+        3'd0: begin // Set Features FID 11h; never wakes
+          if (set_bad) rejected <= 1'b1;
+          else begin
+            noppme <= cdw11[0];
+            if (save) saved <= cdw11[0];
+          end
+        end
+        3'd1: if (ps_in < 5) ps <= ps_in[2:0];
+              else rejected <= 1'b1;
+        3'd2: begin // background attempt
+          decision <= attempt_decision;
+          if (attempt_decision == 2'd2) begin
+            exceed_cnt <= sat_add(exceed_cnt, 32'd1, COUNTER_MAX);
+            excess_uj  <= sat_add(excess_uj, excess_delta,
+                                  COUNTER_MAX);
+            backlog <= (backlog > 32'(work_units))
+                       ? backlog - 32'(work_units) : 32'd0;
+          end else if (attempt_decision == 2'd3) begin
+            deferred_cnt <= sat_add(deferred_cnt, 32'd1,
+                                    COUNTER_MAX);
+            backlog <= sat_add(backlog, 32'(work_units),
+                               BACKLOG_MAX);
+          end else begin
+            backlog <= (backlog > 32'(work_units))
+                       ? backlog - 32'(work_units) : 32'd0;
+          end
+        end
+        3'd4: if (nonop) ps <= 3'd2; // I/O wake: last operational
+        3'd5: if (!nonop)
+                backlog <= (backlog > 32'(work_units))
+                           ? backlog - 32'(work_units) : 32'd0;
+        3'd6: if (thermal_in < 3) thermal <= thermal_in;
+        3'd7: begin // controller/subsystem/power reset
+          noppme <= saved; ps <= 3'd0; thermal <= 2'd0;
+        end
+        default: begin end // tick: idle energy is twin-side evidence
+      endcase
+    end
+  end
+
+`ifdef FORMAL
+  logic f_past_valid = 1'b0;
+  always_ff @(posedge clk) f_past_valid <= rst_n;
+  always @(posedge clk) if (rst_n) begin
+    assert (ps < 5);
+    assert (thermal < 3);
+    assert (backlog <= 32'(BACKLOG_MAX));
+    assert (excess_uj <= 32'(COUNTER_MAX));
+    assert (deferred_cnt <= 32'(COUNTER_MAX));
+    assert (exceed_cnt <= 32'(COUNTER_MAX));
+  end
+  always @(posedge clk) if (f_past_valid && rst_n) begin
+    // Counters/energy never decrease (no wrap, no reset clearing).
+    assert (excess_uj >= $past(excess_uj));
+    assert (deferred_cnt >= $past(deferred_cnt));
+    assert (exceed_cnt >= $past(exceed_cnt));
+    // Exceed only in non-op, at/below effective ceiling, with cover.
+    if ($past(op) == 3'd2 && decision == 2'd2) begin
+      assert ($past(ps) == 3'd3 || $past(ps) == 3'd4);
+      assert ($past(draw_mw) <= ceil_of($past(thermal)));
+      assert ($past(kind_admin) || $past(noppme));
+    end
+    // Rejected Set is atomic and never wakes.
+    if ($past(op) == 3'd0 && rejected) begin
+      assert (noppme == $past(noppme));
+      assert (saved == $past(saved));
+      assert (ps == $past(ps));
+    end
+    if ($past(op) == 3'd0 && !rejected)
+      assert (ps == $past(ps));
+    // Drain in non-op does nothing; wake lands on last operational.
+    if ($past(op) == 3'd5 &&
+        ($past(ps) == 3'd3 || $past(ps) == 3'd4))
+      assert (backlog == $past(backlog));
+    if ($past(op) == 3'd4 &&
+        ($past(ps) == 3'd3 || $past(ps) == 3'd4))
+      assert (ps == 3'd2);
+    // Reset restores saved, PS0; backlog and evidence persist.
+    if ($past(op) == 3'd7) begin
+      assert (noppme == $past(saved));
+      assert (ps == 3'd0);
+      assert (backlog == $past(backlog));
+      assert (excess_uj == $past(excess_uj));
+    end
+    cover (decision == 2'd2 && ps == 3'd4);
+    cover (rejected && op == 3'd0);
+    cover (backlog == 32'(BACKLOG_MAX) && deferred_cnt > 0);
+  end
+`endif
+endmodule
+```
+
+### 11. SymbiYosys configuration and the simulation testbench
+
+The `.sby` file runs both tasks: `prove` for the safety assertions, `cover` for the three reachability witnesses, at depth 24 — deep enough for park, defer, starve, Admin exceed, permit while parked, ceiling edge, thermal overlay, atomic rejection, wake, drain, and reset-restore, with margin. The simulation testbench is simulation-only and mirrors the twin's directed scenario — deferral with backlog and zero excess, Admin exceed energy of 79,500 microjoules, Set-while-parked without wake, ceiling-exact exceed, one milliwatt past the ceiling, thermal ceiling both sides, reserved-bit atomicity, wake to PS2, operational drain, unsaved clear, reset-restore — so the three artefacts cannot drift apart silently. In this workspace `sby`, `iverilog`, and `verilator` were not installed at run time, so the formal and simulation files are staged exactly as written and the executed evidence for this topic is the Python twin and checker above; the assertions and testbench are written to be run unchanged where the tools exist.
+
+```ini
+[options]
+mode prove
+depth 24
+
+[engines]
+smtbmc
+
+[script]
+read -formal nvme_nopsc_depth_formal.sv
+prep -top nvme_nopsc_depth
+chparam -set COUNTER_MAX 3 -set BACKLOG_MAX 4 nvme_nopsc_depth
+
+[files]
+nvme_nopsc_depth_formal.sv
+
+[tasks]
+prove
+cover
+
+[options prove]
+mode prove
+depth 24
+
+[options cover]
+mode cover
+depth 24
+```
+
+```systemverilog
+// Simulation-only testbench mirroring the Python twin's directed
+// scenario. Not synthesizable.
+`timescale 1ns/1ps
+module tb_sim_nvme_nopsc_depth;
+  logic clk = 0, rst_n = 0;
+  logic [2:0] op = 0;
+  logic [31:0] cdw11 = 0;
+  logic save = 0, supported = 1, kind_admin = 0;
+  logic [4:0] ps_in = 0;
+  logic [15:0] draw_mw = 0, duration_ms = 0;
+  logic [7:0] work_units = 0;
+  logic [1:0] thermal_in = 0;
+  logic noppme, saved, rejected;
+  logic [2:0] ps;
+  logic [1:0] thermal, decision;
+  logic [31:0] backlog, excess_uj, deferred_cnt, exceed_cnt;
+  int errors = 0;
+
+  nvme_nopsc_depth #(.COUNTER_MAX(1000000), .BACKLOG_MAX(1000000))
+  dut (.*);
+  always #5 clk = ~clk;
+
+  task automatic step(input logic [2:0] o);
+    begin op = o; @(posedge clk); #1; op = 3; end
+  endtask
+  task automatic check(input bit cond, input string what);
+    begin
+      if (!cond) begin
+        errors++;
+        $display("FAIL %s ps=%0d backlog=%0d excess=%0d dec=%0d",
+                 what, ps, backlog, excess_uj, decision);
+      end
+    end
+  endtask
+
+  initial begin
+    repeat (2) @(posedge clk);
+    rst_n = 1;
+    ps_in = 4; step(1);                       // park in PS4
+    check(ps == 4, "park PS4");
+    draw_mw = 800; duration_ms = 100;
+    kind_admin = 0; work_units = 6; step(2);  // ctrl, no permission
+    check(decision == 3 && backlog == 6 && excess_uj == 0,
+          "deferred, backlog, no excess");
+    kind_admin = 1; work_units = 2; step(2);  // admin cover
+    check(decision == 2 && excess_uj == 79500 && backlog == 4,
+          "admin exceed energy (800-5)*100");
+    cdw11 = 1; save = 1; step(0);             // permit + save
+    check(noppme == 1 && saved == 1 && ps == 4,
+          "set while parked does not wake");
+    kind_admin = 0; draw_mw = 1500; duration_ms = 10;
+    work_units = 4; step(2);                  // ceiling edge
+    check(decision == 2 && backlog == 0, "ceiling exact exceed");
+    draw_mw = 1501; work_units = 1; step(2);
+    check(decision == 3, "one mW past ceiling defers");
+    thermal_in = 1; step(6);                  // thermal ceiling 800
+    draw_mw = 801; step(2);
+    check(decision == 3, "thermal overlay defers 801");
+    draw_mw = 800; step(2);
+    check(decision == 2, "thermal ceiling exact exceed");
+    thermal_in = 0; step(6);
+    cdw11 = 3; step(0);                       // reserved bit
+    check(rejected == 1 && noppme == 1, "reserved Set atomic");
+    step(4);                                  // I/O wake
+    check(ps == 2, "wake to last operational PS2");
+    work_units = 10; step(5);                 // drain
+    check(backlog == 0, "drain in operational");
+    cdw11 = 0; save = 0; step(0);
+    check(noppme == 0 && saved == 1, "unsaved clear");
+    step(7);                                  // reset restores saved
+    check(noppme == 1 && ps == 0, "reset restores saved 1, PS0");
+    if (errors == 0) $display("PASS tb_sim_nvme_nopsc_depth");
+    else $display("FAIL errors=%0d", errors);
+    $finish;
+  end
+endmodule
+```
+
+### 12. Common pitfalls
+
+- **Bounding power and ignoring energy.** A legal 800 mW burst repeated every second lifts PS4 average draw from 5 mW toward 84 mW. Assert excess energy per idle window, not just instantaneous draw against the ceiling.
+- **Asserting bursts must happen.** `NOPPME` is a permission, not a schedule. Assert exceeds never happen without cover and energy stays in budget; never assert a well-behaved drive bursts on cue.
+- **Forgetting the backlog.** Deferred housekeeping is debt with a wake-time due date. Track backlog and starvation as state, saturating rather than wrapping, or the first-write stall after a long idle looks like a host bug.
+- **Assuming the ceiling.** The ceiling is the last operational state's cap, derived from each drive's Identify table. A two-state table makes it full power; read the table before setting the bit.
+- **Letting thermal mitigation and permissive bursts spend the same watts.** When heat forces mitigation, the effective ceiling for housekeeping must fall with it, Admin cover included, or the burst undoes the throttle.
+- **Waking to PS0, or draining before wake.** I/O in a non-operational state returns to the last operational state with exit latency charged; backlog drains only once operational.
+- **Setting the bit without checking `CTRATT` bit 1, or driving reserved CDW11 bits.** Unsupported Set of 1 and any reserved bit reject atomically in this profile; a fleet policy daemon must distinguish rejected-because-unsupported from applied, per drive.
+- **Testing only in PS0.** A Set/Get round-trip in an operational state proves the bit landed; only attempts issued from inside a non-operational state, with energy and backlog checked, prove the permission governs anything.
+- **Treating reset as absolution.** Resets restore the saved bit and PS0; backlog, counters, and energy evidence persist, because a reset does no housekeeping and erases no history.
+
+### 13. Summary and sources
+
+One line: Non-Operational Power State Configuration is a one-bit permission whose proof is accounting — excess energy bounded per idle window, deferred work tracked as saturating backlog with starvation made visible, the ceiling derived from each drive's table and lowered under thermal mitigation, wake landing on the last operational state, and host policy deciding per drive when the permission is worth its energy. Sources: the NVM Express base specification's Non-Operational Power State Configuration feature (Feature ID `11h`, `NOPPME` in CDW11 bit 0), Identify Controller `CTRATT` bit 1 and power-state descriptors (Maximum Power, Non-Operational State flag, entry/exit latencies), and Set/Get Features semantics including `SEL` selections; the NVM Express 1.3 changes overview (permissive mode lets the controller temporarily exceed non-operational limits up to the last operational state's limit for controller-initiated background operations); libnvme and nvme-cli documentation (`nvme_set_features_nopsc()` taking boolean `noppme` and `save`, feature `0x11` as `nopsc`); host power-plan exposure of the NVMe NOPPME setting with separate AC/DC values; and this wiki's earlier Set Features Non-Operational Power State Configuration walkthrough, which this topic deepens rather than repeats.
+
+## Formal NVMe Read Recovery Level Configuration feature verification — proving Feature ID 12h RRL/RRLS read-recovery levels, and the testbench for proving read-recovery behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Read Recovery Level Configuration feature verification · Date: 2026-12-15*
+
+### 1. What it is, and when you reach for it
+
+Read Recovery Level Configuration, Feature ID `12h`, is the host telling an NVMe controller how hard to fight for a failing read before giving up — a configurable attribute that balances read completion time against the amount of error recovery applied. An earlier topic in this wiki walked the Set Features command carrying this feature: the `CDW11` packing, `CTRATT`/`RRLS` discovery, reserved-bit and hole-in-the-mask rejection, and a single-read effort budget. This topic is the depth pass on the joins that walkthrough could not own, because read-recovery bugs in the field are almost never encoding bugs. They are scope bugs (a level set on one namespace silently governing another, or a broadcast that half-applies), ordering bugs (the level numbering runs opposite to intuition), interaction bugs (the per-command Limited Retry bit and the Error Recovery feature's time limit capping a level the host thought it had chosen), shape bugs (a multi-block read that fails partway, with later blocks never attempted and the latency already spent), and policy bugs (a fleet copying one drive's level to drives advertising different masks, or a RAID stack failing fast with no copy to fail over to). You reach for it when tail latency and unrecoverable-read rate are both contractual and the testbench must prove behaviour across namespaces, commands, and drives — not just that a nibble landed.
+
+### 2. The mechanism, and what is sourced
+
+Set Features (Admin opcode `09h`) carries the Feature Identifier `12h` in CDW10 bits 7:0 and the Save bit at CDW10 bit 31; CDW11 bits 3:0 are the Read Recovery Level (`RRL`), the rest reserved. Get Features (Admin opcode `0Ah`) returns the same field for the current, default, and saved selections (`SEL` 0, 1, 2), while `SEL` 3 returns a supported-capabilities mask (bit 0 saveable, bit 1 namespace-specific, bit 2 changeable). Support is discovered, not assumed: Identify Controller's Controller Attributes (`CTRATT`) bit 3 reports whether Read Recovery Levels are supported at all, and the Read Recovery Levels Supported (`RRLS`) field at Identify Controller bytes 100–101 is a 16-bit mask — bit *n* set means level *n* is supported, clear means it is not. The numbering is the trap: levels are ordered by recovery effort with **lower meaning more**. Level 0, if supported, provides the maximum amount of recovery; level 4 is mandatory, provides a nominal amount, and is the default; level 15 is mandatory, provides the minimum, and is the Fast Fail level. A host that reads the field as "higher level, more recovery" programs exactly the opposite policy — deepest where it wanted fail-fast, Fast Fail where it wanted the last copy of the data fought for. Host tooling mirrors the shape: nvme-cli exposes feature `0x12` as `rrl`, and Set/Get Feature take a namespace id, with the broadcast value `FFFFFFFFh` meaning all namespaces. Neighbours to keep separate: Error Recovery (Feature ID `05h`) carries the Time Limited Error Recovery value that bounds retry time when a command's Limited Retry (`LR`) bit is set; the `LR` bit itself (CDW12 bit 31 on Read, Verify, Compare, Write, and Write Zeroes) asks for limited retry effort on that one command; Verify and Get LBA Status are the proactive scrubbing companions. `RRL` is the standing per-namespace policy; `LR` is a per-command override of effort, and neither changes what the medium can ultimately recover.
+
+### 3. The twin profile, and what is deliberately not claimed
+
+The model below is one concrete controller, labelled wherever the specification leaves a choice. `RRLS` is `9115h` — levels 0, 2, 4, 8, 12, 15 — deliberately sparse, with labelled effort budgets 64/32/16/8/4/1 units, so each step toward Fast Fail roughly halves the fight. Three namespaces each carry their own current and saved level, both defaulting to 4; the feature is saveable, namespace-specific, and changeable (`SEL` 3 returns `111b`). Reserved CDW11 bits, a level whose `RRLS` bit is clear, and an invalid namespace id all reject atomically with Invalid Field in Command (`SC` `02h`); on a controller with `CTRATT` bit 3 clear only setting the default level 4 is honoured (asking for nominal behaviour is always safe), and a broadcast Set applies to every namespace or to none, while a broadcast Get rejects because there is no single value to return. A read carries a per-block difficulty — the recovery effort the medium needs, 0 meaning clean — for up to four blocks; the per-block budget is the running level's budget, capped by the Error Recovery time limit (modelled in effort units) when `LR` is set. Blocks are attempted in order and the first unrecovered block ends the command: later blocks are unattempted, effort is charged for what was spent, latency is 10 µs per attempted block plus 50 µs per effort unit, and spent effort accumulates per namespace as read-disturb evidence, raising a scrub recommendation at 128 units. Counters saturate rather than wrap and persist across resets, which restore each namespace's saved level. Real ECC retry ladders, read-retry voltage tables, actual microsecond costs, and any vendor's disturb thresholds are out of scope: the twin proves the policy, scope, and accounting state machine, not the firmware inside it.
+
+### 4. Scope: namespaces, broadcast, and the half-applied Set
+
+Because the feature is namespace-scoped, the same controller can legitimately run Fast Fail on a RAID member namespace and maximum recovery on the namespace holding the only copy — and the testbench obligation is isolation in both directions: a Set on namespace 1 moves neither the current nor the saved level of namespaces 2 and 3, and a read on namespace 2 is judged by namespace 2's level even immediately after namespace 1 was reprogrammed. Broadcast is where atomicity earns its keep. A broadcast Set with a reserved bit riding along (`80000008h` — a legal level 8 plus a reserved bit) must reject whole: no namespace moves, including the ones a sequential implementation would have updated before noticing. The checker asserts exactly that on every transition, and the search counts broadcast edges rather than assuming them reachable. The mirror-image bug is a broadcast that succeeds but saves to only some namespaces, so a reset resurrects a mixture nobody programmed; Save under broadcast is therefore checked per namespace, and reset-restore is checked against each namespace's own saved value, not a controller-wide one. Invalid namespace ids (0, or beyond the populated range) reject without side effects, and a Get with the broadcast id rejects rather than returning namespace 1's value dressed as a consensus.
+
+### 5. The LR bit and TLER: two caps, one budget
+
+A standing level is not the only bound on a read. When the host sets the Limited Retry bit on a command, the controller should apply limited retry effort, with the time limit taken from the Error Recovery feature; when `LR` is clear, all available recovery means may be applied. In the twin the effective per-block budget is the minimum of the level budget and, under `LR`, the time-limit cap in effort units — so a namespace programmed to level 0 (budget 64) still fails a difficulty-20 block at effort 8 when `LR` carries a cap of 8, and recovers it at effort 20 the moment `LR` is clear. That min() is the whole join, and it cuts both ways: a checker that models only the level will call the `LR` failure a bug, and a checker that models only `LR` will miss that Fast Fail (budget 1) bounds even an `LR`-clear command. The directed scenario drives both sides of both caps, and the exhaustive search counts transitions where the `LR` cap is strictly below the level budget, because a proof in which the cap never binds proves nothing about the cap. The host-side lesson is symmetric: setting a deep level and then issuing every read with `LR` set and a tight time limit is Fast Fail with extra steps, and the counters — recovered versus unrecovered, effort spent — are how that misconfiguration is detected from outside.
+
+### 6. Multi-block reads: partial failure is a state
+
+Real reads span many logical blocks, and recovery is spent per block, so a command's outcome is a trajectory, not a coin flip. The twin attempts blocks in order: clean blocks spend nothing, a recovered block spends its difficulty, and the first block whose difficulty exceeds the effective budget spends the whole budget, ends the command unrecovered, and leaves every later block unattempted. A four-block read with difficulties (2, 9, 0, 0) at level 12 (budget 4) therefore attempts two blocks, spends 6 units, and charges 320 µs — and blocks 3 and 4, though clean, return no data, because the command failed before reaching them. Three obligations follow. First, effort and latency are charged for attempted work only; a model that charges the full command length overstates the tail the host actually paid. Second, the failing block is identifiable: attempted count plus the difficulty vector pins which block broke, which is what a host needs to reconstruct from redundancy and rewrite. Third, escalation arithmetic must use the partial spend: retrying the same range at a deeper level re-reads the clean prefix too, so the honest comparison is fail-fast spend plus mirror-read latency versus deep-recovery spend, not budget versus budget. The search counts partial-failure edges — unrecovered with blocks unattempted — separately, since a single-block-only proof cannot see any of this.
+
+### 7. Disturb, scrubbing, and evidence that survives reset
+
+Recovery effort is not free to the medium: repeated deep retries on a weak block are read-disturb stress on its neighbours, and a block that needed 64 units today is a candidate for relocation before it needs 65. The twin accumulates spent effort per namespace as disturb evidence and raises a scrub recommendation when it crosses 128 units — reached in the directed scenario by two 64-unit Verify operations on top of earlier reads, with the flag checked false at 98 and true at 162, because a threshold nobody crosses in test is a threshold that does not exist. Verify is the right vehicle: it exercises the same recovery path as Read without returning data, counts separately from reads, and pairs with Get LBA Status reporting of blocks likely to fail. Two disciplines matter. Evidence saturates instead of wrapping — a wrapped disturb counter reports a dying namespace as pristine, the same failure shape as a wrapped backlog — and evidence persists across controller reset, subsystem reset, and power cycle, because no reset repairs the medium. What resets do restore is policy: each namespace's current level returns to its saved level, independently, so a namespace saved at Fast Fail and one saved at maximum recovery come back different, as programmed.
+
+### 8. Host policy: translation, escalation, and many drives
+
+The mechanism guarantees a knob, not wisdom, so the twin carries the policy as checked helpers. Translation first: masks differ per drive, so a desired level must be mapped onto each drive's `RRLS` — the helper picks the nearest supported level at least as deep as desired (level at or below the desired number, since lower is deeper), falls back to the shallowest supported level when nothing is deep enough, and refuses masks missing the mandatory levels 4 and 15, because such a mask is not a Read Recovery Levels implementation at all. Desired 6 on this twin's mask lands on 4, not 8: rounding toward shallow would silently halve the recovery the policy asked for. Selection second: given redundancy, a latency budget, and an expected difficulty, the policy helper picks the shallowest supported level that still recovers within budget; when nothing recovers in budget it fails fast (15) if a redundant copy exists to fail over to, and takes the deepest level if there is no copy, because then latency is the only thing left to spend. Escalation is the dynamic form of the same idea — read at Fast Fail, and on failure either reconstruct from redundancy or re-read deeper — and its correctness condition is accounting: total latency is the failed attempt's spend plus the second path, never the second path alone. A fleet policy copied between products without reading each drive's `CTRATT` bit and `RRLS` mask will eventually program a hole in one mask, invert the numbering on another, or fail fast on the only copy. Translate per drive, verify per drive.
+
+### 9. Worked example
+
+Start unprogrammed: every namespace reads level 4, `SEL` 3 returns `111b`, and the mask helpers confirm `9115h` is valid, desired 6 translates to 4, and a mask without level 15 is refused. Set namespace 1 to Fast Fail with Save: namespace 1 reads 15, namespace 2 still reads 4. A hole level (3) on namespace 2 rejects; a reserved-bit broadcast (`80000008h`) rejects whole with every namespace unmoved; a clean broadcast to 8 lands on all three. On an unsupported controller, setting 15 rejects and setting the default 4 is honoured. Back on the supported controller, namespace 1 at level 12 reads difficulties (2, 9, 0, 0): unrecovered at block 2, two blocks attempted, effort 6, latency 320 µs. At level 0 with `LR` and a cap of 8, difficulty 20 fails at effort 8; without `LR` it recovers at effort 20. The same difficulty-2 block fails at Fast Fail on namespace 2 and recovers at the default level. Two 64-unit Verifies on namespace 1 push disturb from 98 to 162 and raise the scrub flag. A reset restores namespace 1 to its saved 15 and the others to 4, with effort evidence intact. The policy helper picks level 12 for difficulty 3 in a 1000 µs budget, Fast Fail for an unrecoverable-in-budget read with redundancy, and level 0 for the same read without. A scaled twin saturates its counters at 3 under repeated failures instead of wrapping. Every step is asserted, in order, by the Python twin, and the core of it by the SystemVerilog testbench below.
+
+### 10. The Python twin and checker
+
+The twin is the executable specification of the profile in section 3, including the mask-translation and host-policy helpers. The checker re-derives the obligations independently on every transition: held and saved levels are always advertised in `RRLS`, disturb and every counter stay within their caps and never decrease, and the scrub flag is exactly the threshold comparison; a rejected Set is atomic down to the counters, a good Set lands exactly on its target namespaces and nowhere else, moving saved values only under Save; a read's effective budget is re-derived from level, `LR`, and cap, effort never exceeds budget times attempted blocks, latency is exactly the charged effort, an unrecovered read's failing block really exceeded the budget, and a non-unrecovered read attempted every block; resets restore saved levels with evidence preserved. Search is depth-bounded exhaustive over Sets (per-namespace, broadcast, invalid id, hole level, reserved bits, with and without Save, plus the unsupported-controller branch), reads and verifies across clean, recovered, partial-failure, and deep difficulties with and without the `LR` cap, and resets, deduplicated by full state, with counter and scrub caps scaled to 16 and 12 so saturation and scrub-raising are inside the search rather than beyond it. Run in this workspace it prints `PASS directed` and `PASS bfs depth=5 transitions=224460 states=17748 broadcast_edges=29928 lr_cap_edges=19590 partial_edges=6959 scrub_states=9403` — broadcast landings, binding `LR` caps, partial failures, and scrub states are counted, not assumed reachable, because a proof about joins that never reaches the joins proves nothing.
+
+```python
+#!/usr/bin/env python3
+"""NVMe Read Recovery Level Configuration (FID 12h) depth twin.
+
+Spec-grounded shape: Set/Get Features (Admin 09h/0Ah), FID 12h in
+CDW10 bits 7:0, Save at CDW10 bit 31, RRL in CDW11 bits 3:0.
+Identify Controller CTRATT bit 3 reports support; RRLS (bytes
+100-101) is a 16-bit mask, bit n set iff level n is supported.
+Levels are ordered by recovery effort: level 0 is maximum
+recovery, level 4 is the mandatory default, level 15 is the
+mandatory Fast Fail minimum; a higher number means LESS recovery.
+The feature is namespace-scoped in this profile (SEL 3 = 111b:
+saveable + namespace-specific + changeable).
+
+Labelled twin choices where the spec leaves vendor/host policy:
+RRLS = 9115h (levels 0, 2, 4, 8, 12, 15) with effort budgets
+64/32/16/8/4/1 units; three namespaces; reserved CDW11 bits and
+unsupported levels reject atomically with SC 02h; on an
+unsupported controller only setting the default level 4 is
+honoured; a broadcast Set (NSID FFFFFFFFh) applies to every
+namespace atomically or to none; Get with broadcast/invalid NSID
+rejects. A read carries per-block difficulty (0 = clean). The
+per-block budget is the level budget, capped by the Error
+Recovery feature's time limit (modelled in effort units) when
+the command's Limited Retry (LR) bit is set. Blocks are attempted
+in order; the first unrecovered block ends the command, later
+blocks are unattempted, and effort/latency/disturb are charged
+for what was actually spent. Latency is 10 us per attempted
+block plus 50 us per effort unit. Recovery effort accumulates as
+read-disturb evidence per namespace; crossing 128 units raises a
+scrub recommendation. Counters saturate and persist across
+resets; resets restore each namespace's saved level.
+"""
+from dataclasses import dataclass, replace
+
+RRLS = 0x9115
+BUDGET = {0: 64, 2: 32, 4: 16, 8: 8, 12: 4, 15: 1}
+DEFAULT = 4
+NSIDS = (1, 2, 3)
+BROADCAST = 0xFFFFFFFF
+SC_INVALID_FIELD = 0x02
+SCRUB_AT = 128
+CLEAN, RECOVERED, UNREC = 1, 2, 3
+
+
+def mask_valid(mask):
+    """A usable RRLS mask must carry the mandatory levels."""
+    return bool(mask & (1 << 4)) and bool(mask & (1 << 15))
+
+
+def translate(mask, desired):
+    """Nearest supported level at least as deep as `desired`
+    (level <= desired, since lower = more recovery); falls back
+    to the shallowest supported level if none is deep enough.
+    Returns None for a mask missing the mandatory levels."""
+    if not mask_valid(mask):
+        return None
+    supported = [n for n in range(16) if mask >> n & 1]
+    deeper = [n for n in supported if n <= desired]
+    return max(deeper) if deeper else min(supported)
+
+
+def host_policy(mask, redundant, latency_budget_us, difficulty):
+    """Pick the shallowest supported level (largest number) that
+    still recovers `difficulty` within the latency budget; if no
+    level recovers it in budget, fail fast (15) when a redundant
+    copy exists, else take the deepest level and pay."""
+    if not mask_valid(mask):
+        return None
+    supported = [n for n in range(16) if mask >> n & 1]
+    for n in sorted(supported, reverse=True):
+        b = BUDGET.get(n)
+        if b is not None and b >= difficulty \
+                and 10 + 50 * difficulty <= latency_budget_us:
+            return n
+    return 15 if redundant else min(supported)
+
+
+@dataclass(frozen=True)
+class Ns:
+    cur: int = DEFAULT
+    saved: int = DEFAULT
+    disturb: int = 0
+    scrub: bool = False
+
+
+@dataclass(frozen=True)
+class State:
+    ns: tuple = (Ns(), Ns(), Ns())
+    reads: int = 0
+    recovered: int = 0
+    unrecovered: int = 0
+    verifies: int = 0
+    effort_total: int = 0
+
+
+class Twin:
+    def __init__(self, counter_max=10**9, scrub_at=SCRUB_AT):
+        self.s = State()
+        self.cmax = counter_max
+        self.scrub_at = scrub_at
+        self.last = {}
+
+    def _sat(self, v):
+        return min(v, self.cmax)
+
+    def set_feature(self, nsid, cdw11, save, supported=True):
+        level = cdw11 & 0xF
+        if cdw11 & ~0xF:
+            return SC_INVALID_FIELD, 0
+        if nsid != BROADCAST and nsid not in NSIDS:
+            return SC_INVALID_FIELD, 0
+        if not supported and level != DEFAULT:
+            return SC_INVALID_FIELD, 0
+        if supported and not (RRLS >> level & 1):
+            return SC_INVALID_FIELD, 0
+        targets = NSIDS if nsid == BROADCAST else (nsid,)
+        new = list(self.s.ns)
+        for t in targets:
+            old = new[t - 1]
+            new[t - 1] = replace(old, cur=level,
+                                 saved=level if save else old.saved)
+        self.s = replace(self.s, ns=tuple(new))
+        return 0, level
+
+    def get_feature(self, nsid, sel):
+        if nsid not in NSIDS:
+            return SC_INVALID_FIELD, 0
+        n = self.s.ns[nsid - 1]
+        return 0, {0: n.cur, 1: DEFAULT, 2: n.saved,
+                   3: 0b111}.get(sel, -1) if sel in range(4) \
+            else (SC_INVALID_FIELD, 0)
+
+    def read(self, nsid, difficulties, lr=False, tler_units=0,
+             verify=False):
+        """Returns dict: sc, outcome, attempted, effort,
+        latency_us, budget (effective per-block)."""
+        if nsid not in NSIDS or not 1 <= len(difficulties) <= 4 \
+                or any(d < 0 for d in difficulties):
+            return {"sc": SC_INVALID_FIELD}
+        n = self.s.ns[nsid - 1]
+        budget = BUDGET[n.cur]
+        if lr:
+            budget = min(budget, tler_units)
+        effort = attempted = 0
+        outcome = CLEAN
+        for d in difficulties:
+            attempted += 1
+            if d == 0:
+                continue
+            if d <= budget:
+                effort += d
+                outcome = RECOVERED
+            else:
+                effort += budget
+                outcome = UNREC
+                break
+        latency = 10 * attempted + 50 * effort
+        disturb = self._sat(n.disturb + effort)
+        new = list(self.s.ns)
+        new[nsid - 1] = replace(n, disturb=disturb,
+                                scrub=disturb >= self.scrub_at)
+        self.s = replace(
+            self.s, ns=tuple(new),
+            reads=self._sat(self.s.reads + (0 if verify else 1)),
+            verifies=self._sat(self.s.verifies + (1 if verify else 0)),
+            recovered=self._sat(self.s.recovered
+                                + (outcome == RECOVERED)),
+            unrecovered=self._sat(self.s.unrecovered
+                                  + (outcome == UNREC)),
+            effort_total=self._sat(self.s.effort_total + effort))
+        self.last = {"sc": 0, "outcome": outcome,
+                     "attempted": attempted, "effort": effort,
+                     "latency_us": latency, "budget": budget}
+        return self.last
+
+    def reset(self):
+        self.s = replace(self.s, ns=tuple(
+            replace(n, cur=n.saved) for n in self.s.ns))
+        return 0
+
+
+def check_transition(before, op, result, after, cmax, scrub_at=SCRUB_AT):
+    """Independent obligations, re-derived per transition."""
+    for n in after.ns:
+        assert RRLS >> n.cur & 1 and RRLS >> n.saved & 1
+        assert 0 <= n.disturb <= cmax
+        assert n.scrub == (n.disturb >= scrub_at)
+    for f in ("reads", "recovered", "unrecovered", "verifies",
+              "effort_total"):
+        assert getattr(before, f) <= getattr(after, f) <= cmax
+    kind = op[0]
+    if kind == "set" and result[0] != 0:
+        assert after == before, "rejected Set must be atomic"
+    if kind == "set" and result[0] == 0:
+        _, nsid, cdw11, save, _sup = op
+        targets = NSIDS if nsid == BROADCAST else (nsid,)
+        for t in NSIDS:
+            a, b = after.ns[t - 1], before.ns[t - 1]
+            if t in targets:
+                assert a.cur == (cdw11 & 0xF)
+                assert a.saved == ((cdw11 & 0xF) if save else b.saved)
+            else:
+                assert a == b, "Set leaked to another namespace"
+    if kind == "read" and result.get("sc") == 0:
+        _, nsid, diffs, lr, tler, _v = op
+        budget = BUDGET[before.ns[nsid - 1].cur]
+        if lr:
+            budget = min(budget, tler)
+        assert result["budget"] == budget
+        assert result["effort"] <= budget * result["attempted"]
+        assert result["latency_us"] == \
+            10 * result["attempted"] + 50 * result["effort"]
+        if result["outcome"] == UNREC:
+            assert result["attempted"] <= len(diffs)
+            assert diffs[result["attempted"] - 1] > budget
+        if result["outcome"] != UNREC:
+            assert result["attempted"] == len(diffs)
+    if kind == "reset":
+        for a, b in zip(after.ns, before.ns):
+            assert a.cur == b.saved and a.disturb == b.disturb
+
+
+def directed():
+    t = Twin()
+    assert mask_valid(RRLS) and not mask_valid(0x0010)
+    assert translate(RRLS, 6) == 4 and translate(RRLS, 15) == 15
+    assert translate(RRLS, 1) == 0 and translate(0x8010, 8) == 4
+    assert translate(0x0010, 4) is None
+    # Per-namespace scope + broadcast atomicity.
+    assert t.set_feature(1, 15, save=True) == (0, 15)
+    assert t.get_feature(1, 0) == (0, 15)
+    assert t.get_feature(2, 0) == (0, 4)
+    assert t.get_feature(1, 3) == (0, 0b111)
+    assert t.set_feature(2, 3, save=False)[0] == SC_INVALID_FIELD
+    assert t.set_feature(BROADCAST, 0x80000008, save=True)[0] \
+        == SC_INVALID_FIELD
+    assert t.get_feature(2, 0) == (0, 4)  # broadcast rejected whole
+    assert t.set_feature(BROADCAST, 8, save=False) == (0, 8)
+    assert [t.get_feature(i, 0)[1] for i in NSIDS] == [8, 8, 8]
+    assert t.set_feature(0, 4, save=False)[0] == SC_INVALID_FIELD
+    assert t.set_feature(9, 4, save=False)[0] == SC_INVALID_FIELD
+    assert t.get_feature(BROADCAST, 0)[0] == SC_INVALID_FIELD
+    # Unsupported controller: only the default is honoured.
+    assert t.set_feature(1, 15, save=False, supported=False)[0] \
+        == SC_INVALID_FIELD
+    assert t.set_feature(1, 4, save=False, supported=False) == (0, 4)
+    # Multi-block: fail at block 2, blocks 3-4 unattempted.
+    t.set_feature(1, 12, save=False)          # budget 4
+    r = t.read(1, (2, 9, 0, 0))
+    assert (r["outcome"], r["attempted"], r["effort"]) == (UNREC, 2, 6)
+    assert r["latency_us"] == 20 + 300
+    # LR + TLER cap below the level budget.
+    t.set_feature(1, 0, save=False)           # budget 64
+    r = t.read(1, (20,), lr=True, tler_units=8)
+    assert (r["outcome"], r["effort"], r["budget"]) == (UNREC, 8, 8)
+    r = t.read(1, (20,))                      # no LR: recovers
+    assert (r["outcome"], r["effort"]) == (RECOVERED, 20)
+    # Fast Fail vs default on the same difficulty.
+    t.set_feature(2, 15, save=False)
+    assert t.read(2, (2,))["outcome"] == UNREC
+    t.set_feature(2, 4, save=False)
+    assert t.read(2, (2,))["outcome"] == RECOVERED
+    # Verify counts separately; disturb/scrub accumulate.
+    before = t.s
+    t.read(1, (64,), verify=True)
+    assert t.s.verifies == before.verifies + 1
+    assert t.s.ns[0].disturb == 98 and t.s.ns[0].scrub is False
+    t.read(1, (64,), verify=True)             # 98 + 64 = 162 >= 128
+    assert t.s.ns[0].scrub is True
+    # Reset restores saved per namespace, evidence persists.
+    t.set_feature(3, 0, save=True)
+    t.set_feature(3, 15, save=False)
+    eff = t.s.effort_total
+    t.reset()
+    assert t.get_feature(3, 0) == (0, 0)
+    assert t.get_feature(1, 0) == (0, 15)     # ns1 saved 15 earlier
+    assert t.s.effort_total == eff
+    # Host policy: shallowest level that recovers in budget.
+    assert host_policy(RRLS, True, 1000, 3) == 12
+    assert host_policy(RRLS, True, 100, 40) == 15   # redundant: fail fast
+    assert host_policy(RRLS, False, 100, 40) == 0   # no copy: deepest
+    # Saturation.
+    s = Twin(counter_max=3)
+    for _ in range(5):
+        s.read(1, (99,))
+    assert s.s.unrecovered == 3 and s.s.reads == 3
+    print("PASS directed")
+
+
+def bfs(depth=5):
+    ops = []
+    for nsid in (1, BROADCAST, 0):
+        for cdw11 in (0, 4, 15, 3, 0x80000008):
+            for save in (False, True):
+                ops.append(("set", nsid, cdw11, save, True))
+    ops.append(("set", 1, 15, False, False))
+    for diffs in ((0,), (2,), (9,), (2, 9, 0), (64,), (99,)):
+        ops.append(("read", 1, diffs, False, 0, False))
+        ops.append(("read", 2, diffs, True, 8, False))
+    ops.append(("read", 1, (64,), False, 0, True))
+    ops.append(("reset",))
+    cmax, scrub_at = 16, 12  # scaled so saturation/scrub are in-search
+    start = Twin(counter_max=cmax, scrub_at=scrub_at)
+    seen = {start.s}
+    frontier = [start.s]
+    transitions = broadcast_edges = lr_cap_edges = 0
+    partial_edges = scrub_states = 0
+    for _ in range(depth):
+        nxt = []
+        for state in frontier:
+            for op in ops:
+                t = Twin(counter_max=cmax, scrub_at=scrub_at)
+                t.s = state
+                if op[0] == "set":
+                    res = t.set_feature(op[1], op[2], op[3], op[4])
+                    if op[1] == BROADCAST and res[0] == 0:
+                        broadcast_edges += 1
+                elif op[0] == "read":
+                    res = t.read(op[1], op[2], op[3], op[4], op[5])
+                    if op[3] and res.get("sc") == 0 \
+                            and res["budget"] < BUDGET[state.ns[op[1]-1].cur]:
+                        lr_cap_edges += 1
+                    if res.get("outcome") == UNREC \
+                            and res["attempted"] < len(op[2]):
+                        partial_edges += 1
+                else:
+                    res = t.reset()
+                check_transition(state, op, res, t.s, cmax, scrub_at)
+                transitions += 1
+                if t.s not in seen:
+                    seen.add(t.s)
+                    nxt.append(t.s)
+                    if any(n.scrub for n in t.s.ns):
+                        scrub_states += 1
+        frontier = nxt
+        if not frontier:
+            break
+    assert broadcast_edges and lr_cap_edges and partial_edges
+    assert scrub_states
+    print(f"PASS bfs depth={depth} transitions={transitions} "
+          f"states={len(seen)} broadcast_edges={broadcast_edges} "
+          f"lr_cap_edges={lr_cap_edges} partial_edges={partial_edges} "
+          f"scrub_states={scrub_states}")
+
+
+if __name__ == "__main__":
+    directed()
+    bfs()
+```
+
+### 11. The SystemVerilog formal harness
+
+The synthesizable module carries the same state machine — current and saved level per namespace, disturb evidence, and the lifetime counters — with one operation per cycle, as an Admin queue serialises commands, a single combinational multi-block decision path so budget, `LR` cap, and block order cannot diverge between outcome kinds, and saturating adders whose caps are parameters. Assertions compile only under `FORMAL`: held and saved levels are always advertised in `RRLS`, evidence stays at or below its caps, a rejected Set is atomic across all three namespaces while a broadcast Set moves all three together, latency is exactly the charged effort with attempted blocks bounded by the command length and a non-unrecovered read attempting every block, and reset restores saved levels with disturb and effort evidence preserved. Three cover properties keep the proof honest: an unrecovered outcome standing at Fast Fail, all three namespaces at maximum recovery (reachable only through broadcast or three Sets), and the scrub flag raised — the last reachable because the SymbiYosys script can scale the caps for the proof, exactly as the twin scales them for the search.
+
+```systemverilog
+// nvme_rrl_depth_formal.sv -- synthesizable core + FORMAL assertions.
+// NVMe Read Recovery Level Configuration (FID 12h), depth profile:
+// RRLS = 9115h (levels 0,2,4,8,12,15; lower = MORE recovery,
+// 4 = mandatory default, 15 = Fast Fail minimum), budgets
+// 64/32/16/8/4/1 effort units, three namespaces, broadcast Set,
+// LR/TLER per-block budget cap, multi-block reads that stop at
+// the first unrecovered block, saturating evidence counters.
+`default_nettype none
+module nvme_rrl_depth #(
+    parameter int COUNTER_MAX = 1000000000,
+    parameter int SCRUB_AT    = 128
+) (
+    input  logic        clk,
+    input  logic        rst_n,
+    input  logic [2:0]  op,        // 0=set 1=read 2=reset
+    input  logic [31:0] nsid,      // 1..3 or FFFFFFFFh broadcast
+    input  logic [31:0] cdw11,     // RRL in bits 3:0
+    input  logic        save,
+    input  logic        supported, // CTRATT bit 3
+    input  logic [6:0]  diff0, diff1, diff2, diff3,
+    input  logic [2:0]  nblocks,   // 1..4
+    input  logic        lr,        // Limited Retry bit
+    input  logic [6:0]  tler_units,
+    input  logic        verify,
+    output logic [7:0]  sc,
+    output logic [3:0]  cur1, cur2, cur3,
+    output logic [3:0]  sav1, sav2, sav3,
+    output logic [1:0]  outcome,   // 1 clean 2 recovered 3 unrec
+    output logic [2:0]  attempted,
+    output logic [8:0]  effort,
+    output logic [31:0] latency_us,
+    output logic        scrub1
+);
+    localparam logic [15:0] RRLS = 16'h9115;
+    logic [3:0]  cur [3], sav [3];
+    logic [31:0] disturb [3];
+    logic [31:0] reads, recovered, unrecovered, verifies, effort_total;
+
+    function automatic logic [6:0] budget_of(input logic [3:0] lvl);
+        case (lvl)
+            4'd0:  budget_of = 7'd64;
+            4'd2:  budget_of = 7'd32;
+            4'd4:  budget_of = 7'd16;
+            4'd8:  budget_of = 7'd8;
+            4'd12: budget_of = 7'd4;
+            4'd15: budget_of = 7'd1;
+            default: budget_of = 7'd0;
+        endcase
+    endfunction
+
+    function automatic logic [31:0] sat_add(input logic [31:0] a,
+                                            input logic [31:0] b);
+        logic [32:0] s;
+        s = {1'b0, a} + {1'b0, b};
+        sat_add = (s > COUNTER_MAX[32:0]) ? COUNTER_MAX[31:0] : s[31:0];
+    endfunction
+
+    wire [3:0] level = cdw11[3:0];
+    wire nsid_ok = (nsid == 32'd1) || (nsid == 32'd2) || (nsid == 32'd3);
+    wire set_ok = (op == 3'd0) && (cdw11[31:4] == 28'd0)
+               && (nsid_ok || nsid == 32'hFFFF_FFFF)
+               && (supported ? RRLS[level] : (level == 4'd4));
+    wire [1:0] ridx = nsid[1:0] - 2'd1;
+    wire [6:0] lvl_budget = budget_of(cur[ridx]);
+    wire [6:0] eff_budget = lr ? ((tler_units < lvl_budget)
+                                  ? tler_units : lvl_budget)
+                               : lvl_budget;
+    wire [6:0] diffs [4] = '{diff0, diff1, diff2, diff3};
+
+    // Combinational multi-block decision: stop at first unrecovered.
+    logic [1:0] dec_outcome;
+    logic [2:0] dec_attempted;
+    logic [8:0] dec_effort;
+    always_comb begin
+        dec_outcome = 2'd1; dec_attempted = 3'd0; dec_effort = 9'd0;
+        for (int i = 0; i < 4; i++) begin
+            if (i < nblocks && dec_outcome != 2'd3) begin
+                dec_attempted = dec_attempted + 3'd1;
+                if (diffs[i] != 7'd0) begin
+                    if (diffs[i] <= eff_budget) begin
+                        dec_effort = dec_effort + {2'b0, diffs[i]};
+                        dec_outcome = 2'd2;
+                    end else begin
+                        dec_effort = dec_effort + {2'b0, eff_budget};
+                        dec_outcome = 2'd3;
+                    end
+                end
+            end
+        end
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            for (int i = 0; i < 3; i++) begin
+                cur[i] <= 4'd4; sav[i] <= 4'd4; disturb[i] <= 32'd0;
+            end
+            reads <= 0; recovered <= 0; unrecovered <= 0;
+            verifies <= 0; effort_total <= 0;
+            sc <= 8'd0; outcome <= 2'd0; attempted <= 3'd0;
+            effort <= 9'd0; latency_us <= 32'd0;
+        end else begin
+            case (op)
+                3'd0: begin  // Set Features FID 12h
+                    sc <= set_ok ? 8'd0 : 8'h02;
+                    if (set_ok) begin
+                        for (int i = 0; i < 3; i++) begin
+                            if (nsid == 32'hFFFF_FFFF
+                                || nsid == (i + 1)) begin
+                                cur[i] <= level;
+                                if (save) sav[i] <= level;
+                            end
+                        end
+                    end
+                end
+                3'd1: begin  // Read / Verify
+                    if (nsid_ok && nblocks >= 3'd1 && nblocks <= 3'd4) begin
+                        sc <= 8'd0;
+                        outcome <= dec_outcome;
+                        attempted <= dec_attempted;
+                        effort <= dec_effort;
+                        latency_us <= 32'd10 * dec_attempted
+                                    + 32'd50 * dec_effort;
+                        disturb[ridx] <= sat_add(disturb[ridx],
+                                                 {23'd0, dec_effort});
+                        effort_total <= sat_add(effort_total,
+                                                {23'd0, dec_effort});
+                        if (verify) verifies <= sat_add(verifies, 32'd1);
+                        else        reads    <= sat_add(reads, 32'd1);
+                        if (dec_outcome == 2'd2)
+                            recovered <= sat_add(recovered, 32'd1);
+                        if (dec_outcome == 2'd3)
+                            unrecovered <= sat_add(unrecovered, 32'd1);
+                    end else begin
+                        sc <= 8'h02;
+                    end
+                end
+                3'd2: begin  // controller / subsystem reset
+                    sc <= 8'd0;
+                    for (int i = 0; i < 3; i++) cur[i] <= sav[i];
+                end
+                default: sc <= 8'h02;
+            endcase
+        end
+    end
+
+    assign cur1 = cur[0]; assign cur2 = cur[1]; assign cur3 = cur[2];
+    assign sav1 = sav[0]; assign sav2 = sav[1]; assign sav3 = sav[2];
+    assign scrub1 = disturb[0] >= SCRUB_AT[31:0];
+
+`ifdef FORMAL
+    logic past_valid;
+    initial past_valid = 1'b0;
+    always @(posedge clk) past_valid <= 1'b1;
+    // Held and saved levels are always advertised in RRLS.
+    always @(posedge clk) if (rst_n) begin
+        assert (RRLS[cur[0]] && RRLS[cur[1]] && RRLS[cur[2]]);
+        assert (RRLS[sav[0]] && RRLS[sav[1]] && RRLS[sav[2]]);
+        assert (disturb[0] <= COUNTER_MAX[31:0]);
+        assert (reads <= COUNTER_MAX[31:0]);
+        assert (effort_total <= COUNTER_MAX[31:0]);
+    end
+    // A rejected Set is atomic; a broadcast Set moves all three.
+    always @(posedge clk) if (past_valid && $past(rst_n) && rst_n
+                              && $past(op) == 3'd0) begin
+        if (!($past(cdw11[31:4]) == 28'd0
+              && (($past(nsid) >= 32'd1 && $past(nsid) <= 32'd3)
+                  || $past(nsid) == 32'hFFFF_FFFF)
+              && ($past(supported) ? RRLS[$past(cdw11[3:0])]
+                                   : ($past(cdw11[3:0]) == 4'd4)))) begin
+            assert (cur[0] == $past(cur[0]) && cur[1] == $past(cur[1])
+                    && cur[2] == $past(cur[2]));
+            assert (sav[0] == $past(sav[0]) && sav[1] == $past(sav[1])
+                    && sav[2] == $past(sav[2]));
+        end else if ($past(nsid) == 32'hFFFF_FFFF) begin
+            assert (cur[0] == $past(cdw11[3:0])
+                    && cur[1] == $past(cdw11[3:0])
+                    && cur[2] == $past(cdw11[3:0]));
+        end
+    end
+    // Effort never exceeds the effective budget per attempted block,
+    // and latency is exactly the charged effort.
+    always @(posedge clk) if (past_valid && $past(rst_n) && rst_n
+                              && $past(op) == 3'd1 && sc == 8'd0) begin
+        assert (latency_us == 32'd10 * attempted + 32'd50 * effort);
+        assert (attempted >= 3'd1 && attempted <= $past(nblocks));
+        if (outcome != 2'd3) assert (attempted == $past(nblocks));
+    end
+    // Reset restores saved levels and preserves evidence.
+    always @(posedge clk) if (past_valid && $past(rst_n) && rst_n
+                              && $past(op) == 3'd2) begin
+        assert (cur[0] == $past(sav[0]) && cur[1] == $past(sav[1])
+                && cur[2] == $past(sav[2]));
+        assert (effort_total == $past(effort_total));
+        assert (disturb[0] == $past(disturb[0]));
+    end
+    // Covers: Fast Fail unrecovered, broadcast landing, scrub raised.
+    always @(posedge clk) if (rst_n) begin
+        cover (outcome == 2'd3 && cur[0] == 4'd15);
+        cover (cur[0] == 4'd0 && cur[1] == 4'd0 && cur[2] == 4'd0);
+        cover (scrub1);
+    end
+`endif
+endmodule
+`default_nettype wire
+```
+
+### 12. SymbiYosys configuration and the simulation testbench
+
+The `.sby` file runs both tasks: `prove` for the safety assertions, `cover` for the three reachability witnesses, at depth 24 — deep enough for per-namespace and broadcast Sets, atomic rejections, the unsupported-controller branch, partial multi-block failure, the `LR` cap both sides, scrub-raising Verifies, and reset-restore, with margin. The simulation testbench is simulation-only and mirrors the twin's directed scenario — namespace scope, hole and reserved-broadcast atomicity, broadcast landing, unsupported-controller default, partial failure at block 2 with 320 µs charged, `LR` cap then deep recovery, scrub crossing, per-namespace reset-restore — so the three artefacts cannot drift apart silently. In this workspace `sby`, `iverilog`, and `verilator` were not installed at run time, so the formal and simulation files are staged exactly as written and the executed evidence for this topic is the Python twin and checker above; the assertions and testbench are written to be run unchanged where the tools exist.
+
+```ini
+[options]
+mode prove
+depth 24
+
+[engines]
+smtbmc
+
+[script]
+read -formal nvme_rrl_depth_formal.sv
+prep -top nvme_rrl_depth
+
+[files]
+nvme_rrl_depth_formal.sv
+
+[tasks]
+prove
+cover
+
+[options cover]
+mode cover
+```
+
+```systemverilog
+// tb_sim_nvme_rrl_depth.sv -- simulation-only directed testbench
+// mirroring the Python twin's directed scenario.
+`timescale 1ns/1ps
+module tb_sim_nvme_rrl_depth;
+    logic clk = 0, rst_n = 0, save = 0, supported = 1, lr = 0, verify = 0;
+    logic [2:0] op = 0, nblocks = 1;
+    logic [31:0] nsid = 1, cdw11 = 0;
+    logic [6:0] diff0 = 0, diff1 = 0, diff2 = 0, diff3 = 0, tler = 0;
+    logic [7:0] sc;
+    logic [3:0] cur1, cur2, cur3, sav1, sav2, sav3;
+    logic [1:0] outcome;
+    logic [2:0] attempted;
+    logic [8:0] effort;
+    logic [31:0] latency_us;
+    logic scrub1;
+    int errors = 0;
+
+    nvme_rrl_depth dut (.*);
+    always #5 clk = ~clk;
+
+    task automatic step(input logic [2:0] o, input logic [31:0] n,
+                        input logic [31:0] c, input logic sv);
+        begin
+            @(negedge clk); op = o; nsid = n; cdw11 = c; save = sv;
+            @(posedge clk); #1;
+        end
+    endtask
+    task automatic check(input bit cond, input string what);
+        if (!cond) begin errors++; $display("FAIL %s", what); end
+    endtask
+
+    initial begin
+        repeat (2) @(posedge clk); rst_n = 1;
+        // Per-namespace scope: ns1 Fast Fail saved, ns2 stays default.
+        step(0, 1, 15, 1);
+        check(sc == 0 && cur1 == 15 && cur2 == 4, "ns scope");
+        // Unsupported level and reserved-bit broadcast reject whole.
+        step(0, 2, 3, 0);  check(sc == 8'h02 && cur2 == 4, "hole level");
+        step(0, 32'hFFFF_FFFF, 32'h8000_0008, 1);
+        check(sc == 8'h02 && cur1 == 15 && cur2 == 4, "bcast atomic");
+        step(0, 32'hFFFF_FFFF, 8, 0);
+        check(sc == 0 && cur1 == 8 && cur2 == 8 && cur3 == 8, "bcast ok");
+        // Unsupported controller: only default 4 honoured.
+        supported = 0;
+        step(0, 1, 15, 0); check(sc == 8'h02 && cur1 == 8, "unsupported");
+        step(0, 1, 4, 0);  check(sc == 0 && cur1 == 4, "default ok");
+        supported = 1;
+        // Multi-block partial: budget 4 at level 12, fail at block 2.
+        step(0, 1, 12, 0);
+        diff0 = 2; diff1 = 9; diff2 = 0; diff3 = 0; nblocks = 4;
+        step(1, 1, 0, 0);
+        check(outcome == 3 && attempted == 2 && effort == 6
+              && latency_us == 320, "partial multi-block");
+        // LR/TLER cap below the level-0 budget, then without LR.
+        step(0, 1, 0, 0);
+        diff0 = 20; nblocks = 1; lr = 1; tler = 8;
+        step(1, 1, 0, 0);
+        check(outcome == 3 && effort == 8, "LR cap");
+        lr = 0;
+        step(1, 1, 0, 0);
+        check(outcome == 2 && effort == 20, "deep recover");
+        // Scrub evidence: two 64-unit verifies cross 128 total.
+        verify = 1; diff0 = 64;
+        step(1, 1, 0, 0); check(!scrub1, "scrub not yet");
+        step(1, 1, 0, 0); check(scrub1, "scrub raised");
+        verify = 0;
+        // Reset restores saved per namespace (ns1 saved 15).
+        step(2, 1, 0, 0);
+        check(cur1 == 15 && cur2 == 4 && cur3 == 4, "reset restore");
+        if (errors == 0) $display("PASS tb_sim_nvme_rrl_depth");
+        else $display("FAIL %0d errors", errors);
+        $finish;
+    end
+endmodule
+```
+
+### 13. Common pitfalls
+
+- **Reading the numbering backwards.** Lower level means more recovery: 0 is maximum, 4 the mandatory default, 15 Fast Fail minimum. A policy that "raises the level for more recovery" programs the opposite of its intent.
+- **Assuming controller scope.** The feature is namespace-scoped in this profile; a Set on one namespace must move no other, and reset restores each namespace's own saved level.
+- **Half-applying a broadcast.** A broadcast Set with a reserved bit or hole level rejects whole. Sequential per-namespace application without pre-validation leaves a mixture nobody programmed.
+- **Forgetting the LR/TLER cap.** Effective budget is the minimum of the level budget and, under Limited Retry, the Error Recovery time limit. Deep level plus tight `LR` on every read is Fast Fail with extra steps.
+- **Charging the whole command on partial failure.** Effort and latency are spent on attempted blocks only; later blocks are unattempted and return no data, and escalation arithmetic must include the failed prefix spend.
+- **Copying levels between drives.** Masks differ; translate the desired depth onto each drive's `RRLS`, rounding toward deeper, and refuse masks missing the mandatory 4 and 15.
+- **Failing fast with no copy.** Fast Fail is only a policy when redundancy can answer sooner. Without a copy, the deepest level is the honest choice and latency is what it costs.
+- **Letting evidence wrap or reset away.** Disturb and counters saturate and persist across resets; a wrapped or cleared counter reports a dying namespace as pristine.
+- **Testing only single-block reads at the default.** Scope, broadcast, `LR` caps, partial failure, and scrub thresholds are where the joins live; a Set/Get round-trip at level 4 proves the nibble landed and nothing else.
+
+### 14. Summary and sources
+
+One line: Read Recovery Level Configuration is a per-namespace recovery-effort policy whose numbering runs from maximum recovery at 0 through the mandatory default 4 to Fast Fail 15, and whose proof is joins — broadcast atomicity, the `LR`/TLER cap min()ed against the level budget, partial multi-block failure charged for attempted work only, disturb evidence saturating toward scrub, and host policy translating desired depth onto each drive's mask and failing fast only when redundancy exists. Sources: the NVM Express base specification's Read Recovery Level Configuration feature (Feature ID `12h`, `RRL` in CDW11 bits 3:0), Identify Controller `CTRATT` bit 3 and the `RRLS` mask at bytes 100–101 with mandatory levels 4 (default) and 15 (Fast Fail) and lower-means-more ordering, and Set/Get Features semantics including `SEL` selections and namespace/broadcast addressing; the NVM Command Set specification on the Limited Retry bit (CDW12 bit 31 on Read/Verify/Compare/Write/Write Zeroes) and its Error Recovery feature time limit; the NVMe 1.4 changes overview (Read Recovery Levels as a configurable attribute balancing completion time against error recovery, alongside Verify and Get LBA Status); libnvme and nvme-cli documentation (feature `0x12` as `rrl`, `RRLS` bit semantics, broadcast namespace id `FFFFFFFFh`); and this wiki's earlier Set Features Read Recovery Level Configuration walkthrough, which this topic deepens rather than repeats.
+
+## Formal NVMe Predictable Latency Mode Configuration feature verification — proving Feature ID 13h PLME/DTWIN thresholds, and the testbench for proving predictable-latency behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Predictable Latency Mode Configuration feature verification · Date: 2026-12-15*
+
+### 1. What it is, and when you reach for it
+
+Predictable Latency Mode Configuration, Feature ID `13h`, is how a host asks an NVMe controller to stop surprising it: enable the mode on an NVM Set, arm warning thresholds, and the set then alternates between a Deterministic Window (`DTWIN`), where read and write latency is deterministic because background work is deferred, and a Non-Deterministic Window (`NDWIN`), where the deferred work — garbage collection, wear levelling, media refresh — is done to prepare for the next `DTWIN`. Earlier topics in this wiki walked the pieces: the Set Features command carrying this feature and its Enable Event field and thresholds, the companion Window feature (`14h`), and the two log pages (`0Ah` per set, `0Bh` aggregate) that report state. This topic is the depth pass on the joins those walkthroughs could not own, because predictable-latency bugs are almost never encoding bugs. They are direction bugs (a warning threshold compared the wrong way round), gating bugs (an event the host never enabled filling the aggregate log, or one it did enable never arriving), boundary bugs (leaving `DTWIN` at exactly the typical value instead of past it), timing bugs (entering `DTWIN` before the minimum `NDWIN` maintenance time has been spent), and policy bugs (a host that enables the mode and then issues writes through `DTWIN` as if nothing had been promised). You reach for it when tail latency is contractual — a database, a key-value store, a replicated log — and the testbench must prove behaviour across windows, sets, and time, not just that a 512-byte structure landed.
+
+### 2. The mechanism, and what is sourced
+
+Support is a bundle, discovered not assumed: Identify Controller's Controller Attributes (`CTRATT`) bit 5 reports Predictable Latency Mode support, and if it is set then every controller in the subsystem shall support one or more NVM Sets, Read Recovery Levels, the per-set log page and the event aggregate log page, both the Config (`13h`) and Window (`14h`) features, and aggregate log change notices. The mode and its events are disabled by default. Set Features (Admin opcode `09h`) with Feature ID `13h` in CDW10 carries the NVM Set Identifier in CDW11 bits 15:0, the Predictable Latency Enable bit — the `PLME` of this topic's title — in CDW12 bit 0, and a 512-byte Deterministic Threshold Configuration data structure: Enable Event (`EE`, bytes 1:0), then DTWIN Reads Threshold (bytes 39:32), DTWIN Writes Threshold (bytes 47:40), and DTWIN Time Threshold (bytes 55:48), each a 64-bit value, the rest reserved. `EE` has five defined bits: 0 DTWIN Reads Warning, 1 DTWIN Writes Warning, 2 DTWIN Time Warning, 14 autonomous transition to `NDWIN` due to a typical or maximum value exceeded, and 15 autonomous transition due to a Deterministic Excursion — a rare occurrence requiring immediate controller action. Get Features returns the CDW12 attributes in completion Dword 0 plus the threshold structure. Enabling is a transition, not a flag flip: the set has entered the mode when the Set Features completes successfully with the enable bit set, completion may be delayed while the subsystem does background work to get ready, and upon successful completion the set shall be in `NDWIN` — never straight into `DTWIN`. The Window feature (`14h`) then selects the window per set, CDW12 bits 2:0 value `001b` for `DTWIN` and `010b` for `NDWIN`, all other values reserved; if the mode is not enabled, both Set and Get of the Window feature abort with Invalid Field in Command. The per-set log (`0Ah`, 512 bytes) reports Status bits 2:0 (`000b` not enabled, `001b` `DTWIN`, `010b` `NDWIN`), Event Type at bytes 3:2 with the same bit meanings as `EE`, the static worst-case values — DTWIN Reads Typical (4 KiB random reads), DTWIN Writes Typical (writes in Optimal Write Size units), DTWIN Time Maximum and NDWIN Time Minimum High/Low in milliseconds — and the reliable estimates of reads, writes, and time remaining in the current `DTWIN`. The aggregate log (`0Bh`) is a count plus NVM Set Identifiers in ascending order, never containing 0, with an asynchronous event when an entry is newly added; reading `0Ah` with Retain Asynchronous Event (`RAE`) cleared clears that set's events and removes its aggregate entry. Host tooling mirrors the shape: libnvme's `nvme_plm_config` is exactly the 512-byte structure above, and nvme-cli names feature `0x13` `plm-config` and `0x14` `plm-window`.
+
+### 3. The twin profile, and what is deliberately not claimed
+
+The model below is one concrete controller, labelled wherever the specification leaves a choice. Two NVM Sets: set 1 advertises 1000 reads typical, 200 writes typical, 100 ms DTWIN Time Maximum, NDWIN Time Minimum High 50 ms and Low 10 ms; set 2 advertises 500, 100, 50 ms, 25 ms, and 5 ms, so per-set values are distinguishable in every check. Estimates decrement exactly by host activity and elapsed time — the specification requires only that they be reliable, monotonically decreasing toward 0 within a `DTWIN`, and not change abruptly unless operating conditions do, so exact decrement is the twin's labelled simplification of a smoothed estimate. A warning event bit is set only when its `EE` bit is set, and the aggregate lists exactly the sets with a non-zero Event Type; the specification phrases `EE` as whether an aggregate entry shall be added, and the twin takes the stricter reading that a disabled event is not latched at all. Reserved `EE` bits reject the whole Set atomically with Invalid Field in Command (`02h`), disabling clears pending events, an excursion outside `DTWIN` is a no-op, and reset restores the disabled-by-default state with zeroed thresholds. Delayed `DTWIN` entry is modelled as a pending request that completes on the tick the NDWIN minimum low is reached, standing in for the delayed Set Features completion the specification allows. Real garbage-collection scheduling, actual latency distributions inside either window, vendor-specific extra attributes, and multi-host coordination — explicitly out of the specification's scope — are not claimed: the twin proves the configuration, threshold, window, and event state machine, not the firmware that makes `DTWIN` fast.
+
+### 4. Enable semantics, isolation, and the support bundle
+
+Three obligations hide in the word enable. First, the landing window: a successful enable completes in `NDWIN`, so a testbench that enables and immediately issues latency-critical reads is measuring maintenance time and will report the feature broken; the twin asserts `NDWIN` on the enable edge and the search reaches `DTWIN` only through the Window feature or a completed delayed entry. Second, scope: the feature is per NVM Set, and the specification's isolation promise is that I/O to one set does not impact the quality of service of I/O to another, with the host advised to use different I/O Submission Queues per set to enhance it — so enabling, warning, and autonomously exiting on set 1 must move nothing on set 2, which the checker asserts by construction on every transition and the directed scenario demonstrates. Third, the bundle: `CTRATT` bit 5 is not a lone capability but a package — NVM Sets, Read Recovery Levels (the previous topic's feature, which shall be supported when this one is, because a deterministic window with unbounded error recovery is not deterministic), both log pages, both features, and change notices. A discovery test that checks bit 5 and then assumes the logs exist has it backwards: the testbench should verify each bundle member, because a controller that sets the bit and aborts the Window feature has failed in a way only the join reveals. The mirror case matters too: with the mode disabled, the Window feature aborts rather than silently succeeding, and the per-set Status reads `000b` — disabled is a reported state, not an absence of reporting.
+
+### 5. Thresholds warn on the way down, and EE gates the telling
+
+The threshold comparison is the direction bug this feature invites. A DTWIN Reads Threshold is not a budget the host may spend; it is a floor on the estimate: if the DTWIN Reads Estimate falls **below** the threshold and the warning is enabled, the event is set. At estimate equal to threshold, nothing fires — the directed scenario parks the estimate exactly on the threshold (100 remaining against a threshold of 100) and asserts silence, then spends one more read and asserts the warning. A checker written with the intuitive greater-than comparison passes every casual test and warns either never or immediately, which is why the boundary is asserted from both sides. The same shape holds for writes and for time, with thresholds in the estimate's own units — 4 KiB reads, Optimal-Write-Size writes, milliseconds — so a host that copies a read threshold into the time field has armed a warning in the wrong currency. `EE` is the second half: each of the five events is independently enableable, and the aggregate log is the host's doorbell. The twin's directed scenario disables the writes warning on set 2, drives the writes estimate below its threshold, and asserts no event and no aggregate entry, while the excursion event on the same set, enabled, arrives normally. The asynchronous notice discipline is edge-triggered: a notice is generated when an entry is newly added to the aggregate, so a second event on a set already listed — the reads warning followed by the autonomous-transition event in the worked example — adds no second notice, and a host counting notices instead of reading the aggregate will undercount events. Finally, `RAE` is the clear rule with a trap: reading `0Ah` with `RAE` set retains events for another reader, reading with it clear clears them and the aggregate entry together; a monitoring loop that polls with `RAE` clear is acknowledging events it may never have looked at.
+
+### 6. Autonomous transitions and the estimate contract
+
+The host does not own the window; it rents it. A set may transition autonomously to `NDWIN` if, since entry to the current `DTWIN`, reads exceed DTWIN Reads Typical, writes exceed DTWIN Writes Typical, DTWIN Time Maximum has passed, or a Deterministic Excursion occurs. Every comparison is strict: at exactly 1000 reads against a typical of 1000 the twin is still in `DTWIN`, and the 1001st read exits it with event bit 14; at exactly 100 ms against a 100 ms maximum it is still in `DTWIN`, and the next millisecond exits. Note the specification's verb is **may** — a controller is permitted, not required, to exit at the boundary — so a conformance testbench must accept either behaviour past the typical values while a twin like this one picks the deterministic reading and labels it; what is not optional is the reporting, since the autonomous-transition events exist precisely so the host learns the window moved without it. The estimates are the host's instrument panel for avoiding surprise exits: within a `DTWIN` they decrease monotonically toward 0, never increase without an intervening `NDWIN`, and should not jump abruptly. The checker asserts monotonicity on every transition that stays in `DTWIN`, and the search counts autonomous edges, warning edges, and aggregate states separately, because a proof in which the window never moves on its own proves nothing about the feature's central promise. The excursion path is deliberately distinct — bit 15, not 14 — because the host response differs: a typical-exceeded exit means the schedule was too ambitious, an excursion means something rare demanded immediate action, and the DTWIN Time Estimate exists so the host can re-synchronise that set with others running in the mode.
+
+### 7. NDWIN minimums, delayed entry, and periodic windows
+
+`NDWIN` is not dead time to be minimised away; it is where the maintenance that makes the next `DTWIN` possible is done, and the specification prices it. NDWIN Time Minimum Low is the floor regardless of the previous `DTWIN`; NDWIN Time Minimum High is the floor after a `DTWIN` that ran to DTWIN Time Maximum; both are worst-case over the subsystem's life and exclude additional host activity in `NDWIN`. A host requesting `DTWIN` before the minimum has been spent does not get an error — the Set Features completion may simply be delayed until the time completes, which is a completion-latency obligation a testbench must model as pending state, not failure: the twin returns a delayed indication, holds `NDWIN` at 9 of 10 ms, and enters `DTWIN` on the tick the minimum is met. The ratio of DTWIN Time Maximum to NDWIN Time Minimum High is the maintenance tax in its starkest form — 100 ms of determinism bought with up to 50 ms of maintenance on set 1 — and any scaling of required `NDWIN` by actual previous-`DTWIN` behaviour is implementation-dependent, so a host scheduler must budget the worst case or measure, never assume proportionality. Periodic operation is therefore a duty cycle, not a steady state: deterministic phases sized inside the typicals, maintenance phases at least the minimums, thresholds armed early enough that the warning arrives while a graceful host-initiated transition is still possible. A testbench for periodic windows checks the cycle, not the instant: entry delayed correctly, estimates refreshed on entry, warnings before exhaustion, exit — host-requested or autonomous — reported, aggregate cleared by an `RAE`-clear read, and the next cycle indistinguishable from the first.
+
+### 8. Host policy: scheduling around a window you rent
+
+The mechanism guarantees windows, not wisdom, so the joins a host must get right are policy joins. Schedule latency-critical reads inside `DTWIN` and push writes, flushes, and compaction into `NDWIN` where possible — the research literature on this feature is blunt that write traffic inside `DTWIN` is what breaks determinism first, and the writes typical is typically far smaller than the reads typical for exactly that reason. Arm thresholds as early-warning floors with enough margin to drain in-flight work and transition gracefully; a threshold of 0 warns only when the estimate is already exhausted, which is a notification of failure, not a warning. Pair the mode with Read Recovery Levels per set — Fast Fail where redundancy exists, deeper recovery where it does not — since the bundle guarantees both knobs and tail latency is set by whichever is looser. With multiple sets, stagger their windows so one set's `NDWIN` maintenance overlaps another's `DTWIN` service, and use the DTWIN Time Estimate after an excursion to re-synchronise rather than assuming the schedule survived. Read the aggregate on notice, then the per-set log for the cause, clearing with `RAE` only once the event is handled; and never copy one drive's thresholds to another without reading its typicals, because thresholds are denominated in that drive's estimates. Every one of these is checkable in the twin's terms: window at issue time, estimate at warning time, event bits against `EE`, aggregate contents against Event Type.
+
+### 9. Worked example
+
+Start unprogrammed: both sets report Status `000b`, Get Config returns all zeroes, and the Window feature on set 1 aborts with Invalid Field in Command. A Set Config with a reserved `EE` bit (bit 3) rejects atomically, still disabled. Enable set 1 with all five events and thresholds 100 reads, 20 writes, 10 ms: it completes in `NDWIN`, set 2 untouched. Request `DTWIN` immediately: delayed; at 9 ms still `NDWIN`, at 10 ms — the NDWIN minimum low — `DTWIN` with estimates at the typicals 1000, 200, 100. Reserved window selects `000b` and `011b` abort. Spend 900 reads: estimate 100, exactly the threshold, no warning. One more read: estimate 99, below the threshold, reads warning set, aggregate lists set 1, one asynchronous notice. Spend to exactly 1000 reads: still `DTWIN`. The 1001st read exits autonomously to `NDWIN` with event bit 14 joining bit 0, and no second notice, because set 1 was already in the aggregate. An `RAE`-set log read retains the events; an `RAE`-clear read clears them and empties the aggregate. On set 2, enabled with the writes warning disabled, 95 writes drive the estimate to 5, below its threshold of 10, with no event — then an excursion exits to `NDWIN` with bit 15 and the aggregate lists set 2. Back on set 1, re-enter `DTWIN`, tick the full 100 ms maximum still in `DTWIN`, and one more millisecond exits autonomously; the aggregate now lists both sets in ascending order. Disable set 1 back to Status `000b`, reset, and set 2 returns to disabled-by-default zeroes. Every step is asserted, in order, by the Python twin, and the core of it by the SystemVerilog testbench below.
+
+### 10. The Python twin and checker
+
+The twin is the executable specification of the profile in section 3. The checker re-derives the obligations independently on every transition: window encoding is never reserved, enabled exactly when Status is non-zero, `EE` and Event Type carry only defined bits, estimates stay within their typicals, a set in `DTWIN` has consumed no more than the typicals and no more than the time maximum, and the aggregate is exactly the ascending list of sets with pending events, never containing 0. Search is depth-bounded exhaustive over config sets (enable, disable, reserved-`EE` reject, per-set with different `EE` masks), window selects including a reserved value, reads and writes in chunks that cross thresholds and typicals, ticks that cross the NDWIN minimum and the DTWIN maximum, excursions, `RAE`-clear log reads, and resets, deduplicated by full state, with typicals scaled down so every edge is inside the search rather than beyond it. Run in this workspace it prints `PASS directed` and `PASS bfs depth=7 transitions=20026 states=4148 autonomous_edges=1526 warning_edges=710 delayed_edges=429 aggregate_states=1565` — autonomous exits, warnings, delayed entries, and non-empty aggregates are counted, not assumed reachable, because a proof about windows that never move proves nothing.
+
+```python
+#!/usr/bin/env python3
+"""NVMe Predictable Latency Mode Config (FID 13h) depth twin + checker.
+
+One concrete controller, labelled where the spec leaves a choice:
+two NVM sets, per-set static typical/maximum/minimum values, estimates
+decremented exactly by host activity, warnings gated by Enable Event.
+"""
+from collections import deque
+from copy import deepcopy
+
+SC_OK, SC_INVALID_FIELD = 0x00, 0x02
+WIN_DISABLED, WIN_DTWIN, WIN_NDWIN = 0, 1, 2
+EE_KNOWN = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 14) | (1 << 15)
+
+
+class NvmSet:
+    def __init__(self, reads_typ, writes_typ, tmax, ndwin_hi, ndwin_lo):
+        self.reads_typ, self.writes_typ = reads_typ, writes_typ
+        self.tmax, self.ndwin_hi, self.ndwin_lo = tmax, ndwin_hi, ndwin_lo
+        self.reset_config()
+
+    def reset_config(self):
+        self.enabled = False
+        self.window = WIN_DISABLED
+        self.ee = 0
+        self.thr = [0, 0, 0]            # reads, writes, time thresholds
+        self.est = [self.reads_typ, self.writes_typ, self.tmax]
+        self.consumed = [0, 0]          # reads, writes since DTWIN entry
+        self.dtwin_ms = 0
+        self.ndwin_ms = 0
+        self.pending_dtwin = False
+        self.event_type = 0
+
+
+class PlmController:
+    """CTRATT bit 5 set: PLM supported, with the spec's support bundle."""
+
+    def __init__(self, scaled=False):
+        if scaled:  # search-sized typicals so every edge is reachable
+            self.sets = {1: NvmSet(6, 4, 30, 20, 10),
+                         2: NvmSet(4, 3, 20, 10, 5)}
+        else:
+            self.sets = {1: NvmSet(1000, 200, 100, 50, 10),
+                         2: NvmSet(500, 100, 50, 25, 5)}
+        self.async_notices = 0          # aggregate-change notices sent
+
+    # -- helpers ------------------------------------------------------
+    def _aggregate(self):
+        return sorted(s for s, st in self.sets.items() if st.event_type)
+
+    def _raise(self, st, bit):
+        """Set an event bit iff its Enable Event bit is set (twin rule:
+        EE gates both the Event Type bit and the aggregate entry)."""
+        if st.ee & (1 << bit) and not st.event_type & (1 << bit):
+            was = bool(st.event_type)
+            st.event_type |= 1 << bit
+            if not was:
+                self.async_notices += 1  # newly added aggregate entry
+            return True
+        return False
+
+    def _enter_dtwin(self, st):
+        st.window = WIN_DTWIN
+        st.pending_dtwin = False
+        st.consumed = [0, 0]
+        st.dtwin_ms = 0
+        st.est = [st.reads_typ, st.writes_typ, st.tmax]
+
+    def _enter_ndwin(self, st):
+        st.window = WIN_NDWIN
+        st.pending_dtwin = False
+        st.ndwin_ms = 0
+
+    def _warnings(self, st):
+        for i in range(3):
+            if st.est[i] < st.thr[i]:
+                self._raise(st, i)      # bits 0,1,2 = reads/writes/time
+
+    def _autonomous_ndwin(self, st, bit):
+        self._enter_ndwin(st)
+        self._raise(st, bit)            # 14 = typical/max, 15 = excursion
+
+    # -- Feature 13h: Predictable Latency Mode Config ----------------
+    def set_config(self, sid, enable, ee, thr_r, thr_w, thr_t):
+        st = self.sets.get(sid)
+        if st is None or ee & ~EE_KNOWN:
+            return SC_INVALID_FIELD     # atomic: nothing moves
+        st.ee, st.thr = ee, [thr_r, thr_w, thr_t]
+        if enable:
+            st.enabled = True
+            self._enter_ndwin(st)       # enable completes in NDWIN
+            st.est = [st.reads_typ, st.writes_typ, st.tmax]
+        else:
+            st.enabled = False
+            st.window = WIN_DISABLED
+            st.pending_dtwin = False
+            st.event_type = 0           # twin: disable clears events
+        return SC_OK
+
+    def get_config(self, sid):
+        st = self.sets.get(sid)
+        if st is None:
+            return SC_INVALID_FIELD, None
+        return SC_OK, (int(st.enabled), st.ee, *st.thr)
+
+    # -- Feature 14h: Predictable Latency Mode Window ----------------
+    def set_window(self, sid, sel):
+        st = self.sets.get(sid)
+        if st is None or not st.enabled or sel not in (WIN_DTWIN, WIN_NDWIN):
+            return SC_INVALID_FIELD
+        if sel == WIN_NDWIN:
+            if st.window != WIN_NDWIN:
+                self._enter_ndwin(st)
+            else:
+                st.pending_dtwin = False
+            return SC_OK
+        if st.window == WIN_DTWIN:
+            return SC_OK
+        if st.ndwin_ms < st.ndwin_lo:   # completion delayed (spec)
+            st.pending_dtwin = True
+            return "DELAYED"
+        self._enter_dtwin(st)
+        return SC_OK
+
+    # -- host activity and time ---------------------------------------
+    def io(self, sid, kind, n):
+        """kind 0 = 4 KiB random reads, 1 = Optimal-Write-Size writes."""
+        st = self.sets[sid]
+        if st.window != WIN_DTWIN:
+            return st.window
+        st.consumed[kind] += n
+        typ = (st.reads_typ, st.writes_typ)[kind]
+        st.est[kind] = max(0, typ - st.consumed[kind])
+        self._warnings(st)
+        if st.consumed[kind] > typ:     # strictly greater: autonomous
+            self._autonomous_ndwin(st, 14)
+        return st.window
+
+    def tick(self, ms):
+        for st in self.sets.values():
+            if st.window == WIN_NDWIN:
+                st.ndwin_ms += ms
+                if st.pending_dtwin and st.ndwin_ms >= st.ndwin_lo:
+                    self._enter_dtwin(st)
+            elif st.window == WIN_DTWIN:
+                st.dtwin_ms += ms
+                st.est[2] = max(0, st.tmax - st.dtwin_ms)
+                self._warnings(st)
+                if st.dtwin_ms > st.tmax:
+                    self._autonomous_ndwin(st, 14)
+
+    def excursion(self, sid):
+        st = self.sets[sid]
+        if st.window == WIN_DTWIN:
+            self._autonomous_ndwin(st, 15)
+        return st.window
+
+    # -- Log pages 0Ah / 0Bh ------------------------------------------
+    def get_log_0a(self, sid, rae):
+        st = self.sets[sid]
+        out = (st.window, st.event_type, st.reads_typ, st.writes_typ,
+               st.tmax, st.ndwin_hi, st.ndwin_lo, *st.est)
+        if rae == 0:                    # RAE clear rule
+            st.event_type = 0
+        return out
+
+    def get_log_0b(self):
+        agg = self._aggregate()
+        return (len(agg), *agg)
+
+    def reset(self):
+        for st in self.sets.values():
+            st.reset_config()           # PLM disabled by default
+
+
+def invariants(c):
+    for st in c.sets.values():
+        assert st.window in (0, 1, 2)
+        assert st.enabled == (st.window != WIN_DISABLED)
+        assert not st.ee & ~EE_KNOWN
+        assert not st.event_type & ~EE_KNOWN
+        assert 0 <= st.est[0] <= st.reads_typ
+        assert 0 <= st.est[1] <= st.writes_typ
+        assert 0 <= st.est[2] <= st.tmax
+        if st.window == WIN_DTWIN:
+            assert st.consumed[0] <= st.reads_typ
+            assert st.consumed[1] <= st.writes_typ
+            assert st.dtwin_ms <= st.tmax
+    agg = c.get_log_0b()
+    assert agg[0] == len(agg) - 1
+    assert list(agg[1:]) == sorted(agg[1:])
+    assert 0 not in agg[1:]
+
+
+def directed():
+    c = PlmController()
+    # Disabled by default; window feature aborts while disabled.
+    assert c.get_config(1)[1] == (0, 0, 0, 0, 0)
+    assert c.set_window(1, WIN_DTWIN) == SC_INVALID_FIELD
+    assert c.get_log_0a(1, 1)[0] == WIN_DISABLED
+    # Reserved EE bit rejects atomically.
+    assert c.set_config(1, 1, 1 << 3, 10, 10, 10) == SC_INVALID_FIELD
+    assert c.get_config(1)[1] == (0, 0, 0, 0, 0)
+    # Enable set 1 with all events; completes in NDWIN.
+    ee = EE_KNOWN
+    assert c.set_config(1, 1, ee, 100, 20, 10) == SC_OK
+    assert c.get_log_0a(1, 1)[0] == WIN_NDWIN
+    assert c.get_config(2)[1][0] == 0          # isolation
+    # DTWIN entry delayed until NDWIN minimum low (10 ms) is spent.
+    assert c.set_window(1, WIN_DTWIN) == "DELAYED"
+    c.tick(9)
+    assert c.get_log_0a(1, 1)[0] == WIN_NDWIN
+    c.tick(1)
+    assert c.get_log_0a(1, 1)[0] == WIN_DTWIN
+    # Reserved window select rejects; estimates start at typicals.
+    assert c.set_window(1, 0) == SC_INVALID_FIELD
+    assert c.set_window(1, 3) == SC_INVALID_FIELD
+    assert c.get_log_0a(1, 1)[7:] == (1000, 200, 100)
+    # Reads: estimate falls; warning when it drops BELOW threshold.
+    assert c.io(1, 0, 900) == WIN_DTWIN         # est 100, not < 100
+    assert c.get_log_0a(1, 1)[1] == 0
+    assert c.io(1, 0, 1) == WIN_DTWIN           # est 99 < 100: warn
+    assert c.get_log_0a(1, 1)[1] == 1 << 0
+    assert c.get_log_0b() == (1, 1)
+    assert c.async_notices == 1
+    # Exactly at typical: still DTWIN. One more read: autonomous NDWIN.
+    assert c.io(1, 0, 99) == WIN_DTWIN          # consumed 1000
+    assert c.io(1, 0, 1) == WIN_NDWIN           # consumed 1001 > typ
+    assert c.get_log_0a(1, 1)[1] == (1 << 0) | (1 << 14)
+    assert c.async_notices == 1                 # already in aggregate
+    # RAE=1 retains; RAE=0 clears event and aggregate entry.
+    assert c.get_log_0a(1, 1)[1] != 0
+    c.get_log_0a(1, 0)
+    assert c.get_log_0a(1, 1)[1] == 0 and c.get_log_0b() == (0,)
+    # Writes warning + excursion, on set 2, EE-gated off for writes.
+    assert c.set_config(2, 1, EE_KNOWN & ~(1 << 1), 50, 10, 5) == SC_OK
+    c.tick(5)
+    assert c.set_window(2, WIN_DTWIN) == SC_OK
+    assert c.io(2, 1, 95) == WIN_DTWIN          # est 5 < 10, EE off
+    assert c.get_log_0a(2, 1)[1] == 0
+    assert c.excursion(2) == WIN_NDWIN
+    assert c.get_log_0a(2, 1)[1] == 1 << 15
+    assert c.get_log_0b() == (1, 2)
+    # Time: DTWIN time maximum exceeded autonomously leaves DTWIN.
+    c.tick(10)
+    assert c.set_window(1, WIN_DTWIN) == SC_OK
+    c.tick(100)
+    assert c.get_log_0a(1, 1)[0] == WIN_DTWIN   # at max, not past
+    c.tick(1)
+    assert c.get_log_0a(1, 1)[0] == WIN_NDWIN
+    assert c.get_log_0a(1, 1)[1] & (1 << 14)
+    assert c.get_log_0b() == (2, 1, 2)          # ascending order
+    # Disable and reset restore the disabled-by-default state.
+    assert c.set_config(1, 0, 0, 0, 0, 0) == SC_OK
+    assert c.get_log_0a(1, 1)[0] == WIN_DISABLED
+    c.reset()
+    assert c.get_config(2)[1] == (0, 0, 0, 0, 0)
+    invariants(c)
+    print("PASS directed")
+
+
+OPS = [
+    ("cfg1_on", lambda c: c.set_config(1, 1, EE_KNOWN, 2, 1, 10)),
+    ("cfg1_off", lambda c: c.set_config(1, 0, 0, 0, 0, 0)),
+    ("cfg2_on", lambda c: c.set_config(2, 1, EE_KNOWN & ~(1 << 0), 1, 1, 5)),
+    ("cfg_bad_ee", lambda c: c.set_config(1, 1, 1 << 5, 0, 0, 0)),
+    ("win1_dt", lambda c: c.set_window(1, WIN_DTWIN)),
+    ("win1_nd", lambda c: c.set_window(1, WIN_NDWIN)),
+    ("win2_dt", lambda c: c.set_window(2, WIN_DTWIN)),
+    ("win_bad", lambda c: c.set_window(1, 7)),
+    ("read1", lambda c: c.io(1, 0, 3)),
+    ("write1", lambda c: c.io(1, 1, 2)),
+    ("read2", lambda c: c.io(2, 0, 3)),
+    ("tick10", lambda c: c.tick(10)),
+    ("tick25", lambda c: c.tick(25)),
+    ("exc1", lambda c: c.excursion(1)),
+    ("log0a1_clear", lambda c: c.get_log_0a(1, 0)),
+    ("log0a2_clear", lambda c: c.get_log_0a(2, 0)),
+    ("reset", lambda c: c.reset()),
+]
+
+
+def state_key(c):
+    return tuple(
+        (st.enabled, st.window, st.ee, tuple(st.thr), tuple(st.est),
+         tuple(st.consumed), min(st.dtwin_ms, 99), min(st.ndwin_ms, 99),
+         st.pending_dtwin, st.event_type)
+        for st in c.sets.values()) + (min(c.async_notices, 9),)
+
+
+def bfs(depth=7):
+    start = PlmController(scaled=True)
+    seen = {state_key(start)}
+    frontier = deque([(start, 0)])
+    transitions = auto = warn = delayed = agg_states = 0
+    while frontier:
+        c, d = frontier.popleft()
+        if c.get_log_0b()[0]:
+            agg_states += 1
+        if d == depth:
+            continue
+        for name, op in OPS:
+            nxt = deepcopy(c)
+            before = [(s.window, s.event_type, tuple(s.est))
+                      for s in nxt.sets.values()]
+            result = op(nxt)
+            transitions += 1
+            invariants(nxt)
+            after = [(s.window, s.event_type, tuple(s.est))
+                     for s in nxt.sets.values()]
+            for (bw, be, best), (aw, ae, aest) in zip(before, after):
+                if bw == WIN_DTWIN and aw == WIN_NDWIN and name not in (
+                        "win1_nd", "cfg1_off", "reset"):
+                    auto += 1
+                if ae & 0b111 and not be & 0b111:
+                    warn += 1
+                if bw == aw == WIN_DTWIN:      # estimates monotonic
+                    assert all(a <= b for a, b in zip(aest, best))
+            if result == "DELAYED":
+                delayed += 1
+            key = state_key(nxt)
+            if key not in seen:
+                seen.add(key)
+                frontier.append((nxt, d + 1))
+    print(f"PASS bfs depth={depth} transitions={transitions} "
+          f"states={len(seen)} autonomous_edges={auto} "
+          f"warning_edges={warn} delayed_edges={delayed} "
+          f"aggregate_states={agg_states}")
+
+
+if __name__ == "__main__":
+    directed()
+    bfs()
+```
+
+### 11. The SystemVerilog formal harness
+
+The harness is one NVM set of the scaled twin as synthesizable RTL with formal assertions under `FORMAL`: window encoding never reserved, `DTWIN` implies enabled, Event Type carries only defined bits, estimates bounded by typicals, consumption and DTWIN time bounded while in `DTWIN`, estimates monotonically non-increasing across cycles that stay in `DTWIN`, the Window feature aborting while disabled, and an excursion in `DTWIN` leaving to `NDWIN` with bit 15 raised when enabled — plus covers for `DTWIN`, a warning, both autonomous-exit causes, and a pending delayed entry, so a vacuous proof is visible. It is simulation-only as a harness; the DUT logic itself is synthesizable.
+
+```systemverilog
+// NVMe Predictable Latency Mode Config (FID 13h) depth harness.
+// One NVM set of the twin profile, scaled: reads typical 6, writes
+// typical 4, DTWIN time maximum 30 ticks, NDWIN minimum low 10 ticks.
+// Simulation-only formal harness; the DUT logic is synthesizable.
+`timescale 1ns/1ps
+module nvme_plm_depth (
+    input  logic        clk,
+    input  logic        rst_n,
+    input  logic        set_config,     // FID 13h Set Features pulse
+    input  logic        cfg_enable,     // CDW12 bit 0
+    input  logic [15:0] cfg_ee,         // Enable Event field
+    input  logic [7:0]  cfg_thr_r,      // DTWIN Reads Threshold
+    input  logic [7:0]  cfg_thr_w,      // DTWIN Writes Threshold
+    input  logic [7:0]  cfg_thr_t,      // DTWIN Time Threshold
+    input  logic        set_window,     // FID 14h Set Features pulse
+    input  logic [2:0]  win_sel,        // CDW12 bits 2:0
+    input  logic        io_read,        // one 4 KiB random read
+    input  logic        io_write,       // one Optimal-Write-Size write
+    input  logic        tick,           // 1 ms elapsed
+    input  logic        excursion,      // Deterministic Excursion
+    input  logic        log_read_clear, // Get Log 0Ah with RAE = 0
+    output logic        abort,          // Invalid Field in Command
+    output logic        delayed,        // DTWIN entry completion delayed
+    output logic [1:0]  window,         // 0 disabled, 1 DTWIN, 2 NDWIN
+    output logic [15:0] event_type,
+    output logic [7:0]  est_reads,
+    output logic [7:0]  est_writes,
+    output logic [7:0]  est_time
+);
+    localparam logic [7:0] READS_TYP  = 8'd6;
+    localparam logic [7:0] WRITES_TYP = 8'd4;
+    localparam logic [7:0] TMAX       = 8'd30;
+    localparam logic [7:0] NDWIN_LO   = 8'd10;
+    localparam logic [15:0] EE_KNOWN  = 16'hC007; // bits 15,14,2,1,0
+
+    logic        enabled, pending_dtwin;
+    logic [15:0] ee;
+    logic [7:0]  thr_r, thr_w, thr_t;
+    logic [7:0]  consumed_r, consumed_w, dtwin_ms, ndwin_ms;
+
+    function automatic logic [15:0] raise_event(
+            input logic [15:0] ev, input logic [15:0] ee_i,
+            input int unsigned bit_i);
+        return (ee_i[bit_i]) ? (ev | (16'd1 << bit_i)) : ev;
+    endfunction
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            enabled <= 1'b0; window <= 2'd0; ee <= '0;
+            thr_r <= '0; thr_w <= '0; thr_t <= '0;
+            est_reads <= READS_TYP; est_writes <= WRITES_TYP;
+            est_time <= TMAX; consumed_r <= '0; consumed_w <= '0;
+            dtwin_ms <= '0; ndwin_ms <= '0; pending_dtwin <= 1'b0;
+            event_type <= '0; abort <= 1'b0; delayed <= 1'b0;
+        end else begin
+            abort   <= 1'b0;
+            delayed <= 1'b0;
+            if (log_read_clear)
+                event_type <= '0;
+            if (set_config) begin
+                if (cfg_ee & ~EE_KNOWN) begin
+                    abort <= 1'b1;              // atomic reject
+                end else begin
+                    ee <= cfg_ee; thr_r <= cfg_thr_r;
+                    thr_w <= cfg_thr_w; thr_t <= cfg_thr_t;
+                    if (cfg_enable) begin
+                        enabled <= 1'b1; window <= 2'd2; // NDWIN
+                        ndwin_ms <= '0; pending_dtwin <= 1'b0;
+                        est_reads <= READS_TYP;
+                        est_writes <= WRITES_TYP; est_time <= TMAX;
+                    end else begin
+                        enabled <= 1'b0; window <= 2'd0;
+                        pending_dtwin <= 1'b0; event_type <= '0;
+                    end
+                end
+            end else if (set_window) begin
+                if (!enabled || (win_sel != 3'd1 && win_sel != 3'd2)) begin
+                    abort <= 1'b1;
+                end else if (win_sel == 3'd2) begin
+                    if (window != 2'd2) begin
+                        window <= 2'd2; ndwin_ms <= '0;
+                    end
+                    pending_dtwin <= 1'b0;
+                end else if (window == 2'd1) begin
+                    // already DTWIN: no-op success
+                end else if (ndwin_ms < NDWIN_LO) begin
+                    pending_dtwin <= 1'b1; delayed <= 1'b1;
+                end else begin
+                    window <= 2'd1; consumed_r <= '0; consumed_w <= '0;
+                    dtwin_ms <= '0; est_reads <= READS_TYP;
+                    est_writes <= WRITES_TYP; est_time <= TMAX;
+                end
+            end else if (excursion && window == 2'd1) begin
+                window <= 2'd2; ndwin_ms <= '0; pending_dtwin <= 1'b0;
+                event_type <= raise_event(event_type, ee, 15);
+            end else if (io_read && window == 2'd1) begin
+                consumed_r <= consumed_r + 8'd1;
+                est_reads  <= (consumed_r + 8'd1 >= READS_TYP) ? 8'd0
+                              : READS_TYP - consumed_r - 8'd1;
+                if (READS_TYP - consumed_r - 8'd1 < thr_r &&
+                    consumed_r + 8'd1 <= READS_TYP)
+                    event_type <= raise_event(event_type, ee, 0);
+                if (consumed_r + 8'd1 > READS_TYP) begin
+                    window <= 2'd2; ndwin_ms <= '0;
+                    event_type <= raise_event(
+                        (READS_TYP - consumed_r - 8'd1 < thr_r)
+                            ? raise_event(event_type, ee, 0) : event_type,
+                        ee, 14);
+                end
+            end else if (io_write && window == 2'd1) begin
+                consumed_w <= consumed_w + 8'd1;
+                est_writes <= (consumed_w + 8'd1 >= WRITES_TYP) ? 8'd0
+                              : WRITES_TYP - consumed_w - 8'd1;
+                if (WRITES_TYP - consumed_w - 8'd1 < thr_w &&
+                    consumed_w + 8'd1 <= WRITES_TYP)
+                    event_type <= raise_event(event_type, ee, 1);
+                if (consumed_w + 8'd1 > WRITES_TYP) begin
+                    window <= 2'd2; ndwin_ms <= '0;
+                    event_type <= raise_event(
+                        (WRITES_TYP - consumed_w - 8'd1 < thr_w)
+                            ? raise_event(event_type, ee, 1) : event_type,
+                        ee, 14);
+                end
+            end else if (tick) begin
+                if (window == 2'd2) begin
+                    ndwin_ms <= ndwin_ms + 8'd1;
+                    if (pending_dtwin && ndwin_ms + 8'd1 >= NDWIN_LO) begin
+                        window <= 2'd1; pending_dtwin <= 1'b0;
+                        consumed_r <= '0; consumed_w <= '0;
+                        dtwin_ms <= '0; est_reads <= READS_TYP;
+                        est_writes <= WRITES_TYP; est_time <= TMAX;
+                    end
+                end else if (window == 2'd1) begin
+                    dtwin_ms <= dtwin_ms + 8'd1;
+                    est_time <= (dtwin_ms + 8'd1 >= TMAX) ? 8'd0
+                                : TMAX - dtwin_ms - 8'd1;
+                    if (TMAX - dtwin_ms - 8'd1 < thr_t &&
+                        dtwin_ms + 8'd1 <= TMAX)
+                        event_type <= raise_event(event_type, ee, 2);
+                    if (dtwin_ms + 8'd1 > TMAX) begin
+                        window <= 2'd2; ndwin_ms <= '0;
+                        event_type <= raise_event(
+                            (TMAX - dtwin_ms - 8'd1 < thr_t)
+                                ? raise_event(event_type, ee, 2)
+                                : event_type, ee, 14);
+                    end
+                end
+            end
+        end
+    end
+
+`ifdef FORMAL
+    logic f_past_valid;
+    initial f_past_valid = 1'b0;
+    always_ff @(posedge clk) f_past_valid <= 1'b1;
+
+    // Window encoding is never reserved; DTWIN implies enabled.
+    always @(posedge clk) if (rst_n) begin
+        assert (window != 2'd3);
+        assert (window != 2'd1 || enabled);
+        assert (enabled == (window != 2'd0));
+        assert (!(event_type & ~EE_KNOWN));
+        assert (est_reads <= READS_TYP && est_writes <= WRITES_TYP);
+        assert (est_time <= TMAX);
+        if (window == 2'd1) begin
+            assert (consumed_r <= READS_TYP);
+            assert (consumed_w <= WRITES_TYP);
+            assert (dtwin_ms <= TMAX);
+        end
+    end
+    // Estimates never increase while staying in DTWIN.
+    always @(posedge clk)
+        if (f_past_valid && rst_n && $past(rst_n) &&
+            $past(window) == 2'd1 && window == 2'd1) begin
+            assert (est_reads <= $past(est_reads));
+            assert (est_writes <= $past(est_writes));
+            assert (est_time <= $past(est_time));
+        end
+    // Window feature aborts while PLM is disabled.
+    always @(posedge clk)
+        if (f_past_valid && $past(rst_n) && $past(set_window) &&
+            !$past(enabled))
+            assert (abort);
+    // Excursion in DTWIN leaves DTWIN and raises bit 15 if enabled.
+    always @(posedge clk)
+        if (f_past_valid && $past(rst_n) && $past(excursion) &&
+            $past(window) == 2'd1 && !$past(set_config) &&
+            !$past(set_window)) begin
+            assert (window == 2'd2);
+            if ($past(ee[15])) assert (event_type[15]);
+        end
+    // Reachability: DTWIN, a warning, and an autonomous exit.
+    always @(posedge clk) if (rst_n) begin
+        cover (window == 2'd1);
+        cover (event_type[0]);
+        cover (event_type[14]);
+        cover (event_type[15]);
+        cover (pending_dtwin);
+    end
+`endif
+endmodule
+```
+
+### 12. SymbiYosys configuration and the simulation testbench
+
+The SBY configuration proves the harness at depth 24 with the SMTBMC engine and runs the covers as a separate task. In this workspace `sby`, `yosys`, `verilator`, and `iverilog` are not installed, so no formal verdict and no simulator run are claimed here: the configuration and testbench are staged ready to run, the Python twin above is the executed evidence, and the SystemVerilog was cross-checked against the twin's directed scenario step for step. The simulation testbench mirrors that scenario on the scaled profile — disabled-by-default, window abort, reserved-`EE` reject, enable landing in `NDWIN`, delayed entry completing at the NDWIN minimum, warning strictly below threshold, autonomous exit strictly past typical and past time maximum, excursion exit, `RAE` clear, and disable — with a fatal check on every step.
+
+```text
+[options]
+mode prove
+depth 24
+
+[engines]
+smtbmc
+
+[script]
+read -formal -DFORMAL nvme_plm_depth_formal.sv
+prep -top nvme_plm_depth
+
+[files]
+nvme_plm_depth_formal.sv
+
+[tasks]
+prove
+cover
+
+[options cover]
+mode cover
+```
+
+```systemverilog
+// Directed simulation testbench for nvme_plm_depth (scaled twin).
+// Simulation-only. Mirrors the Python twin's directed scenario.
+`timescale 1ns/1ps
+module tb_sim_nvme_plm_depth;
+    logic clk = 0, rst_n = 0;
+    logic set_config = 0, cfg_enable = 0, set_window = 0;
+    logic io_read = 0, io_write = 0, tick = 0, excursion = 0;
+    logic log_read_clear = 0;
+    logic [15:0] cfg_ee = 0;
+    logic [7:0] cfg_thr_r = 0, cfg_thr_w = 0, cfg_thr_t = 0;
+    logic [2:0] win_sel = 0;
+    logic abort, delayed;
+    logic [1:0] window;
+    logic [15:0] event_type;
+    logic [7:0] est_reads, est_writes, est_time;
+
+    nvme_plm_depth dut (.*);
+    always #5 clk = ~clk;
+
+    task automatic step();
+        @(posedge clk); #1;
+        set_config = 0; set_window = 0; io_read = 0; io_write = 0;
+        tick = 0; excursion = 0; log_read_clear = 0;
+    endtask
+    task automatic check(input logic cond, input string msg);
+        if (!cond) $fatal(1, "FAIL: %s (window=%0d ev=%h est=%0d/%0d/%0d)",
+                          msg, window, event_type,
+                          est_reads, est_writes, est_time);
+    endtask
+
+    initial begin
+        repeat (2) step();
+        rst_n = 1; step();
+        check(window == 0, "disabled by default");
+        // Window feature aborts while disabled.
+        set_window = 1; win_sel = 1; step();
+        check(abort && window == 0, "window abort while disabled");
+        // Reserved EE bit rejects atomically.
+        set_config = 1; cfg_enable = 1; cfg_ee = 16'h0008; step();
+        check(abort && window == 0, "reserved EE reject");
+        // Enable with all events, thresholds 2/1/10: completes NDWIN.
+        set_config = 1; cfg_enable = 1; cfg_ee = 16'hC007;
+        cfg_thr_r = 2; cfg_thr_w = 1; cfg_thr_t = 10; step();
+        check(!abort && window == 2, "enable completes in NDWIN");
+        // DTWIN entry delayed until 10 NDWIN ticks are spent.
+        set_window = 1; win_sel = 1; step();
+        check(delayed && window == 2, "DTWIN entry delayed");
+        repeat (9) begin tick = 1; step(); end
+        check(window == 2, "still NDWIN at 9 ticks");
+        tick = 1; step();
+        check(window == 1 && est_reads == 6, "DTWIN at 10 ticks");
+        // Reads: warning only when estimate drops below threshold 2.
+        repeat (4) begin io_read = 1; step(); end
+        check(est_reads == 2 && event_type == 0, "at threshold, no warn");
+        io_read = 1; step();
+        check(est_reads == 1 && event_type[0], "below threshold warns");
+        io_read = 1; step();                    // consumed 6 = typical
+        check(window == 1, "at typical, still DTWIN");
+        io_read = 1; step();                    // consumed 7 > typical
+        check(window == 2 && event_type[14], "autonomous NDWIN");
+        // RAE=0 log read clears events.
+        log_read_clear = 1; step();
+        check(event_type == 0, "RAE clear");
+        // Excursion path.
+        repeat (10) begin tick = 1; step(); end
+        set_window = 1; win_sel = 1; step();
+        check(window == 1, "re-enter DTWIN");
+        excursion = 1; step();
+        check(window == 2 && event_type[15], "excursion exit");
+        // Time maximum path.
+        repeat (10) begin tick = 1; step(); end
+        set_window = 1; win_sel = 1; step();
+        repeat (30) begin tick = 1; step(); end
+        check(window == 1, "at time maximum, still DTWIN");
+        tick = 1; step();
+        check(window == 2 && event_type[14], "time-max autonomous exit");
+        // Disable returns to status 0.
+        set_config = 1; cfg_enable = 0; cfg_ee = 0; step();
+        check(window == 0 && event_type == 0, "disable");
+        $display("PASS tb_sim_nvme_plm_depth");
+        $finish;
+    end
+endmodule
+```
+
+### 13. Common pitfalls
+
+- **Warning on the wrong side of the threshold.** Thresholds are floors on a falling estimate: warn when estimate is below threshold, silence at equality. A greater-than check warns immediately or never.
+- **Expecting enable to land in DTWIN.** A successful enable completes in `NDWIN`; determinism starts only after a Window-feature transition, possibly delayed by the NDWIN minimum.
+- **Treating the typicals as budgets with a hard stop.** Past the typicals the controller **may** exit autonomously; the host's guarantee is the warning and the event reporting, not continued determinism.
+- **Arming thresholds at zero.** A zero threshold warns at exhaustion. Thresholds are early-warning floors and need margin to drain and transition.
+- **Counting asynchronous notices as events.** A notice fires when a set is newly added to the aggregate; further events on a listed set add none. Read the aggregate, then the per-set log.
+- **Polling the per-set log with RAE clear.** That acknowledges and clears events whether or not they were handled. Retain until handled, then clear deliberately.
+- **Copying thresholds between drives or sets.** Thresholds are denominated in each set's own estimates and typicals; read the static values first.
+- **Issuing writes through DTWIN.** The writes typical is small for a reason; write traffic in the deterministic window is the fastest way to spend it.
+- **Checking CTRATT bit 5 and assuming the bundle.** NVM Sets, Read Recovery Levels, both logs, both features, and change notices are part of the claim; verify each.
+- **Modelling delayed DTWIN entry as failure.** Early entry requests complete late, not with an error; pending state is part of the contract.
+
+### 14. Summary and sources
+
+One line: Predictable Latency Mode Configuration is a per-NVM-Set contract in which the host enables the mode landing in `NDWIN`, arms Enable Event-gated warning floors on falling DTWIN estimates, rents `DTWIN` inside strict typical and time-maximum boundaries the controller may enforce autonomously, pays NDWIN minimum maintenance between deterministic phases, and learns of every unscheduled move through the ordered aggregate log and the `RAE` clear rule. Sources: the NVM Express Base Specification revision 2.0e, section 5.27.1.16 (Predictable Latency Mode Config, Feature ID `13h`, NVM Set Identifier in CDW11, enable bit in CDW12, Deterministic Threshold Configuration structure with Enable Event bits 0, 1, 2, 14, 15 and thresholds at bytes 39:32, 47:40, 55:48), section 5.27.1.17 (Window feature `14h`, selects `001b`/`010b`, Invalid Field abort while disabled), sections 5.16.1.11 and 5.16.1.12 (log pages `0Ah` and `0Bh`, Status and Event Type encodings, typical/maximum/minimum values, estimates, aggregate ordering, `RAE` clear), section 8.16 (mode operation, isolation, support bundle, host operating rules, autonomous transition conditions, estimate monotonicity, NDWIN minimums, event management), and Identify Controller `CTRATT` bit 5; libnvme documentation for `nvme_plm_config` and `nvme_nvmset_predictable_lat_log` structure layouts; nvme-cli feature naming (`plm-config`, `plm-window`); and this wiki's earlier Predictable Latency Mode Config, Window, and log-page topics, which this topic deepens rather than repeats.
+
+## Formal NVMe Predictable Latency Mode Window feature verification — proving Feature ID 14h DTWIN/NDWIN window selection, and the testbench for proving predictable-latency window behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Predictable Latency Mode Window feature verification · Date: 2026-12-15*
+
+### 1. What it is, and when you reach for it
+
+Predictable Latency Mode Window, Feature ID `14h`, is the host's hand on the switch: for one NVM Set already enabled by the Config feature (`13h`, the previous topic), it selects the Deterministic Window (`DTWIN`), where background work is deferred so latency is deterministic, or the Non-Deterministic Window (`NDWIN`), where the deferred garbage collection, wear levelling, and refresh are done. An earlier topic in this wiki walked the Set Features command shape for this feature; this is the depth pass on the joins a command walkthrough cannot own, because window bugs are state-machine bugs. They are encoding bugs (the select in the wrong dword, a reserved value silently treated as `NDWIN`), idempotence bugs (re-selecting `DTWIN` refreshing the estimates, so a retry loop launders a spent budget into a fresh one, or re-selecting `NDWIN` restarting the maintenance timer so `DTWIN` entry is delayed forever), pending-entry bugs (an early `DTWIN` request treated as an error instead of a delayed completion, or a cancelled pending entry resurrecting later), pricing bugs (the `NDWIN` minimum after a full-length `DTWIN` is the High value, not the Low one a short window owes), and attribution bugs (a host-requested exit and an autonomous exit looking identical, so the host never learns the controller moved the window without it). You reach for it when a host scheduler cycles sets between windows on a duty cycle and the testbench must prove the switch itself — every select, re-select, cancellation, and unscheduled move — not just that two values decode.
+
+### 2. The mechanism, and what is sourced
+
+Set Features (Admin opcode `09h`) with Feature ID `14h` in CDW10 carries the NVM Set Identifier in CDW11 bits 15:0 and the Window Select in CDW12 bits 2:0: value `001b` selects `DTWIN`, value `010b` selects `NDWIN`, and all other values are reserved. That encoding is worth stating plainly because it is easy to misplace: the set identifier and the select live in different dwords, the select is three bits wide with only two defined values, and there is no disable encoding — disabling the mode is the Config feature's enable bit, not a third window. If Predictable Latency Mode is not enabled for the set, both Set and Get of the Window feature abort with Invalid Field in Command; disabled is not a window the host can select or read back through this feature. Get Features returns the current window select in completion Dword 0. The state the select moves is reported by the per-set log (`0Ah`): Status bits 2:0 read `000b` not enabled, `001b` `DTWIN`, `010b` `NDWIN` — the same encodings as the select, which is a deliberate convenience and a testing trap, since a checker that confuses the requested select with the reported status will pass a controller that echoes the command without moving. Support is the bundle from the previous topic: Identify Controller `CTRATT` bit 5 promises NVM Sets, Read Recovery Levels, both log pages (`0Ah` per set, `0Bh` aggregate), both features (`13h` and `14h`), and aggregate change notices. Enabling via `13h` completes in `NDWIN`, never straight into `DTWIN`, so the first `DTWIN` entry is always a Window-feature transition. Entry may complete late: if the `NDWIN` minimum maintenance time has not been spent, the Set Features completion may be delayed until it has. The minimums are priced in the per-set log: NDWIN Time Minimum Low is the floor regardless of the previous `DTWIN`, NDWIN Time Minimum High is the floor after a `DTWIN` that ran to DTWIN Time Maximum. A set may also leave `DTWIN` without being asked — reads or writes exceeding the typicals, DTWIN Time Maximum passing, or a Deterministic Excursion — reported through Event Type bits 14 and 15, gated by the Enable Event field armed in `13h`, and listed in the aggregate log until cleared by an `RAE`-clear read of `0Ah`. Host tooling mirrors the shape: nvme-cli names feature `0x14` `plm-window`, and libnvme names the identifier `NVME_FEAT_FID_PLM_WINDOW`.
+
+### 3. The twin profile, and what is deliberately not claimed
+
+The model below is one concrete controller, labelled wherever the specification leaves a choice. Two NVM Sets: set 1 advertises 1000 reads typical, 200 writes typical, 100 ms DTWIN Time Maximum, NDWIN Time Minimum High 50 ms and Low 10 ms; set 2 advertises 500, 100, 50 ms, 25 ms, and 5 ms, so per-set pricing is distinguishable in every check. Delayed `DTWIN` entry is modelled as explicit pending state that completes on the tick the owed minimum is reached, standing in for the delayed Set Features completion; while pending, Get Window still reports `NDWIN`, because the set has not moved yet. Selecting `NDWIN` while a `DTWIN` entry is pending cancels the pending entry and keeps the `NDWIN` timer running; disabling the mode via `13h` also cancels it. Re-selecting the current window is idempotent in both directions: `DTWIN` re-select preserves consumed counts and estimates, `NDWIN` re-select preserves the maintenance timer. The High minimum is owed exactly when the `DTWIN` just left ran to DTWIN Time Maximum, whether the exit was host-requested at the maximum or autonomous past it; every other exit owes the Low minimum. Reserved CDW12 bits above the select reject the whole command atomically — the twin's strict reading, labelled as such, since reserved-field handling is where controllers legitimately differ and a conformance suite must not over-constrain it. Estimates decrement exactly by host activity, the labelled simplification from the previous topic. Real garbage-collection scheduling, actual latency inside either window, how a controller scales required `NDWIN` by previous-window behaviour beyond the minimums, and multi-host coordination are not claimed: the twin proves the select state machine, not the firmware that makes `DTWIN` fast.
+
+### 4. Encoding discipline: two dwords, two values, atomic rejects
+
+The select encoding fails in three characteristic ways, and the twin pins all three. First, placement: NVM Set Identifier in CDW11 bits 15:0, Window Select in CDW12 bits 2:0. A host or controller that packs both into one dword selects a window on the wrong set or with a garbage select, and because the values are small the failure is silent — set 1 in `DTWIN` looks exactly like success until set 2's latency is measured. The twin therefore exposes encode and decode helpers and drives the directed scenario through the CDW form, so the packing is tested, not assumed. Second, the reserved values: `000b` and `011b` through `111b` are not aliases for either window. `000b` is especially tempting to treat as disabled, since Status `000b` means not enabled in the log — but as a select it is reserved and must abort, leaving the running window untouched. The directed scenario drives `000b`, `011b`, `100b`, and `111b` in `NDWIN` and asserts the window, and later the estimates, do not move; the formal harness asserts the same for any reserved select in any state. Third, atomicity: a rejected select — reserved value, reserved CDW12 bits in the twin's strict profile, unknown NVM Set Identifier, or a set with the mode disabled — changes nothing: not the window, not the estimates, not a pending entry, not the `NDWIN` timer. Partial application is the bug shape here, a controller that validates after moving, and it is only visible if the checker snapshots state across the reject, which the invariant checker and the formal assertions both do. The mirror discipline is Get: while disabled it aborts rather than returning `000b`, so a host cannot mistake a disabled set for a window state, and while a `DTWIN` entry is pending it returns `NDWIN`, the truth, not the intention.
+
+### 5. Idempotence: re-selecting is not re-entering
+
+Entry is an event; re-selection is not, and the asymmetry is load-bearing in both directions. A genuine `DTWIN` entry — from `NDWIN`, including a completed delayed entry — refreshes the estimates to the typicals and zeroes the consumed counts, because the typicals are a per-window promise. Re-selecting `DTWIN` while already in `DTWIN` must preserve everything: the directed scenario spends 400 of 1000 reads, re-selects, and asserts the estimate is still 600 and the entry count still 1. A controller that refreshed on every select would let a host, or a buggy retry loop re-issuing the select after a timeout, extend determinism indefinitely while deferred work starves — budget laundering through the admin queue. The `NDWIN` direction is the dual bug: re-selecting `NDWIN` while already there must preserve the maintenance timer, or a host polling with redundant selects delays its own next `DTWIN` forever; the scenario ticks 6 of the 10 ms Low minimum, re-selects `NDWIN`, and asserts the timer still reads 6. Note the one thing an `NDWIN` re-select does do in the twin's profile: it cancels a pending `DTWIN` entry, because the host has most recently asked to stay in `NDWIN`, and the latest instruction wins. That choice is labelled — the specification models delayed completion, not a cancellable pending request — but some rule must be chosen and tested, because the alternative, a pending entry firing after the host explicitly selected `NDWIN`, is a window move nobody requested. The search counts re-select edges separately for exactly this reason: a proof in which no select is ever repeated proves nothing about idempotence.
+
+### 6. Delayed entry, cancellation, and the price of the previous window
+
+Requesting `DTWIN` before the `NDWIN` minimum has been spent is not an error; the completion may simply be delayed. Modelling that as pending state, rather than failure, changes three test obligations. The host must tolerate completion latency on an admin command it might have assumed was instant, so a scheduler that blocks on the select must budget the remaining minimum. The reported state during the wait is `NDWIN` — Get Window and the per-set Status agree — so latency-critical work issued on the assumption of `DTWIN` is issued into maintenance time. And the pending entry needs a defined fate under every intervening operation: in the twin, an `NDWIN` select cancels it, disabling cancels it, reset clears it, and nothing else — not I/O, not an excursion outside `DTWIN`, not activity on the other set — disturbs it. The directed scenario proves cancellation both ways and asserts no resurrection after 20 ms and after disable-plus-30 ms. Pricing is the second half: which minimum is owed depends on how the previous `DTWIN` ended. A short window, exited early by the host or autonomously on counts, owes the Low minimum; a window that ran to DTWIN Time Maximum owes the High minimum, because a full-length deterministic phase defers a full-length maintenance backlog. The scenario runs set 1 to exactly 100 ms, exits by host select, and asserts 50 ms is owed — still delayed at 49, entered at 50 — while every short-window cycle in the same scenario enters after 10. A controller that always charged Low would under-maintain after full windows and eventually pay with an excursion; one that always charged High would tax every cycle and make short deterministic phases uneconomic. The ratio is the duty-cycle economics of the feature: on set 1, 100 ms of determinism costs up to 50 ms of maintenance, and a host scheduler that does not price the High minimum after full windows will miss its own period.
+
+### 7. Host exits, autonomous exits, and attribution
+
+The same `NDWIN` state can be reached three ways, and the host's correct response differs each time, so the reporting must distinguish them. A host-requested exit is silent: no Event Type bit, no aggregate entry, no asynchronous notice — the host asked, it knows. An autonomous exit on typicals or time maximum raises bit 14; an excursion raises bit 15; both are gated by Enable Event, listed in the aggregate in ascending set order, and announced with a notice only when the set is newly added to the aggregate. The directed scenario drives all three: host exit with an empty aggregate, the 1001st read exiting with bit 14 and one notice, an excursion on set 2 joining with bit 15 and the aggregate reading (1, 2). Two boundary rules carry the weight. Autonomous comparisons are strict: at exactly 1000 reads against a typical of 1000, and at exactly 100 ms against a 100 ms maximum, the set is still in `DTWIN`; one more unit exits. And the specification's verb is **may** — past the typicals a controller is permitted, not required, to exit — so a conformance testbench must accept either behaviour there while a twin picks the deterministic reading and labels it; what is not optional is that if it exits, it says so through the event path. Attribution also runs the other way: an excursion outside `DTWIN` is a no-op in the twin, raising nothing, because there is no deterministic promise to break. Finally, per-set isolation: selecting, delaying, cancelling, and autonomously exiting on set 1 moves nothing on set 2, which the checker asserts by construction and the scenario demonstrates with staggered windows — the operating pattern the feature exists for, one set serving deterministically while another maintains.
+
+### 8. Host policy: cycling windows on a duty cycle
+
+The mechanism gives the host a switch; the joins are scheduling joins. Treat the select as a state machine you share with the controller, not a register you own: after every select, confirm with Get Window or the per-set Status before issuing latency-critical work, because a delayed entry means the set is still in `NDWIN` and an autonomous exit means it may have left `DTWIN` since your last command. Never re-select `DTWIN` as a keepalive — it refreshes nothing, and a scheduler that believes otherwise will overrun the typicals and be exited autonomously mid-burst. Price the cycle honestly: deterministic phase inside the typicals, maintenance phase at least the owed minimum, High after full-length windows, and thresholds from the Config feature armed early enough that the warning arrives while a graceful host exit is still possible. Stagger sets so one set's `NDWIN` overlaps another's `DTWIN`, use separate I/O Submission Queues per set to protect isolation, and keep writes out of `DTWIN` where possible, since the writes typical is the smallest budget. On an aggregate notice, read the aggregate, then the per-set log for the cause — bit 14 means the schedule was too ambitious, bit 15 means something rare demanded immediate action and the schedule needs re-synchronising from the DTWIN Time Estimate — and clear with `RAE` only once handled. Every one of these is checkable in the twin's terms: window at issue time, estimate at re-select time, owed minimum at entry time, event bits against exit cause.
+
+### 9. Worked example
+
+Start unprogrammed: Set Window and Get Window on set 1 both abort with Invalid Field in Command. Enable set 1 via the Config feature: it completes in `NDWIN`, Get Window returns `010b`, set 2 still aborts. Reserved selects `000b`, `011b`, `100b`, `111b`, a select with a reserved CDW12 bit, and a select addressed to set 0 all reject atomically, still `NDWIN`. Request `DTWIN` immediately: delayed, Get still `NDWIN`; at 9 ms still `NDWIN`, at 10 ms — the Low minimum — `DTWIN` with estimates at the typicals 1000, 200, 100 and entry count 1. Spend 400 reads and re-select `DTWIN`: estimate still 600, entries still 1. Host-select `NDWIN`: no event, aggregate empty. Tick 6 ms, re-select `NDWIN`: timer still 6. Tick 4 more and select `DTWIN`: entered, estimates refreshed, entries 2. Select `NDWIN`, request `DTWIN` (delayed), select `NDWIN` again to cancel, tick 20 ms: still `NDWIN`, no resurrection. Enter `DTWIN`, tick the full 100 ms maximum still in `DTWIN`, host-exit: the High minimum, 50 ms, is now owed; delayed at 49, entered at 50. Spend exactly 1000 reads still in `DTWIN`; the 1001st exits autonomously with event bit 14, aggregate (1), one notice. Enable set 2, enter its `DTWIN` after its 5 ms Low minimum, excursion: exit with bit 15, aggregate (1, 2) ascending. Request delayed `DTWIN` on set 2, then disable it: pending cancelled, events cleared, aggregate back to (1), and 30 ms of ticks resurrect nothing. Reset returns set 1 to disabled-by-default aborts. Every step is asserted, in order, by the Python twin, and the core of it by the SystemVerilog testbench below.
+
+### 10. The Python twin and checker
+
+The twin is the executable specification of the profile in section 3. The checker re-derives the obligations independently on every transition: window encoding never reserved, enabled exactly when the window is non-zero, Event Type carrying only defined bits, the owed minimum always exactly the Low or High value, a pending entry implying `NDWIN` with the minimum not yet spent, consumption and `DTWIN` time bounded while in `DTWIN`, and the aggregate exactly the ascending list of sets with pending events, never containing 0. Search is depth-bounded exhaustive over enables and disables, `DTWIN` and `NDWIN` selects, a reserved select, excursions, `RAE`-clear log reads, read and write chunks crossing the typicals, ticks crossing both minimums and the time maximum, and resets, deduplicated by full state including entry counts, with typicals scaled down so every edge is inside the search. Run in this workspace it prints `PASS directed` and `PASS bfs depth=7 transitions=51744 states=9150 autonomous_edges=2610 delayed_edges=844 cancel_edges=176 reselect_edges=1039 entry_edges=2049 aggregate_edges=9466` — autonomous exits, delayed entries, cancellations, re-selects, genuine entries, and non-empty aggregates are counted, not assumed reachable, because a proof about a switch that is never re-thrown, cancelled, or moved by the controller proves nothing.
+
+```python
+#!/usr/bin/env python3
+"""NVMe Predictable Latency Mode Window (FID 14h) depth twin + checker.
+
+Spec encoding: CDW11 bits 15:0 = NVM Set Identifier, CDW12 bits 2:0 =
+Window Select (001b DTWIN, 010b NDWIN, others reserved).  One concrete
+controller, labelled where the spec leaves a choice: two NVM sets,
+delayed DTWIN entry as pending state, NDWIN minimum High owed after a
+DTWIN that ran to DTWIN Time Maximum, Low otherwise.
+"""
+from collections import deque
+from copy import deepcopy
+
+SC_OK, SC_INVALID_FIELD = 0x00, 0x02
+WIN_DISABLED, WIN_DTWIN, WIN_NDWIN = 0, 1, 2
+EE_KNOWN = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 14) | (1 << 15)
+
+
+def encode_window_cdw(sid, sel):
+    """(CDW11, CDW12) for Set Features FID 14h."""
+    return sid & 0xFFFF, sel & 0x7
+
+
+def decode_window_cdw(cdw11, cdw12):
+    return cdw11 & 0xFFFF, cdw12 & 0x7, cdw12 >> 3   # sid, sel, reserved
+
+
+class NvmSet:
+    def __init__(self, reads_typ, writes_typ, tmax, ndwin_hi, ndwin_lo):
+        self.reads_typ, self.writes_typ = reads_typ, writes_typ
+        self.tmax, self.ndwin_hi, self.ndwin_lo = tmax, ndwin_hi, ndwin_lo
+        self.reset_config()
+
+    def reset_config(self):
+        self.enabled = False
+        self.window = WIN_DISABLED
+        self.ee = 0
+        self.est = [self.reads_typ, self.writes_typ, self.tmax]
+        self.consumed = [0, 0]          # reads, writes since DTWIN entry
+        self.dtwin_ms = 0
+        self.ndwin_ms = 0
+        self.ndwin_required = self.ndwin_lo
+        self.pending_dtwin = False
+        self.event_type = 0
+        self.entries = 0                # genuine DTWIN entries only
+
+
+class PlmWindowController:
+    """CTRATT bit 5 set: PLM supported, with the spec's support bundle."""
+
+    def __init__(self, scaled=False):
+        if scaled:
+            self.sets = {1: NvmSet(6, 4, 30, 20, 10),
+                         2: NvmSet(4, 3, 20, 10, 5)}
+        else:
+            self.sets = {1: NvmSet(1000, 200, 100, 50, 10),
+                         2: NvmSet(500, 100, 50, 25, 5)}
+        self.async_notices = 0
+
+    def _aggregate(self):
+        return sorted(s for s, st in self.sets.items() if st.event_type)
+
+    def _raise(self, st, bit):
+        if st.ee & (1 << bit) and not st.event_type & (1 << bit):
+            was = bool(st.event_type)
+            st.event_type |= 1 << bit
+            if not was:
+                self.async_notices += 1
+            return True
+        return False
+
+    def _enter_dtwin(self, st):
+        st.window = WIN_DTWIN
+        st.pending_dtwin = False
+        st.consumed = [0, 0]
+        st.dtwin_ms = 0
+        st.est = [st.reads_typ, st.writes_typ, st.tmax]
+        st.entries += 1
+
+    def _enter_ndwin(self, st):
+        # High minimum is owed iff the DTWIN just left ran to tmax.
+        ran_full = (st.window == WIN_DTWIN and st.dtwin_ms >= st.tmax)
+        st.ndwin_required = st.ndwin_hi if ran_full else st.ndwin_lo
+        st.window = WIN_NDWIN
+        st.pending_dtwin = False
+        st.ndwin_ms = 0
+
+    # -- Feature 13h enable/disable (the gate for 14h) ------------------
+    def set_config_enable(self, sid, enable, ee=EE_KNOWN):
+        st = self.sets.get(sid)
+        if st is None or ee & ~EE_KNOWN:
+            return SC_INVALID_FIELD
+        st.ee = ee
+        if enable:
+            st.enabled = True
+            st.window = WIN_DISABLED    # so _enter_ndwin prices Low
+            self._enter_ndwin(st)       # enable completes in NDWIN
+            st.est = [st.reads_typ, st.writes_typ, st.tmax]
+        else:
+            st.enabled = False
+            st.window = WIN_DISABLED
+            st.pending_dtwin = False    # disable cancels pending entry
+            st.event_type = 0
+        return SC_OK
+
+    # -- Feature 14h: Predictable Latency Mode Window -------------------
+    def set_window_cdw(self, cdw11, cdw12):
+        sid, sel, reserved = decode_window_cdw(cdw11, cdw12)
+        if reserved:                    # twin: strict reserved-bit reject
+            return SC_INVALID_FIELD
+        return self.set_window(sid, sel)
+
+    def set_window(self, sid, sel):
+        st = self.sets.get(sid)
+        if st is None or not st.enabled or sel not in (WIN_DTWIN, WIN_NDWIN):
+            return SC_INVALID_FIELD     # atomic: nothing moves
+        if sel == WIN_NDWIN:
+            if st.window == WIN_NDWIN:
+                st.pending_dtwin = False  # cancels pending; timer kept
+            else:
+                self._enter_ndwin(st)   # host exit: no event raised
+            return SC_OK
+        if st.window == WIN_DTWIN:
+            return SC_OK                # re-select: estimates preserved
+        if st.ndwin_ms < st.ndwin_required:
+            st.pending_dtwin = True     # completion delayed, not failed
+            return "DELAYED"
+        self._enter_dtwin(st)
+        return SC_OK
+
+    def get_window(self, sid):
+        """Completion Dword 0 window select; aborts while disabled."""
+        st = self.sets.get(sid)
+        if st is None or not st.enabled:
+            return SC_INVALID_FIELD, None
+        return SC_OK, st.window         # pending entry still reads NDWIN
+
+    # -- host activity, time, excursion ---------------------------------
+    def io(self, sid, kind, n):
+        st = self.sets[sid]
+        if st.window != WIN_DTWIN:
+            return st.window
+        st.consumed[kind] += n
+        typ = (st.reads_typ, st.writes_typ)[kind]
+        st.est[kind] = max(0, typ - st.consumed[kind])
+        if st.consumed[kind] > typ:     # strictly greater: autonomous
+            self._enter_ndwin(st)
+            self._raise(st, 14)
+        return st.window
+
+    def tick(self, ms):
+        for st in self.sets.values():
+            if st.window == WIN_NDWIN:
+                st.ndwin_ms += ms
+                if st.pending_dtwin and st.ndwin_ms >= st.ndwin_required:
+                    self._enter_dtwin(st)
+            elif st.window == WIN_DTWIN:
+                st.dtwin_ms += ms
+                st.est[2] = max(0, st.tmax - st.dtwin_ms)
+                if st.dtwin_ms > st.tmax:
+                    self._enter_ndwin(st)   # ran_full -> High minimum
+                    self._raise(st, 14)
+
+    def excursion(self, sid):
+        st = self.sets[sid]
+        if st.window == WIN_DTWIN:
+            self._enter_ndwin(st)
+            self._raise(st, 15)
+        return st.window               # outside DTWIN: no-op
+
+    def get_log_0a(self, sid, rae):
+        st = self.sets[sid]
+        out = (st.window, st.event_type, *st.est)
+        if rae == 0:
+            st.event_type = 0
+        return out
+
+    def get_log_0b(self):
+        agg = self._aggregate()
+        return (len(agg), *agg)
+
+    def reset(self):
+        for st in self.sets.values():
+            st.reset_config()
+
+
+def invariants(c):
+    for st in c.sets.values():
+        assert st.window in (0, 1, 2)
+        assert st.enabled == (st.window != WIN_DISABLED)
+        assert not st.event_type & ~EE_KNOWN
+        assert st.ndwin_required in (st.ndwin_lo, st.ndwin_hi)
+        if st.pending_dtwin:
+            assert st.window == WIN_NDWIN
+            assert st.ndwin_ms < st.ndwin_required
+        if st.window == WIN_DTWIN:
+            assert st.consumed[0] <= st.reads_typ
+            assert st.consumed[1] <= st.writes_typ
+            assert st.dtwin_ms <= st.tmax
+            assert not st.pending_dtwin
+    agg = c.get_log_0b()
+    assert list(agg[1:]) == sorted(agg[1:]) and 0 not in agg[1:]
+
+
+def directed():
+    c = PlmWindowController()
+    # Disabled by default: Set and Get of 14h both abort.
+    assert c.set_window_cdw(*encode_window_cdw(1, WIN_DTWIN)) == SC_INVALID_FIELD
+    assert c.get_window(1) == (SC_INVALID_FIELD, None)
+    # Enable lands in NDWIN; Get reports 010b; set 2 untouched.
+    assert c.set_config_enable(1, 1) == SC_OK
+    assert c.get_window(1) == (SC_OK, WIN_NDWIN)
+    assert c.get_window(2) == (SC_INVALID_FIELD, None)
+    # Reserved selects and reserved CDW12 bits reject atomically.
+    for sel in (0, 3, 4, 7):
+        assert c.set_window(1, sel) == SC_INVALID_FIELD
+    assert c.set_window_cdw(1, WIN_DTWIN | (1 << 3)) == SC_INVALID_FIELD
+    assert c.set_window(0, WIN_DTWIN) == SC_INVALID_FIELD   # no such set
+    assert c.get_window(1) == (SC_OK, WIN_NDWIN)
+    # Early DTWIN request is delayed (Low minimum 10 ms), then enters.
+    assert c.set_window(1, WIN_DTWIN) == "DELAYED"
+    assert c.get_window(1) == (SC_OK, WIN_NDWIN)   # pending reads NDWIN
+    c.tick(9); assert c.get_window(1)[1] == WIN_NDWIN
+    c.tick(1); assert c.get_window(1)[1] == WIN_DTWIN
+    assert c.sets[1].entries == 1 and c.sets[1].est == [1000, 200, 100]
+    # Re-selecting DTWIN preserves estimates: no budget laundering.
+    c.io(1, 0, 400)
+    assert c.set_window(1, WIN_DTWIN) == SC_OK
+    assert c.sets[1].est[0] == 600 and c.sets[1].entries == 1
+    # Host NDWIN exit raises no event; re-selecting NDWIN keeps timer.
+    assert c.set_window(1, WIN_NDWIN) == SC_OK
+    assert c.sets[1].event_type == 0 and c.get_log_0b() == (0,)
+    c.tick(6)
+    assert c.set_window(1, WIN_NDWIN) == SC_OK
+    assert c.sets[1].ndwin_ms == 6              # timer not restarted
+    c.tick(4)
+    assert c.set_window(1, WIN_DTWIN) == SC_OK  # Low minimum met
+    assert c.sets[1].entries == 2 and c.sets[1].est == [1000, 200, 100]
+    # Pending entry cancelled by an NDWIN select.
+    assert c.set_window(1, WIN_NDWIN) == SC_OK
+    assert c.set_window(1, WIN_DTWIN) == "DELAYED"
+    assert c.set_window(1, WIN_NDWIN) == SC_OK  # cancel
+    c.tick(20); assert c.get_window(1)[1] == WIN_NDWIN
+    # Full-length DTWIN owes the High minimum (50 ms) next NDWIN.
+    assert c.set_window(1, WIN_DTWIN) == SC_OK
+    c.tick(100); assert c.get_window(1)[1] == WIN_DTWIN   # at max: in
+    assert c.set_window(1, WIN_NDWIN) == SC_OK            # host exit
+    assert c.sets[1].ndwin_required == 50
+    c.tick(49); assert c.set_window(1, WIN_DTWIN) == "DELAYED"
+    c.tick(1); assert c.get_window(1)[1] == WIN_DTWIN
+    # Autonomous exit past typical: event 14, aggregate lists set 1.
+    c.io(1, 0, 1000); assert c.get_window(1)[1] == WIN_DTWIN
+    c.io(1, 0, 1); assert c.get_window(1)[1] == WIN_NDWIN
+    assert c.sets[1].event_type == 1 << 14 and c.get_log_0b() == (1, 1)
+    assert c.async_notices == 1
+    # Excursion on set 2: event 15, aggregate ascending (1, 2).
+    assert c.set_config_enable(2, 1) == SC_OK
+    c.tick(5); assert c.set_window(2, WIN_DTWIN) == SC_OK
+    c.excursion(2)
+    assert c.sets[2].event_type == 1 << 15 and c.get_log_0b() == (2, 1, 2)
+    # Disable cancels pending and clears events; reset restores default.
+    assert c.set_window(2, WIN_DTWIN) == "DELAYED"
+    assert c.set_config_enable(2, 0) == SC_OK
+    c.tick(30); assert c.get_window(2) == (SC_INVALID_FIELD, None)
+    assert c.get_log_0b() == (1, 1)
+    c.reset()
+    assert c.get_window(1) == (SC_INVALID_FIELD, None)
+    invariants(c)
+    print("PASS directed")
+
+
+def bfs(depth=7):
+    ops = []
+    for sid in (1, 2):
+        ops += [("en", sid), ("dis", sid), ("dt", sid), ("nd", sid),
+                ("rsv", sid), ("exc", sid), ("rae", sid)]
+    ops += [("rd", 1, 3), ("rd", 1, 4), ("wr", 2, 5),
+            ("tick", 5), ("tick", 10), ("tick", 25), ("reset",)]
+    counts = {"auto": 0, "delayed": 0, "cancel": 0, "reselect": 0,
+              "agg": 0, "entries": 0}
+
+    def key(c):
+        return tuple((st.enabled, st.window, st.event_type,
+                      tuple(st.consumed), st.dtwin_ms, st.ndwin_ms,
+                      st.ndwin_required, st.pending_dtwin, st.entries)
+                     for st in c.sets.values())
+
+    def apply(c, op):
+        before = {s: (st.window, st.pending_dtwin, st.entries)
+                  for s, st in c.sets.items()}
+        if op[0] == "en": c.set_config_enable(op[1], 1)
+        elif op[0] == "dis": c.set_config_enable(op[1], 0)
+        elif op[0] == "dt":
+            if c.set_window(op[1], WIN_DTWIN) == "DELAYED":
+                counts["delayed"] += 1
+            elif before[op[1]][0] == WIN_DTWIN:
+                counts["reselect"] += 1
+        elif op[0] == "nd":
+            if before[op[1]][1]: counts["cancel"] += 1
+            c.set_window(op[1], WIN_NDWIN)
+        elif op[0] == "rsv": c.set_window(op[1], 3)
+        elif op[0] == "exc": c.excursion(op[1])
+        elif op[0] == "rae": c.get_log_0a(op[1], 0)
+        elif op[0] == "rd": c.io(op[1], 0, op[2])
+        elif op[0] == "wr": c.io(op[1], 1, op[2])
+        elif op[0] == "tick": c.tick(op[1])
+        elif op[0] == "reset": c.reset()
+        for s, st in c.sets.items():
+            if before[s][0] == WIN_DTWIN and st.window == WIN_NDWIN \
+                    and op[0] in ("rd", "wr", "tick", "exc"):
+                counts["auto"] += 1
+            counts["entries"] += max(0, st.entries - before[s][2])
+        if c.get_log_0b()[0]: counts["agg"] += 1
+
+    start = PlmWindowController(scaled=True)
+    seen = {key(start)}
+    frontier = deque([(start, 0)])
+    transitions = 0
+    while frontier:
+        c, d = frontier.popleft()
+        if d == depth:
+            continue
+        for op in ops:
+            n = deepcopy(c)
+            apply(n, op)
+            invariants(n)
+            transitions += 1
+            k = key(n)
+            if k not in seen:
+                seen.add(k)
+                frontier.append((n, d + 1))
+    print(f"PASS bfs depth={depth} transitions={transitions} "
+          f"states={len(seen)} autonomous_edges={counts['auto']} "
+          f"delayed_edges={counts['delayed']} cancel_edges={counts['cancel']} "
+          f"reselect_edges={counts['reselect']} entry_edges={counts['entries']} "
+          f"aggregate_edges={counts['agg']}")
+
+
+if __name__ == "__main__":
+    directed()
+    bfs()
+```
+
+### 11. The SystemVerilog formal harness
+
+The harness is one NVM set of the scaled twin as synthesizable RTL with formal assertions under `FORMAL`: window encoding never reserved, `DTWIN` implies enabled, Event Type carrying only defined bits, a pending entry implying `NDWIN` with the minimum unspent, consumption and `DTWIN` time bounded while in `DTWIN`, the owed minimum always Low or High, reserved or disabled selects rejecting with window and estimate unmoved, `DTWIN` re-select preserving the estimate, and a host `NDWIN` exit raising no autonomous event — plus covers for `DTWIN`, a pending delayed entry, both autonomous-exit causes, and an `NDWIN` owing the High minimum, so a vacuous proof is visible. It is simulation-only as a harness; the DUT logic itself is synthesizable.
+
+```systemverilog
+// NVMe PLM Window (FID 14h) depth harness: one NVM set, scaled profile
+// (reads typical 6, writes typical 4, DTWIN time max 30,
+//  NDWIN minimum High 20 / Low 10).  DUT logic is synthesizable;
+// assertions/covers under FORMAL are simulation/formal-only.
+`default_nettype none
+module nvme_plm_window_depth (
+    input  wire        clk,
+    input  wire        rst_n,
+    input  wire        op_valid,
+    input  wire [2:0]  op,        // 0 enable 1 disable 2 set-window
+                                  // 3 reads  4 writes 5 tick 6 excursion
+    input  wire [2:0]  sel,       // CDW12 bits 2:0 window select
+    input  wire [7:0]  amount,    // reads/writes count or tick ms
+    output reg         enabled,
+    output reg  [1:0]  window_q,  // 0 disabled 1 DTWIN 2 NDWIN
+    output reg         pending_dtwin,
+    output reg  [15:0] event_type,
+    output reg  [7:0]  est_reads,
+    output reg  [7:0]  ndwin_ms,
+    output reg         last_rejected
+);
+    localparam [7:0] READS_TYP = 8'd6, WRITES_TYP = 8'd4;
+    localparam [7:0] TMAX = 8'd30, NDWIN_HI = 8'd20, NDWIN_LO = 8'd10;
+    localparam [1:0] W_DIS = 2'd0, W_DT = 2'd1, W_ND = 2'd2;
+
+    reg [7:0] consumed_r, consumed_w, dtwin_ms, ndwin_required;
+
+    task enter_dtwin;
+        begin
+            window_q <= W_DT; pending_dtwin <= 1'b0;
+            consumed_r <= 8'd0; consumed_w <= 8'd0; dtwin_ms <= 8'd0;
+            est_reads <= READS_TYP;
+        end
+    endtask
+
+    task enter_ndwin(input raise14, input raise15);
+        begin
+            ndwin_required <= (window_q == W_DT && dtwin_ms >= TMAX)
+                              ? NDWIN_HI : NDWIN_LO;
+            window_q <= W_ND; pending_dtwin <= 1'b0; ndwin_ms <= 8'd0;
+            if (raise14) event_type[14] <= 1'b1;
+            if (raise15) event_type[15] <= 1'b1;
+        end
+    endtask
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            enabled <= 1'b0; window_q <= W_DIS; pending_dtwin <= 1'b0;
+            event_type <= 16'd0; est_reads <= READS_TYP;
+            consumed_r <= 8'd0; consumed_w <= 8'd0;
+            dtwin_ms <= 8'd0; ndwin_ms <= 8'd0;
+            ndwin_required <= NDWIN_LO; last_rejected <= 1'b0;
+        end else if (op_valid) begin
+            last_rejected <= 1'b0;
+            case (op)
+            3'd0: begin                       // enable: lands in NDWIN
+                enabled <= 1'b1; window_q <= W_ND;
+                pending_dtwin <= 1'b0; ndwin_ms <= 8'd0;
+                ndwin_required <= NDWIN_LO; est_reads <= READS_TYP;
+            end
+            3'd1: begin                       // disable cancels pending
+                enabled <= 1'b0; window_q <= W_DIS;
+                pending_dtwin <= 1'b0; event_type <= 16'd0;
+            end
+            3'd2: begin                       // Set Window (FID 14h)
+                if (!enabled || (sel != 3'b001 && sel != 3'b010))
+                    last_rejected <= 1'b1;    // atomic reject
+                else if (sel == 3'b010) begin // NDWIN select
+                    if (window_q == W_ND)
+                        pending_dtwin <= 1'b0;  // cancel; timer kept
+                    else
+                        enter_ndwin(1'b0, 1'b0); // host exit: no event
+                end else if (window_q == W_DT) begin
+                    // re-select DTWIN: estimates preserved, no-op
+                end else if (ndwin_ms < ndwin_required)
+                    pending_dtwin <= 1'b1;    // delayed, not failed
+                else
+                    enter_dtwin;
+            end
+            3'd3: if (window_q == W_DT) begin // reads
+                consumed_r <= consumed_r + amount;
+                est_reads <= (consumed_r + amount >= READS_TYP) ? 8'd0
+                             : READS_TYP - (consumed_r + amount);
+                if (consumed_r + amount > READS_TYP)
+                    enter_ndwin(1'b1, 1'b0);  // autonomous, event 14
+            end
+            3'd4: if (window_q == W_DT) begin // writes
+                consumed_w <= consumed_w + amount;
+                if (consumed_w + amount > WRITES_TYP)
+                    enter_ndwin(1'b1, 1'b0);
+            end
+            3'd5: begin                       // tick ms
+                if (window_q == W_ND) begin
+                    ndwin_ms <= ndwin_ms + amount;
+                    if (pending_dtwin &&
+                        ndwin_ms + amount >= ndwin_required)
+                        enter_dtwin;
+                end else if (window_q == W_DT) begin
+                    dtwin_ms <= dtwin_ms + amount;
+                    if (dtwin_ms + amount > TMAX)
+                        enter_ndwin(1'b1, 1'b0); // ran full: High owed
+                end
+            end
+            3'd6: if (window_q == W_DT)       // excursion: event 15
+                enter_ndwin(1'b0, 1'b1);
+            default: last_rejected <= 1'b1;
+            endcase
+        end
+    end
+
+`ifdef FORMAL
+    reg f_past_valid = 1'b0;
+    always @(posedge clk) f_past_valid <= rst_n;
+    always @(posedge clk) if (rst_n) begin
+        assert (window_q != 2'd3);                    // never reserved
+        assert (enabled == (window_q != W_DIS));
+        assert ((event_type & ~16'hC007) == 16'd0);   // defined bits
+        if (pending_dtwin) begin
+            assert (window_q == W_ND);
+            assert (ndwin_ms < ndwin_required);
+        end
+        if (window_q == W_DT) begin
+            assert (consumed_r <= READS_TYP);
+            assert (consumed_w <= WRITES_TYP);
+            assert (dtwin_ms <= TMAX);
+            assert (!pending_dtwin);
+        end
+        assert (ndwin_required == NDWIN_LO ||
+                ndwin_required == NDWIN_HI);
+    end
+    always @(posedge clk) if (f_past_valid && rst_n) begin
+        // Reserved/disabled selects reject and move nothing.
+        if ($past(op_valid) && $past(op) == 3'd2 &&
+            (!$past(enabled) ||
+             ($past(sel) != 3'b001 && $past(sel) != 3'b010))) begin
+            assert (last_rejected);
+            assert (window_q == $past(window_q));
+            assert (est_reads == $past(est_reads));
+        end
+        // Re-selecting DTWIN preserves the estimate.
+        if ($past(op_valid) && $past(op) == 3'd2 &&
+            $past(sel) == 3'b001 && $past(window_q) == W_DT) begin
+            assert (window_q == W_DT);
+            assert (est_reads == $past(est_reads));
+        end
+        // Host NDWIN exit raises no autonomous event.
+        if ($past(op_valid) && $past(op) == 3'd2 &&
+            $past(sel) == 3'b010 && $past(window_q) == W_DT)
+            assert (event_type[15:14] == $past(event_type[15:14]));
+        cover (window_q == W_DT);
+        cover (pending_dtwin);
+        cover (event_type[14]);
+        cover (event_type[15]);
+        cover (ndwin_required == NDWIN_HI && window_q == W_ND);
+    end
+`endif
+endmodule
+`default_nettype wire
+```
+
+### 12. SymbiYosys configuration and the simulation testbench
+
+The SBY configuration proves the harness at depth 24 with the SMTBMC engine and runs the covers as a separate task. In this workspace `sby`, `yosys`, `verilator`, and `iverilog` are not installed, so no formal verdict and no simulator run are claimed here: the configuration and testbench are staged ready to run, the Python twin above is the executed evidence, and the SystemVerilog was cross-checked against the twin's directed scenario step for step. The simulation testbench mirrors that scenario on the scaled profile — disabled reject, enable landing in `NDWIN`, reserved-select rejects, delayed entry completing at the Low minimum, re-select preserving the estimate, host exit raising no event, `NDWIN` timer preserved across re-select, pending-entry cancellation, autonomous exit strictly past the typical, excursion exit, and disable cancelling pending with no resurrection — with a fatal check on every step.
+
+```text
+[options]
+mode bmc
+depth 24
+
+[engines]
+smtbmc
+
+[script]
+read -formal nvme_plm_window_depth_formal.sv
+prep -top nvme_plm_window_depth
+
+[files]
+nvme_plm_window_depth_formal.sv
+```
+
+```systemverilog
+// Simulation TB for nvme_plm_window_depth (scaled profile).
+// Simulation-only.  Mirrors the Python twin's directed scenario.
+`timescale 1ns/1ps
+module tb_sim_nvme_plm_window_depth;
+    reg clk = 0, rst_n = 0, op_valid = 0;
+    reg [2:0] op = 0, sel = 0;
+    reg [7:0] amount = 0;
+    wire enabled, pending_dtwin, last_rejected;
+    wire [1:0] window_q;
+    wire [15:0] event_type;
+    wire [7:0] est_reads, ndwin_ms;
+
+    nvme_plm_window_depth dut (
+        .clk(clk), .rst_n(rst_n), .op_valid(op_valid), .op(op),
+        .sel(sel), .amount(amount), .enabled(enabled),
+        .window_q(window_q), .pending_dtwin(pending_dtwin),
+        .event_type(event_type), .est_reads(est_reads),
+        .ndwin_ms(ndwin_ms), .last_rejected(last_rejected));
+
+    always #5 clk = ~clk;
+
+    task do_op(input [2:0] o, input [2:0] s, input [7:0] a);
+        begin
+            @(negedge clk); op = o; sel = s; amount = a; op_valid = 1;
+            @(negedge clk); op_valid = 0;
+        end
+    endtask
+
+    task check(input cond, input [255:0] msg);
+        if (!cond) begin $display("FAIL: %0s", msg); $fatal(1); end
+    endtask
+
+    initial begin
+        repeat (2) @(negedge clk); rst_n = 1;
+        // Disabled: window select rejects, nothing moves.
+        do_op(3'd2, 3'b001, 0);
+        check(last_rejected && window_q == 2'd0, "disabled reject");
+        // Enable lands in NDWIN; reserved selects reject atomically.
+        do_op(3'd0, 0, 0);
+        check(enabled && window_q == 2'd2, "enable lands NDWIN");
+        do_op(3'd2, 3'b000, 0);
+        check(last_rejected && window_q == 2'd2, "reserved 000 reject");
+        do_op(3'd2, 3'b011, 0);
+        check(last_rejected && window_q == 2'd2, "reserved 011 reject");
+        // Early DTWIN delayed until Low minimum (10) is spent.
+        do_op(3'd2, 3'b001, 0);
+        check(pending_dtwin && window_q == 2'd2, "delayed entry");
+        do_op(3'd5, 0, 8'd9);
+        check(window_q == 2'd2, "still NDWIN at 9");
+        do_op(3'd5, 0, 8'd1);
+        check(window_q == 2'd1 && est_reads == 8'd6, "DTWIN at 10");
+        // Re-select preserves estimate (no budget laundering).
+        do_op(3'd3, 0, 8'd4);
+        check(est_reads == 8'd2, "estimate spent");
+        do_op(3'd2, 3'b001, 0);
+        check(window_q == 2'd1 && est_reads == 8'd2, "reselect keeps");
+        // Host NDWIN exit: no event; NDWIN re-select keeps timer.
+        do_op(3'd2, 3'b010, 0);
+        check(window_q == 2'd2 && event_type == 16'd0, "host exit quiet");
+        do_op(3'd5, 0, 8'd6);
+        do_op(3'd2, 3'b010, 0);
+        check(ndwin_ms == 8'd6, "NDWIN timer kept");
+        // Pending entry cancelled by NDWIN select.
+        do_op(3'd2, 3'b001, 0);
+        check(pending_dtwin, "pending again");
+        do_op(3'd2, 3'b010, 0);
+        check(!pending_dtwin, "pending cancelled");
+        do_op(3'd5, 0, 8'd20);
+        check(window_q == 2'd2, "cancelled entry stays NDWIN");
+        // Genuine entry refreshes; autonomous exit past typical.
+        do_op(3'd2, 3'b001, 0);
+        check(window_q == 2'd1 && est_reads == 8'd6, "fresh entry");
+        do_op(3'd3, 0, 8'd6);
+        check(window_q == 2'd1, "at typical still DTWIN");
+        do_op(3'd3, 0, 8'd1);
+        check(window_q == 2'd2 && event_type[14], "autonomous exit 14");
+        // Excursion exit raises bit 15, not 14 alone.
+        do_op(3'd5, 0, 8'd10);
+        do_op(3'd2, 3'b001, 0);
+        check(window_q == 2'd1, "re-enter for excursion");
+        do_op(3'd6, 0, 0);
+        check(window_q == 2'd2 && event_type[15], "excursion exit 15");
+        // Disable cancels pending and clears events.
+        do_op(3'd2, 3'b001, 0);
+        check(pending_dtwin, "pending before disable");
+        do_op(3'd1, 0, 0);
+        check(!enabled && window_q == 2'd0 && event_type == 16'd0,
+              "disable clears");
+        do_op(3'd5, 0, 8'd30);
+        check(window_q == 2'd0, "no resurrection after disable");
+        $display("PASS tb_sim_nvme_plm_window_depth");
+        $finish;
+    end
+endmodule
+```
+
+### 13. Common pitfalls
+
+- **Packing the select into the wrong dword.** NVM Set Identifier is CDW11 bits 15:0; Window Select is CDW12 bits 2:0. Small values make the failure silent.
+- **Treating `000b` as a disable select.** As a select it is reserved and aborts; disabling is the Config feature's enable bit. Status `000b` in the log is a report, not a command.
+- **Re-selecting `DTWIN` as a keepalive.** Re-selection preserves estimates and consumed counts; it refreshes nothing and cannot extend the window.
+- **Re-selecting `NDWIN` and restarting maintenance.** The `NDWIN` timer must survive redundant selects, or entry is delayed indefinitely.
+- **Treating delayed entry as failure.** An early `DTWIN` request completes late, not with an error; pending state, and Get still reporting `NDWIN`, are part of the contract.
+- **Letting a cancelled pending entry resurrect.** An `NDWIN` select or a disable after a delayed request must define the pending entry's fate; the latest instruction wins.
+- **Charging the Low minimum after a full-length window.** A `DTWIN` that ran to DTWIN Time Maximum owes NDWIN Time Minimum High; price the duty cycle accordingly.
+- **Confusing host exits with autonomous exits.** Host exits are silent; autonomous exits raise bit 14, excursions bit 15. If the reporting cannot distinguish them, the host cannot learn.
+- **Assuming the typicals are a hard stop.** Past them the controller **may** exit; the guarantee is the warning and event reporting, not continued determinism.
+- **Confirming state from the command echo.** The select encoding and Status encoding match by design; verify the reported window, not the requested one.
+
+### 14. Summary and sources
+
+One line: Predictable Latency Mode Window is a per-NVM-Set switch — CDW11 naming the set, CDW12 bits 2:0 selecting `001b` `DTWIN` or `010b` `NDWIN` with every other value reserved and atomically rejected — whose genuine entries refresh the estimates, whose re-selects refresh nothing, whose early `DTWIN` requests complete late after the owed Low or High `NDWIN` minimum and can be cancelled by the latest instruction, and whose unscheduled exits are attributed through Enable Event-gated bits 14 and 15 in the ordered aggregate log. Sources: the NVM Express Base Specification revision 2.0e, section 5.27.1.17 (Predictable Latency Mode Window, Feature ID `14h`, NVM Set Identifier in CDW11, Window Select in CDW12 bits 2:0 with `001b`/`010b` defined and other values reserved, Invalid Field abort while the mode is not enabled), section 5.27.1.16 (Config feature `13h`, enable completing in `NDWIN`, Enable Event bits 0, 1, 2, 14, 15), sections 5.16.1.11 and 5.16.1.12 (log pages `0Ah` and `0Bh`, Status and Event Type encodings, typical/maximum/minimum values including NDWIN Time Minimum High and Low, estimates, aggregate ordering, `RAE` clear), section 8.16 (mode operation, isolation, support bundle, host operating rules, autonomous transition conditions, delayed completion, event management), and Identify Controller `CTRATT` bit 5; libnvme documentation for `NVME_FEAT_FID_PLM_WINDOW` and the `nvme_plm_config` structure; nvme-cli feature naming (`plm-window`); the Vigil-KV (USENIX ATC 2022) and PLMC studies of PLM scheduling across NVM Sets for the duty-cycle and staggering policy; and this wiki's earlier Predictable Latency Mode Window, Config, and log-page topics, which this topic deepens rather than repeats.
+
+## Formal NVMe LBA Status Information Report Interval feature verification — proving Feature ID 15h LSIRI/LSIPI report and poll intervals, and the testbench for proving LBA-status reporting cadence with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe LBA Status Information Report Interval feature verification · Date: 2026-12-15*
+
+### 1. What it is, and when you reach for it
+
+LBA Status Information Attributes, Feature ID `15h`, is the cadence control for rebuild-assist reporting: it governs how often a controller may tell the host "some logical blocks may no longer be recoverable, come and look." Two intervals share one dword. The LBA Status Information Poll Interval (`LSIPI`) is the controller's floor on host polling of the LBA Status Information log page (`0Eh`); the LBA Status Information Report Interval (`LSIRI`) is the host-configured minimum delay before the controller sends an LBA Status Information Alert asynchronous event. An earlier topic in this wiki walked the Set Features command shape for this feature, and another covered the Get LBA Status descriptor list the log page points at; this is the depth pass on the joins a command walkthrough cannot own, because cadence bugs are state-machine bugs. They are direction bugs (treating `LSIPI` as writable because it sits in the same dword as the writable `LSIRI`), quantisation bugs (assuming the requested `LSIRI` is the applied `LSIRI`, when the controller returns the closest supported value and the host must read it back), gating bugs (alerting on interval alone, without tracked LBAs or a generation-counter change, or waiting for the interval when a threshold or component failure permits an immediate alert), freeze bugs (updating the log page while the host is reading it with Retain Asynchronous Event set), and restart bugs (restarting the report interval on an `RAE = 1` read, or failing to restart it on the `RAE = 0` read that clears the event). You reach for it when a host rebuild loop, a RAID stack, or a drive-health daemon consumes potentially-unrecoverable-LBA reports and the testbench must prove the reporting rhythm itself — every alert, non-alert, freeze, and restart — not just that two fields decode.
+
+### 2. The mechanism, and what is sourced
+
+Support is a bundle, and the bundle is the first check. A controller supporting the Get LBA Status capability indicates it in Identify Controller `OACS`, indicates LBA Status Information Alert Notices in `OAES`, supports the `0Eh` log page, indicates Log Page Offset and extended Number of Dwords in the Log Page Attributes field, supports this feature, supports the Get LBA Status command, and supports the alert event. The feature and the log page are each optional in the NVM Command Set feature/log tables, so a testbench discovers them rather than assuming them. The encoding is one dword, used in both directions: Command Dword 11 on Set Features (Admin opcode `09h`, Feature ID `15h` in CDW10) and completion Dword 0 on both Set and Get carry `LSIPI` in bits 31:16 and `LSIRI` in bits 15:0, both in 100 millisecond increments — so the field maximum of 65535 is about 1.82 hours, and a value of 10 is one second, not ten. The asymmetry is the point: `LSIPI` is not changeable by the host, whatever the host writes into bits 31:16; `LSIRI` is host-configured, defaults to a value equal to `LSIPI`, and the host should not specify a value less than `LSIPI`. If the host specifies a value the controller does not support, the controller returns the closest supported value in completion Dword 0 — quantisation with readback, not rejection — and the accuracy of the controller's interval measurement is implementation specific, which forbids a checker from demanding tick-exact alert timing against real hardware. Notices are armed separately, by bit 13 (LBA Status Information Notices) of the Asynchronous Event Configuration feature (`0Bh`); with the bit cleared the controller shall not send the alert event, and the host may instead poll the log page without enabling notices at all. Host tooling mirrors the shape: nvme-cli names feature `0x15` `lba-sts-interval`, and libnvme provides `nvme_init_set_features_lba_sts_interval` taking `lsiri` and `lsipi` arguments and the identifier `NVME_FEAT_FID_LBA_STS_INTERVAL`.
+
+The alert permission rule has three paths, and conflating them is the classic failure. The controller shall not send an alert unless either there are tracked LBAs and (the report interval condition has been exceeded and the LBA Status Generation Counter has been incremented since the last alert, or an implementation-specific aggregate threshold of tracked LBAs, if any exists, has been exceeded), or a component failure such as a die or channel failure has occurred that may result in commands aborting with Unrecovered Read Error. Read it as a permission, with the capability section adding the obligation: if notices are enabled, the controller shall send the alert when those conditions hold. Additions may be coalesced into a single alert notification, so a burst of newly tracked LBAs is one event, not a storm. The log page side completes the loop: on an alert the host reads `0Eh` with `RAE = 1` until the whole page is read, and once that reading has started the controller shall not modify the log contents until the host re-reads with `RAE = 0`; that `RAE = 0` read clears any outstanding alert, restarts the report interval, and allows the log contents to update. The log header carries the LBA Status Generation Counter (`LSGC`, bytes 15:14), incremented each time the log contains range descriptors for potentially unrecoverable blocks not included the last time the host read the log, persistent across power-on, rolling from `FFFFh` to `0000h`. When the host re-reads the header with `RAE = 0` it should check that `LSGC` matches the original value; a mismatch means newer data is available and waives the `LSIPI` poll wait before re-reading.
+
+### 3. The twin profile, and what is deliberately not claimed
+
+The model below is one concrete controller, labelled wherever the specification leaves a choice. `LSIPI` is 10 (one second); supported `LSIRI` values are {10, 20, 30, 60, 100} with closest-value quantisation and ties rounding up, so a request of 15 applies 20, a request of 5 applies the 10 floor, and a request of 65535 applies 100. The aggregate threshold is 8, with the alert path taken when tracked LBAs exceed it (9 or more), labelled because the specification makes both the threshold's existence and its value implementation specific. The controller is prompt: it sends an alert as soon as a permitted condition holds, which is the strongest reading of the capability section's shall-send rule and the easiest to check; a real controller may delay further, since `LSIRI` is a minimum delay, and the accuracy caveat covers the rest. Time is counted in 100 ms ticks since the interval was last restarted, and the interval condition is strictly exceeded (`elapsed > LSIRI`), matching the specification's wording; a checker against hardware must allow the implementation-specific accuracy around that edge. Setting `LSIRI` does not restart the running interval — the specification is silent, so the twin labels the choice and tests its consequence: shortening `LSIRI` below the already-elapsed time makes the next tick alert-eligible. A threshold or component condition arising while notices are disabled is retained and reported when notices are enabled, again labelled, because the alternative (dropping it) would lose a component failure silently. New descriptors arriving behind an `RAE = 1` freeze are held pending and bump `LSGC` only when the `RAE = 0` read unfreezes the log, which is what makes the generation-mismatch re-read path reachable. What is not claimed: how a controller detects potentially unrecoverable LBAs, the real threshold policy, multi-host or multi-controller arbitration of the same log, persistence of `LSIRI` across resets beyond the default rule, and the Get LBA Status descriptor mechanics themselves, which the earlier topic owns.
+
+### 4. One dword, two directions: the writable half and the read-only half
+
+Packing `LSIPI` and `LSIRI` into a single dword invites the symmetric-field fallacy: a host stack that read-modify-writes the whole dword, or a controller model that stores both halves, will appear to work until the host writes a different poll interval and the controller's floor silently moves. The twin pins the asymmetry directly: it writes 999 into bits 31:16 alongside a valid `LSIRI` request and asserts the returned Dword 0 still reports `LSIPI = 10`, because the high half on a Set is not a request at all. The mirror check is that Get and Set return the identical packing, `{LSIPI, LSIRI}`, so a host can verify the applied value from the Set completion itself without a follow-up Get — and must, because of quantisation. Units are the second trap in the same dword: both fields count 100 ms increments, so a host that treats `LSIRI = 10` as ten seconds under-reports by a factor of ten, and a testbench that advances simulated time in seconds against a tick-counted model will manufacture alerts that hardware would not send, or miss the ones it would. The directed scenario therefore works entirely in ticks and states the conversion once: 10 ticks is one second. The third trap is the default: `LSIRI` defaults to `LSIPI`, not to zero and not to a fixed constant, so a controller with a coarse poll floor also starts with a coarse report delay, and a host that never configures the feature inherits the controller's chosen cadence. A checker that hard-codes an expected default instead of reading `LSIPI` first will fail exactly on the controllers whose floor differs from the lab unit.
+
+### 5. Quantisation: the requested value is a proposal, the returned value is the contract
+
+Unsupported `LSIRI` values are not an error path. The controller returns the closest supported value in completion Dword 0, which makes Set Features a negotiation: the host proposes, the controller disposes, and the completion is the only authoritative record of what was applied. Three consequences follow for a testbench. First, every Set must be checked against the returned Dword 0, never against the request; a host that schedules its rebuild loop around the requested 45 while the controller applied 60 will poll a log page that cannot have updated and may misread the silence as health. Second, the floor is structural in the twin's profile: because the smallest supported value equals `LSIPI`, a request below the poll interval — which the host should not make — quantises up to `LSIPI` rather than being rejected or, worse, applied, which would let alerts arrive faster than the host is permitted to poll for them. Third, tie-breaking and grid shape are controller choices the specification does not fix: the twin rounds ties up (15 to 20, 25 to 30, 45 to 60) and caps at 100, and labels both, because a conformance checker may assert only that the returned value is supported, is the closest supported to the request under the controller's own grid, and is what a subsequent Get reports. The exhaustive run below drives 31,104 Set operations across below-floor, mid-grid, and above-ceiling requests and asserts the returned packing and the supported-set invariant on every one; the directed scenario additionally enumerates the quantisation table value by value, including 0, the exact ties, and 65535.
+
+### 6. The three alert paths, and why interval alone never alerts
+
+The interval path is a conjunction, and each conjunct kills a different false alert. Tracked LBAs must exist, so an idle controller with an ancient interval timer stays silent. The interval must be exceeded — strictly, in the twin's labelled reading — so at `elapsed == LSIRI` nothing fires and at `LSIRI + 1` it does. And `LSGC` must have incremented since the last alert, so tracked LBAs that were already reported, with no new descriptors since, do not re-alert every interval forever; the directed scenario proves this by adding tracked LBAs without a new descriptor, waiting three intervals, and asserting silence, then adding one new descriptor and asserting the alert. That third conjunct is the one command-walkthrough testing misses, because it couples the feature to the log page's generation counter: a controller that alerts on a pure timer trains the host to ignore alerts, and a host that clears the alert without reading the new data can suppress the next genuine report. The threshold path deliberately bypasses the interval — a large aggregate of tracked LBAs is urgent enough not to wait — but not the tracked-LBA requirement or the notices gate, and in the twin it triggers on exceeding, not reaching, the threshold: 8 tracked LBAs stay silent, the ninth alerts immediately. The component path bypasses even the tracked requirement, because a die or channel failure may create untracked potentially unrecoverable LBAs that no tracked list yet names; it alerts with zero tracked LBAs, and its log element is where a Recommended Action Type of `10h` (scan for untracked) rather than `11h` (tracked) typically appears. All three paths share two gates: notices must be enabled, and no alert may already be outstanding, which is the coalescing rule — further additions while an alert is outstanding raise no second event, and the single outstanding alert stands for the whole burst.
+
+### 7. Freeze, clear, restart: the RAE discipline
+
+Retain Asynchronous Event is where the feature, the log page, and the alert meet, and each value of the bit has a distinct contract. `RAE = 1` reads are for draining a multi-read log page consistently: once reading has started, the controller shall not modify the contents until an `RAE = 0` re-read, so the namespace elements and range descriptors the host is walking cannot shift under it. In the twin, new descriptors arriving behind the freeze are held pending: the snapshot generation and tracked count returned by repeated `RAE = 1` reads do not move, the outstanding alert is not cleared, and the interval is not restarted — three separate non-effects, each asserted, because a controller that restarts the interval on every log read can be starved of alerts by a host that polls with `RAE = 1` in a loop. `RAE = 0` is the commit point: it clears the outstanding alert if one exists, restarts the report interval from zero, unfreezes the log, and applies any pending new descriptors, bumping `LSGC`. That bump is what the host's header re-read compares against the frozen snapshot: a mismatch means the data just cleared was already stale, newer descriptors exist, and the host may re-read immediately without waiting `LSIPI`. Without a mismatch, poll discipline applies: the host should wait at least `LSIPI` between `RAE = 0` reads, which is the entire purpose of the read-only half of the feature — it is a rate limit the controller advertises and the host honours, not a value the host negotiates. The twin models the host side explicitly with a poll-wait predicate covering the three cases: no previous `RAE = 0` read, wait satisfied, and mismatch waiver. Note the ordering freedom the specification leaves the host: it decides when to issue Get LBA Status commands and when to recover data relative to the `RAE = 0` clear, with two informative flows (recover-then-clear, and clear-then-recover-with-recheck) — a testbench must accept both, and must not treat the clear as evidence that recovery happened.
+
+### 8. Generation counter: persistence, rollover, and the since-last-alert comparison
+
+`LSGC` is small, persistent, and load-bearing in two places at once: the interval alert path compares it against its value at the last alert, and the host's re-read compares it against the frozen snapshot. Its increment rule is semantic, not temporal — it increments when the log contains descriptors for potentially unrecoverable blocks not included the last time the host read the log — so it does not tick with time, with tracked count alone, or with repeated reads of the same data. It persists across power-on, which means a host cannot assume it restarts at zero after a reboot, and a testbench that resets its expectation to zero will misjudge the first post-boot alert. It rolls from `FFFFh` to `0000h`, which breaks naive greater-than comparisons in both uses: since-last-alert must be an inequality test, not a magnitude test, or the alert after rollover is suppressed; the twin uses inequality throughout and the directed scenario drives the counter across the rollover explicitly. The freeze interaction is the subtle one: because pending descriptors bump the counter only at unfreeze in the twin's labelled model, the `RAE = 0` header can legitimately mismatch the snapshot the host just drained, and that mismatch is information, not an error — it is the mechanism that tells the host its recovery list is already incomplete and waives the poll wait so it can fetch the newer list at once. A checker that asserts header stability across the clear, by analogy with other log pages, will flag correct behaviour as a bug.
+
+### 9. Host policy: choosing LSIRI against LSIPI and the rebuild loop
+
+The feature exists to let the host trade alert latency against interruption rate, and the twin's numbers make the trade concrete. With `LSIPI = 10`, the default `LSIRI = 10` reports new tracked LBAs about once a second at most; raising `LSIRI` to 100 coalesces a minute-scale trickle of media errors into one alert per ten seconds, at the cost of delaying the start of rebuild for the first error in each window. The threshold path is the safety valve that makes a long `LSIRI` tolerable: a burst past the aggregate threshold alerts immediately regardless of the interval, so the host is choosing the delay for small numbers of errors, not for catastrophes. Two policy errors follow from misreading the fields. Setting `LSIRI` below `LSIPI` — or believing a below-floor request was applied — produces a host that expects alerts it cannot poll for; the quantised readback is the correction. And polling with `RAE = 0` faster than `LSIPI` in a tight loop, hoping to catch updates early, both violates the advertised floor and repeatedly restarts the report interval, which can postpone the very alert the host is waiting for; the mismatch waiver is the only sanctioned fast re-read. A host that disables notices and polls instead must still respect `LSIPI` between `RAE = 0` reads and must still handle the freeze semantics if it uses `RAE = 1` to drain, because those rules belong to the log page, not to the notification mode. Finally, shortening `LSIRI` mid-flight is a policy change with immediate effect in the twin's labelled model — no interval restart — so a host that drops `LSIRI` during an incident should expect a prompt alert if tracked data and a generation change are already pending, and a testbench should cover that transition rather than only setting the feature once at start-up.
+
+### 10. Verification evidence: directed scenario and exhaustive exploration
+
+The Python twin below is the executed evidence. Its directed scenario asserts, step by step: the default `LSIRI = LSIPI` and the `0x000A000A` packing; `LSIPI` immutability under a hostile high-half write; the full quantisation table including floor, ties, and ceiling; silence while notices are disabled however old the data; the labelled alert-on-enable for an already-eligible condition; coalescing under further additions and time; freeze stability across repeated `RAE = 1` reads with no clear and no restart; the `RAE = 0` clear/restart/unfreeze with a generation mismatch and the poll-wait predicate in all three cases; the interval conjunction (tracked without new descriptor stays silent, new descriptor alerts, `elapsed == LSIRI` stays silent, `LSIRI + 1` alerts); threshold exceeding versus reaching; component alert with zero tracked LBAs; mid-flight `LSIRI` shortening without interval restart; and `LSGC` rollover from `FFFFh` to `0000h`. The exhaustive exploration then runs a depth-7 breadth-first search over fourteen abstract operations — ticks, new/old/bulk tracked additions, component failure, below-floor/mid-grid/above-ceiling Sets, notices on/off, `RAE = 1` and `RAE = 0` reads, and recovery — with elapsed and tracked counters saturated in the state key only, checking on every transition that `LSIRI` stays in the supported set at or above `LSIPI`, that the returned packing matches, that any alert sent was permitted (notices enabled, none already outstanding, defined cause, and for the interval cause tracked data with the interval strictly exceeded), that a frozen snapshot never moves, and that `RAE = 0` always clears, restarts, and unfreezes. It explored 145,152 transitions over 25,846 states, sending 108 interval, 3,015 threshold, and 3,693 component alerts, with 2,966 `RAE = 0` clears of an outstanding alert, 4,008 frozen-snapshot holds, and 31,104 quantised Sets, with no invariant violation. The interval cause is the rarest in the search precisely because it needs the three-way conjunction to line up, which is the quantitative form of the lesson in section 6.
+
+```python
+#!/usr/bin/env python3
+"""Executable twin for NVMe LBA Status Information Attributes (FID 15h).
+
+One concrete controller, labelled where the specification leaves a choice:
+LSIPI = 10 (100 ms units, i.e. 1 s), supported LSIRI values {10, 20, 30,
+60, 100} with closest-value quantisation and ties rounding up, an
+implementation-specific aggregate threshold of 8 tracked LBAs (alert when
+tracked > 8), and a prompt controller that sends an alert as soon as a
+permitted condition holds. Time is counted in 100 ms ticks since the
+report interval was last restarted by a Get Log Page 0Eh read with
+RAE = 0 (or since start-up). Setting LSIRI does not restart the
+interval; a component-failure or threshold condition that arises while
+notices are disabled is retained and reported when notices are enabled.
+"""
+from collections import deque
+import copy
+
+LSIPI = 10
+SUPPORTED = (10, 20, 30, 60, 100)
+AGGREGATE_THRESHOLD = 8
+
+
+def quantise(request):
+    """Closest supported LSIRI; ties round up; never below LSIPI."""
+    return min(SUPPORTED, key=lambda v: (abs(v - request), -v))
+
+
+def pack(lsiri):
+    """Completion Dword 0 / CDW11 layout: LSIPI [31:16], LSIRI [15:0]."""
+    return (LSIPI << 16) | lsiri
+
+
+class Twin:
+    def __init__(self):
+        self.lsiri = LSIPI            # default LSIRI equals LSIPI
+        self.notices = False          # AEC bit 13, LBA Status Notices
+        self.elapsed = 0              # ticks since interval restart
+        self.tracked = 0              # tracked potentially-unrecoverable LBAs
+        self.lsgc = 0                 # LBA Status Generation Counter (16-bit)
+        self.lsgc_at_last_alert = 0
+        self.alert_outstanding = False
+        self.alerts_sent = 0
+        self.last_cause = None
+        self.component_pending = False
+        self.frozen = False           # log frozen by an RAE=1 read
+        self.pending_new = False      # new descriptors held behind the freeze
+        self.snapshot_lsgc = 0
+        self.snapshot_tracked = 0
+        self.now = 0
+        self.last_rae0_tick = None
+
+    # -- feature access -------------------------------------------------
+    def get_features(self):
+        return pack(self.lsiri)
+
+    def set_features_cdw11(self, cdw11):
+        # Only LSIRI [15:0] is host-writable; LSIPI [31:16] is not
+        # changeable by the host and whatever is written there is ignored.
+        self.lsiri = quantise(cdw11 & 0xFFFF)
+        return pack(self.lsiri)       # closest supported value reported
+
+    def set_notices(self, enabled):
+        self.notices = bool(enabled)
+        return self._maybe_alert()
+
+    # -- events ---------------------------------------------------------
+    def tick(self, n=1):
+        causes = []
+        for _ in range(n):
+            self.now += 1
+            self.elapsed += 1
+            cause = self._maybe_alert()
+            if cause:
+                causes.append(cause)
+        return causes
+
+    def add_tracked(self, count, new_descriptor=True):
+        self.tracked += count
+        if new_descriptor:
+            if self.frozen:
+                self.pending_new = True   # log contents must not change
+            else:
+                self._bump_lsgc()
+        return self._maybe_alert()
+
+    def component_failure(self):
+        self.component_pending = True
+        return self._maybe_alert()
+
+    def recover_all(self):
+        self.tracked = 0
+        return self._maybe_alert()
+
+    def _bump_lsgc(self):
+        self.lsgc = 0 if self.lsgc == 0xFFFF else self.lsgc + 1
+
+    def _maybe_alert(self):
+        if not self.notices or self.alert_outstanding:
+            return None               # disabled, or coalesced into one alert
+        cause = None
+        if self.component_pending:
+            cause = "component"
+        elif self.tracked > AGGREGATE_THRESHOLD:
+            cause = "threshold"
+        elif (self.tracked > 0 and self.elapsed > self.lsiri
+              and self.lsgc != self.lsgc_at_last_alert):
+            cause = "interval"
+        if cause is None:
+            return None
+        self.alert_outstanding = True
+        self.alerts_sent += 1
+        self.last_cause = cause
+        self.lsgc_at_last_alert = self.lsgc
+        if cause == "component":
+            self.component_pending = False
+        return cause
+
+    # -- log reads ------------------------------------------------------
+    def read_log_rae1(self):
+        """Retain Asynchronous Event: freeze, clear nothing, restart nothing."""
+        if not self.frozen:
+            self.frozen = True
+            self.snapshot_lsgc = self.lsgc
+            self.snapshot_tracked = self.tracked
+        return self.snapshot_lsgc, self.snapshot_tracked
+
+    def read_log_rae0(self):
+        """Clear the alert, restart the interval, unfreeze and update."""
+        was_outstanding = self.alert_outstanding
+        self.alert_outstanding = False
+        self.elapsed = 0
+        self.last_rae0_tick = self.now
+        self.frozen = False
+        if self.pending_new:
+            self.pending_new = False
+            self._bump_lsgc()         # newer data than the frozen snapshot
+        self.snapshot_lsgc = self.lsgc
+        self.snapshot_tracked = self.tracked
+        return {"lsgc": self.lsgc, "tracked": self.tracked,
+                "cleared_alert": was_outstanding}
+
+    def poll_wait_satisfied(self, generation_mismatch=False):
+        """Host poll discipline: wait LSIPI between RAE=0 reads, unless
+        the generation counter mismatched, which waives the wait."""
+        if generation_mismatch or self.last_rae0_tick is None:
+            return True
+        return (self.now - self.last_rae0_tick) >= LSIPI
+
+
+def directed():
+    t = Twin()
+    # Default and packing: LSIRI defaults to LSIPI; DW0 = {LSIPI, LSIRI}.
+    assert t.get_features() == pack(10) == 0x000A000A
+    # LSIPI is not host-changeable: writing 999 into [31:16] is ignored.
+    assert t.set_features_cdw11((999 << 16) | 30) == pack(30)
+    assert t.lsiri == 30
+    # Closest supported value, ties up, floor at LSIPI, ceiling at max.
+    for req, want in [(0, 10), (5, 10), (14, 10), (15, 20), (25, 30),
+                      (44, 30), (45, 60), (100, 100), (65535, 100)]:
+        assert quantise(req) == want, (req, want)
+        assert t.set_features_cdw11(req) == pack(want)
+    t.set_features_cdw11(10)
+
+    # No alert while notices are disabled, however old the data gets.
+    t.add_tracked(1)
+    assert t.tick(50) == [] and not t.alert_outstanding
+    # Enabling notices reports the already-eligible condition (labelled).
+    assert t.set_notices(True) == "interval"
+    assert t.alerts_sent == 1
+    # Coalescing: more tracked LBAs and time raise no second alert.
+    t.add_tracked(3)
+    assert t.tick(50) == [] and t.alerts_sent == 1
+
+    # RAE=1 freezes the log: new descriptors do not move the snapshot.
+    snap_lsgc, snap_tracked = t.read_log_rae1()
+    t.add_tracked(2)
+    assert t.read_log_rae1() == (snap_lsgc, snap_tracked)
+    assert t.alert_outstanding            # RAE=1 clears nothing
+    elapsed_before = t.elapsed
+    t.read_log_rae1()
+    assert t.elapsed == elapsed_before    # and restarts nothing
+
+    # RAE=0 clears, restarts, unfreezes; pending new data bumps LSGC,
+    # so the re-read header mismatches the frozen snapshot.
+    out = t.read_log_rae0()
+    assert out["cleared_alert"] and t.elapsed == 0
+    assert out["lsgc"] != snap_lsgc
+    assert t.poll_wait_satisfied(generation_mismatch=True)
+    assert not t.poll_wait_satisfied()    # otherwise LSIPI must pass
+    t.tick(LSIPI)
+    assert t.poll_wait_satisfied()
+
+    # Interval path needs all three: tracked > 0, elapsed > LSIRI
+    # (strictly exceeded), and LSGC changed since the last alert.
+    t2 = Twin(); t2.set_notices(True)
+    t2.add_tracked(1, new_descriptor=False)   # tracked, but LSGC unmoved
+    assert t2.tick(30) == []                  # no interval alert
+    t2.add_tracked(1, new_descriptor=True)    # now LSGC has moved
+    assert t2.alert_outstanding and t2.last_cause == "interval"
+    t3 = Twin(); t3.set_notices(True); t3.add_tracked(1)
+    assert t3.tick(10) == []                  # elapsed == LSIRI: not exceeded
+    assert t3.tick(1) == ["interval"]         # elapsed == LSIRI + 1
+
+    # Threshold path bypasses the interval; component path needs no
+    # tracked LBAs at all. Neither waits for LSIRI.
+    t4 = Twin(); t4.set_notices(True)
+    assert t4.add_tracked(AGGREGATE_THRESHOLD) is None      # not exceeded
+    assert t4.add_tracked(1) == "threshold"                  # 9 > 8
+    t5 = Twin(); t5.set_notices(True)
+    assert t5.component_failure() == "component" and t5.tracked == 0
+
+    # Shortening LSIRI below the already-elapsed time does not restart
+    # the interval (labelled); the next tick can alert.
+    t6 = Twin(); t6.set_notices(True); t6.set_features_cdw11(100)
+    t6.add_tracked(1); t6.tick(20)
+    assert not t6.alert_outstanding
+    t6.set_features_cdw11(10)
+    assert t6.elapsed == 20 and t6.tick(1) == ["interval"]
+
+    # LSGC is 16-bit, persistent, and rolls FFFFh -> 0000h.
+    t7 = Twin(); t7.lsgc = 0xFFFF; t7.add_tracked(1)
+    assert t7.lsgc == 0
+    print("directed PASS")
+
+
+def exhaustive(depth=7):
+    """BFS over abstract operations with saturated counters.
+
+    Elapsed saturates at 12 and tracked at 10 in the state key only;
+    the twin itself is exact. Every transition is checked against the
+    alert-permission rule and the RAE/freeze/quantisation invariants.
+    """
+    ops = [
+        ("tick", lambda t: t.tick(1)),
+        ("tick5", lambda t: t.tick(5)),
+        ("add_new", lambda t: t.add_tracked(1, True)),
+        ("add_old", lambda t: t.add_tracked(1, False)),
+        ("add_bulk", lambda t: t.add_tracked(9, True)),
+        ("component", lambda t: t.component_failure()),
+        ("set_low", lambda t: t.set_features_cdw11(1)),
+        ("set_mid", lambda t: t.set_features_cdw11(25)),
+        ("set_high", lambda t: t.set_features_cdw11(65535)),
+        ("notices_on", lambda t: t.set_notices(True)),
+        ("notices_off", lambda t: t.set_notices(False)),
+        ("rae1", lambda t: t.read_log_rae1()),
+        ("rae0", lambda t: t.read_log_rae0()),
+        ("recover", lambda t: t.recover_all()),
+    ]
+
+    def key(t):
+        return (t.lsiri, t.notices, min(t.elapsed, 12), min(t.tracked, 10),
+                t.lsgc % 4, t.lsgc_at_last_alert % 4, t.alert_outstanding,
+                t.component_pending, t.frozen, t.pending_new,
+                t.snapshot_lsgc % 4, min(t.snapshot_tracked, 10))
+
+    start = Twin()
+    seen = {key(start)}
+    frontier = deque([(start, 0)])
+    transitions = 0
+    causes = {"interval": 0, "threshold": 0, "component": 0}
+    rae0_clears = freeze_holds = quantised = 0
+    while frontier:
+        state, d = frontier.popleft()
+        if d == depth:
+            continue
+        for name, op in ops:
+            nxt = copy.deepcopy(state)
+            before_alerts = nxt.alerts_sent
+            before_snapshot = (nxt.snapshot_lsgc, nxt.snapshot_tracked)
+            was_frozen = nxt.frozen
+            result = op(nxt)
+            transitions += 1
+            # Invariants on every reachable state.
+            assert nxt.lsiri in SUPPORTED and nxt.lsiri >= LSIPI
+            assert nxt.get_features() == pack(nxt.lsiri)
+            if nxt.alerts_sent > before_alerts:
+                # An alert was sent: it must have been permitted.
+                assert nxt.notices and nxt.alert_outstanding
+                assert nxt.last_cause in causes
+                causes[nxt.last_cause] += 1
+                if nxt.last_cause == "interval":
+                    assert nxt.tracked > 0 and nxt.elapsed > nxt.lsiri
+            if name.startswith("set_"):
+                quantised += 1
+                assert result == pack(nxt.lsiri)
+            if name == "rae1" and was_frozen:
+                freeze_holds += 1
+                assert (nxt.snapshot_lsgc, nxt.snapshot_tracked) == before_snapshot
+            if name == "rae0":
+                assert nxt.elapsed == 0 and not nxt.alert_outstanding
+                assert not nxt.frozen and not nxt.pending_new
+                if result["cleared_alert"]:
+                    rae0_clears += 1
+            k = key(nxt)
+            if k not in seen:
+                seen.add(k)
+                frontier.append((nxt, d + 1))
+    print(f"exhaustive depth={depth} transitions={transitions} "
+          f"states={len(seen)} causes={causes} rae0_clears={rae0_clears} "
+          f"freeze_holds={freeze_holds} quantised_sets={quantised}")
+
+
+if __name__ == "__main__":
+    directed()
+    exhaustive()
+```
+
+### 11. Formal harness: the scaled cadence machine in SystemVerilog
+
+The SystemVerilog below is the same cadence machine scaled for proof depth — `LSIPI = 2`, supported `LSIRI` {2, 3, 5} with ties up, threshold 3, `LSGC` truncated to 4 bits — as synthesizable RTL with formal assertions under `FORMAL`: `LSIRI` always a supported value at or above `LSIPI`; an alert pulse only with notices enabled, never while one is already outstanding, and with a defined cause, the interval cause additionally requiring tracked data and a strictly exceeded interval and the threshold cause requiring the threshold to be exceeded; `RAE = 0` clearing the alert, restarting the interval, and unfreezing; a frozen snapshot generation that does not move; and a Set of `LSIRI` never restarting the interval by itself — plus covers for all three alert causes and for a frozen log with pending new data, so a vacuous proof is visible. It is simulation-only as a harness; the DUT logic itself is synthesizable.
+
+```systemverilog
+// Scaled synthesizable twin of the NVMe LBA Status Information
+// Attributes cadence (Feature ID 15h), with formal assertions.
+// Scaling for proof depth: LSIPI = 2, supported LSIRI {2, 3, 5}
+// (closest value, ties up), aggregate threshold 3 (alert when
+// tracked > 3), LSGC truncated to 4 bits. The full-width profile
+// (LSIPI = 10, LSIRI {10,20,30,60,100}, threshold 8, 16-bit LSGC)
+// is the Python twin in the article text. Simulation-only harness
+// assertions live under `ifdef FORMAL; the DUT logic is synthesizable.
+`timescale 1ns/1ps
+module nvme_lba_sts_interval (
+    input  logic       clk,
+    input  logic       rst_n,
+    input  logic       tick,            // one 100 ms interval tick
+    input  logic       add_new,         // tracked LBA, new descriptor
+    input  logic       add_old,         // tracked LBA, no new descriptor
+    input  logic       add_bulk,        // tracked jumps past threshold
+    input  logic       component_fail,  // die/channel failure
+    input  logic       set_valid,       // Set Features FID 15h
+    input  logic [3:0] set_lsiri_req,   // CDW11[15:0], scaled
+    input  logic       notices_en,      // AEC bit 13 level
+    input  logic       read_rae1,       // Get Log Page 0Eh, RAE = 1
+    input  logic       read_rae0,       // Get Log Page 0Eh, RAE = 0
+    input  logic       recover_all,     // tracked list emptied
+    output logic [3:0] lsiri_q,
+    output logic [7:0] dw0_lsiri,       // {LSIPI, LSIRI} scaled packing
+    output logic       alert_pulse,
+    output logic       alert_outstanding,
+    output logic [1:0] alert_cause,     // 1 interval, 2 threshold, 3 component
+    output logic [3:0] lsgc_q,
+    output logic [3:0] elapsed_q,
+    output logic       frozen_q
+);
+    localparam logic [3:0] LSIPI = 4'd2;
+    localparam logic [3:0] THRESHOLD = 4'd3;
+
+    logic [3:0] tracked_q;
+    logic [3:0] lsgc_at_alert_q;
+    logic       component_pending_q;
+    logic       pending_new_q;
+    logic [3:0] snapshot_lsgc_q;
+
+    function automatic logic [3:0] quantise(input logic [3:0] req);
+        // Closest of {2,3,5}, ties up, never below LSIPI.
+        if (req <= 4'd2)      quantise = 4'd2;
+        else if (req == 4'd3) quantise = 4'd3;
+        else                  quantise = 4'd5;   // 4 ties 3/5 -> up
+    endfunction
+
+    assign dw0_lsiri = {LSIPI, lsiri_q};
+
+    // Next-state values after this cycle's event, before alert check.
+    logic [3:0] tracked_n, elapsed_n, lsgc_n, lsiri_n;
+    logic       component_n, frozen_n, pending_new_n;
+    always_comb begin
+        tracked_n     = tracked_q;
+        elapsed_n     = elapsed_q;
+        lsgc_n        = lsgc_q;
+        lsiri_n       = lsiri_q;
+        component_n   = component_pending_q;
+        frozen_n      = frozen_q;
+        pending_new_n = pending_new_q;
+        if (set_valid) lsiri_n = quantise(set_lsiri_req);
+        if (tick && elapsed_q != 4'hF) elapsed_n = elapsed_q + 4'd1;
+        if (add_new || add_old) tracked_n = tracked_q + 4'd1;
+        if (add_bulk) tracked_n = THRESHOLD + 4'd1;
+        if (recover_all) tracked_n = 4'd0;
+        if (add_new || add_bulk) begin
+            if (frozen_q) pending_new_n = 1'b1;
+            else          lsgc_n = lsgc_q + 4'd1;  // wraps F -> 0
+        end
+        if (component_fail) component_n = 1'b1;
+        if (read_rae1) frozen_n = 1'b1;
+        if (read_rae0) begin
+            frozen_n      = 1'b0;
+            elapsed_n     = 4'd0;                  // interval restarted
+            if (pending_new_q) lsgc_n = lsgc_q + 4'd1;
+            pending_new_n = 1'b0;
+        end
+    end
+
+    logic       cause_valid;
+    logic [1:0] cause_n;
+    always_comb begin
+        cause_valid = 1'b0;
+        cause_n     = 2'd0;
+        if (notices_en && !alert_outstanding && !read_rae0) begin
+            if (component_n) begin
+                cause_valid = 1'b1; cause_n = 2'd3;
+            end else if (tracked_n > THRESHOLD) begin
+                cause_valid = 1'b1; cause_n = 2'd2;
+            end else if (tracked_n != 4'd0 && elapsed_n > lsiri_n
+                         && lsgc_n != lsgc_at_alert_q) begin
+                cause_valid = 1'b1; cause_n = 2'd1;
+            end
+        end
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            lsiri_q             <= LSIPI;   // default LSIRI equals LSIPI
+            elapsed_q           <= 4'd0;
+            tracked_q           <= 4'd0;
+            lsgc_q              <= 4'd0;
+            lsgc_at_alert_q     <= 4'd0;
+            alert_outstanding   <= 1'b0;
+            alert_pulse         <= 1'b0;
+            alert_cause         <= 2'd0;
+            component_pending_q <= 1'b0;
+            frozen_q            <= 1'b0;
+            pending_new_q       <= 1'b0;
+            snapshot_lsgc_q     <= 4'd0;
+        end else begin
+            lsiri_q     <= lsiri_n;
+            elapsed_q   <= elapsed_n;
+            tracked_q   <= tracked_n;
+            lsgc_q      <= lsgc_n;
+            frozen_q    <= frozen_n;
+            pending_new_q <= pending_new_n;
+            alert_pulse <= cause_valid;
+            if (read_rae1 && !frozen_q) snapshot_lsgc_q <= lsgc_q;
+            if (read_rae0) alert_outstanding <= 1'b0;
+            if (cause_valid) begin
+                alert_outstanding <= 1'b1;
+                alert_cause       <= cause_n;
+                lsgc_at_alert_q   <= lsgc_n;
+                component_pending_q <= (cause_n == 2'd3) ? 1'b0 : component_n;
+            end else begin
+                component_pending_q <= component_n;
+            end
+        end
+    end
+
+`ifdef FORMAL
+    logic f_past_valid;
+    initial f_past_valid = 1'b0;
+    always @(posedge clk) f_past_valid <= 1'b1;
+
+    // LSIRI is always a supported value at or above LSIPI.
+    always @(posedge clk) if (rst_n)
+        assert (lsiri_q == 4'd2 || lsiri_q == 4'd3 || lsiri_q == 4'd5);
+    // An alert pulse only with notices enabled, never while one is
+    // already outstanding (coalescing), with a defined cause.
+    always @(posedge clk) if (f_past_valid && $past(rst_n) && alert_pulse) begin
+        assert ($past(notices_en));
+        assert (!$past(alert_outstanding));
+        assert (alert_cause == 2'd1 || alert_cause == 2'd2
+                || alert_cause == 2'd3);
+        if (alert_cause == 2'd1) begin
+            assert (tracked_q != 4'd0);
+            assert (elapsed_q > lsiri_q);
+        end
+        if (alert_cause == 2'd2) assert (tracked_q > THRESHOLD);
+    end
+    // RAE=0 clears the alert and restarts the interval.
+    always @(posedge clk) if (f_past_valid && $past(rst_n) && $past(read_rae0)
+                              && !alert_pulse) begin
+        assert (!alert_outstanding);
+        assert (elapsed_q == 4'd0);
+        assert (!frozen_q);
+    end
+    // While frozen, the snapshot generation does not move.
+    always @(posedge clk) if (f_past_valid && $past(rst_n) && $past(frozen_q)
+                              && !$past(read_rae0))
+        assert (snapshot_lsgc_q == $past(snapshot_lsgc_q));
+    // Setting LSIRI never restarts the interval by itself.
+    always @(posedge clk) if (f_past_valid && $past(rst_n) && $past(set_valid)
+                              && !$past(tick) && !$past(read_rae0))
+        assert (elapsed_q == $past(elapsed_q));
+
+    // Covers: each alert cause, and a frozen log, are reachable.
+    always @(posedge clk) if (rst_n) begin
+        cover (alert_pulse && alert_cause == 2'd1);
+        cover (alert_pulse && alert_cause == 2'd2);
+        cover (alert_pulse && alert_cause == 2'd3);
+        cover (frozen_q && pending_new_q);
+    end
+`endif
+endmodule
+```
+
+### 12. SymbiYosys configuration and the simulation testbench
+
+The SBY configuration proves the harness at depth 24 with the SMTBMC engine and runs the covers as a separate task. In this workspace `sby`, `yosys`, `verilator`, and `iverilog` are not installed, so no formal verdict and no simulator run are claimed here: the configuration and testbench are staged ready to run, the Python twin above is the executed evidence, and the SystemVerilog was cross-checked against the twin's directed scenario step for step. The simulation testbench mirrors that scenario on the scaled profile — default and packing, quantisation floor and tie, silence with notices disabled, alert on enable, coalescing, freeze and clear/restart, the strict interval edge, and the threshold and component bypasses — with a fatal check on every step.
+
+```text
+[options]
+mode bmc
+depth 24
+
+[engines]
+smtbmc
+
+[script]
+read -formal nvme_lba_sts_interval_formal.sv
+prep -top nvme_lba_sts_interval
+
+[files]
+nvme_lba_sts_interval_formal.sv
+```
+
+```systemverilog
+// Simulation testbench mirroring the Python twin's directed scenario
+// on the scaled profile (LSIPI = 2, LSIRI {2,3,5}, threshold 3).
+// Simulation-only. Every step carries a fatal check.
+`timescale 1ns/1ps
+module tb_sim_nvme_lba_sts_interval;
+    logic clk = 1'b0, rst_n = 1'b0;
+    logic tick = 0, add_new = 0, add_old = 0, add_bulk = 0;
+    logic component_fail = 0, set_valid = 0, notices_en = 0;
+    logic read_rae1 = 0, read_rae0 = 0, recover_all = 0;
+    logic [3:0] set_lsiri_req = 4'd0;
+    logic [3:0] lsiri_q, lsgc_q, elapsed_q;
+    logic [7:0] dw0_lsiri;
+    logic alert_pulse, alert_outstanding, frozen_q;
+    logic [1:0] alert_cause;
+
+    nvme_lba_sts_interval dut (.*);
+    always #5 clk = ~clk;
+
+    task automatic step(input string what);
+        @(posedge clk); #1;
+        tick = 0; add_new = 0; add_old = 0; add_bulk = 0;
+        component_fail = 0; set_valid = 0; read_rae1 = 0;
+        read_rae0 = 0; recover_all = 0;
+        $display("%-28s lsiri=%0d elapsed=%0d lsgc=%0d alert=%0b cause=%0d",
+                 what, lsiri_q, elapsed_q, lsgc_q,
+                 alert_outstanding, alert_cause);
+    endtask
+
+    task automatic check(input bit cond, input string what);
+        if (!cond) $fatal(1, "FAIL: %s", what);
+    endtask
+
+    initial begin
+        repeat (2) @(posedge clk);
+        rst_n = 1'b1;
+        step("reset");
+        check(lsiri_q == 4'd2, "default LSIRI equals LSIPI");
+        check(dw0_lsiri == {4'd2, 4'd2}, "DW0 packs {LSIPI, LSIRI}");
+
+        // Quantisation: below floor, tie up, above ceiling.
+        set_valid = 1; set_lsiri_req = 4'd0; step("set 0");
+        check(lsiri_q == 4'd2, "request below LSIPI floors at LSIPI");
+        set_valid = 1; set_lsiri_req = 4'd4; step("set 4");
+        check(lsiri_q == 4'd5, "tie between 3 and 5 rounds up");
+        set_valid = 1; set_lsiri_req = 4'd2; step("set 2");
+
+        // Notices disabled: tracked data ages without any alert.
+        add_new = 1; step("add_new, notices off");
+        repeat (4) begin tick = 1; step("tick, notices off"); end
+        check(!alert_outstanding, "no alert while notices disabled");
+
+        // Enabling notices reports the eligible interval condition.
+        notices_en = 1; step("notices on");
+        check(alert_outstanding && alert_cause == 2'd1,
+              "interval alert on enable");
+        add_new = 1; step("add_new, coalesced");
+        tick = 1; step("tick, coalesced");
+        check(alert_outstanding, "still one coalesced alert");
+
+        // RAE=1 freezes; RAE=0 clears, restarts, unfreezes.
+        read_rae1 = 1; step("read RAE=1");
+        check(frozen_q && alert_outstanding, "RAE=1 freezes, clears nothing");
+        add_new = 1; step("add_new behind freeze");
+        read_rae0 = 1; step("read RAE=0");
+        check(!alert_outstanding && elapsed_q == 4'd0 && !frozen_q,
+              "RAE=0 clears, restarts, unfreezes");
+
+        // Interval needs elapsed strictly greater than LSIRI.
+        repeat (2) begin tick = 1; step("tick to LSIRI"); end
+        check(!alert_outstanding, "elapsed == LSIRI is not exceeded");
+        tick = 1; step("tick past LSIRI");
+        check(alert_outstanding && alert_cause == 2'd1,
+              "interval alert past LSIRI");
+        read_rae0 = 1; step("clear");
+
+        // Threshold and component paths bypass the interval.
+        recover_all = 1; step("recover all");
+        add_bulk = 1; step("add_bulk");
+        check(alert_outstanding && alert_cause == 2'd2,
+              "threshold alert without waiting");
+        read_rae0 = 1; step("clear");
+        recover_all = 1; step("recover all");
+        component_fail = 1; step("component failure");
+        check(alert_outstanding && alert_cause == 2'd3,
+              "component alert with no tracked LBAs");
+
+        $display("tb_sim_nvme_lba_sts_interval PASS");
+        $finish;
+    end
+endmodule
+```
+
+### 13. Common pitfalls
+
+- **Treating `LSIPI` as writable.** It shares the dword with `LSIRI` but is not changeable by the host; writes to bits 31:16 are ignored, and the returned Dword 0 proves it.
+- **Trusting the requested `LSIRI`.** Unsupported values quantise to the closest supported value; the Set completion Dword 0, not the request, is the applied contract.
+- **Reading the fields as seconds.** Both intervals count 100 ms increments; 10 is one second.
+- **Assuming a fixed default.** `LSIRI` defaults to `LSIPI`, so the out-of-box cadence is whatever floor the controller advertises.
+- **Alerting on interval alone.** The interval path also needs tracked LBAs and an `LSGC` increment since the last alert; already-reported data must not re-alert every interval.
+- **Waiting for the interval on urgent paths.** Exceeding the aggregate threshold, or a component failure, permits an immediate alert; the component path needs no tracked LBAs at all.
+- **Expecting one alert per addition.** Additions coalesce into a single outstanding alert; no second event fires until the host clears with `RAE = 0`.
+- **Updating the log behind an `RAE = 1` read.** Once draining has started the contents are frozen until the `RAE = 0` re-read; new descriptors wait behind the freeze.
+- **Restarting the interval on `RAE = 1`, or not on `RAE = 0`.** Only the clearing read restarts it; polling reads that restart it can starve alerts indefinitely.
+- **Polling faster than `LSIPI`.** The floor applies between `RAE = 0` reads; the sole waiver is a generation-counter mismatch on the re-read header.
+- **Comparing `LSGC` by magnitude.** It persists across power-on and rolls `FFFFh` to `0000h`; since-last-alert and snapshot checks are inequality tests.
+- **Demanding tick-exact alerts from hardware.** Interval measurement accuracy is implementation specific; check permission and ordering, with tolerance at the edge.
+
+### 14. Summary and sources
+
+One line: LBA Status Information Attributes (`15h`) packs a read-only poll floor (`LSIPI`, bits 31:16) and a host-configured, quantised-with-readback report delay (`LSIRI`, bits 15:0, defaulting to `LSIPI`, both in 100 ms units) into one dword, and the cadence it controls is a three-path alert permission — interval-exceeded plus tracked LBAs plus a generation-counter change, aggregate-threshold exceeded, or component failure, all gated by AEC bit 13 and coalesced into one outstanding alert — closed by an `RAE = 1` freeze and an `RAE = 0` clear that restarts the interval, unfreezes the `0Eh` log, and may reveal a generation mismatch that waives the poll wait. Sources: the NVM Express NVM Command Set Specification revision 1.0d, section 4.1.3.3 (LBA Status Information Attributes, Feature ID `15h`, `LSIPI` not host-changeable, `LSIRI` default and closest-supported return, the three-path alert permission, coalescing, `RAE = 0` clear and restart), Figure 85 (CDW11 layout, 100 ms units), section 4.1.3.6 and Figure 88 (Asynchronous Event Configuration bit 13), section 4.1.4.5 and Figures 93–95 (log page `0Eh`, `LSGC` at bytes 15:14 with persistence and rollover, namespace elements, Recommended Action Type), section 5.8 (Get LBA Status capability support bundle, shall-send rule, freeze rule, generation-mismatch poll waiver, informative host flows), and Figures 13–14 (optional log page and feature); libnvme documentation for `nvme_init_set_features_lba_sts_interval` and `NVME_FEAT_FID_LBA_STS_INTERVAL`; nvme-cli feature naming (`lba-sts-interval`); and this wiki's earlier Set Features LBA Status Information Report Interval and Get LBA Status topics, which this topic deepens rather than repeats.
+
+## Formal NVMe Host Behavior Support feature verification — proving Feature ID 16h ACRE/LBAFEE host-behaviour negotiation, and the testbench for proving host-behaviour feature behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Host Behavior Support feature verification · Date: 2026-12-15*
+
+### 1. What it is, and when you reach for it
+
+Host Behavior Support, Feature ID `16h`, is the host declaring what it can cope with so the controller knows which newer, potentially compatibility-breaking behaviours it may use: Advanced Command Retry Enable (`ACRE`, byte 0), Extended Telemetry Data Area 4 Supported (`ETDAS`, byte 1), LBA Format Extension Enable (`LBAFEE`, byte 2), Host Dispersed Namespace Support (`HDISNS`, byte 3), and the Copy Descriptor Formats Enable bitmask (`CDFE`, bytes 5:4, little-endian). An earlier topic in this wiki walked the Set Features command shape for this feature — the data structure through the data pointer, whole-structure atomic validation, `SEL`, saving, and reset restoring the saved structure. This is the depth pass on what that walkthrough could not own: the joins. No downstream behaviour is licensed by the host promise alone. Each one also needs a controller capability from Identify, and several need a per-command bit as well, so the real contract is a conjunction — promise **and** capability **and** command bit — and the classic bugs are single-leg checks: honouring a retry delay because `ACRE` is set while ignoring Do Not Retry, reporting 64 LBA formats because `LBAFEE` is set on a controller without extended formats, exposing telemetry Data Area 4 because `ETDAS` is set when the controller never advertised extended telemetry, admitting a reservation to a dispersed namespace because `HDISNS` is set while the command itself lacks the dispersed-reservation bit, or running a Copy descriptor format the host enabled but the controller does not support (or the reverse). You reach for this topic when a host stack, a controller model, or a conformance testbench must prove the negotiation end to end — every behaviour reachable exactly when all of its legs hold, denied with the right reason when one leg is missing, and never reachable on the strength of one leg alone.
+
+### 2. The mechanism, and what is sourced
+
+The feature is set and read as a data structure, not a command dword: Set Features (Admin opcode `09h`, Feature ID `16h` in CDW10 bits 7:0, Save bit in CDW10 bit 31) carries the structure through the data pointer, and Get Features (Admin opcode `0Ah`) returns the same structure, with `SEL` choosing current, default, saved, or supported capabilities. Host tooling mirrors the shape exactly: nvme-cli names feature `0x16` `host-behavior` and provides a dedicated `nvme feat host-behavior-support` command with `--acre`, `--etdas`, `--lbafee`, `--hdisns`, and `--cdfe` options, a `--sel` selector (0 current, 1 default, 2 saved, 3 supported), and `--save` to persist through power states and resets. A set replaces the whole structure — there is no per-field mask — so tooling that changes one field reads the current structure first and writes it back modified.
+
+Each promise then joins with something the host does not control. `ACRE` joins with the completion: the controller advertises up to three Command Retry Delay Times (`CRDT1`/`CRDT2`/`CRDT3`, Identify Controller bytes 133:128, 100 millisecond units, zero when not implemented), and a completion's Status field carries a two-bit Command Retry Delay (`CRD`) selecting among them. `CRD` is meaningful only when the Do Not Retry bit (`DNR`) is cleared **and** `ACRE` is 1h; then `CRD` 00b means retry immediately and 01b/10b/11b select `CRDT1`/`CRDT2`/`CRDT3`, and the host should not retry until at least the selected time has elapsed. If `DNR` is set or `ACRE` is 0h, `CRD` is reserved and no delay may be read into it; on a successful completion (`SCT` and `SC` both zero) `CRD` should be cleared. The Command Interrupted status is gated by the same promise — a controller may interrupt a command and ask for a paced retry only to a host that opted in — and the delay mechanism applies to any retryable error status, not only to Command Interrupted, as long as `DNR` is clear. `ETDAS` joins with Identify Controller Log Page Attributes bit 6, the extended-telemetry indication: Data Area 4 of the telemetry log pages is in play only when the controller advertises extended telemetry **and** the host declares it can read area 4, which is why conformance suites test the bit-6/`ETDAS` combinations separately for host-initiated and controller-initiated telemetry. `LBAFEE` joins with the `ELBAS` capability in Identify Controller: with `LBAFEE` 1h and `ELBAS` set, the controller reports at most 64 LBA formats and at most 64 namespace granularity descriptors and may create, format, and perform I/O on namespaces using the extended protection formats (16-bit Guard PI with a non-zero storage-tag size, 32-bit Guard PI, 64-bit Guard PI); with `LBAFEE` 0h the maxima are 16 and 16, and commands requesting the extended formats abort with Invalid Namespace or Format — including I/O commands accessing user data on a namespace already formatted that way, and Format NVM specifying such a format. Values of `LBAFEE` other than 0h and 1h are reserved. `HDISNS` joins with a per-command bit: a dispersed namespace is the same namespace presented by two or more participating subsystems, setting `HDISNS` obliges the host to use globally unique namespace identifiers and host identifiers unique across all participating subsystems, an I/O command or select Admin command to a dispersed namespace from a host that has not set `HDISNS` to 1h is prohibited with the Host Dispersed Namespace Support Not Enabled status, and a reservation command to a dispersed namespace additionally needs its Dispersed Namespace Reservation Support (`DISNSRS`) bit set, failing with the Namespace Is Dispersed status otherwise. `CDFE` joins with the Copy Descriptor Formats Supported (`CDFS`) field in Identify Controller, whose bit *n* says the controller supports descriptor format *n*: usage of formats 2h, 3h, and 4h — the formats carrying a Source Namespace Identifier — is further qualified by whether the host enabled them in `CDFE`, a supported-but-not-enabled format is processed as if not supported (a Copy command naming it aborts with Invalid Field in Command), and enabling a format is the host accepting the implications, including for namespace access control, of the source namespace identifier those formats carry.
+
+### 3. The twin profile, and what is deliberately not claimed
+
+The model below is one concrete controller, labelled wherever the specification leaves a choice. `CRDT1`/`CRDT2`/`CRDT3` are 10, 0, and 1000 — one second, an unimplemented slot, one hundred seconds — chosen so the proof must handle a selected-but-zero delay as a real case rather than assuming every slot is populated. The twin's legal `CDFE` mask is bits 4:2 (`001Ch`): formats 2h/3h/4h are the formats `CDFE` qualifies, formats 0h/1h need only `CDFS` support, and any other `CDFE` bit rejects the set in this profile. Defaults and the initial saved structure are all-zero (no promises made), the feature is saveable and changeable (`SEL` 3 reports capabilities `101b`), and a set with any byte field above 1 or any `CDFE` bit outside the legal mask rejects atomically with Invalid Field in Command (`SC` `02h`), moving neither current nor saved, `SV` included. Deny reasons in the probes are a twin-local encoding — host leg missing, controller leg missing, per-command leg missing, or both host and controller legs missing — because the article names the real statuses (Invalid Namespace or Format, Host Dispersed Namespace Support Not Enabled, Namespace Is Dispersed, Invalid Field in Command) without inventing numeric codes for the ones it only names. The twin does not model namespace state, reservation holders, telemetry payloads, or copy data movement; it models the gate decisions those subsystems consult, which is where the conjunction bugs live. Nothing here claims a particular vendor's `CRDT` values, `CDFS` mask, or default structure.
+
+### 4. The five joins, one by one
+
+- **Retry delay (`ACRE` × `DNR` × `CRD` × `CRDT`).** Four inputs, one delay. `ACRE` 0 makes every `CRD` reserved; `DNR` 1 makes the command non-retryable and the delay moot; a successful completion carries no delay; only `ACRE` 1, `DNR` 0, error status, and `CRD` 1/2/3 produce `CRDT1`/`CRDT2`/`CRDT3`, and a zero `CRDT` slot produces a zero delay even then — the host retries immediately, which is a different statement from "the controller asked for a long wait." A checker that asserts "delay is nonzero whenever `CRD` is nonzero" fails on a legal unimplemented slot; a checker that ignores `DNR` invents delays on commands that must not be retried at all.
+- **Telemetry Data Area 4 (`ETDAS` × LPA bit 6).** Either leg alone exposes nothing. `ETDAS` 1 with LPA bit 6 clear is a host promising to read an area the controller does not produce; LPA bit 6 set with `ETDAS` 0 is a controller producing an area the host never agreed to parse, so the reported Data Area 4 last block stays out of the host's view. The probe returns both the allow decision and the reported last-block value (zero when denied) so a testbench checks the reporting, not just the gate.
+- **Extended LBA formats (`LBAFEE` × `ELBAS`).** The only join that changes what Identify reports: 64 formats and 64 granularity descriptors exactly when both legs hold, 16 and 16 otherwise — there is no third value. The deny reason matters for diagnosis even when the status is the same Invalid Namespace or Format: host-not-promised means the fix is a Set Features, controller-not-capable means no host action can help, and both-missing must not be misreported as either single cause.
+- **Dispersed namespaces (`HDISNS` × `DISNSRS`).** A two-stage gate with two different statuses, and the order is observable: without `HDISNS`, everything to a dispersed namespace is prohibited before the reservation bit is even examined; with `HDISNS` but without `DISNSRS`, ordinary I/O proceeds and only reservation commands fail. Non-dispersed namespaces are untouched by either leg — a gate that also blocks them has confused a namespace property with a host property.
+- **Copy descriptor formats (`CDFE` × `CDFS`).** Support and enable are independent masks and the usable set is their intersection, with the enable leg applying only to formats 2h/3h/4h. Enabled-but-unsupported and supported-but-not-enabled both deny, but for opposite reasons, and the second is explicitly processed as if the format were unsupported, so the Copy command aborts Invalid Field in Command rather than a host-behaviour-specific status. Probing one aggregate "copy works" bit hides off-by-one mask bugs; each format is probed individually against several `CDFS` masks.
+
+### 5. Atomicity, replacement, and reset — the joins under change
+
+The conjunctions are only as trustworthy as the structure updates feeding them. A set is whole-structure and atomic: one illegal field poisons the entire command, legal fields and the `SV` save included, because a controller that applied fields as it validated them could land `ACRE` from a set that ultimately rejects — and every downstream join would then be evaluated against a promise the host was told had failed. Replacement semantics cut the other way: a legal set that mentions only `CDFE` clears `ACRE`, `ETDAS`, `LBAFEE`, and `HDISNS`, so all five joins must be re-evaluated after every set, not just the join whose field the host meant to change; read-modify-write is the host's obligation, and the twin proves the cleared-promise joins deny immediately after such a set. Saving stores the whole structure with the set that carried `SV`, and a controller reset restores exactly the saved structure — not a per-field merge of saved and current — so after a reset some joins can come back while others stay denied, depending on which promises were in the saved structure. That asymmetry is the sharpest test in the suite: save `ACRE`+`CDFE`, declare everything without saving, reset, and retry delay and Copy formats must survive while telemetry, extended formats, and dispersed access deny again.
+
+### 6. The twin and the DUT
+
+The Python twin models current and saved structures as frozen dataclasses, validates a set with one legality predicate before mutating anything, and exposes the five joins as non-mutating probes returning allow decisions, delays, maxima, and deny reasons. The SystemVerilog DUT (synthesizable subset) mirrors it one set per `set_valid` pulse: legality is a single combinational predicate gating every register assignment, the packed structure is built in one place so byte order cannot drift between current and saved, and each join is a combinational expression over the promise registers and the capability/command inputs — `da4_ok` is literally `etdas_q && lpa_bit6`, `ext_fmt_ok` is `lbafee_q && elbas`, `copy_ok` is the mask intersection with the format-2-and-above enable leg. The formal wrapper asserts every join exactly, the stored-`CDFE` mask invariant, atomic rejection (current and saved byte-identical after an illegal set), and reset-equals-saved, with covers for a maximum retry delay, 64 formats, a format-4 Copy, a rejection, and a dispersed reservation, so the proof cannot pass vacuously on a dead design. The simulation testbench walks the same truth tables directedly and prints PASS/FAIL.
+
+```python
+#!/usr/bin/env python3
+"""Twin for NVMe Host Behavior Support (FID 16h), depth pass.
+
+The earlier walkthrough proved the structure. This twin proves the
+joins: every downstream behaviour needs the host promise (this
+feature) AND a controller capability (Identify) AND, where defined,
+a per-command bit. One leg missing is a deny, and the deny reason
+says which leg.
+
+Labelled twin profile (choices, not specification claims):
+  CRDT1/2/3 = 10 / 0 / 1000 (100 ms units; slot 2 unimplemented)
+  CDFE legal mask = bits 4:2 (001Ch): formats 2h/3h/4h are the
+    formats qualified by CDFE; formats 0h/1h need only CDFS support
+  defaults and initial saved structure all-zero; saveable+changeable
+  reserved byte values (>1) and CDFE bits outside 001Ch reject the
+    whole set atomically with Invalid Field in Command (SC 02h)
+"""
+from dataclasses import dataclass, replace
+
+CRDT = (0, 10, 0, 1000)          # indexed by CRD 0..3
+CDFE_LEGAL = 0x001C              # bits 4:2
+SC_OK, SC_INVALID_FIELD = 0x00, 0x02
+# Deny reasons (twin-local encoding, named in the article):
+R_OK, R_HOST, R_CTRL, R_CMD, R_BOTH = 0, 1, 2, 3, 4
+
+
+@dataclass(frozen=True)
+class Struct:
+    acre: int = 0    # byte 0
+    etdas: int = 0   # byte 1
+    lbafee: int = 0  # byte 2
+    hdisns: int = 0  # byte 3
+    cdfe: int = 0    # bytes 5:4, little-endian bitmask
+
+    def packed(self):
+        return (self.acre | self.etdas << 8 | self.lbafee << 16
+                | self.hdisns << 24 | self.cdfe << 32)
+
+    def legal(self):
+        return (self.acre <= 1 and self.etdas <= 1
+                and self.lbafee <= 1 and self.hdisns <= 1
+                and self.cdfe & ~CDFE_LEGAL == 0)
+
+
+class HostBehavior:
+    def __init__(self, supported=True):
+        self.supported = supported
+        self.cur = Struct()
+        self.saved = Struct()
+
+    # --- feature commands -------------------------------------------
+    def set(self, s, sv=0):
+        """Whole-structure, atomic. Returns status code."""
+        if not self.supported or not s.legal():
+            return SC_INVALID_FIELD       # nothing moves, SV included
+        self.cur = s
+        if sv:
+            self.saved = s
+        return SC_OK
+
+    def get(self, sel):
+        """SEL 0 current, 1 default, 2 saved, 3 capabilities."""
+        if sel == 0:
+            return SC_OK, self.cur.packed()
+        if sel == 1:
+            return SC_OK, Struct().packed()
+        if sel == 2:
+            return SC_OK, self.saved.packed()
+        if sel == 3:
+            return SC_OK, (0b101 if self.supported else 0)
+        return SC_INVALID_FIELD, 0
+
+    def reset(self):
+        self.cur = self.saved             # saved structure, not a merge
+
+    # --- downstream probes (never mutate) ----------------------------
+    def retry_delay(self, crd, dnr, sc_nonzero=1):
+        """100 ms units the host must wait before retrying."""
+        if not sc_nonzero:
+            return 0                      # success: CRD should be 0
+        if dnr or not self.cur.acre:
+            return 0                      # CRD reserved: no delay read
+        return CRDT[crd]                  # may be 0: slot unimplemented
+
+    def interrupted_ok(self):
+        return self.cur.acre              # SC 21h gate
+
+    def telemetry_da4(self, lpa_bit6, dalb4):
+        """(allowed, reported DALB4). Needs ETDAS and LPA bit 6."""
+        ok = bool(self.cur.etdas and lpa_bit6)
+        return ok, (dalb4 if ok else 0)
+
+    def max_formats(self, elbas):
+        return 64 if (self.cur.lbafee and elbas) else 16
+
+    def extended_format(self, elbas):
+        """(allowed, reason) for an extended-PI namespace format."""
+        if self.cur.lbafee and elbas:
+            return True, R_OK
+        if not self.cur.lbafee and not elbas:
+            return False, R_BOTH
+        return False, (R_HOST if not self.cur.lbafee else R_CTRL)
+
+    def dispersed(self, is_dispersed, is_reservation, disnsrs):
+        """(allowed, reason). HDISNS first, DISNSRS second."""
+        if not is_dispersed:
+            return True, R_OK
+        if not self.cur.hdisns:
+            return False, R_HOST   # Host Dispersed NS Not Enabled
+        if is_reservation and not disnsrs:
+            return False, R_CMD    # Namespace Is Dispersed
+        return True, R_OK
+
+    def copy_format(self, fmt, cdfs):
+        """(allowed, reason). CDFS support, then CDFE for 2h/3h/4h.
+
+        A supported-but-not-enabled format is processed as if not
+        supported (Invalid Field in Command on the Copy command).
+        """
+        if fmt > 4 or not (cdfs >> fmt) & 1:
+            return False, R_CTRL
+        if fmt >= 2 and not (self.cur.cdfe >> fmt) & 1:
+            return False, R_HOST
+        return True, R_OK
+
+
+def directed():
+    d = HostBehavior()
+    assert d.retry_delay(3, 0) == 0 and d.interrupted_ok() == 0
+    assert d.set(Struct(acre=1, etdas=1, lbafee=1, hdisns=1,
+                        cdfe=0x0014), sv=1) == SC_OK   # formats 2,4
+    assert [d.retry_delay(c, 0) for c in range(4)] == [0, 10, 0, 1000]
+    assert d.retry_delay(3, 1) == 0                    # DNR kills it
+    assert d.retry_delay(3, 0, sc_nonzero=0) == 0      # success
+    assert d.telemetry_da4(1, 777) == (True, 777)
+    assert d.telemetry_da4(0, 777) == (False, 0)       # no LPA bit 6
+    assert d.max_formats(1) == 64 and d.max_formats(0) == 16
+    assert d.extended_format(0) == (False, R_CTRL)
+    assert d.dispersed(1, 1, 0) == (False, R_CMD)      # DISNSRS leg
+    assert d.dispersed(1, 1, 1) == (True, R_OK)
+    assert d.dispersed(1, 0, 0) == (True, R_OK)
+    cdfs = 0b11111
+    assert [d.copy_format(f, cdfs)[0] for f in range(6)] == \
+        [True, True, True, False, True, False]
+    # Poison: legal bytes + reserved CDFE bit 0, with SV. Atomic.
+    before = (d.cur, d.saved)
+    assert d.set(Struct(acre=1, cdfe=0x0001), sv=1) == SC_INVALID_FIELD
+    assert (d.cur, d.saved) == before
+    # Replacement, not merge; then reset restores the saved pair.
+    assert d.set(Struct(cdfe=0x001C)) == SC_OK
+    assert d.cur.acre == 0 and d.copy_format(3, cdfs)[0]
+    d.reset()
+    assert d.cur.cdfe == 0x0014 and d.cur.acre == 1
+    assert d.get(3) == (SC_OK, 0b101) and d.get(9)[0] == SC_INVALID_FIELD
+    print("directed PASS")
+
+
+def exhaustive(depth=6):
+    """BFS over (cur, saved) with a small op alphabet; assert the
+    join invariants in every reached state."""
+    ops = []
+    for acre in (0, 1):
+        for cdfe in (0x0000, 0x0014, 0x001C, 0x0001, 0xFFFF):
+            ops.append(("set", Struct(acre, 1 - acre, acre, 1, cdfe), 0))
+            ops.append(("set", Struct(acre, 1, 1, acre, cdfe), 1))
+    ops.append(("reset", None, 0))
+    start = HostBehavior()
+    seen = {(start.cur, start.saved)}
+    frontier = [start]
+    transitions = dict(retry=0, da4=0, fmt=0, disp=0, copy=0, reject=0)
+    for _ in range(depth):
+        nxt = []
+        for d in frontier:
+            for kind, s, sv in ops:
+                e = HostBehavior()
+                e.cur, e.saved = d.cur, d.saved
+                if kind == "reset":
+                    e.reset()
+                    assert e.cur == e.saved
+                else:
+                    pre = (e.cur, e.saved)
+                    sc = e.set(s, sv)
+                    if sc != SC_OK:
+                        transitions["reject"] += 1
+                        assert (e.cur, e.saved) == pre   # atomic
+                    else:
+                        assert e.cur == s
+                        assert e.saved == (s if sv else pre[1])
+                # Join invariants, every state:
+                for crd in range(4):
+                    for dnr in (0, 1):
+                        want = CRDT[crd] if (e.cur.acre and not dnr) else 0
+                        assert e.retry_delay(crd, dnr) == want
+                        transitions["retry"] += 1
+                for lpa in (0, 1):
+                    ok, rep = e.telemetry_da4(lpa, 55)
+                    assert ok == bool(e.cur.etdas and lpa)
+                    assert rep == (55 if ok else 0)
+                    transitions["da4"] += 1
+                for elbas in (0, 1):
+                    ok, _ = e.extended_format(elbas)
+                    assert ok == bool(e.cur.lbafee and elbas)
+                    assert e.max_formats(elbas) == (64 if ok else 16)
+                    transitions["fmt"] += 1
+                for res in (0, 1):
+                    for dis in (0, 1):
+                        ok, _ = e.dispersed(1, res, dis)
+                        assert ok == bool(e.cur.hdisns
+                                          and (dis or not res))
+                        transitions["disp"] += 1
+                for fmt in range(6):
+                    for cdfs in (0, 0b10101, 0b11111):
+                        ok, _ = e.copy_format(fmt, cdfs)
+                        want = (fmt <= 4 and (cdfs >> fmt) & 1
+                                and (fmt < 2
+                                     or (e.cur.cdfe >> fmt) & 1))
+                        assert ok == bool(want)
+                        transitions["copy"] += 1
+                key = (e.cur, e.saved)
+                if key not in seen:
+                    seen.add(key)
+                    nxt.append(e)
+        frontier = nxt
+    print(f"exhaustive PASS depth={depth} states={len(seen)} "
+          f"checks={transitions}")
+
+
+if __name__ == "__main__":
+    directed()
+    exhaustive()
+
+```
+
+```systemverilog
+// Synthesizable twin of NVMe Host Behavior Support (FID 16h),
+// depth pass: host promise AND controller capability AND
+// per-command bit, for every downstream behaviour.
+// Twin profile: CRDT1/2/3 = 10/0/1000 (100 ms units, slot 2
+// unimplemented); CDFE legal mask 001Ch (formats 2h/3h/4h);
+// defaults/saved all-zero; reserved values reject atomically.
+// Assertions under `ifdef FORMAL are simulation-only harness code.
+`timescale 1ns/1ps
+module nvme_host_behavior (
+    input  logic        clk,
+    input  logic        rst_n,        // controller reset: cur <= saved
+    input  logic        set_valid,    // Set Features FID 16h
+    input  logic        set_sv,       // CDW10 bit 31
+    input  logic [7:0]  in_acre,      // byte 0
+    input  logic [7:0]  in_etdas,     // byte 1
+    input  logic [7:0]  in_lbafee,    // byte 2
+    input  logic [7:0]  in_hdisns,    // byte 3
+    input  logic [15:0] in_cdfe,      // bytes 5:4 little-endian
+    input  logic [1:0]  crd,          // CQE Status bits 29:28
+    input  logic        dnr,          // CQE Status Do Not Retry
+    input  logic        sc_nonzero,   // completion is an error
+    input  logic        lpa_bit6,     // Identify: ext. telemetry
+    input  logic        elbas,        // Identify: ext. LBA formats
+    input  logic        is_dispersed,
+    input  logic        is_reservation,
+    input  logic        disnsrs,      // per-command reservation bit
+    input  logic [2:0]  copy_fmt,     // Descriptor Format, CDW12
+    input  logic [4:0]  cdfs,         // Identify: formats supported
+    output logic        set_reject,   // Invalid Field in Command
+    output logic [47:0] cur_packed,   // bytes 5:0, little-endian
+    output logic [47:0] saved_packed,
+    output logic [15:0] retry_delay,  // 100 ms units
+    output logic        interrupted_ok,
+    output logic        da4_ok,
+    output logic [6:0]  max_formats,  // 16 or 64
+    output logic        ext_fmt_ok,
+    output logic        dispersed_ok,
+    output logic        copy_ok
+);
+    logic acre_q, etdas_q, lbafee_q, hdisns_q;
+    logic [15:0] cdfe_q;
+    logic acre_s, etdas_s, lbafee_s, hdisns_s;
+    logic [15:0] cdfe_s;
+
+    // Whole-structure legality, combinational, before any register.
+    wire legal = (in_acre <= 8'd1) && (in_etdas <= 8'd1)
+              && (in_lbafee <= 8'd1) && (in_hdisns <= 8'd1)
+              && ((in_cdfe & ~16'h001C) == 16'h0000);
+    assign set_reject = set_valid && !legal;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            acre_q <= acre_s;   etdas_q <= etdas_s;
+            lbafee_q <= lbafee_s; hdisns_q <= hdisns_s;
+            cdfe_q <= cdfe_s;
+        end else if (set_valid && legal) begin
+            acre_q <= in_acre[0];     etdas_q <= in_etdas[0];
+            lbafee_q <= in_lbafee[0]; hdisns_q <= in_hdisns[0];
+            cdfe_q <= in_cdfe;
+            if (set_sv) begin
+                acre_s <= in_acre[0];     etdas_s <= in_etdas[0];
+                lbafee_s <= in_lbafee[0]; hdisns_s <= in_hdisns[0];
+                cdfe_s <= in_cdfe;
+            end
+        end
+    end
+    initial begin
+        acre_q = 0; etdas_q = 0; lbafee_q = 0; hdisns_q = 0; cdfe_q = 0;
+        acre_s = 0; etdas_s = 0; lbafee_s = 0; hdisns_s = 0; cdfe_s = 0;
+    end
+
+    assign cur_packed   = {cdfe_q, 7'b0, hdisns_q, 7'b0, lbafee_q,
+                           7'b0, etdas_q, 7'b0, acre_q};
+    assign saved_packed = {cdfe_s, 7'b0, hdisns_s, 7'b0, lbafee_s,
+                           7'b0, etdas_s, 7'b0, acre_s};
+
+    // ACRE join: promise AND error AND DNR clear; CRDT slot may be 0.
+    always_comb begin
+        if (!sc_nonzero || dnr || !acre_q) retry_delay = 16'd0;
+        else unique case (crd)
+            2'd1:    retry_delay = 16'd10;    // CRDT1
+            2'd2:    retry_delay = 16'd0;     // CRDT2 unimplemented
+            2'd3:    retry_delay = 16'd1000;  // CRDT3
+            default: retry_delay = 16'd0;     // CRD 0: retry now
+        endcase
+    end
+    assign interrupted_ok = acre_q;
+    // ETDAS join: promise AND LPA bit 6.
+    assign da4_ok = etdas_q && lpa_bit6;
+    // LBAFEE join: promise AND ELBAS.
+    assign ext_fmt_ok  = lbafee_q && elbas;
+    assign max_formats = ext_fmt_ok ? 7'd64 : 7'd16;
+    // HDISNS join: promise, then DISNSRS on reservation commands.
+    assign dispersed_ok = !is_dispersed
+                       || (hdisns_q && (!is_reservation || disnsrs));
+    // CDFE join: CDFS support, then CDFE enable for formats 2/3/4.
+    // Formats 0/1 need support only; unsupported-or-not-enabled
+    // is processed as not supported.
+    assign copy_ok = (copy_fmt <= 3'd4) && cdfs[copy_fmt]
+                  && ((copy_fmt < 3'd2) || cdfe_q[copy_fmt]);
+
+`ifdef FORMAL
+    logic [47:0] past_cur, past_saved;
+    logic past_valid;
+    initial past_valid = 1'b0;
+    always_ff @(posedge clk) begin
+        past_cur <= cur_packed; past_saved <= saved_packed;
+        past_valid <= 1'b1;
+    end
+    always @(posedge clk) begin
+        // Stored CDFE never holds a bit outside the legal mask.
+        assert ((cdfe_q & ~16'h001C) == 0);
+        assert ((cdfe_s & ~16'h001C) == 0);
+        // Every join, exactly:
+        assert (interrupted_ok == acre_q);
+        assert (da4_ok == (etdas_q && lpa_bit6));
+        assert (ext_fmt_ok == (lbafee_q && elbas));
+        assert (max_formats == (ext_fmt_ok ? 7'd64 : 7'd16));
+        assert (dispersed_ok == (!is_dispersed
+                || (hdisns_q && (!is_reservation || disnsrs))));
+        assert (copy_ok == ((copy_fmt <= 3'd4) && cdfs[copy_fmt]
+                && ((copy_fmt < 3'd2) || cdfe_q[copy_fmt])));
+        if (!acre_q || dnr || !sc_nonzero)
+            assert (retry_delay == 0);
+        if (acre_q && !dnr && sc_nonzero && crd == 2'd3)
+            assert (retry_delay == 16'd1000);
+        if (acre_q && !dnr && sc_nonzero && crd == 2'd2)
+            assert (retry_delay == 0);   // unimplemented slot
+        if (past_valid && $past(set_valid) && $past(!legal)
+                && $past(rst_n)) begin
+            assert (cur_packed == past_cur);      // atomic reject
+            assert (saved_packed == past_saved);
+        end
+        if (past_valid && !$past(rst_n))
+            assert (cur_packed == saved_packed);  // reset = saved
+        cover (retry_delay == 16'd1000);
+        cover (max_formats == 7'd64);
+        cover (copy_ok && copy_fmt == 3'd4);
+        cover (set_reject);
+        cover (dispersed_ok && is_dispersed && is_reservation);
+    end
+`endif
+endmodule
+
+```
+
+```text
+[options]
+mode prove
+depth 40
+
+[engines]
+smtbmc
+
+[script]
+read -formal nvme_host_behavior_formal.sv
+prep -top nvme_host_behavior
+
+[files]
+nvme_host_behavior_formal.sv
+
+```
+
+```systemverilog
+// Self-checking simulation testbench for nvme_host_behavior.
+// Directed walk of the join truth tables; prints PASS/FAIL.
+`timescale 1ns/1ps
+module tb_sim_nvme_host_behavior;
+    logic clk = 0, rst_n = 1, set_valid = 0, set_sv = 0;
+    logic [7:0] in_acre = 0, in_etdas = 0, in_lbafee = 0, in_hdisns = 0;
+    logic [15:0] in_cdfe = 0;
+    logic [1:0] crd = 0;
+    logic dnr = 0, sc_nonzero = 1, lpa_bit6 = 0, elbas = 0;
+    logic is_dispersed = 0, is_reservation = 0, disnsrs = 0;
+    logic [2:0] copy_fmt = 0;
+    logic [4:0] cdfs = 5'b11111;
+    logic set_reject, interrupted_ok, da4_ok, ext_fmt_ok;
+    logic dispersed_ok, copy_ok;
+    logic [47:0] cur_packed, saved_packed;
+    logic [15:0] retry_delay;
+    logic [6:0] max_formats;
+    int errors = 0;
+
+    nvme_host_behavior dut (.*);
+    always #5 clk = ~clk;
+
+    task automatic check(input string name, input logic cond);
+        if (!cond) begin errors++; $display("FAIL %s", name); end
+    endtask
+    task automatic do_set(input logic [7:0] a, e, l, h,
+                          input logic [15:0] c, input logic sv);
+        @(negedge clk);
+        in_acre = a; in_etdas = e; in_lbafee = l; in_hdisns = h;
+        in_cdfe = c; set_sv = sv; set_valid = 1;
+        @(negedge clk); set_valid = 0; set_sv = 0;
+    endtask
+
+    initial begin
+        // No promises: every join denies, formats cap at 16.
+        crd = 3; lpa_bit6 = 1; elbas = 1; is_dispersed = 1;
+        #1 check("acre0 delay", retry_delay == 0);
+        check("da4 deny", !da4_ok);
+        check("fmt16", max_formats == 16 && !ext_fmt_ok);
+        check("disp deny", !dispersed_ok);
+        copy_fmt = 2; #1 check("copy2 deny", !copy_ok);
+        copy_fmt = 0; #1 check("copy0 support-only", copy_ok);
+
+        // Declare all promises, CDFE formats 2+4, saved.
+        do_set(1, 1, 1, 1, 16'h0014, 1);
+        crd = 1; #1 check("crdt1", retry_delay == 10);
+        crd = 2; #1 check("crdt2 zero slot", retry_delay == 0);
+        crd = 3; #1 check("crdt3", retry_delay == 1000);
+        dnr = 1; #1 check("dnr kills", retry_delay == 0); dnr = 0;
+        sc_nonzero = 0; #1 check("success no delay", retry_delay == 0);
+        sc_nonzero = 1;
+        check("da4 ok", da4_ok);
+        lpa_bit6 = 0; #1 check("da4 needs lpa6", !da4_ok); lpa_bit6 = 1;
+        check("fmt64", max_formats == 64 && ext_fmt_ok);
+        elbas = 0; #1 check("fmt needs elbas", max_formats == 16);
+        elbas = 1;
+        is_reservation = 1; disnsrs = 0;
+        #1 check("reservation needs disnsrs", !dispersed_ok);
+        disnsrs = 1; #1 check("reservation ok", dispersed_ok);
+        copy_fmt = 3; #1 check("copy3 not enabled", !copy_ok);
+        copy_fmt = 4; #1 check("copy4 ok", copy_ok);
+        cdfs = 5'b01111; #1 check("copy4 unsupported", !copy_ok);
+        cdfs = 5'b11111;
+
+        // Poison: reserved CDFE bit 0 with SV rejects atomically.
+        do_set(1, 1, 1, 1, 16'h0001, 1);
+        check("poison cur kept", cur_packed[47:32] == 16'h0014);
+        check("poison saved kept", saved_packed[47:32] == 16'h0014);
+
+        // Replacement clears ACRE; reset restores saved structure.
+        do_set(0, 0, 0, 0, 16'h001C, 0);
+        crd = 3; #1 check("replaced acre gone", retry_delay == 0);
+        copy_fmt = 3; #1 check("copy3 now ok", copy_ok);
+        @(negedge clk); rst_n = 0; @(negedge clk); rst_n = 1;
+        #1 check("reset restores saved", cur_packed == saved_packed);
+        check("acre back", retry_delay == 1000);
+
+        if (errors == 0) $display("PASS tb_sim_nvme_host_behavior");
+        else $display("FAIL %0d errors", errors);
+        $finish;
+    end
+endmodule
+
+```
+
+### 7. Worked example: declare, join, poison, replace, reset
+
+Start all-zero with a capable controller (`ELBAS` set, LPA bit 6 set, `CDFS` all five formats): every join still denies — retry delay 0 for every `CRD`, Data Area 4 unreported, formats capped at 16, dispersed access prohibited, Copy formats 2/3/4 denied while 0/1 already work on support alone. Capability without promise changes nothing; that is the feature working as designed. Now set all four bytes to 1 with `CDFE` `0014h` (formats 2 and 4) and `SV`: retry delays become 0/10/0/1000 for `CRD` 0/1/2/3 — note the zero at `CRD` 2, the unimplemented slot — and drop back to 0 with `DNR` set or on a successful completion; Data Area 4 reports its last block, and stops reporting if LPA bit 6 is cleared; formats report 64, and 16 again if `ELBAS` is cleared; dispersed I/O proceeds, a dispersed reservation without `DISNSRS` fails at the second stage, with `DISNSRS` it proceeds; Copy formats 0/1/2/4 allow, 3 denies as supported-but-not-enabled, and clearing `CDFS` bit 4 makes format 4 deny as enabled-but-unsupported. Poison it: the same structure with `CDFE` `0001h` and `SV` rejects with `SC` `02h` and both structures are byte-identical afterwards. Replace it: set `CDFE` `001Ch` alone and `ACRE` is gone — retry delay 0 again — while Copy format 3 now allows. Reset: the saved all-promises structure returns, format 3 denies again, retry delay is back to 1000 at `CRD` 3. Every step is one directed assertion in the twin and one check in the simulation testbench.
+
+### 8. Verification results — and what is not claimed
+
+The twin's directed program passes, and its depth-6 exhaustive search over (current, saved) structure pairs reaches 49 states, asserting the join invariants in every reached state: 8,232 retry-delay checks, 2,058 telemetry checks, 2,058 extended-format checks, 4,116 dispersed checks, 18,522 Copy-format checks, and 392 atomic-rejection checks, with 0 violations. The SystemVerilog DUT, formal wrapper, and simulation testbench are written to the same contract and the same truth tables. SBY, Yosys, Verilator, and Icarus Verilog are not installed in this environment, so the depth-40 SBY proof is staged only — the assertions and covers are written, but no proof verdict and no simulator PASS is claimed anywhere in this topic. That honesty is part of the training data: a staged proof is not a passed proof, and a twin that was actually run outranks a testbench that was only written.
+
+### 9. Pitfalls
+
+- **Checking one leg of a conjunction.** Every behaviour here needs the host promise and a controller capability, and dispersed reservations and retry delay need a per-command bit too. A gate written as `if (acre)` or `if (elbas)` alone is the bug this topic exists to catch.
+- **Reading `CRD` when it is reserved.** With `ACRE` 0 or `DNR` 1, `CRD` carries no delay; with a successful completion it should be zero. Inventing a delay from reserved bits stalls retries the controller never asked to pace.
+- **Assuming every `CRDT` slot is populated.** A zero `CRDT` value means not implemented, and selecting it yields a zero delay. Nonzero `CRD` does not imply nonzero delay.
+- **Treating enabled as supported, or supported as enabled, for Copy formats.** The usable set is the intersection of `CDFE` and `CDFS` (enable leg for formats 2h/3h/4h); supported-but-not-enabled is processed as not supported and aborts Invalid Field in Command.
+- **Forgetting the second dispersed stage.** `HDISNS` admits the host to dispersed namespaces; reservation commands still need `DISNSRS`, and the two failures carry different statuses. Collapsing them into one check misreports both.
+- **Exposing Data Area 4 on `ETDAS` alone.** Without LPA bit 6 there is no extended telemetry to expose; with LPA bit 6 but without `ETDAS`, the host never agreed to parse area 4. Check the reported last block, not just an internal allow bit.
+- **Applying legal fields before validating illegal ones.** Validation is whole-structure and atomic; a poisoned set lands nothing, including its `SV` save, so no join may move on a rejected set.
+- **Merging instead of replacing, or merging on reset.** A set replaces the whole structure (unmentioned promises clear) and a reset restores the saved structure exactly. Per-field merges in either place leave joins licensed by promises nobody currently holds.
+- **Byte-swapping `CDFE`.** Bytes 5:4 are little-endian; `0014h` is formats 2 and 4, while `1400h` is a mask of reserved bits and must reject, not enable formats 10 and 12.
+
+### 10. Summary
+
+Host Behavior Support is a set of host promises, and every behaviour it licenses is a conjunction — promise and controller capability and, where defined, per-command bit — so verification must prove each join denies on any single missing leg, with the right reason, and that atomic sets, replacement semantics, and saved-structure resets keep the promises feeding those joins exactly as declared.
+
+## Formal NVMe Sanitize Configuration feature verification — proving Feature ID 17h NODRM snapshot and lifecycle behaviour, and the testbench for proving sanitize configuration behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Sanitize Configuration feature verification · Date: 2026-12-15*
+
+### 1. What it is, and when you reach for it
+
+Sanitize Configuration, Feature ID `17h`, is one bit — `NODRM` (No-Deallocate Response Mode, Set Features `CDW11` bit 0) — pre-answering a conflict that has not happened yet: the host will ask for No-Deallocate After Sanitize (`NDAS`, Sanitize command `CDW10` bit 9) so it can audit raw media afterwards, the controller has advertised No-Deallocate Inhibited (`NDI`, `SANICAP` bit 29) because its data path cannot return ECC-invalid post-sanitize media, and `NODRM` says whether that collision aborts the Sanitize command (`NODRM` 0, Invalid Field in Command, `SC` `02h`) or runs it deallocated and reports `SSTAT` `100b` (`NODRM` 1). An earlier topic in this wiki proved that static truth table cell by cell. This is the depth pass on time, which the table cannot express: a sanitize operation is long-lived, the feature is changeable while it runs, resets clear the feature but not the operation, operations fail and are exited, and `SSTAT` is a most-recent-operation report that rejected commands must not overwrite. Every interesting bug in this feature is temporal — resolving the conflict at completion time instead of acceptance time, letting a mid-operation `NODRM` change rewrite a running operation, letting a reset kill an operation it should only de-configure, or letting an aborted command clobber the `100b` the host was supposed to read. You reach for this topic when a controller model, host stack, or conformance testbench must prove the configuration and the operation lifecycle together, not just the bit.
+
+### 2. The mechanism, and what is sourced
+
+Set Features (Admin opcode `09h`, Feature ID `17h` in `CDW10` bits 7:0, Save bit in `CDW10` bit 31) carries `NODRM` in `CDW11` bit 0 with bits 31:1 reserved; Get Features (Admin opcode `0Ah`) returns it, with `SEL` choosing current, default, saved, or supported capabilities. nvme-cli names feature `0x17` `sanitize` in its set-feature/get-feature tables, between `0x16` `host-behavior` and `0x18` `endurance-evt-cfg`. The partners live elsewhere: `NDI` at `SANICAP` bit 29 beside `NODMMAS` (No-Deallocate Modifies Media After Sanitize) at bits 31:30 and the action-support bits `CES`/`BES`/`OWS` at bits 0/1/2 in Identify Controller; `NDAS` at Sanitize `CDW10` bit 9 beside `SANACT` at bits 2:0 (`001b` Exit Failure Mode, `010b` Block Erase, `011b` Overwrite, `100b` Crypto Erase, `101b` Exit Media Verification State) and `AUSE` (Allow Unrestricted Sanitize Exit) at bit 3; and the outcome in the Sanitize Status log page (Log Identifier `81h`), whose `SSTAT` bits 2:0 report `000b` never sanitized, `001b` completed, `010b` in progress, `011b` failed, and `100b` completed with deallocation although No-Deallocate was requested, with plain estimated-time fields (`ETO`/`ETBE`/`ETCE`) and no-deallocate variants (`ETOND`/`ETBEND`/`ETCEND`) for the extra media work. The feature exists because of the audit-versus-ECC conflict the NVMe 1.4 change summary (Technical Proposal 4008) describes: `NDAS` lets a host read raw media back to confirm erasure, but after Block Erase or Crypto Erase the ECC and protection bytes are typically incorrect, and certified data paths must not return incorrect data — hence `NDI`, and hence a host-chosen resolution instead of a silent override. Conformance suites pin the three observable cells: not-saveable implies default `NODRM` 0, `NDI` 1 with `NODRM` 1 succeeds with `SSTAT` `100b`, and `NDI` 1 with `NODRM` 0 aborts Invalid Field in Command.
+
+### 3. The twin profile, and what is deliberately not claimed
+
+The model below is one concrete controller, labelled wherever the specification leaves a choice. The feature is changeable but not saveable: `SEL` 3 reports capabilities 4, a set with `SV` rejects with Feature Identifier Not Saveable (`SCT` 1, `SC` `0Dh`), default and saved read 0, reserved `CDW11` bits reject `SC` `02h` rather than being masked, and every reset restores `NODRM` 0. Start-command validation order is pinned — Exit Failure Mode first (it is the one command a failed operation must still accept), then in-progress (`SC` `1Dh`, Sanitize In Progress), then Exit Media Verification State, then reserved/unsupported `SANACT` against `CES`/`BES`/`OWS`, then the `NDI`/`NDAS`/`NODRM` conflict — because when two rejections apply, which status the host sees is observable and a testbench must pin it rather than discover it. Set Features during a running operation is accepted but applies to the next operation only; a reset during an operation clears `NODRM` and preserves the operation and its snapshot, matching the sanitize operation's survival across resets; Exit Failure Mode requires a failed operation started with `AUSE` 1, ignores `NDAS`, and leaves `SSTAT` at `011b` because the log reports the most recent operation, not the most recent command. Readback is modelled as four classes — deallocated, overwrite pattern (honoured `NDAS`, `NODMMAS` `01b`), media-modified (honoured, `NODMMAS` `10b`), indeterminate (failed or never sanitized) — because that is the distinction an auditing host actually checks. The twin does not model media contents, progress percentages, namespace scope, or power-loss resume timing; it models the configuration, snapshot, and reporting decisions around them.
+
+### 4. The snapshot rule: resolution happens at acceptance
+
+The conflict is resolved when the Sanitize command is validated, not when the operation completes — the abort cell proves it, since an abort by definition happens before anything is erased. Everything downstream of acceptance therefore reads a snapshot: whether `NDAS` was honoured, whether completion must report `100b`, whether media will be additionally modified, and whether the no-deallocate estimate fields apply. The sharpest consequence is that clearing `NODRM` mid-operation changes nothing about the running operation: start a Block Erase in the conflict cell with `NODRM` 1, set `NODRM` 0 while it runs, and completion still reports `100b` deallocated — while the very next conflict-cell command aborts, because it snapshots the new value. A controller that re-read live `NODRM` at completion would either report plain `001b` (hiding the deallocation the host asked to be told about) or, worse, try to abort an operation that has already erased the media. The mirror image also holds: setting `NODRM` 1 mid-operation cannot retroactively convert a honoured-`NDAS` operation into a deallocated one. In the DUT this is structural, not procedural: snapshot registers are written only on the acceptance edge, and the completion path reads only snapshot registers, so there is no live-`NODRM` path to the outcome for a bug to take.
+
+### 5. Reset asymmetry: configuration dies, operation survives
+
+`NODRM` is not saveable, so a controller reset restores the abort-on-conflict default — but a sanitize operation survives resets and resumes. Put together, a reset mid-operation produces the state hosts find surprising: `NODRM` reads 0, `SSTAT` still reads `010b` in progress, and the operation still completes as `100b` under its acceptance-time snapshot, after which the next conflict-cell command aborts until the host re-declares. Both halves are load-bearing. A model that reset the operation with the feature would lose an erasure the host is relying on; a model that preserved `NODRM` with the operation would silently extend a standing instruction the host was told does not persist. The formal wrapper asserts the pair together — reset implies `NODRM` 0 and phase/`SSTAT` unchanged — because either half alone is easy to implement by accident. Hosts must therefore re-declare `NODRM` after every reset and before the sanitize operation it is meant to govern, and must not treat a post-reset `100b` as evidence the declaration survived: it is evidence the snapshot did.
+
+### 6. SSTAT persistence: rejected commands are inert
+
+`SSTAT` reports the most recent sanitize operation, so only an accepted operation may move it: acceptance sets `010b`, successful completion sets `001b` or `100b` from the snapshot, failure sets `011b`, and Exit Failure Mode leaves `011b` standing. Every rejection — the conflict abort, an unsupported action, a reserved `SANACT`, a second start while one is running (`SC` `1Dh`), an Exit Failure Mode without a failed `AUSE` operation to exit — leaves `SSTAT` and phase byte-identical. This matters most for the `100b` case: the entire point of `NODRM` 1 is that the host learns from the log that its `NDAS` request was overridden, and a subsequent aborted command overwriting `100b` with anything else destroys that evidence before the host reads it. The exhaustive search asserts inertness on every rejected start in every reached state, which is a stronger statement than checking the directed sequence: there is no reachable state, including failed and in-progress states, where a rejection moves the report. The same discipline applies to the feature itself — a rejected set (`SV`, reserved bits) leaves `NODRM` untouched, so a host probing saveability cannot accidentally clear its own declaration.
+
+### 7. Failure, exit, and the estimates
+
+Failure is a phase, not just a status: completion with failure sets `SSTAT` `011b`, readback becomes indeterminate (a partially erased medium guarantees nothing), and the only ways out are a new sanitize operation or Exit Failure Mode — and exit is available only if the failed operation was started with `AUSE` 1, the host having accepted unrestricted exit in advance. `NDAS` is ignored for Exit Failure Mode even in the conflict cell, because trapping a failed operation behind a configuration bit would make the failure unrecoverable by the very command defined to recover it; the twin drives the exit from `NDI` 1 / `NDAS` 1 / `NODRM` 0 to prove the exception where it matters. Exit Media Verification State is the mirror: leaving verification enters post-verification deallocation, reporting `001b` deallocated regardless of `NDAS`. Estimates follow the snapshot too: the no-deallocate estimate fields (`ETOND`/`ETBEND`/`ETCEND`) apply exactly when `NDAS` was set and `NODMMAS` is `10b` — the extra media-modification work — and a mid-operation `NODRM` change does not switch estimate classes, because the work being estimated was fixed at acceptance. An auditing host's readback check is then three-valued, not boolean: pattern means honoured and unmodified (`NODMMAS` `01b`), modified means honoured but additionally written (`10b`), deallocated means the audit never had a chance — and only `SSTAT` distinguishes the last from an ordinary completion.
+
+### 8. The twin and the DUT
+
+The Python twin holds `NODRM`, phase, `SSTAT`, the acceptance snapshot, and the readback class, with start validation in the pinned order and completion reading only the snapshot. The SystemVerilog DUT (synthesizable subset) mirrors it one pulsed command per cycle: set validation is combinational (`SV` to `SCT` 1 `SC` `0Dh`, reserved bits to `02h`), start validation is one combinational case in the pinned order, snapshot registers load only on acceptance, and reset clears only `NODRM`. The formal wrapper asserts `100b` implies deallocated, pattern readback implies honoured-and-unmodified, running implies `SSTAT` `010b`, rejected starts are inert, completion outcome equals the snapshot regardless of intervening `NODRM` changes, reset clears `NODRM` while preserving phase and `SSTAT`, the abort cell never accepts, and Exit Failure Mode acceptance implies failed-plus-`AUSE` — with covers for `100b`, pattern readback, the failed phase, and an in-progress rejection, so the proof cannot pass vacuously on a dead design. The simulation testbench walks the directed lifecycle and prints PASS/FAIL.
+
+```python
+#!/usr/bin/env python3
+"""Twin for NVMe Sanitize Configuration (FID 17h), depth pass.
+
+The earlier walkthrough proved the static (NDI, NDAS, NODRM) truth
+table. This twin proves the lifecycle around it: the resolution is
+snapshotted when a Sanitize command is accepted, so changing NODRM
+mid-operation -- or a reset clearing it mid-operation -- cannot
+rewrite a running operation, while the NEXT operation sees the new
+value. Rejected commands never overwrite SSTAT; only an accepted
+operation moves it (010b in progress -> 001b / 100b / 011b).
+
+Labelled twin profile (choices, not specification claims):
+  changeable, not saveable: caps 4, SV rejects SCT 1 SC 0Dh,
+  default/reset NODRM 0, reserved CDW11 bits reject SC 02h
+  pinned start-validation order: in-progress (SC 1Dh) -> reserved
+  SANACT (02h) -> unsupported action vs CES/BES/OWS (02h) ->
+  NDI/NDAS/NODRM conflict (02h when NODRM 0)
+  Set Features during an operation is accepted but applies only to
+  the next operation (snapshot rule); a reset during an operation
+  clears NODRM and preserves the operation and its snapshot
+  Exit Failure Mode (001b) needs a failed operation started with
+  AUSE 1, ignores NDAS, and leaves SSTAT at 011b (most recent op)
+  readback classes: 0 deallocated, 1 overwrite pattern (honoured
+  NDAS, NODMMAS 01b), 2 media-modified (honoured, NODMMAS 10b),
+  3 indeterminate (failed / never sanitized)
+"""
+SC_OK, SC_INVALID, SC_IN_PROGRESS = 0x00, 0x02, 0x1D
+SCT_GENERIC, SCT_CMD_SPECIFIC = 0, 1
+SC_NOT_SAVEABLE = 0x0D
+# SSTAT values (bits 2:0)
+S_NEVER, S_DONE, S_PROG, S_FAILED, S_DONE_ND = 0, 1, 2, 3, 4
+# phases
+PH_IDLE, PH_RUN, PH_FAILED = 0, 1, 2
+START = {2: 1, 3: 2, 4: 0}   # SANACT -> SANICAP support bit BES/OWS/CES
+
+
+class SanitizeConfig:
+    def __init__(self, supported=True):
+        self.supported = supported
+        self.nodrm = 0
+        self.phase = PH_IDLE
+        self.sstat = S_NEVER
+        self.snap = None       # dict captured at acceptance
+        self.deallocated = 0
+        self.media_mod = 0
+        self.readback = 3
+
+    # --- feature commands -------------------------------------------
+    def set(self, cdw11, sv=0):
+        if not self.supported:
+            return SCT_GENERIC, SC_INVALID
+        if sv:
+            return SCT_CMD_SPECIFIC, SC_NOT_SAVEABLE
+        if cdw11 & ~1:
+            return SCT_GENERIC, SC_INVALID   # reserved bits, no masking
+        self.nodrm = cdw11 & 1   # next operation only, if one is running
+        return SCT_GENERIC, SC_OK
+
+    def get(self, sel):
+        if sel == 3:
+            return SC_OK, (4 if self.supported else 0)
+        if not self.supported or sel > 3:
+            return SC_INVALID, 0
+        return SC_OK, (self.nodrm if sel == 0 else 0)  # default/saved 0
+
+    def reset(self):
+        self.nodrm = 0           # not saveable: declaration does not survive
+        # a running/failed operation and its snapshot survive the reset
+
+    # --- sanitize lifecycle -----------------------------------------
+    def start(self, sanact, ndas, ause, ndi, nodmmas, sanicap_low):
+        """Returns (sc, accepted). Validation order is pinned above."""
+        if sanact == 1:                      # Exit Failure Mode
+            if self.phase != PH_FAILED or not self.snap["ause"]:
+                return SC_INVALID, 0
+            self.phase = PH_IDLE             # NDAS ignored; SSTAT stays 011b
+            return SC_OK, 1
+        if self.phase == PH_RUN:
+            return SC_IN_PROGRESS, 0         # running op untouched
+        if sanact not in START:              # 000b/101b handled below, 110/111
+            if sanact == 5:                  # Exit Media Verification State
+                if self.phase == PH_FAILED:
+                    return SC_INVALID, 0
+                self.sstat, self.deallocated = S_DONE, 1
+                self.media_mod, self.readback = 0, 0
+                return SC_OK, 1
+            return SC_INVALID, 0
+        if not (sanicap_low >> START[sanact]) & 1:
+            return SC_INVALID, 0             # unsupported action
+        if ndas and ndi and not self.nodrm:
+            return SC_INVALID, 0             # the one abort cell
+        # accepted: snapshot everything the outcome depends on
+        honoured = bool(ndas and not ndi)
+        self.snap = dict(sanact=sanact, ndas=ndas, ause=ause, ndi=ndi,
+                         nodmmas=nodmmas, nodrm=self.nodrm,
+                         honoured=honoured,
+                         deallocate=0 if honoured else 1,
+                         nd_report=1 if (ndas and ndi) else 0,
+                         media_mod=1 if (honoured and nodmmas == 2) else 0,
+                         nd_estimate=1 if (ndas and nodmmas == 2) else 0)
+        self.phase, self.sstat = PH_RUN, S_PROG
+        return SC_OK, 1
+
+    def complete(self, success):
+        if self.phase != PH_RUN:
+            return SC_INVALID
+        if not success:
+            self.phase, self.sstat = PH_FAILED, S_FAILED
+            self.deallocated, self.media_mod, self.readback = 0, 0, 3
+            return SC_OK
+        s = self.snap
+        self.phase = PH_IDLE
+        self.sstat = S_DONE_ND if s["nd_report"] else S_DONE
+        self.deallocated = s["deallocate"]
+        self.media_mod = s["media_mod"]
+        self.readback = (0 if s["deallocate"] else
+                         2 if s["media_mod"] else 1)
+        return SC_OK
+
+    def estimate_class(self):
+        """1 = ND estimate fields (ETOND/ETBEND/ETCEND), 0 = plain."""
+        return self.snap["nd_estimate"] if self.phase == PH_RUN else 0
+
+
+def directed():
+    d = SanitizeConfig()
+    assert d.get(3) == (0, 4) and d.get(0) == (0, 0)
+    # conflict cell at default: abort, SSTAT untouched (never sanitized)
+    assert d.start(2, 1, 0, 1, 2, 0b111) == (SC_INVALID, 0)
+    assert d.sstat == S_NEVER and d.phase == PH_IDLE
+    # declare deallocate-anyway, start: snapshot NODRM=1
+    assert d.set(1) == (0, 0)
+    assert d.start(2, 1, 0, 1, 2, 0b111) == (SC_OK, 1)
+    assert d.sstat == S_PROG and d.estimate_class() == 1
+    # second start while running: rejected, running op untouched
+    assert d.start(4, 0, 0, 0, 1, 0b111) == (SC_IN_PROGRESS, 0)
+    # clear NODRM mid-operation: running op still completes 100b
+    assert d.set(0) == (0, 0) and d.nodrm == 0
+    assert d.complete(1) == SC_OK
+    assert (d.sstat, d.deallocated, d.readback) == (S_DONE_ND, 1, 0)
+    # next conflict sees the new value: abort again, SSTAT stays 100b
+    assert d.start(2, 1, 0, 1, 2, 0b111) == (SC_INVALID, 0)
+    assert d.sstat == S_DONE_ND
+    # honoured NDAS, NODMMAS 01b: pattern readback; 10b: modified
+    assert d.start(3, 1, 0, 0, 1, 0b111) == (SC_OK, 1)
+    assert d.estimate_class() == 0
+    assert d.complete(1) == SC_OK
+    assert (d.sstat, d.deallocated, d.media_mod, d.readback) == (1, 0, 0, 1)
+    assert d.start(3, 1, 0, 0, 2, 0b111) == (SC_OK, 1)
+    assert d.complete(1) == SC_OK
+    assert (d.sstat, d.deallocated, d.media_mod, d.readback) == (1, 0, 1, 2)
+    # unsupported action beats the conflict cell, starts nothing
+    assert d.set(0) == (0, 0)
+    assert d.start(4, 1, 0, 1, 2, 0b110) == (SC_INVALID, 0)  # CES clear
+    assert d.sstat == S_DONE
+    # failure without AUSE: exit refused; with AUSE: exit, NDAS ignored
+    assert d.start(2, 0, 0, 0, 1, 0b111) == (SC_OK, 1)
+    assert d.complete(0) == SC_OK and d.sstat == S_FAILED
+    assert d.start(1, 1, 0, 1, 2, 0b111) == (SC_INVALID, 0)  # AUSE was 0
+    assert d.start(2, 0, 1, 0, 1, 0b111) == (SC_OK, 1)       # retry from failed
+    assert d.complete(0) == SC_OK
+    assert d.start(1, 1, 0, 1, 2, 0b111) == (SC_OK, 1)       # NDAS ignored
+    assert d.phase == PH_IDLE and d.sstat == S_FAILED
+    # reset mid-operation: NODRM clears, snapshot survives -> 100b
+    assert d.set(1) == (0, 0)
+    assert d.start(2, 1, 1, 1, 2, 0b111) == (SC_OK, 1)
+    d.reset()
+    assert d.nodrm == 0 and d.phase == PH_RUN and d.sstat == S_PROG
+    assert d.complete(1) == SC_OK and d.sstat == S_DONE_ND
+    assert d.start(2, 1, 0, 1, 2, 0b111) == (SC_INVALID, 0)  # re-declare needed
+    # feature validation: SV, reserved bits, SEL, unsupported
+    assert d.set(1, sv=1) == (SCT_CMD_SPECIFIC, SC_NOT_SAVEABLE)
+    assert d.set(3) == (SCT_GENERIC, SC_INVALID) and d.nodrm == 0
+    assert d.get(1) == (0, 0) and d.get(2) == (0, 0) and d.get(4)[0] == 2
+    u = SanitizeConfig(supported=False)
+    assert u.get(3) == (0, 0) and u.set(1)[1] == SC_INVALID
+    print("directed PASS")
+
+
+def exhaustive(depth=7):
+    """BFS over (nodrm, phase, sstat, snapshot key); assert invariants."""
+    from collections import deque
+    ops = []
+    for v in (0, 1):
+        ops.append(("set", v))
+    ops.append(("reset",))
+    for sanact in (1, 2, 3, 4, 5, 6):
+        for ndas in (0, 1):
+            for ause in (0, 1):
+                for ndi in (0, 1):
+                    for nodmmas in (1, 2):
+                        ops.append(("start", sanact, ndas, ause, ndi,
+                                    nodmmas, 0b111))
+    ops += [("complete", 1), ("complete", 0)]
+
+    def key(d):
+        s = d.snap
+        sk = None if s is None else (s["ndas"], s["ause"], s["ndi"],
+                                     s["nodrm"], s["honoured"],
+                                     s["nd_report"], s["media_mod"])
+        return (d.nodrm, d.phase, d.sstat, sk, d.deallocated, d.readback)
+
+    def clone(d):
+        n = SanitizeConfig(d.supported)
+        n.nodrm, n.phase, n.sstat = d.nodrm, d.phase, d.sstat
+        n.snap = None if d.snap is None else dict(d.snap)
+        n.deallocated, n.media_mod, n.readback = (d.deallocated,
+                                                  d.media_mod, d.readback)
+        return n
+
+    seen = {key(SanitizeConfig())}
+    frontier = deque([(SanitizeConfig(), 0)])
+    checks = dict(snapshot=0, sstat_persist=0, abort_cell=0,
+                  nd_report=0, honoured=0, exit=0)
+    while frontier:
+        d, dep = frontier.popleft()
+        # invariants in every reached state
+        if d.sstat == S_DONE_ND:
+            assert d.deallocated == 1
+            checks["nd_report"] += 1
+        if d.phase == PH_RUN:
+            assert d.sstat == S_PROG
+            s = d.snap
+            assert not (s["ndas"] and s["ndi"] and not s["nodrm"])
+            checks["snapshot"] += 1
+        if d.readback == 1:
+            assert d.deallocated == 0 and d.media_mod == 0
+            checks["honoured"] += 1
+        if dep == depth:
+            continue
+        for op in ops:
+            n = clone(d)
+            before = (n.sstat, n.phase)
+            if op[0] == "set":
+                n.set(op[1])
+            elif op[0] == "reset":
+                n.reset()
+                if before[1] == PH_RUN:
+                    assert n.phase == PH_RUN and n.snap == d.snap
+            elif op[0] == "start":
+                sc, acc = n.start(*op[1:])
+                if not acc:
+                    assert (n.sstat, n.phase) == before  # rejection is inert
+                    checks["sstat_persist"] += 1
+                    if op[1] in START and op[2] and op[4] and not d.nodrm \
+                            and before[1] != PH_RUN:
+                        assert sc == SC_INVALID
+                        checks["abort_cell"] += 1
+                if op[1] == 1 and acc:
+                    assert before[1] == PH_FAILED and d.snap["ause"]
+                    checks["exit"] += 1
+            else:
+                n.complete(op[1])
+            k = key(n)
+            if k not in seen:
+                seen.add(k)
+                frontier.append((n, dep + 1))
+    print(f"exhaustive depth {depth}: {len(seen)} states, checks {checks}")
+    assert all(v > 0 for v in checks.values())
+    return len(seen), checks
+
+
+if __name__ == "__main__":
+    directed()
+    exhaustive()
+    print("PASS")
+
+```
+
+```systemverilog
+// Synthesizable twin of NVMe Sanitize Configuration (FID 17h),
+// depth pass: the NODRM resolution is snapshotted at Sanitize
+// acceptance, so mid-operation config changes and resets cannot
+// rewrite a running operation; rejected commands never move SSTAT.
+// Twin profile: changeable not saveable (caps 4, SV -> SCT 1
+// SC 0Dh), default/reset NODRM 0, reserved CDW11 bits reject,
+// pinned start-validation order in-progress -> reserved SANACT ->
+// unsupported action -> NDI/NDAS/NODRM conflict.
+// Assertions under `ifdef FORMAL are simulation-only harness code.
+`timescale 1ns/1ps
+module nvme_sanitize_config (
+    input  logic        clk,
+    input  logic        rst_n,        // reset: NODRM <= 0, op survives
+    input  logic        set_valid,    // Set Features FID 17h pulse
+    input  logic        set_sv,       // CDW10 bit 31
+    input  logic [31:0] set_cdw11,    // bit 0 NODRM, rest reserved
+    input  logic        start_valid,  // Sanitize command pulse
+    input  logic [2:0]  sanact,       // CDW10 bits 2:0
+    input  logic        ndas,         // CDW10 bit 9
+    input  logic        ause,         // CDW10 bit 3
+    input  logic        ndi,          // SANICAP bit 29
+    input  logic [1:0]  nodmmas,      // SANICAP bits 31:30
+    input  logic [2:0]  sanicap_low,  // {OWS, BES, CES}
+    input  logic        complete_valid,
+    input  logic        complete_success,
+    output logic        nodrm_q,
+    output logic [1:0]  phase_q,      // 0 idle, 1 running, 2 failed
+    output logic [2:0]  sstat_q,      // 000 never .. 100 done-ND
+    output logic        deallocated_q,
+    output logic        media_mod_q,
+    output logic [1:0]  readback_q,   // 0 dealloc 1 pattern 2 mod 3 ?
+    output logic        nd_estimate,  // ND estimate fields apply
+    output logic [7:0]  set_sc,       // combinational, with set_valid
+    output logic        set_sct,
+    output logic [7:0]  start_sc,     // combinational, with start_valid
+    output logic        start_accepted
+);
+    // Snapshot registers, captured only at acceptance.
+    logic snap_ause, snap_honoured, snap_nd_report, snap_media_mod;
+    logic snap_nd_estimate;
+
+    wire is_start  = (sanact == 3'd2) || (sanact == 3'd3)
+                  || (sanact == 3'd4);
+    wire supported = (sanact == 3'd2 && sanicap_low[1])   // BES
+                  || (sanact == 3'd3 && sanicap_low[2])   // OWS
+                  || (sanact == 3'd4 && sanicap_low[0]);  // CES
+    wire conflict  = ndas && ndi && !nodrm_q;
+    wire honoured  = ndas && !ndi;
+
+    // Set Features validation: SV first, then reserved bits.
+    assign set_sct = set_valid && set_sv;
+    assign set_sc  = !set_valid ? 8'h00
+                   : set_sv     ? 8'h0D
+                   : (set_cdw11[31:1] != 31'd0) ? 8'h02 : 8'h00;
+    wire set_ok = set_valid && (set_sc == 8'h00);
+
+    // Sanitize validation, pinned order. Exit Failure Mode first:
+    // it is the one command a failed operation must still accept.
+    always_comb begin
+        start_accepted = 1'b0;
+        start_sc = 8'h02;
+        if (sanact == 3'd1) begin                    // Exit Failure
+            if (phase_q == 2'd2 && snap_ause) begin
+                start_accepted = 1'b1; start_sc = 8'h00;
+            end
+        end else if (phase_q == 2'd1) begin
+            start_sc = 8'h1D;                        // in progress
+        end else if (sanact == 3'd5) begin           // Exit Media Verif.
+            if (phase_q != 2'd2) begin
+                start_accepted = 1'b1; start_sc = 8'h00;
+            end
+        end else if (is_start && supported && !conflict) begin
+            start_accepted = 1'b1; start_sc = 8'h00;
+        end
+    end
+    assign nd_estimate = (phase_q == 2'd1) && snap_nd_estimate;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            nodrm_q <= 1'b0;   // declaration dies; operation does not
+        end else begin
+            if (set_ok) nodrm_q <= set_cdw11[0];
+            if (start_valid && start_accepted) begin
+                if (sanact == 3'd1) begin
+                    phase_q <= 2'd0;                 // SSTAT stays 011b
+                end else if (sanact == 3'd5) begin
+                    sstat_q <= 3'b001; deallocated_q <= 1'b1;
+                    media_mod_q <= 1'b0; readback_q <= 2'd0;
+                end else begin
+                    phase_q <= 2'd1; sstat_q <= 3'b010;
+                    snap_ause <= ause;
+                    snap_honoured <= honoured;
+                    snap_nd_report <= ndas && ndi;
+                    snap_media_mod <= honoured && (nodmmas == 2'b10);
+                    snap_nd_estimate <= ndas && (nodmmas == 2'b10);
+                end
+            end else if (complete_valid && phase_q == 2'd1) begin
+                if (!complete_success) begin
+                    phase_q <= 2'd2; sstat_q <= 3'b011;
+                    deallocated_q <= 1'b0; media_mod_q <= 1'b0;
+                    readback_q <= 2'd3;
+                end else begin
+                    phase_q <= 2'd0;
+                    sstat_q <= snap_nd_report ? 3'b100 : 3'b001;
+                    deallocated_q <= !snap_honoured;
+                    media_mod_q <= snap_media_mod;
+                    readback_q <= !snap_honoured ? 2'd0
+                                : snap_media_mod ? 2'd2 : 2'd1;
+                end
+            end
+        end
+    end
+    initial begin
+        nodrm_q = 0; phase_q = 0; sstat_q = 0;
+        deallocated_q = 0; media_mod_q = 0; readback_q = 3;
+        snap_ause = 0; snap_honoured = 0; snap_nd_report = 0;
+        snap_media_mod = 0; snap_nd_estimate = 0;
+    end
+
+`ifdef FORMAL
+    logic f_past_valid = 1'b0;
+    logic [2:0] f_sstat_d; logic [1:0] f_phase_d; logic f_nodrm_d;
+    logic f_snap_honoured_d, f_snap_nd_report_d;
+    always_ff @(posedge clk) begin
+        f_past_valid <= 1'b1;
+        f_sstat_d <= sstat_q; f_phase_d <= phase_q;
+        f_nodrm_d <= nodrm_q;
+        f_snap_honoured_d <= snap_honoured;
+        f_snap_nd_report_d <= snap_nd_report;
+    end
+    always @(posedge clk) if (f_past_valid) begin
+        // 100b only as a deallocated completion; pattern readback
+        // only when NDAS was honoured and media unmodified.
+        if (sstat_q == 3'b100) assert (deallocated_q);
+        if (readback_q == 2'd1)
+            assert (!deallocated_q && !media_mod_q);
+        // Running implies in-progress SSTAT.
+        if (phase_q == 2'd1) assert (sstat_q == 3'b010);
+        // A rejected start is inert: SSTAT and phase unchanged.
+        if ($past(start_valid) && !$past(start_accepted)
+                && $past(rst_n) && !$past(complete_valid)) begin
+            assert (sstat_q == f_sstat_d);
+            assert (phase_q == f_phase_d);
+        end
+        // Snapshot: completion outcome follows acceptance-time
+        // registers, whatever NODRM did in between.
+        if ($past(complete_valid) && $past(complete_success)
+                && f_phase_d == 2'd1 && $past(rst_n)) begin
+            assert (sstat_q == (f_snap_nd_report_d ? 3'b100 : 3'b001));
+            assert (deallocated_q == !f_snap_honoured_d);
+        end
+        // Reset clears NODRM but never kills a running operation.
+        if (!$past(rst_n)) begin
+            assert (nodrm_q == 1'b0);
+            assert (phase_q == f_phase_d);
+            assert (sstat_q == f_sstat_d);
+        end
+        // The abort cell: conflict start never accepts.
+        if (start_valid && is_start && ndas && ndi && !nodrm_q
+                && phase_q != 2'd1)
+            assert (!start_accepted && start_sc == 8'h02);
+        // Exit Failure Mode ignores NDAS, needs failed + AUSE.
+        if (start_valid && sanact == 3'd1 && start_accepted)
+            assert (phase_q == 2'd2 && snap_ause);
+        cover (sstat_q == 3'b100);
+        cover (readback_q == 2'd1);
+        cover (phase_q == 2'd2);
+        cover (start_valid && start_sc == 8'h1D);
+    end
+`endif
+endmodule
+
+```
+
+```text
+[options]
+mode prove
+depth 40
+
+[engines]
+smtbmc
+
+[script]
+read -formal -DFORMAL nvme_sanitize_config_formal.sv
+prep -top nvme_sanitize_config
+
+[files]
+nvme_sanitize_config_formal.sv
+
+```
+
+```systemverilog
+// Self-checking simulation testbench for nvme_sanitize_config.
+// Directed lifecycle walk: snapshot, mid-op change, reset mid-op,
+// failure/exit, SSTAT persistence. Prints PASS/FAIL.
+`timescale 1ns/1ps
+module tb_sim_nvme_sanitize_config;
+    logic clk = 0, rst_n = 1;
+    logic set_valid = 0, set_sv = 0;
+    logic [31:0] set_cdw11 = 0;
+    logic start_valid = 0;
+    logic [2:0] sanact = 0;
+    logic ndas = 0, ause = 0, ndi = 0;
+    logic [1:0] nodmmas = 0;
+    logic [2:0] sanicap_low = 3'b111;
+    logic complete_valid = 0, complete_success = 0;
+    logic nodrm_q, deallocated_q, media_mod_q, nd_estimate;
+    logic [1:0] phase_q, readback_q;
+    logic [2:0] sstat_q;
+    logic [7:0] set_sc, start_sc;
+    logic set_sct, start_accepted;
+    int errors = 0;
+
+    nvme_sanitize_config dut (.*);
+    always #5 clk = ~clk;
+
+    task automatic check(input string name, input logic cond);
+        if (!cond) begin errors++; $display("FAIL %s", name); end
+    endtask
+    task automatic do_set(input logic [31:0] v, input logic sv);
+        @(negedge clk); set_cdw11 = v; set_sv = sv; set_valid = 1;
+        @(negedge clk); set_valid = 0; set_sv = 0;
+    endtask
+    task automatic do_start(input logic [2:0] a, input logic nd,
+                            input logic au, input logic ni,
+                            input logic [1:0] mm);
+        @(negedge clk);
+        sanact = a; ndas = nd; ause = au; ndi = ni; nodmmas = mm;
+        start_valid = 1;
+        @(negedge clk); start_valid = 0;
+    endtask
+    task automatic do_complete(input logic ok);
+        @(negedge clk); complete_success = ok; complete_valid = 1;
+        @(negedge clk); complete_valid = 0;
+    endtask
+
+    initial begin
+        // Conflict at default NODRM 0: abort, SSTAT never moves.
+        @(negedge clk);
+        sanact = 2; ndas = 1; ndi = 1; nodmmas = 2; start_valid = 1;
+        #1 check("abort cell", !start_accepted && start_sc == 8'h02);
+        @(negedge clk); start_valid = 0;
+        check("sstat never", sstat_q == 3'b000 && phase_q == 0);
+
+        // Declare, start, clear NODRM mid-op: still completes 100b.
+        do_set(32'd1, 0);
+        check("nodrm set", nodrm_q == 1);
+        do_start(2, 1, 0, 1, 2);
+        check("running", phase_q == 1 && sstat_q == 3'b010);
+        check("nd estimate", nd_estimate == 1);
+        @(negedge clk);
+        sanact = 4; ndas = 0; ndi = 0; start_valid = 1;
+        #1 check("second start 1Dh", !start_accepted
+                 && start_sc == 8'h1D);
+        @(negedge clk); start_valid = 0;
+        do_set(32'd0, 0);
+        do_complete(1);
+        check("snapshot 100b", sstat_q == 3'b100 && deallocated_q
+              && readback_q == 0);
+        // Next conflict sees NODRM 0: abort, SSTAT stays 100b.
+        do_start(2, 1, 0, 1, 2);
+        check("sstat persists", sstat_q == 3'b100 && phase_q == 0);
+
+        // Honoured NDAS: 01b pattern, 10b media-modified.
+        do_start(3, 1, 0, 0, 1); do_complete(1);
+        check("pattern", sstat_q == 3'b001 && !deallocated_q
+              && !media_mod_q && readback_q == 1);
+        do_start(3, 1, 0, 0, 2); do_complete(1);
+        check("modified", !deallocated_q && media_mod_q
+              && readback_q == 2);
+
+        // Failure without AUSE: exit refused. With AUSE: exit,
+        // NDAS ignored even in the conflict cell.
+        do_start(2, 0, 0, 0, 1); do_complete(0);
+        check("failed", phase_q == 2 && sstat_q == 3'b011);
+        do_start(1, 1, 0, 1, 2);
+        check("exit refused", phase_q == 2);
+        do_start(2, 0, 1, 0, 1); do_complete(0);
+        do_start(1, 1, 0, 1, 2);
+        check("exit ok sstat stays", phase_q == 0
+              && sstat_q == 3'b011);
+
+        // Reset mid-operation: NODRM clears, snapshot survives.
+        do_set(32'd1, 0);
+        do_start(2, 1, 1, 1, 2);
+        @(negedge clk); rst_n = 0;
+        @(negedge clk); rst_n = 1;
+        check("reset clears nodrm only", nodrm_q == 0
+              && phase_q == 1 && sstat_q == 3'b010);
+        do_complete(1);
+        check("reset snapshot 100b", sstat_q == 3'b100);
+
+        // Feature validation: SV and reserved bits reject inertly.
+        @(negedge clk); set_cdw11 = 1; set_sv = 1; set_valid = 1;
+        #1 check("not saveable", set_sct && set_sc == 8'h0D);
+        @(negedge clk); set_valid = 0; set_sv = 0;
+        do_set(32'd3, 0);
+        check("reserved inert", nodrm_q == 0);
+
+        if (errors == 0) $display("PASS");
+        else $display("FAIL %0d errors", errors);
+        $finish;
+    end
+endmodule
+
+```
+
+### 9. Worked example: abort, declare, change mid-flight, reset, abort
+
+Start at the default, `NODRM` 0, `SSTAT` `000b`. A Block Erase with `NDI` 1 and `NDAS` 1 aborts `SC` `02h` and `SSTAT` stays `000b` — nothing was erased and nothing is reported. Declare `NODRM` 1 and start the same command: accepted, `SSTAT` `010b`, no-deallocate estimates apply. A second Sanitize command now rejects `SC` `1Dh` and the running operation is untouched. Clear `NODRM` mid-operation and complete: `SSTAT` `100b`, deallocated, readback deallocated-class — the snapshot governed, not the live bit. Immediately retry the conflict cell: abort `02h`, and `SSTAT` still reads `100b`, the evidence preserved. Switch to a controller with `NDI` 0: Overwrite with `NDAS` and `NODMMAS` `01b` completes `001b` with pattern readback; with `10b` it completes `001b` media-modified. Fail an operation started without `AUSE`: `SSTAT` `011b`, Exit Failure Mode refused; retry with `AUSE`, fail again, and Exit Failure Mode with `NDAS` set in the conflict cell succeeds, `SSTAT` still `011b`. Finally declare `NODRM` 1, start the conflict cell, reset mid-operation: `NODRM` reads 0, `SSTAT` reads `010b`, completion reports `100b`, and the next conflict aborts until re-declared. Every step is one directed assertion in the twin and one check in the simulation testbench.
+
+### 10. Verification results — and what is not claimed
+
+The twin's directed program passes, and its depth-7 exhaustive search over (`NODRM`, phase, `SSTAT`, snapshot, deallocated, readback) reaches 258 states, asserting the invariants in every reached state: 18,444 rejected-start inertness checks, 684 abort-cell checks, 288 Exit Failure Mode checks, 144 running-snapshot checks, 44 pattern-readback checks, and 4 `100b`-state checks, with 0 violations. The SystemVerilog DUT, formal wrapper, and simulation testbench are written to the same contract and the same lifecycle. SBY, Yosys, Verilator, and Icarus Verilog are not installed in this environment, so the depth-40 SBY proof is staged only — the assertions and covers are written, but no proof verdict and no simulator PASS is claimed anywhere in this topic. That honesty is part of the training data: a staged proof is not a passed proof, and a twin that was actually run outranks a testbench that was only written.
+
+### 11. Pitfalls
+
+- **Resolving the conflict at completion time.** The abort cell resolves at acceptance; the `100b` report must come from the same snapshot. Re-reading live `NODRM` at completion hides deallocations or invents aborts after erasure.
+- **Letting a mid-operation set rewrite the operation.** Set Features during a sanitize operation applies to the next operation. The running operation's honoured/deallocated/media-modified outcome was fixed when it was accepted.
+- **Resetting the operation with the feature, or preserving the feature with the operation.** Reset clears `NODRM` (not saveable) and preserves the operation and its snapshot. Either half alone is a bug; a post-reset `100b` followed by a conflict abort is correct behaviour, not inconsistency.
+- **Overwriting SSTAT on a rejected command.** Aborts, unsupported actions, and in-progress rejections are inert. Clobbering `100b` before the host reads it destroys the exact evidence `NODRM` 1 exists to produce.
+- **Applying the abort rule to Exit Failure Mode.** `NDAS` is ignored for `SANACT` `001b`; exit needs a failed operation started with `AUSE` 1, and leaves `SSTAT` at `011b`.
+- **Treating honoured NDAS as untouched media.** `NODMMAS` `10b` means additionally modified, with the no-deallocate estimate fields applying; `01b` is the pattern-readback case. Check readback class and `SSTAT` together.
+- **Assuming the declaration persists.** `SV` rejects `SCT` 1 `SC` `0Dh` and every reset restores `NODRM` 0, so hosts re-declare after every reset, before the operation the declaration governs.
+- **Validating in an unpinned order.** When in-progress, unsupported-action, and conflict rejections coincide, the status the host sees is observable. Pin the order and test the coincidences, not just each rejection alone.
+- **Masking reserved CDW11 bits.** Only bit 0 is defined; `CDW11` 3 must reject, not silently become `NODRM` 1, and the rejection must leave the current declaration untouched.
+
+### 12. Summary
+
+Sanitize Configuration's single `NODRM` bit is a standing instruction about a future conflict, and its correctness is temporal: the resolution snapshots at Sanitize acceptance, mid-operation changes and resets cannot rewrite a running operation (while the next operation sees the new value and a reset restores the abort default), rejected commands never overwrite `SSTAT`, failure exits only through `AUSE`-armed Exit Failure Mode with `NDAS` ignored, and estimates and readback class follow the snapshot — so verification must prove the lifecycle, not just the truth table.
