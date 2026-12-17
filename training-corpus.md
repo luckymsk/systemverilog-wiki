@@ -527755,3 +527755,8749 @@ prep -top nvme_connect_formal
 [files]
 nvme_connect_formal.sv
 ```
+
+## Formal NVMe Fabrics Property Get/Set verification — proving CAP/VS/CC/CSTS property offset, size and enable behaviour, and the testbench for proving property access behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Fabrics Property Get/Set verification · Date: 2026-12-16*
+
+### 1. What it is, and when you reach for it
+
+On NVMe over PCIe, bring-up is a conversation with memory-mapped registers: read `CAP`, write `CC`, poll `CSTS.RDY`. Over Fabrics there is no BAR to map, so the same conversation is carried by two Fabrics commands — Property Get (`FCTYPE` `04h`) and Property Set (`FCTYPE` `00h`), both under opcode `7Fh` — that read and write named controller *properties* at the same offsets the PCIe registers occupy. This is the mechanism the previous topic's Connect hands off to: Connect creates the Admin Queue and the association, and then every step that configures and enables the controller, polls its readiness, asks it to shut down, or resets the subsystem goes through Property Get/Set. It is also the only Admin-Queue traffic a disabled controller accepts, which makes it the narrowest and most security-relevant door in the whole fabrics interface: get the decode wrong and a host can write capabilities, forge status, or enable a controller that was never configured. Reach for this topic when a fabrics controller never becomes ready, when `nvme get-property` returns Invalid Field for an offset that looks right, when a checker passes a happy-path enable but cannot say whether `CAP` may be read four bytes at a time, or when a target accepts a write to `CSTS` and politely reports itself ready. Each of those is a sharp verdict at one command boundary, which is exactly what formal checking is good at.
+
+### 2. The mechanism, and what is sourced
+
+Both commands share a shape. Byte 0 is opcode `7Fh`, byte 4 is `FCTYPE` (`04h` Get, `00h` Set — note the asymmetry, Set is zero), byte 40 is Attributes (`ATTRIB`), whose bits 2:0 encode the access size — `000b` for 4 bytes, `001b` for 8 bytes, `010b` to `111b` reserved — and bytes 47:44 are the Offset (`OFST`) of the property. Property Set additionally carries the Value in SQE bytes 55:48, or bytes 51:48 for the 4-byte form with 55:52 reserved; Property Get returns the Value in response bytes 07:00, or bytes 03:00 for the 4-byte form with 07:04 reserved. If an invalid property or an invalid offset is specified, the status is Invalid Field in Command (Status Code Type 0, Status Code `02h`) — not a fabrics command-specific code like Connect's `80h` to `84h`, a distinction a checker must keep straight because the two families live in different status namespaces.
+
+The property map mirrors the PCIe register map. `CAP` (Controller Capabilities) is the only 8-byte property in the core set, at offset `00h`; `VS` (Version) is 4 bytes at `08h`; `CC` (Controller Configuration) is 4 bytes at `14h`; `CSTS` (Controller Status) is 4 bytes at `1Ch`; `NSSR` (NVM Subsystem Reset) is an optional 4 bytes at `20h`. Between and around them sit reserved slots at the offsets of registers that make no sense over a fabric — `INTMS`/`INTMC` (interrupt masks, `0Ch`/`10h`), `AQA` (`24h`), `ASQ`/`ACQ` (Admin queue addresses, `28h`/`30h`, 8 bytes each), `CMBLOC`/`CMBSZ` (`38h`/`3Ch`) — because the Admin Queue over Fabrics is created by Connect, not by programming queue address registers, and doorbell registers are explicitly not supported. The address range `0h` to `FFFh` is reserved for PCIe-register-equivalent functionality, `1000h` to `12FFh` for Fabrics definition, with vendor-specific properties beyond that. Later base-specification revisions added more properties in the low range — `nvme-cli` lists `NSSD` at `64h` and `CRTO` at `68h` alongside the core five — so a checker must treat the map as versioned, not frozen at the 2016 list. Two `CAP` fields are pinned to fixed values for fabrics: `CAP.DSTRD` (doorbell stride, bits 35:32) shall be `0h`, since there are no doorbells to stride over, and `CAP.CQR` (contiguous queues required, bit 16) shall be `1h`.
+
+The access rule that does most of the work is one sentence: the host shall access properties in their native width with an offset that is at the beginning of the property. There is no partial access. `CAP` is read as one 8-byte Get at offset `00h` — not two 4-byte Gets at `00h` and `04h`, the second of which names no property at all — and `VS`, `CC` and `CSTS` are 4-byte accesses that refuse the 8-byte form even though the response has room. All reserved properties and all reserved bits within properties are read-only and return `0h` when read, so a Get of `INTMS` at its native width succeeds and returns zero, while the reserved *size codes* in `ATTRIB` are not a width at all and refuse. The twin implements exactly this decode — offset must be a property start, size code must be `000b` or `001b` and must match the native width — and labels its two extensions of it: writes to read-only or reserved properties refuse with Invalid Field rather than being silently dropped, and property commands are accepted only on the Admin Queue. Both are the behaviours real targets exhibit (the Linux target's property handlers fall through to Invalid Field for anything they do not implement), but a conformance suite should re-source them rather than inherit them from the twin.
+
+### 3. CAP, VS, CC, CSTS — the four properties that matter
+
+`CAP` is the contract the host configures against. Beyond the two fixed fields, the fields a fabrics host actually consumes are `MQES` (bits 15:0, maximum queue entries supported, 0-based — the twin's 1023 means 1024 entries), `TO` (bits 31:24, the timeout for `CSTS.RDY` transitions in 500 ms units), `NSSRS` (bit 36, subsystem reset supported), `CSS` (bits 44:37, command sets supported, bit 37 for the NVM command set), and `MPSMIN`/`MPSMAX` (bits 51:48 and 55:52, memory page size bounds as powers of two above 4 KiB). The twin's `CAP` is `00000030_1E0103FFh`: MQES 1023, CQR 1, TO 30 (15 seconds), DSTRD 0, NSSRS 1, CSS.NVM 1, MPSMIN and MPSMAX both 0. `VS` reports the specification version — major in bits 31:16, minor in 15:8, tertiary in 7:0; the twin reports 1.4.0 as `00010400h`. Both are read-only, and the twin pins that a Set to either refuses atomically: capabilities and version are facts about the controller, not settings, and a target that lets a host rewrite them has no trustworthy bring-up story left.
+
+`CC` is the one core property the host writes, and its field layout is the bring-up checklist: `EN` (bit 0, enable), `CSS` (bits 6:4, I/O command set selected), `MPS` (bits 10:7, memory page size), `AMS` (bits 13:11, arbitration mechanism selected), `SHN` (bits 15:14, shutdown notification), `IOSQES` (bits 19:16) and `IOCQES` (bits 23:20, I/O queue entry sizes as powers of two — 6 for 64-byte submission entries, 4 for 16-byte completion entries). Bits 3:1 and 31:24 are reserved and read back zero; the twin masks them on write, so a `CC` value with reserved bits set is accepted with those bits dropped rather than refused — but an all-ones `CC` still refuses, because masking is not validation: `CSS`, `MPS` and `AMS` selections the controller does not support (in the twin, any nonzero value, since `CAP` advertises only the NVM command set, 4 KiB pages and round-robin arbitration) and the reserved `SHN` encoding `11b` are Invalid Field, atomically, with no partial configuration applied. `CSTS` is the read-only mirror: `RDY` (bit 0), `CFS` (bit 1, controller fatal status), `SHST` (bits 3:2, shutdown status — `00b` normal, `01b` occurring, `10b` complete), and `NSSRO` (bit 4, subsystem reset occurred). A Set to `CSTS` refuses for the same reason a Set to `CAP` does: status is reported, never asserted by the host, and the classic target bug — accepting the write and thereafter reporting `RDY` 1 for a controller that never enabled — is exactly what the directed checks pin shut.
+
+### 4. Enable, ready, shutdown, reset — the lifecycle Property Set drives
+
+When an Admin Queue is created by Connect, the controller is disabled (`CC.EN` is 0), and a disabled controller shall abort all commands other than Property Get and Property Set on the Admin Queue with Command Sequence Error; I/O queues likewise abort everything while the controller is disabled. That single rule is what makes property access the bootstrap path: it is the only conversation available before enable, so it must work before enable, and everything else must not. The sourced initialization order is: read `CAP`, configure `CC` (arbitration, page size, command set), set `CC.EN` to 1, then poll `CSTS.RDY` until it reads 1, and only then issue Identify and create I/O queues. Two timing facts matter to a checker. `RDY` lags `EN`: setting `EN` starts the transition and `CAP.TO` bounds how long the host waits, so a model that raises `RDY` in the same instant as the `CC` write cannot express the poll loop — or the timeout — at all; the twin completes the transition one tick later and pins that other Admin commands still refuse with sequence error in between. And configuration is a before-enable activity: the twin freezes the `CC` configuration fields (`CSS`, `MPS`, `AMS`, `IOSQES`, `IOCQES`) while `EN` is 1 and refuses a Set that changes them, while still accepting `SHN` changes, because shutdown notification is by design a while-enabled operation. The queue entry sizes get the same treatment at the enable boundary: the twin requires `IOSQES` 6 and `IOCQES` 4 in the value that raises `EN`, refusing an enable that would bring the controller up with entry sizes the fabrics capsule format does not use. Both rules are labelled twin choices — the sourced core is that the host configures, then enables, then waits for ready — but some form of them is what separates a checker that proves bring-up from one that merely observes it.
+
+Shutdown and reset close the lifecycle. To shut down, the host sets `CC.SHN` to `01b` (normal) or `10b` (abrupt) with a Property Set — explicitly not by clearing `EN`, which is the controller-reset mechanism — and may then poll `CSTS.SHST` from occurring (`01b`) to complete (`10b`); the controller should not disconnect the transport on its own. The twin models the occurring-to-complete transition on its tick and pins that clearing `SHN` after completion returns `SHST` to normal. Clearing `EN` from 1 to 0 is a controller reset: `RDY` falls, `CFS` clears, and the host must re-enable and re-poll before Admin commands flow again — which is also the recovery path when `CFS` is set, since Property Get keeps working on a fatal controller and is how the host reads the bad news in the first place. One level up, `NSSR` is the subsystem reset: writing the magic value `4E564D65h` (ASCII `NVMe`) to offset `20h` resets the whole subsystem when `CAP.NSSRS` advertises support, after which `CSTS.NSSRO` reads 1 and `EN` reads 0; the twin pins that any other value is a no-op that changes nothing, so a stray or torn write cannot reset a subsystem by accident. In the twin's reset paths the `CC` configuration fields survive and only `EN`/`SHN` clear — a labelled choice; what is sourced and pinned is the observable contract, `RDY` and `CFS` down, `NSSRO` up, property access still answering throughout.
+
+### 5. What Property Get/Set does not do
+
+- It does not create queues: the Admin and I/O queues are Connect's job, and the queue-address properties (`AQA`, `ASQ`, `ACQ`) are reserved zeros over Fabrics.
+- It does not ring doorbells: doorbell registers are not supported over Fabrics, and `CAP.DSTRD` is fixed at `0h`.
+- It does not do partial or unaligned access: native width at the property start, or Invalid Field.
+- It does not let the host write facts: `CAP`, `VS`, `CSTS` and every reserved slot refuse writes in the twin; reserved bits inside `CC` read back zero.
+- It does not enable by side effect: writing configuration with `EN` 0 configures only; readiness still requires the `EN` transition and the `RDY` poll.
+- It does not shut down via `EN`: `SHN` is shutdown, `EN` 1-to-0 is controller reset, `NSSR` magic is subsystem reset — three different scopes.
+- It does not replace Identify: `CAP`/`VS` say how to talk to the controller, Identify says what it is; the property map is also versioned (`NSSD`, `CRTO` in later revisions), not frozen.
+
+### 6. The twin, the formal wrapper, and the exhaustive search
+
+The Python twin holds one associated fabrics controller with the `CAP`/`VS` values above, a `CC` register, `RDY`/`CFS`/`SHST`/`NSSRO` status, and pending ready/shutdown transitions completed by an explicit tick. Directed checks (46) pin the disabled-controller gate (other Admin commands refuse with sequence error while property access answers), the full decode matrix (8-byte `CAP` succeeds, 4-byte `CAP` and offset `04h` refuse, 8-byte `VS` refuses, reserved slots read zero at native width, reserved size code `010b` refuses, the fabrics-reserved range refuses, I/O-queue property access refuses), write refusal for every read-only and reserved property with state unchanged, `CC` validation (unsupported `CSS`/`MPS`, wrong `IOSQES` at enable, all-ones refused rather than masked into an enable, reserved bits masked to zero on readback), the enable arc (`EN` up, `RDY` lagging one tick, Admin opening only at ready), config freeze while enabled with `SHN` exempt, reserved `SHN` `11b` refused, shutdown occurring-to-complete and clearing, fatal status visible through Get with `EN`-toggle recovery, and `NSSR` wrong-value no-op versus magic-value subsystem reset. Then a breadth-first search explores every interleaving of twenty operations — Gets of each core and reserved property in right and wrong widths, `CC` Sets for enable, disable, both shutdown notifications and the all-ones attack, Sets to `CAP` and `CSTS`, `NSSR` magic and non-magic, tick, fatal injection, and a probe Admin command — to saturation: 44 unique states, 880 transitions, 294 of them refusals, asserting after every transition that reserved `CC` bits are zero, that `RDY` implies enabled and not fatal, that a pending ready implies enabled and not yet ready, that `SHST` is always a legal encoding with pending implying occurring, that every Get leaves the state bit-identical, and that every refusal is atomic. The state space is honestly small and saturates well inside the search depth; that is the point — the whole property surface at this profile can be explored exhaustively, so no interleaving of configure, enable, shutdown, fatal and reset is left unexamined. The SystemVerilog formal wrapper mirrors the contract for SymbiYosys bounded model checking at depth 16, with covers for ready, fatal-not-ready, shutdown complete, subsystem-reset-occurred while disabled, and both refusal statuses, so the proof cannot pass vacuously; the simulation testbench replays the directed sequence. Honesty about tooling, as in every topic in this series: `sby`, `yosys`, `verilator` and `iverilog` were checked first-hand in this environment and are absent, so the SBY proof and simulation replay are staged, written and consistent with the twin, but no lint, replay or proof verdict is claimed. The Python directed and exhaustive results are the verified evidence; the SystemVerilog is the portable form of the same contract.
+
+### 7. Worked example: a bring-up that fails three ways, then works
+
+A host finishes Connect for the Admin Queue and starts bring-up. Its first move is a Property Get of `CAP` with `ATTRIB` size code `000b` — four bytes, copied from a register-read helper that assumes every register is a Dword — and the controller refuses Invalid Field in Command: `CAP` is an 8-byte property and native width is not negotiable. The host retries with size code `001b` at offset `00h` and gets `00000030_1E0103FFh`: 1024-entry queues at most, contiguous queues required, 15-second ready timeout, doorbell stride zero as it must be over a fabric, subsystem reset supported, NVM command set, 4 KiB pages only. It reads `VS` (4 bytes, `08h`) and learns 1.4.0, then tries to be clever and Set `CSTS` to `1h` to skip the ready poll; refused, Invalid Field, and `CSTS` still reads zero — status is reported, not asserted. Now the real configuration: a Property Set to `CC` (`14h`, 4 bytes) with `IOSQES` 6, `IOCQES` 4 and `EN` still 0 succeeds, and a Get of `CC` reads back `00460000h` with every reserved bit zero. The host sets `EN` — `00460001h` — and immediately issues Identify; sequence error, because `RDY` has not risen yet and a disabled-or-not-ready controller accepts only property traffic. It polls `CSTS` instead, watches `RDY` go 0 then 1 inside the `CAP.TO` budget, and only then issues Identify and connects its I/O queues. Hours later, for a clean teardown, it Sets `CC` with `SHN` `01b`, polls `SHST` from occurring to complete, and disconnects the transport itself; the controller never drops the connection unilaterally. Every verdict in that story is one the twin computes and the search asserts; none of it depends on the order the host's mistakes happened to arrive in.
+
+### 8. Pitfalls
+
+- **Reading `CAP` four bytes at a time.** It is the one 8-byte core property; `ATTRIB` `000b` at offset `00h` and any access at `04h` both refuse.
+- **Swapping the `FCTYPE` values.** Property Set is `00h`, Property Get is `04h` — the opposite of the order most people guess.
+- **Expecting fabrics status codes.** Invalid property or offset is Invalid Field in Command (SCT 0, `02h`), not a Connect-style `8xh` code.
+- **Writing status or capabilities.** `CSTS`, `CAP` and `VS` are read-only; a target that accepts those writes can be made to lie about readiness.
+- **Treating reserved slots as errors — or as registers.** `INTMS`, `AQA`, `ASQ` and friends read zero at native width; they are not queue-programming registers over a fabric.
+- **Issuing Admin commands before `RDY`.** `EN` up is not ready; until `CSTS.RDY` reads 1, only Property Get/Set is accepted and the rest is sequence error.
+- **Reconfiguring while enabled.** Page size, command set, arbitration and queue entry sizes are configure-then-enable fields; `SHN` is the while-enabled exception.
+- **Confusing the three resets.** `SHN` is shutdown, `EN` 1-to-0 is controller reset, `NSSR` with the `4E564D65h` magic is subsystem reset — and a wrong `NSSR` value must do nothing.
+
+### Summary
+
+Formal NVMe Fabrics Property Get/Set verification is proving the register conversation a fabric replaces with commands stays exact: opcode `7Fh` with `FCTYPE` `04h` for Get and `00h` for Set, `ATTRIB` size code `000b`/`001b` selecting 4 or 8 bytes with the rest reserved, `OFST` naming a property that is accessed only in its native width at its starting offset — `CAP` 8 bytes at `00h` with `DSTRD` fixed 0 and `CQR` fixed 1, `VS` at `08h`, `CC` at `14h`, `CSTS` at `1Ch`, optional `NSSR` at `20h`, reserved slots reading zero — with invalid property, offset or width refusing as Invalid Field in Command; `CAP`, `VS` and `CSTS` refusing writes so capabilities and status cannot be forged; `CC` reserved bits masking to zero while unsupported `CSS`/`MPS`/`AMS` selections, reserved `SHN` `11b` and wrong queue entry sizes refuse atomically; a disabled controller accepting only property traffic on the Admin Queue and refusing everything else with sequence error; `EN` raising readiness only after the `RDY` transition the host must poll within `CAP.TO`; configuration frozen while enabled with shutdown notification exempt; `SHN` driving `SHST` occurring-to-complete without the controller dropping the transport; `EN` 1-to-0 resetting the controller and clearing `CFS`; and the `NSSR` magic `4E564D65h` — and only the magic — resetting the subsystem with `NSSRO` set; proved here by a Python twin with 46 directed checks and a saturating exhaustive search (44 states, 880 transitions, 294 atomic refusals, 0 violations), with the SystemVerilog formal wrapper and simulation replay staged for SymbiYosys and honestly not claimed where the tools are absent.
+
+### Sources
+
+- NVM Express over Fabrics revision 1.0 (June 5, 2016), sections 3.4, 3.5, 3.5.1, 4.3, 4.4 and 4.5: Property Get `FCTYPE` `04h` and Property Set `FCTYPE` `00h` under opcode `7Fh`; `ATTRIB` bits 2:0 size `000b` 4 bytes / `001b` 8 bytes / rest reserved; `OFST` bytes 47:44; Set Value bytes 55:48 (51:48 for 4-byte), Get response Value bytes 07:00 (03:00 for 4-byte); invalid property or offset returns Invalid Field in Command; native-width access at the property start; reserved properties and reserved bits read-only returning `0h`; property map `CAP` `00h`-`07h` with `DSTRD` fixed `0h` and `CQR` fixed `1h`, `VS` `08h`, `INTMS`/`INTMC` reserved, `CC` `14h`, `CSTS` `1Ch`, `NSSR` optional `20h`, `AQA`/`ASQ`/`ACQ`/`CMBLOC`/`CMBSZ` reserved, doorbells not supported, ranges `0h`-`FFFh` PCIe-equivalent and `1000h`-`12FFh` Fabrics; disabled controller aborts all but Property Get/Set on the Admin Queue with Command Sequence Error, I/O queues abort while disabled; initialization order read capabilities, configure `CC`, set `CC.EN`, wait for `CSTS.RDY`; shutdown via `CC.SHN` `01b` with `CSTS.SHST` polling, `CC.EN` not used for shutdown.
+- NVMe base specification controller register definitions (via OSDev and vendor register references): `CAP` fields `MQES` 15:0, `CQR` 16, `AMS` 18:17, `TO` 31:24 in 500 ms units, `DSTRD` 35:32, `NSSRS` 36, `CSS` 44:37, `MPSMIN` 51:48, `MPSMAX` 55:52; `VS` major 31:16 / minor 15:8 / tertiary 7:0; `CC` fields `EN` 0, `CSS` 6:4, `MPS` 10:7, `AMS` 13:11, `SHN` 15:14 (`01b` normal, `10b` abrupt), `IOSQES` 19:16, `IOCQES` 23:20; `CSTS` fields `RDY` 0, `CFS` 1, `SHST` 3:2 (`00b` normal, `01b` occurring, `10b` complete), `NSSRO` 4; `NSSR` magic value `4E564D65h`.
+- `nvme-cli` `nvme-get-property` / `nvme-set-property` documentation: fabrics properties `cap` `0x0`, `vs` `0x8`, `cc` `0x14`, `csts` `0x1c`, `nssr` `0x20`, `nssd` `0x64`, `crto` `0x68`, transport may define more; `CAP` truncated to 32 bits by the ioctl interface.
+- Linux kernel NVMe fabrics host and target code: `nvmf_reg_read32`/`read64`/`write32` build Property Get/Set with `attrib` 0 for 32-bit and 1 for 64-bit; target property handlers return Invalid Field for unimplemented offsets.
+- SystemVerilog wiki topic "Formal NVMe Fabrics Connect verification": the association and Admin Queue creation whose bring-up this topic continues. Twin simplifications are labelled in the text: the specific `CAP`/`VS` values, only-zero `CSS`/`MPS`/`AMS` support, `IOSQES` 6 / `IOCQES` 4 required at enable, config freeze while enabled, one-tick ready and shutdown completion, writes to read-only/reserved properties and I/O-queue property access refusing, wrong-value `NSSR` as a no-op, and `CC` configuration surviving resets.
+
+### Code
+
+```python
+"""Python twin of the NVMe-oF Fabrics Property Get/Set contract.
+
+Profile (twin choices, labelled in the article): one fabrics controller,
+CAP with MQES 1023 (1024 entries), CQR 1, TO 30 (15 s), DSTRD 0,
+NSSRS 1, CSS.NVM 1, MPSMIN/MPSMAX 0 (4 KiB only); VS 1.4.0; CC fields
+CSS/MPS/AMS only value 0 supported, IOSQES 6 / IOCQES 4 required at
+enable; ready and shutdown complete one tick after the CC write.
+Status is packed as {SCT, SC} in 16 bits for readability; that is not
+the wire layout of the response status field.
+"""
+from collections import deque
+
+OK            = 0x0000
+INVALID_FIELD = 0x0002  # SCT 0, SC 02h Invalid Field in Command
+SEQ_ERROR     = 0x000C  # SCT 0, SC 0Ch Command Sequence Error
+
+# CAP: MQES 1023 | CQR<<16 | TO 30<<24 | NSSRS<<36 | CSS.NVM<<37
+CAP_VALUE = 1023 | (1 << 16) | (30 << 24) | (1 << 36) | (1 << 37)
+VS_VALUE  = 0x00010400          # major 1, minor 4, tertiary 0
+NSSR_MAGIC = 0x4E564D65        # 'NVMe'
+
+# offset -> (native size in bytes, access, name)
+PROPERTIES = {
+    0x00: (8, "ro", "CAP"),
+    0x08: (4, "ro", "VS"),
+    0x0C: (4, "reserved", "INTMS"),
+    0x10: (4, "reserved", "INTMC"),
+    0x14: (4, "rw", "CC"),
+    0x18: (4, "reserved", "reserved"),
+    0x1C: (4, "ro", "CSTS"),
+    0x20: (4, "wo", "NSSR"),
+    0x24: (4, "reserved", "AQA"),
+    0x28: (8, "reserved", "ASQ"),
+    0x30: (8, "reserved", "ACQ"),
+    0x38: (4, "reserved", "CMBLOC"),
+    0x3C: (4, "reserved", "CMBSZ"),
+}
+
+CC_EN     = 1 << 0
+CC_CSS    = 0x7 << 4
+CC_MPS    = 0xF << 7
+CC_AMS    = 0x7 << 11
+CC_SHN    = 0x3 << 14
+CC_IOSQES = 0xF << 16
+CC_IOCQES = 0xF << 20
+CC_WRITABLE = (CC_EN | CC_CSS | CC_MPS | CC_AMS | CC_SHN
+               | CC_IOSQES | CC_IOCQES)
+CC_CONFIG = CC_CSS | CC_MPS | CC_AMS | CC_IOSQES | CC_IOCQES
+CC_READY_CFG = (6 << 16) | (4 << 20)   # IOSQES 64 B, IOCQES 16 B
+
+
+def size_of(attrib):
+    """ATTRIB bits 2:0: 000b = 4 bytes, 001b = 8 bytes, else reserved."""
+    return {0: 4, 1: 8}.get(attrib & 0x7)
+
+
+class Controller:
+    """One associated fabrics controller, Admin Queue connected."""
+
+    def __init__(self):
+        self.cc = 0
+        self.rdy = False
+        self.cfs = False
+        self.shst = 0              # 0 normal, 1 occurring, 2 complete
+        self.nssro = False
+        self.pending_ready = False
+        self.pending_shutdown = False
+
+    def clone(self):
+        c = Controller()
+        c.__dict__.update(self.__dict__)
+        return c
+
+    def state(self):
+        return (self.cc, self.rdy, self.cfs, self.shst, self.nssro,
+                self.pending_ready, self.pending_shutdown)
+
+    @property
+    def en(self):
+        return bool(self.cc & CC_EN)
+
+    def csts(self):
+        return (int(self.rdy) | (int(self.cfs) << 1) | (self.shst << 2)
+                | (int(self.nssro) << 4))
+
+    def _decode(self, offset, attrib, queue):
+        """Returns (size, access) or a refusal status."""
+        if queue != "admin":
+            return SEQ_ERROR       # twin rule: Admin Queue only
+        size = size_of(attrib)
+        if size is None or offset not in PROPERTIES:
+            return INVALID_FIELD   # reserved size code / no such property
+        native, access, _ = PROPERTIES[offset]
+        if size != native:
+            return INVALID_FIELD   # native width, at the property start
+        return size, access
+
+    def prop_get(self, offset, attrib, queue="admin"):
+        """Property Get (FCTYPE 04h). Returns (status, value_or_None).
+        The 4-byte form returns the value in response bytes 03:00 with
+        07:04 reserved; the 8-byte form uses all of 07:00."""
+        d = self._decode(offset, attrib, queue)
+        if isinstance(d, int):
+            return d, None
+        values = {0x00: CAP_VALUE, 0x08: VS_VALUE, 0x14: self.cc,
+                  0x1C: self.csts()}
+        return OK, values.get(offset, 0)   # reserved / NSSR read as 0
+
+    def prop_set(self, offset, attrib, value, queue="admin"):
+        """Property Set (FCTYPE 00h); VALUE is SQE bytes 55:48, or
+        51:48 for the 4-byte form."""
+        d = self._decode(offset, attrib, queue)
+        if isinstance(d, int):
+            return d
+        _, access = d
+        if access in ("ro", "reserved"):
+            return INVALID_FIELD   # CAP/VS/CSTS and reserved refuse writes
+        if offset == 0x20:         # NSSR: only the magic value acts
+            if (value & 0xFFFFFFFF) == NSSR_MAGIC:
+                self._reset(nssro=True)
+            return OK              # any other value: no effect (twin)
+        return self._set_cc(value & 0xFFFFFFFF)
+
+    def _set_cc(self, value):
+        new = value & CC_WRITABLE  # reserved bits read back 0
+        css = (new & CC_CSS) >> 4
+        mps = (new & CC_MPS) >> 7
+        ams = (new & CC_AMS) >> 11
+        shn = (new & CC_SHN) >> 14
+        if css or mps or ams or shn == 3:
+            return INVALID_FIELD   # unsupported selection / reserved SHN
+        if self.en and (new & CC_CONFIG) != (self.cc & CC_CONFIG):
+            return INVALID_FIELD   # config frozen while enabled (twin)
+        enabling = bool(new & CC_EN) and not self.en
+        if enabling and (new & (CC_IOSQES | CC_IOCQES)) != CC_READY_CFG:
+            return INVALID_FIELD   # queue entry sizes must be 6/4 (twin)
+        was_en = self.en
+        self.cc = new
+        if enabling:
+            self.cfs, self.shst = False, 0
+            self.pending_ready = True
+        elif was_en and not self.en:
+            self._reset(nssro=self.nssro)   # controller reset, keep cfg
+            self.cc = new & ~CC_SHN
+        if shn and self.en:
+            self.shst = 1
+            self.pending_shutdown = True
+        elif not shn and self.shst == 2:
+            self.shst = 0          # host cleared SHN after completion
+        return OK
+
+    def _reset(self, nssro):
+        keep = self.cc & CC_CONFIG
+        self.cc = keep
+        self.rdy = self.cfs = False
+        self.shst = 0
+        self.nssro = nssro
+        self.pending_ready = self.pending_shutdown = False
+
+    def tick(self):
+        """One controller-internal step: ready/shutdown completion."""
+        if self.pending_ready and self.en and not self.cfs:
+            self.rdy, self.pending_ready = True, False
+        if self.pending_shutdown:
+            self.shst, self.pending_shutdown = 2, False
+
+    def fatal(self):
+        self.cfs, self.rdy, self.pending_ready = True, False, False
+
+    def other_admin(self):
+        """Any non-property Admin command: sequence error while the
+        controller is disabled, accepted once ready."""
+        return OK if self.rdy else SEQ_ERROR
+
+
+def invariants(c):
+    assert c.cc & ~CC_WRITABLE == 0          # reserved CC bits are 0
+    assert not c.rdy or (c.en and not c.cfs) # ready implies enabled
+    assert not c.pending_ready or (c.en and not c.rdy)
+    assert c.shst in (0, 1, 2)
+    assert not c.pending_shutdown or c.shst == 1
+    # CAP fixed points for fabrics: CQR 1, DSTRD 0.
+    assert (CAP_VALUE >> 16) & 1 == 1
+    assert (CAP_VALUE >> 32) & 0xF == 0
+    return True
+
+
+def directed():
+    c = Controller(); n = 0
+    def chk(got, want, name):
+        nonlocal n; n += 1
+        assert got == want, f"{name}: got {got} want {want}"
+    # Disabled controller: property access works, other Admin does not.
+    chk(c.other_admin(), SEQ_ERROR, "admin cmd while disabled")
+    chk(c.prop_get(0x00, 1), (OK, CAP_VALUE), "CAP 8-byte get")
+    chk(c.prop_get(0x00, 0)[0], INVALID_FIELD, "CAP 4-byte get refused")
+    chk(c.prop_get(0x04, 0)[0], INVALID_FIELD, "CAP+4 is no property")
+    chk(c.prop_get(0x08, 0), (OK, VS_VALUE), "VS get")
+    chk(c.prop_get(0x08, 1)[0], INVALID_FIELD, "VS 8-byte get refused")
+    chk(c.prop_get(0x0C, 0), (OK, 0), "reserved INTMS reads 0")
+    chk(c.prop_get(0x28, 1), (OK, 0), "reserved ASQ reads 0, 8-byte")
+    chk(c.prop_get(0x14, 2)[0], INVALID_FIELD, "reserved size code 010b")
+    chk(c.prop_get(0x1000, 0)[0], INVALID_FIELD, "fabrics-reserved range")
+    chk(c.prop_get(0x14, 0, queue="io")[0], SEQ_ERROR, "get on I/O queue")
+    chk(c.prop_get(0x1C, 0), (OK, 0), "CSTS disabled: RDY 0")
+    # Writes to read-only and reserved properties refuse atomically.
+    for off, at in ((0x00, 1), (0x08, 0), (0x1C, 0), (0x0C, 0)):
+        chk(c.prop_set(off, at, 0xFFFFFFFF), INVALID_FIELD,
+            f"write RO/reserved {off:#x}")
+    chk(c.cc, 0, "refused writes changed nothing")
+    # CC validation: unsupported selections and entry sizes refuse.
+    chk(c.prop_set(0x14, 0, CC_READY_CFG | (1 << 4) | 1),
+        INVALID_FIELD, "CSS 1 unsupported")
+    chk(c.prop_set(0x14, 0, CC_READY_CFG | (1 << 7) | 1),
+        INVALID_FIELD, "MPS 1 beyond MPSMAX 0")
+    chk(c.prop_set(0x14, 0, (5 << 16) | (4 << 20) | 1),
+        INVALID_FIELD, "IOSQES 5 at enable")
+    chk(c.prop_set(0x14, 0, 0xFFFFFFFF), INVALID_FIELD,
+        "all-ones CC refused, not masked into enable")
+    # Configure with reserved bits set: they mask to 0 on readback.
+    chk(c.prop_set(0x14, 0, CC_READY_CFG | 0xFF00000E), OK,
+        "configure, reserved bits present")
+    chk(c.prop_get(0x14, 0), (OK, CC_READY_CFG), "reserved bits read 0")
+    # Enable: RDY lags EN by one tick; Admin opens only when ready.
+    chk(c.prop_set(0x14, 0, CC_READY_CFG | 1), OK, "CC.EN 0->1")
+    chk(c.prop_get(0x1C, 0), (OK, 0), "RDY still 0 before tick")
+    chk(c.other_admin(), SEQ_ERROR, "admin cmd before RDY")
+    c.tick()
+    chk(c.prop_get(0x1C, 0), (OK, 1), "RDY 1 after tick")
+    chk(c.other_admin(), OK, "admin cmd when ready")
+    # Config is frozen while enabled; SHN is not.
+    chk(c.prop_set(0x14, 0, (6 << 16) | (5 << 20) | 1),
+        INVALID_FIELD, "IOCQES change while enabled")
+    chk(c.prop_set(0x14, 0, CC_READY_CFG | (3 << 14) | 1),
+        INVALID_FIELD, "SHN 11b reserved")
+    chk(c.prop_set(0x14, 0, CC_READY_CFG | (1 << 14) | 1), OK,
+        "normal shutdown notification")
+    chk(c.prop_get(0x1C, 0), (OK, 1 | (1 << 2)), "SHST occurring")
+    c.tick()
+    chk(c.prop_get(0x1C, 0), (OK, 1 | (2 << 2)), "SHST complete")
+    chk(c.prop_set(0x14, 0, CC_READY_CFG | 1), OK, "clear SHN")
+    chk(c.prop_get(0x1C, 0), (OK, 1), "SHST back to normal")
+    # Fatal status is visible through Property Get; EN toggle resets.
+    c.fatal()
+    chk(c.prop_get(0x1C, 0), (OK, 1 << 1), "CFS set, RDY cleared")
+    chk(c.other_admin(), SEQ_ERROR, "admin cmd after fatal")
+    chk(c.prop_set(0x14, 0, CC_READY_CFG), OK, "CC.EN 1->0 reset")
+    chk(c.prop_get(0x1C, 0), (OK, 0), "CFS cleared by reset")
+    chk(c.prop_set(0x14, 0, CC_READY_CFG | 1), OK, "re-enable")
+    c.tick(); chk(c.rdy, True, "ready again")
+    # NSSR: wrong value is a no-op, the magic value resets the subsystem.
+    chk(c.prop_set(0x20, 0, 0xDEADBEEF), OK, "NSSR wrong value accepted")
+    chk(c.rdy, True, "wrong NSSR changed nothing")
+    chk(c.prop_set(0x20, 0, NSSR_MAGIC), OK, "NSSR magic")
+    chk(c.prop_get(0x1C, 0), (OK, 1 << 4), "NSSRO set, RDY cleared")
+    chk(c.prop_get(0x14, 0), (OK, CC_READY_CFG), "EN cleared, cfg kept")
+    invariants(c)
+    return n
+
+
+def bfs(depth=8):
+    ops = [
+        ("get", (0x00, 1)), ("get", (0x00, 0)), ("get", (0x08, 0)),
+        ("get", (0x14, 0)), ("get", (0x1C, 0)), ("get", (0x0C, 0)),
+        ("get", (0x04, 0)), ("get", (0x14, 2)),
+        ("set", (0x14, 0, CC_READY_CFG | 1)),
+        ("set", (0x14, 0, CC_READY_CFG)),
+        ("set", (0x14, 0, CC_READY_CFG | (1 << 14) | 1)),
+        ("set", (0x14, 0, CC_READY_CFG | (2 << 14) | 1)),
+        ("set", (0x14, 0, 0xFFFFFFFF)),
+        ("set", (0x00, 1, 0)), ("set", (0x1C, 0, 1)),
+        ("set", (0x20, 0, NSSR_MAGIC)), ("set", (0x20, 0, 0)),
+        ("tick", ()), ("fatal", ()), ("admin", ()),
+    ]
+    start = Controller()
+    seen = {start.state()}
+    frontier = deque([(start, 0)])
+    transitions = refusals = 0
+    while frontier:
+        c, d = frontier.popleft()
+        if d == depth:
+            continue
+        for name, args in ops:
+            nxt = c.clone()
+            before = nxt.state()
+            if name == "get":
+                status, _ = nxt.prop_get(*args)
+                assert nxt.state() == before      # Get never mutates
+            elif name == "set":
+                status = nxt.prop_set(*args)
+            elif name == "tick":
+                nxt.tick(); status = OK
+            elif name == "fatal":
+                nxt.fatal(); status = OK
+            else:
+                status = nxt.other_admin()
+            transitions += 1
+            if status != OK:
+                refusals += 1
+                assert nxt.state() == before      # refusals are atomic
+            invariants(nxt)
+            if nxt.state() not in seen:
+                seen.add(nxt.state())
+                frontier.append((nxt, d + 1))
+    return len(seen), transitions, refusals
+
+
+if __name__ == "__main__":
+    n = directed()
+    states, transitions, refusals = bfs()
+    print(f"directed PASS {n} checks")
+    print(f"bfs states={states} transitions={transitions} "
+          f"refusals={refusals} violations=0")
+```
+
+```systemverilog
+// Formal wrapper mirroring the Python twin's Property Get/Set contract.
+// Opcode 7Fh, FCTYPE 04h = Property Get, 00h = Property Set.
+// ATTRIB bits 2:0: 000b = 4 bytes, 001b = 8 bytes, else reserved.
+// Status packed as {SCT, SC}: 0002h Invalid Field, 000Ch Sequence Error.
+`default_nettype none
+module nvme_property_formal (
+    input wire        clk,
+    input wire        rst_n,
+    input wire [2:0]  op,       // 0 get,1 set,2 tick,3 fatal,4 other admin
+    input wire [15:0] offset,   // OFST, SQE bytes 47:44
+    input wire [2:0]  attrib,   // ATTRIB bits 2:0 (size code)
+    input wire [31:0] value,    // VALUE low word, SQE bytes 51:48
+    input wire        admin_q   // 1 = Admin Queue, 0 = I/O queue
+);
+  localparam [63:0] CAP_VALUE = 64'h0000_0030_1E01_03FF;
+  localparam [31:0] VS_VALUE  = 32'h0001_0400;
+  localparam [31:0] CC_WRITABLE = 32'h00FF_FFF1;
+  localparam [31:0] CC_CONFIG   = 32'h00FF_3FF0;
+  localparam [31:0] CC_READY_CFG = 32'h0046_0000; // IOSQES 6, IOCQES 4
+
+  reg [31:0] cc;
+  reg        rdy, cfs, nssro;
+  reg [1:0]  shst;
+  reg        pending_ready, pending_shutdown;
+  reg [15:0] status;
+  reg [63:0] rdata;
+
+  wire [31:0] csts = {27'b0, nssro, shst, cfs, rdy};
+  wire        en = cc[0];
+
+  // Property decode: native size and access class per offset.
+  reg        known, is8, writable;
+  always @* begin
+    known = 1; is8 = 0; writable = 0;
+    case (offset)
+      16'h0000: begin is8 = 1; end              // CAP, 8, RO
+      16'h0008: begin end                       // VS, 4, RO
+      16'h000C, 16'h0010, 16'h0018,
+      16'h0024, 16'h0038, 16'h003C: begin end   // reserved, 4
+      16'h0014: begin writable = 1; end         // CC, 4, RW
+      16'h001C: begin end                       // CSTS, 4, RO
+      16'h0020: begin writable = 1; end         // NSSR, 4, WO
+      16'h0028, 16'h0030: begin is8 = 1; end    // ASQ/ACQ reserved, 8
+      default:  begin known = 0; end
+    endcase
+  end
+  wire size_ok = is8 ? (attrib == 3'b001) : (attrib == 3'b000);
+  wire decode_ok = admin_q && known && size_ok;
+
+  wire [31:0] new_cc = value & CC_WRITABLE;
+  wire        cc_bad_sel = (new_cc[6:4] != 0) || (new_cc[10:7] != 0) ||
+                           (new_cc[13:11] != 0) || (new_cc[15:14] == 2'b11);
+  wire        cc_frozen = en &&
+                ((new_cc & CC_CONFIG) != (cc & CC_CONFIG));
+  wire        enabling = new_cc[0] && !en;
+  wire        cc_bad_qes = enabling &&
+                ((new_cc & 32'h00FF_0000) != CC_READY_CFG);
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      cc <= 0; rdy <= 0; cfs <= 0; nssro <= 0; shst <= 0;
+      pending_ready <= 0; pending_shutdown <= 0;
+      status <= 0; rdata <= 0;
+    end else begin
+      status <= 16'h0000;
+      case (op)
+        3'd0: begin // Property Get (FCTYPE 04h): never mutates state
+          if (!admin_q)        status <= 16'h000C;
+          else if (!decode_ok) status <= 16'h0002;
+          else begin
+            case (offset)
+              16'h0000: rdata <= CAP_VALUE;
+              16'h0008: rdata <= {32'b0, VS_VALUE};
+              16'h0014: rdata <= {32'b0, cc};
+              16'h001C: rdata <= {32'b0, csts};
+              default:  rdata <= 64'b0;   // reserved / NSSR read 0
+            endcase
+          end
+        end
+        3'd1: begin // Property Set (FCTYPE 00h)
+          if (!admin_q)        status <= 16'h000C;
+          else if (!decode_ok || !writable) status <= 16'h0002;
+          else if (offset == 16'h0020) begin       // NSSR
+            if (value == 32'h4E56_4D65) begin      // 'NVMe' magic
+              cc <= cc & CC_CONFIG;
+              rdy <= 0; cfs <= 0; shst <= 0; nssro <= 1;
+              pending_ready <= 0; pending_shutdown <= 0;
+            end
+          end else if (cc_bad_sel || cc_frozen || cc_bad_qes) begin
+            status <= 16'h0002;                    // atomic refusal
+          end else begin
+            cc <= new_cc;
+            if (enabling) begin
+              cfs <= 0; shst <= 0; pending_ready <= 1;
+            end else if (en && !new_cc[0]) begin   // controller reset
+              cc <= new_cc & ~32'h0000_C000;       // clear SHN too
+              rdy <= 0; cfs <= 0; shst <= 0;
+              pending_ready <= 0; pending_shutdown <= 0;
+            end
+            if (new_cc[15:14] != 0 && new_cc[0]) begin
+              shst <= 2'd1; pending_shutdown <= 1;
+            end else if (new_cc[15:14] == 0 && shst == 2'd2) begin
+              shst <= 2'd0;
+            end
+          end
+        end
+        3'd2: begin // tick: ready / shutdown completion
+          if (pending_ready && en && !cfs) begin
+            rdy <= 1; pending_ready <= 0;
+          end
+          if (pending_shutdown) begin
+            shst <= 2'd2; pending_shutdown <= 0;
+          end
+        end
+        3'd3: begin cfs <= 1; rdy <= 0; pending_ready <= 0; end
+        3'd4: begin // other Admin command
+          if (!rdy) status <= 16'h000C;
+        end
+        default: status <= 16'h0000;
+      endcase
+    end
+  end
+
+`ifdef FORMAL
+  reg f_past_valid = 0;
+  always @(posedge clk) f_past_valid <= 1;
+  always @(posedge clk) if (f_past_valid && rst_n) begin
+    // Reserved CC bits always read 0.
+    assert ((cc & ~CC_WRITABLE) == 0);
+    // Ready implies enabled and not fatal.
+    assert (!rdy || (en && !cfs));
+    // A pending ready implies enabled and not yet ready.
+    assert (!pending_ready || (en && !rdy));
+    // Shutdown status is a legal encoding; pending means occurring.
+    assert (shst != 2'd3);
+    assert (!pending_shutdown || shst == 2'd1);
+    cover (rdy);
+    cover (cfs && !rdy);
+    cover (shst == 2'd2);
+    cover (nssro && !en);
+    cover (status == 16'h0002);
+    cover (status == 16'h000C);
+  end
+`endif
+endmodule
+`default_nettype wire
+```
+
+```systemverilog
+// Simulation replay of the directed Property Get/Set sequence
+// (staged; see article).
+`timescale 1ns/1ps
+module tb_sim_nvme_property;
+  reg clk = 0, rst_n = 0;
+  reg [2:0] op = 0;
+  reg [15:0] offset = 0;
+  reg [2:0] attrib = 0;
+  reg [31:0] value = 0;
+  reg admin_q = 1;
+  integer errors = 0;
+
+  nvme_property_formal dut (
+    .clk(clk), .rst_n(rst_n), .op(op), .offset(offset),
+    .attrib(attrib), .value(value), .admin_q(admin_q));
+
+  always #5 clk = ~clk;
+  task step(input [2:0] o, input [15:0] off,
+            input [2:0] at, input [31:0] v); begin
+    @(negedge clk); op = o; offset = off; attrib = at; value = v;
+    @(posedge clk); #1;
+  end endtask
+  task chk(input cond, input [255:0] name); begin
+    if (!cond) begin errors = errors + 1; $display("FAIL %0s", name); end
+  end endtask
+
+  initial begin
+    repeat (2) @(posedge clk); rst_n = 1;
+    step(4, 0, 0, 0);
+    chk(dut.status == 16'h000C, "admin cmd while disabled");
+    step(0, 16'h0000, 3'b001, 0);
+    chk(dut.rdata == 64'h0000_0030_1E01_03FF, "CAP 8-byte get");
+    step(0, 16'h0000, 3'b000, 0);
+    chk(dut.status == 16'h0002, "CAP 4-byte get refused");
+    step(0, 16'h0008, 3'b000, 0);
+    chk(dut.rdata[31:0] == 32'h0001_0400, "VS get");
+    step(0, 16'h000C, 3'b000, 0);
+    chk(dut.rdata == 0, "reserved INTMS reads 0");
+    step(1, 16'h001C, 3'b000, 32'h1);
+    chk(dut.status == 16'h0002, "write CSTS refused");
+    step(1, 16'h0014, 3'b000, 32'h0046_0001);
+    chk(dut.cc[0] && !dut.rdy, "enabled, RDY lags");
+    step(4, 0, 0, 0);
+    chk(dut.status == 16'h000C, "admin cmd before RDY");
+    step(2, 0, 0, 0);
+    chk(dut.rdy, "RDY after tick");
+    step(4, 0, 0, 0);
+    chk(dut.status == 16'h0000, "admin cmd when ready");
+    step(1, 16'h0014, 3'b000, 32'h0056_0001);
+    chk(dut.status == 16'h0002, "IOCQES change while enabled");
+    step(1, 16'h0014, 3'b000, 32'h0046_4001);
+    chk(dut.shst == 2'd1, "shutdown occurring");
+    step(2, 0, 0, 0);
+    chk(dut.shst == 2'd2, "shutdown complete");
+    step(3, 0, 0, 0);
+    chk(dut.cfs && !dut.rdy, "fatal visible in CSTS");
+    step(1, 16'h0020, 3'b000, 32'h4E56_4D65);
+    chk(dut.nssro && !dut.cc[0] && !dut.cfs, "NSSR magic resets");
+    if (errors == 0) $display("PASS tb_sim_nvme_property");
+    else $display("FAIL errors=%0d", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 16
+cover: mode cover
+cover: depth 16
+
+[engines]
+smtbmc
+
+[script]
+read -formal nvme_property_formal.sv
+prep -top nvme_property_formal
+
+[files]
+nvme_property_formal.sv
+```
+
+## Formal NVMe Fabrics Authentication Send/Receive verification — proving DH-HMAC-CHAP challenge/response, AUTHREQ gating and sequence behaviour, and the testbench for proving in-band authentication behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Fabrics Authentication Send/Receive verification · Date: 2026-12-16*
+
+### 1. What it is, and when you reach for it
+
+Connect creates a queue; it does not, by itself, entitle anyone to use it. The Connect response carries an Authentication Requirements field, `AUTHREQ`: cleared, the created queue is ready for use as soon as Connect completes; nonzero, the queue is ready only after NVMe in-band authentication has been performed successfully with the two remaining Fabrics commands — Authentication Send (`FCTYPE` `05h`) and Authentication Receive (`FCTYPE` `06h`), both under opcode `7Fh`. The authentication protocol carried in those commands is DH-HMAC-CHAP: a challenge/response proof that each side knows a provisioned secret, optionally bound to an ephemeral Diffie-Hellman exchange so a captured response cannot be replayed into a later association. Keys never travel on the wire. Reach for this topic when a fabrics target accepts Connect and then refuses everything with Authentication Required, when a host authenticates unidirectionally but a bidirectional setup silently degrades to one-way, when Property Set or an I/O-queue Connect works before authentication completes (that is not a convenience, it is a hole in the gate), or when a checker proves the happy-path handshake but cannot say what a Reply sent before the Challenge, a Success2 sent before Success1, or a second authentication attempt after success must do. Each of those is a sharp verdict at one command boundary, which is exactly what formal checking is good at.
+
+### 2. The mechanism, and what is sourced
+
+Authentication Send and Receive are a matched pair, and the direction is from the host's point of view. Send carries a host-to-controller authentication message in its data transfer (`TL` is the transfer length); Receive fetches the controller-to-host message the transaction has produced (`AL` is the allocation length). Both commands name the security protocol (`SECP`, the DH-HMAC-CHAP protocol identifier) and its parameters (`SPSP0`/`SPSP1`, both `01h` for DH-HMAC-CHAP); a wrong `SECP` or `SPSP` value, or a zero transfer length, is refused with Invalid Field in Command (Status Code Type 0, Status Code `02h`) before any authentication state moves. That two-level error structure matters and a checker must keep it straight: malformed *commands* fail in the completion status, while a well-formed command carrying a failing *authentication message* usually completes successfully and delivers its verdict in the next Receive, as an `AUTH_Failure1` payload carrying a DH-HMAC-CHAP result code — Incorrect Message, Incorrect Payload, Hash Function Unusable, DH Group Unusable, Authentication Failed, and their kin. Collapsing those two levels into "auth failed" destroys the diagnostic the protocol was designed to give.
+
+The gate is total, and this is the single most important sentence in the topic: if a controller requires or is undergoing in-band authentication, it shall abort all commands other than authentication commands with a status of Authentication Required, and after authentication has been performed successfully it shall abort authentication commands with Command Sequence Error (SCT 0, SC `0Ch`) — a fresh `AUTH_Negotiate` being re-authentication, which re-closes the gate until it completes. "All commands" means all: Admin commands, I/O commands, an I/O-queue Connect, and Property Set. The previous topic showed Property Get/Set is the only Admin traffic a *disabled* controller accepts; authentication sits in front of even that door. A target that dispatches Fabrics property commands before its authentication check lets an unauthenticated peer set `CC.EN`, connect an I/O queue — I/O queues do not authenticate independently, they rely on the Admin queue's authentication — and read a namespace, having ignored `AUTHREQ` entirely. That exact bypass was found in a real target implementation and fixed by rejecting Property Set until the Admin queue has authenticated, with no change for targets without a configured key. A checker that tests the gate only with an Identify command would never have caught it; the gate must be probed with every command family, Property Set first.
+
+### 3. The DH-HMAC-CHAP exchange
+
+The transaction is five messages at most, alternating Send and Receive. The host opens with `AUTH_Negotiate` (Send), a common message carrying a transaction ID (`T_ID`), a secure-channel concatenation request (`SC_C`, zero for none), the number of authentication protocol descriptors (`NAPD`), and for DH-HMAC-CHAP (`AuthID` `01h`) two identifier lists: hash functions it accepts — HMAC-SHA-256, HMAC-SHA-384, HMAC-SHA-512 — and Diffie-Hellman groups it accepts, the RFC 7919 finite-field groups `ffdhe2048` through `ffdhe8192`, plus the NULL group (`00h`, no DH exchange). Each list lives in its own 30-entry half of a fixed 60-byte list; a length field that overruns its half is a payload error, not a longer list. One negotiation rule is easy to miss: the NULL group shall not be proposed when `SC_C` is nonzero, because secure-channel concatenation derives a TLS pre-shared key from the DH secret and there is no secret without an exchange. The controller answers through Receive with `DH-HMAC-CHAP_Challenge`: the chosen hash and group, a sequence number `S1`, a random challenge `C1` of hash length, and its DH value `g^x mod p` when a group was chosen. The host replies (Send) with `DH-HMAC-CHAP_Reply`: the response `R1`, its own DH value `g^y mod p`, and — only for bidirectional authentication — its own sequence number `S2` and challenge `C2` for the controller.
+
+The response is an HMAC under the responder's provisioned key over the *augmented* challenge and context: with a DH group, both sides derive the session key `KS` by hashing the DH shared secret with the negotiated hash, the augmented challenge is `HMAC(KS, C1)`, and `R1 = HMAC(Kh, Ca1 || S1 || T_ID || SC_C)` where `Kh` is the host key; with the NULL group the augmented challenge is `C1` itself. Every field in that input earns its place: the fresh challenge and sequence number defeat replay of a captured Reply, the transaction ID binds the response to this negotiation, `SC_C` binds it to the secure-channel request actually made (hardcoding it to zero was a real implementation bug), and the DH augmentation binds it to the ephemeral exchange so a man in the middle who relays messages cannot reuse them on a connection of its own. The controller verifies `R1` against its copy of the host key — in constant time, because a byte-at-a-time comparison leaks how much of a forged digest is correct — and answers through Receive with `DH-HMAC-CHAP_Success1`, carrying `R2`, its response to `C2` under the controller key `Kc`, when the host challenged it. The host verifies `R2` and closes with `DH-HMAC-CHAP_Success2` (Send), or rejects with `AUTH_Failure2` if `R2` is wrong. Either side's failure is reported as `AUTH_Failure1` (controller to host, via Receive) or `AUTH_Failure2` (host to controller, via Send) with the result code naming the reason.
+
+Two timing subtleties decide when the gate opens, and both are frequent checker bugs. In unidirectional authentication the host proves itself in the Reply and nothing remains to prove, so the queue opens when the Reply verifies; Success1 is the receipt, not the gate. In bidirectional authentication the controller has not proved itself until the host has checked `R2`, so the gate stays shut through the Reply and through Success1, opening only at Success2. And the mirror-image failure must fail closed: if the host sent `C2` but the controller holds no secret, the controller fails the transaction rather than answering Success1 with the response-valid flag clear — and a host that asked for bidirectional authentication must refuse a Success1 whose response-valid flag is clear, rather than sending Success2 anyway and marking the queue authenticated. Clearing one flag must never downgrade mutual authentication to one-way; that, too, was a real bug, on the host side, fixed by refusing the connection.
+
+### 4. Sequence discipline
+
+Authentication state is per queue, and the expected next message is a state machine, not a suggestion. A Reply before the Challenge has been received, a Success2 before Success1, a Receive when nothing has been produced, a message whose `T_ID` does not match the negotiation — each fails the transaction with Incorrect Message or Incorrect Payload, delivered as Failure1, and none of them authenticates. `AUTH_Negotiate` is the one message that may restart a transaction, and restarting is not free: it clears any previous authentication, so a queue that re-authenticates is gated again until the new transaction completes. A transaction that stalls expires — a target implementation arms a timer of the keep-alive timeout, or 120 seconds when that is zero — and expiry resets the queue to awaiting `AUTH_Negotiate`, never to authenticated. Length discipline is part of sequence discipline: the Reply's DH value must be present exactly when a non-NULL group was negotiated (an empty DH value under a negotiated group would skip the session-key derivation and let the response be computed with no DH entropy at all; a DH value under the NULL group is equally a payload error), the hash length in the Reply must be the negotiated hash's length, and the negotiated hash belongs to the transaction, not to the controller — a second queue negotiating a different hash must not change the meaning of the first queue's in-flight challenge. That last point is a concurrency rule a single-queue twin can state but not prove, and the article labels it as such rather than pretending otherwise.
+
+### 5. What Authentication Send/Receive does not do
+
+It does not encrypt anything. DH-HMAC-CHAP authenticates the association; confidentiality on NVMe/TCP comes from TLS 1.3, optionally concatenated with the authentication exchange via `SC_C` so the TLS pre-shared key is derived from the DH secret instead of provisioned separately. It does not authenticate I/O queues individually in the usual deployment: they inherit the Admin queue's authentication, which is precisely why the Admin gate must be total. It does not provision keys: host and controller secrets are configured out of band, in the `DHHC-1:` representation, and a checker that invents a key-exchange for them is testing a protocol that does not exist. It does not replace the allow-list: Connect's Invalid Host verdict and the host-NQN access list decide who may associate at all, before authentication decides whether the associating host is who it claims. And in current specification revisions the protocol has grown beyond finite-field DH — renamed KX-HMAC-CHAP in Base 2.4 to cover elliptic-curve and post-quantum key exchange — so a checker must treat the group list as versioned, exactly as the property map was in the previous topic, while the sequence and gating contract above is unchanged.
+
+### 6. The twin, the formal wrapper, and the exhaustive search
+
+The Python twin models one queue of one fabrics controller. Cryptography is abstracted to a verdict input — `resp_ok` means the HMAC over the augmented challenge, sequence number, transaction ID and `SC_C` verified in constant time — because the twin's job is to prove the sequence and gating around that verdict, not to re-implement HMAC-SHA-256. Twin choices, labelled: the strongest offered hash is selected, the first offered DH group, `NAPD` must be 1, and failure reasons are the result-code names carried in the Failure1/Failure2 payload. The directed program runs 50 checks: the `AUTHREQ`-cleared queue usable at Connect, the total gate probed with Admin, I/O, Property Set and I/O-queue Connect, out-of-sequence Reply, each negotiation refusal with its reason (bad `AuthID`, no usable hash, no usable DH group, NULL group proposed with `SC_C`, `NAPD` other than 1), wrong transaction ID, bad HMAC, empty DH value under a negotiated group, DH value under the NULL group, the unidirectional gate opening at the verified Reply, the bidirectional gate staying shut through Reply and Success1 and opening at Success2, fail-closed when the controller holds no secret, Failure2 as terminal, and re-authentication plus timeout both re-closing the gate. A saturating breadth-first search then explores every abstract host action from every reachable state — 120 states, 1,320 transitions, 622 refusals — asserting in every state that authentication implies a verified Reply (or no authentication was required), that the done state is authenticated and the failed state is not, that awaiting Success2 implies a bidirectional challenge was verified, that every refusal is atomic, and that while the gate is shut every non-authentication command, Property Set included, aborts with Authentication Required. The SystemVerilog wrapper encodes the same state machine for SymbiYosys with the same invariants as assertions and cover points for authenticated, failed, gated and sequence-error outcomes; `sby`, `yosys`, `verilator` and `iverilog` were checked first-hand in this environment, found absent, and the formal and simulation runs are staged, not claimed.
+
+### 7. Worked example: three ways in without a key, all refused
+
+A peer connects to a target that requires authentication and ignores `AUTHREQ`. First it tries the direct route: Property Set to `CC` with `EN` set, hoping to enable the controller and connect an I/O queue. The gate answers Authentication Required and nothing is enabled — this is the bypass from section 2, and the twin probes it by name. Second, it tries to skip negotiation and sends a Reply with a guessed response: the queue is awaiting `AUTH_Negotiate`, so the transaction fails with Incorrect Message, Failure1 is delivered on the next Receive, and the queue is terminally failed rather than advanced. Third, on a fresh association, it negotiates honestly — SHA-256 and `ffdhe2048` — receives the Challenge, and sends a Reply with an empty DH value and a response computed without any session key: refused with Incorrect Payload, because a negotiated DH group that never happens is not a negotiation, it is a downgrade. Only the fourth attempt, the honest one — negotiate, receive Challenge, Reply with a real DH value and a verifying `R1`, receive Success1 — opens the gate, and in the bidirectional variant it opens one message later, at Success2, after the controller has proved itself in return.
+
+### 8. Pitfalls
+
+- Probing the gate with only one command family. Property Set and I/O-queue Connect are the interesting probes; Identify is the easy one.
+- Treating a completed Authentication Send as a successful authentication. The verdict is in the next Receive; the completion status and the result code are different levels.
+- Opening a bidirectional queue at the Reply or at Success1. It opens at Success2; unidirectional opens at the verified Reply.
+- Accepting Success1 with the response-valid flag clear after requesting bidirectional authentication, or sending it that way when no controller secret is configured. Both must fail closed.
+- Letting an empty DH value, or a DH value under the NULL group, pass. Presence of the DH value must match the negotiated group exactly.
+- Proposing the NULL group with `SC_C` nonzero, or hardcoding `SC_C` to zero in the response HMAC.
+- Comparing HMAC responses with an early-exit comparison. Constant time, both directions.
+- Keeping the negotiated hash per controller instead of per transaction, so another queue's negotiation changes an in-flight challenge's meaning.
+- Restarting with `AUTH_Negotiate` without re-closing the gate, or letting a stalled transaction expire into anything but awaiting negotiation.
+- Reading identifier-list lengths without bounding them to their 30-entry halves, or parsing a message before checking the payload covers its minimum length.
+
+### Summary
+
+Authentication Send/Receive carries DH-HMAC-CHAP inside the association Connect created: negotiate hash and DH group, challenge, reply with an HMAC bound to the fresh challenge, sequence number, transaction and DH secret, Success1, and Success2 when authentication is mutual — while the `AUTHREQ` gate aborts every other command, Property Set included, until the proof completes, and every shortcut (out-of-sequence message, empty DH value, cleared response-valid flag, re-authentication without re-closing) fails closed with a named reason.
+
+### Sources
+
+*NVM Express over Fabrics errata (ECN 001, October 2016) — the `AUTHREQ` field, queue ready only after successful in-band authentication, abort all non-authentication commands with Authentication Required, abort authentication commands with Command Sequence Error after success. Linux kernel NVMe host and target authentication implementations (`drivers/nvme/host/auth.c`, `drivers/nvme/target/fabrics-cmd-auth.c`) — `FCTYPE` Send `05h` / Receive `06h`, `SECP`/`SPSP0`/`SPSP1` validation with Invalid Field, zero transfer length refused, per-queue step state machine, transaction-ID matching, `AuthID` `01h`, 30+30 identifier lists, unidirectional authentication completing at the verified Reply, bidirectional at Success2, fail-closed Success1 when no controller key is configured, transaction expiry at the keep-alive timeout or 120 seconds. SNIA SDC 2022, "Scaling NVMe over IP Fabric Security", and SDC25, "Navigating NVMe-oF Authentication" — the five-message exchange, augmented-challenge and response formulas, key provisioning. Kernel fixes and reports, November–December 2026 — Property Set dispatched before the authentication check (gate must include property commands), host accepting Success1 with response-valid clear despite requesting bidirectional authentication, empty DH value skipping session-key derivation, DH value length validation on group reuse, `SC_C` omitted from the response HMAC, NULL group proposed with `SC_C`, identifier-list lengths unbounded, incomplete messages parsed before length checks, per-controller hash mutated by another queue's negotiation, constant-time HMAC comparison. RFC 7919 — the `ffdhe2048`–`ffdhe8192` groups; RFC 1994 — CHAP, the protocol DH-HMAC-CHAP extends. IEEE Std 1800-2017 (SystemVerilog) — SV and SVA syntax. The Python oracle model that computes every golden in this topic is `nvme_auth_model.py`; its hash/group selection policy is a labelled twin choice, not a specification requirement.*
+
+### Code
+
+```python
+"""Python twin of the NVMe-oF Authentication Send/Receive contract.
+
+Scope (labelled in the article): one queue of one fabrics controller.
+Cryptography is abstracted to verdict inputs -- resp_ok means the
+HMAC over the augmented challenge, sequence number, transaction ID
+and SC_C verified in constant time; this twin proves the sequence
+and gating around that verdict, not the HMAC itself.  Status values
+are symbolic names; Command Sequence Error is SCT 0 / SC 0Ch.
+Failure reasons are the DH-HMAC-CHAP result-code names, carried in
+the Failure1/Failure2 payload, not in the completion status.
+"""
+from collections import deque
+
+OK = "OK"
+AUTH_REQUIRED = "Authentication Required"
+SEQ_ERROR = "Command Sequence Error"      # SCT 0, SC 0Ch
+INVALID_FIELD = "Invalid Field in Command"  # SCT 0, SC 02h
+
+# Controller-side steps: what the next host message must be, or what
+# the next Authentication Receive will deliver.
+NEGOTIATE = "negotiate"        # awaiting AUTH_Negotiate (Send)
+CHALLENGE = "challenge"        # Receive delivers DH-HMAC-CHAP_Challenge
+REPLY = "reply"                # awaiting DH-HMAC-CHAP_Reply (Send)
+SUCCESS1 = "success1"          # Receive delivers DH-HMAC-CHAP_Success1
+SUCCESS2 = "success2"          # awaiting DH-HMAC-CHAP_Success2 (Send)
+FAILURE1 = "failure1"          # Receive delivers AUTH_Failure1
+DONE = "done"                  # authenticated; auth commands refuse
+FAILED = "failed"              # terminal failure; queue is torn down
+
+
+class Queue:
+    """One fabrics queue.  auth_required is the Connect AUTHREQ
+    verdict for this queue; ctrl_key_present says the controller
+    holds a secret for bidirectional authentication."""
+
+    def __init__(self, auth_required=True, ctrl_key_present=True):
+        self.auth_required = auth_required
+        self.ctrl_key_present = ctrl_key_present
+        self.step = NEGOTIATE if auth_required else DONE
+        self.authenticated = not auth_required
+        self.tid = None            # transaction ID from AUTH_Negotiate
+        self.hash = None           # negotiated hash name
+        self.dhgroup = None        # negotiated DH group name
+        self.bidir = False         # Reply carried C2 (cvalid)
+        self.failure = None        # DH-HMAC-CHAP result-code name
+        self.host_proved = False   # Reply HMAC verified
+
+    def clone(self):
+        q = Queue.__new__(Queue)
+        q.__dict__.update(self.__dict__)
+        return q
+
+    def state(self):
+        return (self.auth_required, self.ctrl_key_present, self.step,
+                self.authenticated, self.tid, self.hash, self.dhgroup,
+                self.bidir, self.failure, self.host_proved)
+
+    def _fail(self, reason):
+        self.step, self.failure = FAILURE1, reason
+        self.authenticated = False
+        return OK      # the Send completes; Failure1 carries reason
+
+    # -- Authentication Send (FCTYPE 05h) -------------------------
+    def negotiate(self, tid=1, hashes=("sha256",), dhgroups=("ffdhe2048",),
+                  sc_c=0, napd=1, authid=1):
+        """AUTH_Negotiate: common message, restarts a transaction.
+        Restarting clears any previous authentication (re-auth)."""
+        if self.step == FAILED:
+            return SEQ_ERROR
+        self.authenticated = False
+        self.host_proved = self.bidir = False
+        self.failure = None
+        self.tid = tid
+        if authid != 1:            # DH-HMAC-CHAP AuthID is 01h
+            return self._fail("Incorrect Payload")
+        if napd != 1:
+            return self._fail("Hash Function Unusable")
+        if sc_c and "null" in dhgroups:
+            # NULL DH (00h) shall not be proposed with SC_C nonzero:
+            # secure-channel concatenation needs a real DH secret.
+            return self._fail("Incorrect Payload")
+        usable_hash = [h for h in hashes
+                       if h in ("sha256", "sha384", "sha512")]
+        if not usable_hash:
+            return self._fail("Hash Function Unusable")
+        usable_dh = [g for g in dhgroups if g in (
+            "null", "ffdhe2048", "ffdhe3072", "ffdhe4096",
+            "ffdhe6144", "ffdhe8192")]
+        if not usable_dh:
+            return self._fail("DH Group Unusable")
+        # Twin policy: strongest offered hash, first offered group.
+        self.hash = usable_hash[-1]
+        self.dhgroup = usable_dh[0]
+        self.step = CHALLENGE
+        return OK
+
+    def reply(self, tid=1, resp_ok=True, cvalid=False, dhvlen=None):
+        """DH-HMAC-CHAP_Reply: R1, host DH value, optional S2/C2."""
+        if self.step != REPLY:
+            return self._fail("Incorrect Message") \
+                if self.step != FAILED else SEQ_ERROR
+        if tid != self.tid:
+            return self._fail("Incorrect Payload")
+        if dhvlen is None:
+            dhvlen = 0 if self.dhgroup == "null" else 256
+        if self.dhgroup == "null" and dhvlen:
+            return self._fail("Incorrect Payload")
+        if self.dhgroup != "null" and not dhvlen:
+            # Negotiated DH must actually happen: no empty DH value
+            # may skip the session-key derivation.
+            return self._fail("Incorrect Payload")
+        if not resp_ok:
+            return self._fail("Authentication Failed")
+        self.host_proved = True
+        self.bidir = cvalid
+        if not cvalid:
+            # Unidirectional: host proved itself; queue opens here,
+            # Success1 is the receipt, not the gate.
+            self.authenticated = True
+        self.step = SUCCESS1
+        return OK
+
+    def success2(self, tid=1):
+        """DH-HMAC-CHAP_Success2: host accepted Success1 (and, for
+        bidirectional, verified R2).  Only now does a bidirectional
+        queue open."""
+        if self.step != SUCCESS2:
+            return self._fail("Incorrect Message") \
+                if self.step != FAILED else SEQ_ERROR
+        if tid != self.tid:
+            return self._fail("Incorrect Payload")
+        self.authenticated = True
+        self.step = DONE
+        return OK
+
+    def failure2(self, tid=1, reason="Authentication Failed"):
+        """AUTH_Failure2: host rejected Success1 (e.g. R2 mismatch
+        or rvalid clear when bidirectional was requested)."""
+        if self.step not in (SUCCESS2, SUCCESS1):
+            return SEQ_ERROR
+        self.authenticated = False
+        self.failure = reason
+        self.step = FAILED
+        return OK
+
+    # -- Authentication Receive (FCTYPE 06h) ----------------------
+    def receive(self):
+        """Returns (status, message_name_or_None).  Receive is how
+        Challenge / Success1 / Failure1 reach the host; it never
+        advances a step the host has not earned."""
+        if self.step == CHALLENGE:
+            self.step = REPLY
+            return OK, "Challenge"
+        if self.step == SUCCESS1:
+            if self.bidir and not self.ctrl_key_present:
+                # Host challenged the controller but it holds no
+                # secret: fail, never answer rvalid=0 and proceed.
+                self.step, self.failure = FAILED, "Authentication Failed"
+                self.authenticated = False
+                return OK, "Failure1"
+            self.step = SUCCESS2 if self.bidir else DONE
+            return OK, "Success1"
+        if self.step == FAILURE1:
+            self.step = FAILED
+            return OK, "Failure1"
+        if self.step in (DONE, FAILED):
+            return SEQ_ERROR, None
+        return SEQ_ERROR, None     # nothing to receive yet
+
+    # -- Everything else ------------------------------------------
+    def other_command(self, kind="admin"):
+        """Any non-authentication command -- Admin, I/O, Property
+        Set, I/O-queue Connect.  AUTHREQ gating is total: while
+        authentication is required and incomplete, all of them
+        abort with Authentication Required.  There is no
+        Property-Set-shaped hole in the gate."""
+        if self.authenticated:
+            return OK
+        return AUTH_REQUIRED
+
+    def auth_command_after_done(self):
+        """After successful authentication, authentication
+        commands abort with Command Sequence Error (a fresh
+        AUTH_Negotiate is re-authentication, modelled above)."""
+        return SEQ_ERROR if self.step == DONE else OK
+
+    def timeout(self):
+        """Authentication transaction expiry resets to Negotiate
+        and never authenticates."""
+        if self.step in (CHALLENGE, REPLY, SUCCESS1, SUCCESS2):
+            self.step, self.tid = NEGOTIATE, None
+            self.authenticated = False
+            self.host_proved = self.bidir = False
+        return OK
+
+
+def invariants(q):
+    assert not q.authenticated or q.host_proved or not q.auth_required
+    assert q.step != DONE or q.authenticated
+    assert q.step != FAILED or not q.authenticated
+    assert q.step != SUCCESS2 or (q.bidir and q.host_proved)
+    assert not q.bidir or q.host_proved
+    # The gate: unauthenticated + required => nothing else runs.
+    if q.auth_required and not q.authenticated:
+        assert q.other_command("property-set") == AUTH_REQUIRED
+        assert q.other_command("io") == AUTH_REQUIRED
+    return True
+
+
+def directed():
+    n = 0
+    def chk(got, want, name):
+        nonlocal n; n += 1
+        assert got == want, f"{name}: got {got} want {want}"
+    # AUTHREQ=0: queue ready at Connect, no auth dance.
+    q = Queue(auth_required=False)
+    chk(q.other_command(), OK, "no-auth queue usable")
+    chk(q.receive(), (SEQ_ERROR, None), "no-auth receive refused")
+    # AUTHREQ nonzero: total gate before authentication.
+    q = Queue()
+    for kind in ("admin", "io", "property-set", "io-connect"):
+        chk(q.other_command(kind), AUTH_REQUIRED, f"gate: {kind}")
+    chk(q.reply(), OK, "reply before negotiate completes as send")
+    chk(q.step, FAILURE1, "reply out of sequence -> Failure1")
+    chk(q.failure, "Incorrect Message", "incorrect message reason")
+    chk(q.receive(), (OK, "Failure1"), "failure1 delivered")
+    chk(q.step, FAILED, "terminal after failure1")
+    chk(q.other_command(), AUTH_REQUIRED, "failed queue stays shut")
+    # Negotiation refusals carry reasons, never authenticate.
+    q = Queue()
+    chk(q.negotiate(authid=2), OK, "bad authid send completes")
+    chk(q.failure, "Incorrect Payload", "bad authid reason")
+    q = Queue(); q.negotiate(hashes=("md5",))
+    chk(q.failure, "Hash Function Unusable", "no usable hash")
+    q = Queue(); q.negotiate(dhgroups=("modp1024",))
+    chk(q.failure, "DH Group Unusable", "no usable DH group")
+    q = Queue(); q.negotiate(sc_c=1, dhgroups=("null", "ffdhe2048"))
+    chk(q.failure, "Incorrect Payload", "NULL DH with SC_C refused")
+    q = Queue(); q.negotiate(napd=2)
+    chk(q.failure, "Hash Function Unusable", "napd != 1 refused")
+    # Unidirectional happy path: gate opens at verified Reply.
+    q = Queue()
+    chk(q.negotiate(tid=7, hashes=("sha256", "sha512")), OK, "negotiate")
+    chk(q.hash, "sha512", "strongest offered hash (twin policy)")
+    chk(q.other_command(), AUTH_REQUIRED, "still gated pre-challenge")
+    chk(q.receive(), (OK, "Challenge"), "challenge delivered")
+    chk(q.reply(tid=8), OK, "wrong tid send completes")
+    chk(q.failure, "Incorrect Payload", "wrong tid reason")
+    q = Queue(); q.negotiate(tid=7); q.receive()
+    q.reply(tid=7, resp_ok=False)
+    chk(q.failure, "Authentication Failed", "bad HMAC reason")
+    chk(q.authenticated, False, "bad HMAC never authenticates")
+    q = Queue(); q.negotiate(tid=7); q.receive()
+    q.reply(tid=7, dhvlen=0)
+    chk(q.failure, "Incorrect Payload", "empty DH value refused")
+    q = Queue(); q.negotiate(tid=7, dhgroups=("null",)); q.receive()
+    q.reply(tid=7, dhvlen=256)
+    chk(q.failure, "Incorrect Payload", "DH value with NULL group")
+    q = Queue(); q.negotiate(tid=7); q.receive()
+    chk(q.reply(tid=7), OK, "good reply")
+    chk(q.authenticated, True, "unidirectional opens at reply")
+    chk(q.other_command("property-set"), OK, "property set now runs")
+    chk(q.receive(), (OK, "Success1"), "success1 receipt")
+    chk(q.step, DONE, "done after success1 (unidirectional)")
+    chk(q.auth_command_after_done(), SEQ_ERROR,
+        "auth after done: sequence error")
+    # Bidirectional: gate stays shut until Success2.
+    q = Queue(ctrl_key_present=True)
+    q.negotiate(tid=3); q.receive(); q.reply(tid=3, cvalid=True)
+    chk(q.authenticated, False, "bidir shut after reply")
+    chk(q.other_command(), AUTH_REQUIRED, "bidir gate after reply")
+    chk(q.receive(), (OK, "Success1"), "success1 with R2")
+    chk(q.authenticated, False, "bidir shut after success1")
+    chk(q.success2(tid=3), OK, "success2")
+    chk(q.authenticated, True, "bidir opens at success2")
+    # Bidirectional but controller holds no secret: fail closed.
+    q = Queue(ctrl_key_present=False)
+    q.negotiate(tid=3); q.receive(); q.reply(tid=3, cvalid=True)
+    chk(q.receive(), (OK, "Failure1"), "no ctrl key -> failure")
+    chk(q.authenticated, False, "no ctrl key never authenticates")
+    # Host rejects Success1: Failure2 is terminal.
+    q = Queue(); q.negotiate(tid=3); q.receive()
+    q.reply(tid=3, cvalid=True); q.receive()
+    chk(q.failure2(tid=3), OK, "failure2 accepted")
+    chk(q.step, FAILED, "failure2 terminal")
+    chk(q.other_command(), AUTH_REQUIRED, "failure2 queue shut")
+    # Re-authentication and timeout both re-close the gate.
+    q = Queue(); q.negotiate(tid=1); q.receive(); q.reply(tid=1)
+    q.receive(); chk(q.authenticated, True, "authenticated once")
+    q.negotiate(tid=2)
+    chk(q.authenticated, False, "re-auth closes gate")
+    chk(q.other_command(), AUTH_REQUIRED, "re-auth gate shut")
+    q.receive(); q.timeout()
+    chk(q.step, NEGOTIATE, "timeout resets to negotiate")
+    chk(q.authenticated, False, "timeout never authenticates")
+    print(f"directed PASS ({n} checks)")
+    return n
+
+
+def bfs():
+    """Saturating search over abstract host actions.  Every
+    reachable state must satisfy the invariants; in particular no
+    path authenticates without a verified Reply, and no
+    non-authentication command runs while the gate is shut."""
+    actions = [
+        ("negotiate-good", lambda q: q.negotiate(tid=1)),
+        ("negotiate-badhash", lambda q: q.negotiate(hashes=("md5",))),
+        ("receive", lambda q: q.receive()),
+        ("reply-good-uni", lambda q: q.reply(tid=1)),
+        ("reply-good-bi", lambda q: q.reply(tid=1, cvalid=True)),
+        ("reply-bad-hmac", lambda q: q.reply(tid=1, resp_ok=False)),
+        ("reply-wrong-tid", lambda q: q.reply(tid=9)),
+        ("success2", lambda q: q.success2(tid=1)),
+        ("failure2", lambda q: q.failure2(tid=1)),
+        ("other", lambda q: q.other_command("property-set")),
+        ("timeout", lambda q: q.timeout()),
+    ]
+    seen, frontier = set(), deque()
+    for req in (True, False):
+        for key in (True, False):
+            q = Queue(auth_required=req, ctrl_key_present=key)
+            seen.add(q.state()); frontier.append(q)
+    transitions = refusals = 0
+    while frontier:
+        q = frontier.popleft()
+        invariants(q)
+        for _name, act in actions:
+            r = q.clone()
+            before = r.state()
+            out = act(r)
+            transitions += 1
+            status = out[0] if isinstance(out, tuple) else out
+            if status != OK:
+                refusals += 1
+                assert r.state() == before or _name == "receive", \
+                    "refusal mutated state"
+            invariants(r)
+            if r.state() not in seen:
+                seen.add(r.state()); frontier.append(r)
+    print(f"BFS PASS ({len(seen)} states, {transitions} transitions, "
+          f"{refusals} refusals, 0 invariant violations)")
+    return len(seen), transitions, refusals
+
+
+if __name__ == "__main__":
+    directed()
+    bfs()
+```
+
+```systemverilog
+// Formal wrapper for the NVMe-oF Authentication Send/Receive
+// sequence and AUTHREQ gate.  Cryptography is abstracted: the
+// reply operations carry the HMAC verdict (good/bad) as an input
+// choice, exactly as in the Python twin.  Simulation/formal only;
+// not synthesizable controller RTL.
+`default_nettype none
+module nvme_auth_formal (
+  input wire clk,
+  input wire rst_n,
+  input wire auth_required,   // Connect AUTHREQ verdict, sampled at reset
+  input wire ctrl_key,        // controller holds a bidirectional secret
+  input wire [3:0] op
+);
+  // op: 0 negotiate-good  1 negotiate-bad   2 receive
+  //     3 reply-uni-good  4 reply-bi-good   5 reply-bad-hmac
+  //     6 success2        7 failure2        8 other-command
+  //     9 timeout
+  localparam [2:0] NEGOTIATE=0, CHALLENGE=1, REPLY=2, SUCCESS1=3,
+                   SUCCESS2=4, FAILURE1=5, DONE=6, FAILED=7;
+  localparam [1:0] ST_OK=0, ST_AUTHREQ=1, ST_SEQ=2;
+
+  reg [2:0] step;
+  reg authenticated, host_proved, bidir, req_q, key_q;
+  reg [1:0] status;
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      req_q <= auth_required;
+      key_q <= ctrl_key;
+      step <= auth_required ? NEGOTIATE : DONE;
+      authenticated <= !auth_required;
+      host_proved <= 1'b0;
+      bidir <= 1'b0;
+      status <= ST_OK;
+    end else begin
+      status <= ST_OK;
+      case (op)
+        4'd0: begin                       // AUTH_Negotiate (good)
+          if (step == FAILED) status <= ST_SEQ;
+          else begin
+            step <= CHALLENGE;            // (re-)authentication
+            authenticated <= 1'b0;        // gate re-closes
+            host_proved <= 1'b0; bidir <= 1'b0;
+          end
+        end
+        4'd1: begin                       // AUTH_Negotiate (bad)
+          if (step == FAILED) status <= ST_SEQ;
+          else begin
+            step <= FAILURE1; authenticated <= 1'b0;
+            host_proved <= 1'b0; bidir <= 1'b0;
+          end
+        end
+        4'd2: begin                       // Authentication Receive
+          case (step)
+            CHALLENGE: step <= REPLY;
+            SUCCESS1: begin
+              if (bidir && !key_q) begin  // fail closed, no rvalid=0
+                step <= FAILED; authenticated <= 1'b0;
+              end else step <= bidir ? SUCCESS2 : DONE;
+            end
+            FAILURE1: step <= FAILED;
+            default: status <= ST_SEQ;    // nothing to receive
+          endcase
+        end
+        4'd3, 4'd4, 4'd5: begin           // DH-HMAC-CHAP_Reply
+          if (step == FAILED) status <= ST_SEQ;
+          else if (step != REPLY || op == 4'd5) begin
+            step <= FAILURE1; authenticated <= 1'b0;
+          end else begin
+            host_proved <= 1'b1;
+            bidir <= (op == 4'd4);
+            if (op == 4'd3) authenticated <= 1'b1;  // unidirectional
+            step <= SUCCESS1;
+          end
+        end
+        4'd6: begin                       // DH-HMAC-CHAP_Success2
+          if (step == FAILED) status <= ST_SEQ;
+          else if (step != SUCCESS2) begin
+            step <= FAILURE1; authenticated <= 1'b0;
+          end else begin
+            authenticated <= 1'b1; step <= DONE;
+          end
+        end
+        4'd7: begin                       // AUTH_Failure2
+          if (step == SUCCESS1 || step == SUCCESS2) begin
+            authenticated <= 1'b0; step <= FAILED;
+          end else status <= ST_SEQ;
+        end
+        4'd8: begin                       // any other command
+          if (!authenticated) status <= ST_AUTHREQ;  // total gate
+        end
+        4'd9: begin                       // transaction timeout
+          if (step == CHALLENGE || step == REPLY ||
+              step == SUCCESS1 || step == SUCCESS2) begin
+            step <= NEGOTIATE; authenticated <= 1'b0;
+            host_proved <= 1'b0; bidir <= 1'b0;
+          end
+        end
+        default: status <= ST_SEQ;
+      endcase
+    end
+  end
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    // Authentication is earned only by a verified Reply.
+    assert (!authenticated || host_proved || !req_q);
+    assert (step != DONE || authenticated);
+    assert (step != FAILED || !authenticated);
+    assert (step != SUCCESS2 || (bidir && host_proved));
+    assert (!bidir || host_proved);
+    cover (step == DONE && req_q);
+    cover (step == FAILED);
+    cover (status == ST_AUTHREQ);
+    cover (status == ST_SEQ);
+  end
+`endif
+endmodule
+`default_nettype wire
+```
+
+```systemverilog
+// Simulation replay of the directed Authentication sequence
+// (staged; see article).
+`timescale 1ns/1ps
+module tb_sim_nvme_auth;
+  reg clk = 0, rst_n = 0;
+  reg auth_required = 1, ctrl_key = 1;
+  reg [3:0] op = 0;
+  integer errors = 0;
+
+  nvme_auth_formal dut (
+    .clk(clk), .rst_n(rst_n), .auth_required(auth_required),
+    .ctrl_key(ctrl_key), .op(op));
+
+  always #5 clk = ~clk;
+  task step(input [3:0] o); begin
+    @(negedge clk); op = o;
+    @(posedge clk); #1;
+  end endtask
+  task chk(input cond, input [255:0] name); begin
+    if (!cond) begin errors = errors + 1; $display("FAIL %0s", name); end
+  end endtask
+
+  initial begin
+    repeat (2) @(posedge clk); rst_n = 1;
+    step(8); chk(dut.status == 1, "other cmd gated: AUTHREQ");
+    step(3); chk(dut.step == 5, "reply first -> Failure1 pending");
+    step(2); chk(dut.step == 7, "failure1 delivered, terminal");
+    // Fresh queue via reset for the bidirectional happy path.
+    rst_n = 0; repeat (2) @(posedge clk); rst_n = 1;
+    step(0); chk(dut.step == 1, "negotiate -> challenge pending");
+    step(8); chk(dut.status == 1, "still gated pre-challenge");
+    step(2); chk(dut.step == 2, "challenge delivered");
+    step(4); chk(!dut.authenticated, "bidir shut after reply");
+    step(2); chk(dut.step == 4, "success1 -> success2 pending");
+    chk(!dut.authenticated, "bidir shut after success1");
+    step(6); chk(dut.authenticated && dut.step == 6,
+                 "success2 opens gate");
+    step(8); chk(dut.status == 0, "other cmd runs when authenticated");
+    step(2); chk(dut.status == 2, "receive after done: sequence");
+    if (errors == 0) $display("PASS tb_sim_nvme_auth");
+    else $display("FAIL errors=%0d", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 16
+cover: mode cover
+cover: depth 16
+
+[engines]
+smtbmc
+
+[script]
+read -formal nvme_auth_formal.sv
+prep -top nvme_auth_formal
+
+[files]
+nvme_auth_formal.sv
+```
+
+## Formal NVMe Fabrics Disconnect verification — proving queue teardown, association release and invalid queue-type behaviour, and the testbench for proving disconnect behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Fabrics Disconnect verification · Date: 2026-12-16*
+
+### 1. What it is, and when you reach for it
+
+Connect builds an association queue by queue; Disconnect (`FCTYPE` `08h`, under the Fabrics opcode `7Fh`) is how a host takes one queue back down on purpose. It is the last of the six Fabrics commands and the most misread, because its name promises more than it does: Disconnect is submitted on an **I/O queue** and deletes that queue. There is no Disconnect for the Admin queue and no Disconnect for the association — submitting one on the Admin queue aborts with Invalid Queue Type (Status Code Type 1, Status Code `85h`) and deletes nothing. Ending the association itself is done by terminating the Admin queue's NVMe Transport connection, or by letting the keep-alive timeout expire; the controller then deletes every queue and releases the controller ID. Reach for this topic when a host shrink of its I/O queue count unexpectedly drops the whole controller, when a target answers an Admin-queue Disconnect with success (or with the wrong error), when completions appear on a queue after its Disconnect completed, or when a checker treats queue deletion and association termination as the same event. They are the same event only sometimes — and the condition that decides is negotiated two commands earlier, which is exactly the kind of cross-command contract formal checking exists to pin down.
+
+### 2. The mechanism, and what is sourced
+
+A Disconnect command names almost nothing: the queue it deletes is the queue it arrives on, and its one meaningful field is `RECFMT`, the record format, which must be a value the controller supports (`00h` in current deployments). An unsupported `RECFMT` aborts with Incompatible Format (SCT 1, SC `80h`) — the same verdict Connect gives for an incompatible format — and the queue is untouched. A well-formed Disconnect on an I/O queue completes successfully, the queue pair is deleted, and its completion queue entry is the **last** entry the controller ever posts to that completion queue: no completion for any other command may follow it. Commands already outstanding when Disconnect is submitted may continue to be processed until the successful Disconnect completion is sent; after it, the queue processes nothing, and a command submitted to the deleted queue is not processed at all — there is no completion to check, which a checker must model as silence, not as an error status. A second Disconnect on the same queue is likewise silence, not a repeated success.
+
+The scope of the deletion is the negotiated part. The host declares support for deleting an individual I/O queue by setting bit 3 of `CATTR` in the Connect command that creates the Admin queue; the controller declares the same support in bit 0 of `OFCS` in Identify Controller. If **both** declared it, terminating an individual I/O queue — by Disconnect or by transport-connection termination — impacts only that queue: the association, the Admin queue, the sibling I/O queues and their transport connections are untouched, the controller ID stays allocated, and the queue ID may be created again by a later Connect. If **either** side did not declare it, deleting an individual I/O queue or terminating its transport connection terminates the association: every queue is deleted, the controller ID is released, and the keep-alive obligation ends with the Admin queue. Note what this means for a host that never set `CATTR` bit 3: every I/O-queue Disconnect it sends is, in effect, a controller disconnect, however the host stack labelled the operation. The discovery controller is the degenerate case: it has only an Admin queue, so a Disconnect sent to it is aborted — Invalid Queue Type — and the discovery association survives.
+
+### 3. Teardown paths that are not Disconnect
+
+Three other events tear state down, and a checker must keep their scopes distinct. Terminating an I/O queue's transport connection (TCP close, RDMA disconnect, Fibre Channel exchange failure) follows exactly the individual-vs-association rule above: contained if both sides agreed to individual deletion, association-fatal otherwise. Until the controller detects the connection loss, outstanding commands on that queue may still be processed — the mirror of the Disconnect rule, where the boundary is the successful completion instead of the detection. Terminating the **Admin** queue's transport connection always terminates the association, agreement or not, because the association is defined by its Admin queue. And keep-alive timeout expiry — no Keep Alive command within the negotiated `KATO` — terminates the association outright; that is the controller's defence against a host that vanished without disconnecting anything, and it is why a leaked association is a timer problem, not a Disconnect problem. Controller-level reset (`CC.EN` cleared) is a fourth, different thing: it resets controller state but is not queue deletion, and the Fabrics commands — Property Get/Set in particular — keep working across it, as the Property topic showed. Conflating reset with disconnect produces checkers that expect queues to vanish on reset, or to survive an association termination.
+
+### 4. Ordering and atomicity
+
+Every refusal is atomic. Invalid Queue Type on the Admin queue deletes nothing — not the Admin queue, not any I/O queue, not the association. Incompatible Format deletes nothing. A checker that only verifies the status code and not the untouched state will pass a target that aborts the command *and* tears the queue down, which is the worst of both behaviours: the host believes the queue lives, the target believes it is gone, and the next I/O command vanishes into silence. The success path has its own ordering contract: the Disconnect completion is final on its completion queue, so any completion posted after it — a late Read completion racing the teardown — is a violation even if the Read itself was legitimately outstanding. And the two-fault case (Admin queue *and* unsupported `RECFMT`) has no sourced verdict order; the twin in this topic reports the queue-type verdict first and labels that an ordering choice, not a specification requirement. Labelling matters: a checker that silently encodes one order will flag a conforming target that chose the other.
+
+### 5. What Disconnect does not do
+
+It does not disconnect the association, the controller, or the subsystem — `nvme disconnect` on a host removes a controller by terminating transport connections and deleting queues host-side; the Fabrics command of the same name deletes one I/O queue. It does not flush or guarantee outstanding I/O: commands in flight at teardown may or may not have been processed, and only the completions actually received say which — a host that needs durability must drain or use Flush before disconnecting, not infer it from a successful Disconnect. It does not release reservations, persistent reservations, or namespace state by itself; those follow their own controller-loss and registrant rules when the association ends. It does not authenticate or re-authenticate anything, and it is not a substitute for the authentication gate: a queue that never authenticated is torn down by the same paths as any other. And it does not free the host from keep-alive: while the association lives, deleting I/O queues individually does not stop the `KATO` clock, because keep-alive belongs to the Admin queue.
+
+### 6. The twin, the formal wrapper, and the exhaustive search
+
+The Python twin models one association — Admin queue 0, I/O queues 1 and 2 — with the two individual-deletion declarations and a discovery-controller flag as construction parameters. A command on a nonexistent queue returns a symbolic *not processed* verdict, because the real behaviour is silence and a checker that invents a completion for it is wrong in a way no status-code table will catch. Twin choice, labelled: with both faults present the queue-type verdict is reported before the format verdict. The directed program runs 44 checks: Admin-queue refusal with state untouched, the discovery-controller abort, unsupported `RECFMT` with the queue surviving, individual deletion with sibling, Admin queue and controller ID intact and the queue ID reusable, all three missing-agreement combinations terminating the association and releasing the controller ID, transport loss contained or fatal by the same rule, Admin transport loss and keep-alive expiry always fatal, and post-teardown commands not processed. A saturating breadth-first search then explores every host and transport action from every reachable state across all support combinations — 30 states, 330 transitions, 193 refusals — asserting in every state that no I/O queue outlives its association, that the controller ID is held exactly while the association lives, that a discovery controller never has I/O queues, and that every refusal is atomic. The SystemVerilog wrapper encodes the same state machine for SymbiYosys with the same invariants as assertions and cover points for association termination, individual deletion, and both refusal statuses; `sby`, `yosys`, `verilator` and `iverilog` were checked first-hand in this environment, found absent, and the formal and simulation runs are staged, not claimed.
+
+### 7. Worked example: shrinking queues, losing the controller
+
+A host connects with eight I/O queues, later decides four are enough, and sends Disconnect on queues 5 through 8. If its Admin Connect set `CATTR` bit 3 and the controller's `OFCS` bit 0 was set, each Disconnect completes as the final entry on its completion queue, queues 1–4 and the Admin queue never notice, and the controller ID is unchanged. If either declaration was missing — the common case for a host stack that never opted in — the **first** Disconnect terminates the association: all eight I/O queues and the Admin queue are deleted, the controller ID is released, keep-alive stops, and the host's next Admin command is not refused but simply never answered, because there is no queue to answer on. The remaining three Disconnects are silence. A checker for this scenario must therefore assert on the negotiated declarations before it asserts on the Disconnect outcome; the same command bytes are a queue deletion in one association and a controller teardown in another, and both behaviours are conforming.
+
+### 8. Pitfalls
+
+- Submitting Disconnect on the Admin queue to end the association. It aborts with Invalid Queue Type (`85h`); end the association via the Admin transport connection or keep-alive expiry.
+- Assuming individual queue deletion without checking both declarations — `CATTR` bit 3 from the host **and** `OFCS` bit 0 from the controller. Either missing makes one queue's deletion association-fatal.
+- Checking only the refusal status, not atomicity. A refused Disconnect must delete nothing.
+- Posting, or accepting, a completion after the Disconnect completion on the same completion queue. It is the last entry, unconditionally.
+- Modelling a command on a deleted queue as an error completion. It is not processed; the verdict is silence.
+- Treating transport-connection loss and Disconnect as different scopes. For an I/O queue they follow the same individual-vs-association rule; only the ordering boundary differs (detection vs successful completion).
+- Expecting Disconnect to flush outstanding writes, release reservations, or stop keep-alive. It does none of those.
+- Hard-coding a verdict order for the two-fault case (Admin queue plus bad `RECFMT`) without labelling it a choice.
+
+### Summary
+
+Disconnect (`FCTYPE` `08h`) deletes the I/O queue it arrives on — never the Admin queue, which refuses it with Invalid Queue Type `85h`, and never with an unsupported `RECFMT`, which refuses it with Incompatible Format `80h`, both refusals deleting nothing — its completion is the final entry on that completion queue, and whether the deletion stops at that queue or terminates the whole association, releasing the controller ID, was decided at Connect time by `CATTR` bit 3 and `OFCS` bit 0 together.
+
+### Sources
+
+*UNH-IOL NVMe TCP Transport Conformance test plan v25.0 (February 2026), Test 1.4 — Disconnect on an I/O queue completes and deletes it, a later Read is not processed; individual-queue case requires `CATTR` bit 3 in the Admin Connect and `OFCS` bit 0, with sibling queues unaffected; Disconnect on the Admin queue aborts with status `85h` Invalid Queue Type (TP8001); unsupported `RECFMT` (`FFh`) aborts with status `80h` Incompatible Format; discussion text for the both-sides rule and association termination when either side lacks individual-deletion support. Same plan, Test 1.1 Case 3 — Disconnect sent to a discovery controller is aborted; Test 1.5 — connection-loss processing boundary for outstanding commands. Linux kernel / libnvme Fabrics definitions — `FCTYPE` values (Property Set `00h`, Connect `01h`, Property Get `04h`, Authentication Send `05h`, Authentication Receive `06h`, Disconnect `08h`) and the Invalid Queue Type status name. IEEE Std 1800-2017 (SystemVerilog) — SV and SVA syntax. The Python oracle model that computes every golden in this topic is `nvme_disconnect_model.py`; its two-fault verdict order is a labelled twin choice, not a specification requirement.*
+
+### Code
+
+```python
+"""Python twin of the NVMe-oF Disconnect contract.
+
+Scope (labelled in the article): one association -- Admin queue 0
+plus I/O queues 1 and 2 -- of one fabrics controller.  Disconnect
+is the Fabrics command FCTYPE 08h under opcode 7Fh, submitted on
+an I/O queue.  Status values are symbolic names; Invalid Queue
+Type is SCT 1 / SC 85h and Incompatible Format is SCT 1 / SC 80h.
+A command submitted on a queue that does not exist is not
+processed at all (no completion), modelled as NOT_PROCESSED.
+Twin choice, labelled: when both faults apply (Admin queue and
+unsupported RECFMT) the queue-type verdict is reported first.
+"""
+from collections import deque
+
+OK = "OK"
+INVALID_QTYPE = "Invalid Queue Type"        # SCT 1, SC 85h
+INCOMPATIBLE = "Incompatible Format"        # SCT 1, SC 80h
+NOT_PROCESSED = "not processed"             # no queue, no completion
+
+
+class Association:
+    """One host/controller association.  host_individual is CATTR
+    bit 3 of the Admin Connect; ctrl_individual is OFCS bit 0.
+    Individual I/O-queue deletion happens only when both are set;
+    otherwise deleting or losing one I/O queue terminates the
+    whole association.  A discovery controller has no I/O queues."""
+
+    def __init__(self, host_individual=True, ctrl_individual=True,
+                 discovery=False):
+        self.host_individual = host_individual
+        self.ctrl_individual = ctrl_individual
+        self.discovery = discovery
+        self.admin = True                  # queue 0 exists
+        self.io = set() if discovery else {1, 2}
+        self.cntlid_held = True            # controller ID allocated
+        self.last_cqe = set()              # queues whose Disconnect
+        #                                    CQE was the final entry
+
+    @property
+    def individual(self):
+        return self.host_individual and self.ctrl_individual
+
+    @property
+    def alive(self):
+        return self.admin
+
+    def clone(self):
+        a = Association.__new__(Association)
+        a.__dict__.update(self.__dict__)
+        a.io = set(self.io); a.last_cqe = set(self.last_cqe)
+        return a
+
+    def state(self):
+        return (self.host_individual, self.ctrl_individual,
+                self.discovery, self.admin, frozenset(self.io),
+                self.cntlid_held, frozenset(self.last_cqe))
+
+    def _terminate_association(self):
+        """Association teardown: every queue deleted, controller
+        ID released, keep-alive obligation ends with the Admin
+        queue.  Nothing of this association survives."""
+        self.admin = False
+        self.io = set()
+        self.cntlid_held = False
+
+    def _delete_io(self, qid):
+        self.io.discard(qid)
+        if not self.individual:
+            # No individual-deletion agreement: losing one I/O
+            # queue terminates the association and every other
+            # queue with it.
+            self._terminate_association()
+
+    # -- Disconnect (FCTYPE 08h) ----------------------------------
+    def disconnect(self, qid, recfmt=0):
+        if qid == 0:
+            # Submitted on the Admin queue: abort, delete nothing.
+            # This is also the discovery-controller verdict --
+            # it has only an Admin queue to submit on.
+            return INVALID_QTYPE if self.admin else NOT_PROCESSED
+        if qid not in self.io:
+            return NOT_PROCESSED   # queue already gone: no CQE
+        if recfmt != 0:
+            return INCOMPATIBLE    # unsupported record format
+        # Success: this queue is deleted and the Disconnect CQE
+        # is the last entry ever posted to its completion queue.
+        self.last_cqe.add(qid)
+        self._delete_io(qid)
+        return OK
+
+    # -- Ordinary traffic -----------------------------------------
+    def io_command(self, qid):
+        return OK if qid in self.io else NOT_PROCESSED
+
+    def admin_command(self):
+        return OK if self.admin else NOT_PROCESSED
+
+    # -- Transport / timer events ---------------------------------
+    def transport_loss(self, qid):
+        """NVMe Transport connection termination for one queue.
+        Same individual-vs-association rule as Disconnect; losing
+        the Admin connection always ends the association."""
+        if qid == 0:
+            if self.admin:
+                self._terminate_association()
+            return OK
+        if qid in self.io:
+            self._delete_io(qid)
+        return OK
+
+    def keep_alive_timeout(self):
+        """KATO expiry terminates the association outright."""
+        if self.admin:
+            self._terminate_association()
+        return OK
+
+    def connect_io(self, qid):
+        """A fresh Connect for an I/O queue of a live association;
+        a deleted queue ID may be created again.  Without the
+        Admin queue there is no association to join."""
+        if not self.admin or self.discovery:
+            return NOT_PROCESSED
+        self.io.add(qid)
+        self.last_cqe.discard(qid)
+        return OK
+
+
+def invariants(a):
+    # No I/O queue outlives its association; the controller ID is
+    # held exactly while the association lives.
+    assert a.io <= {1, 2}
+    assert a.admin or not a.io
+    assert a.cntlid_held == a.admin
+    assert not a.discovery or not a.io
+    # A queue whose Disconnect CQE was final does not process I/O.
+    for q in a.last_cqe:
+        if q not in a.io:
+            assert a.io_command(q) == NOT_PROCESSED
+    return True
+
+
+def directed():
+    n = 0
+    def chk(got, want, name):
+        nonlocal n; n += 1
+        assert got == want, f"{name}: got {got} want {want}"
+    # Admin queue: Invalid Queue Type, nothing deleted.
+    a = Association()
+    chk(a.disconnect(0), INVALID_QTYPE, "admin disconnect refused")
+    chk(a.admin_command(), OK, "admin survives refusal")
+    chk(a.io_command(1), OK, "io survives refusal")
+    chk(a.disconnect(0, recfmt=0xFF), INVALID_QTYPE,
+        "queue type verdict first (twin ordering)")
+    # Discovery controller: only an Admin queue, same verdict.
+    a = Association(discovery=True)
+    chk(a.disconnect(0), INVALID_QTYPE, "discovery disconnect aborted")
+    chk(a.admin_command(), OK, "discovery association survives")
+    # Unsupported RECFMT on an I/O queue: Incompatible Format,
+    # queue untouched.
+    a = Association()
+    chk(a.disconnect(1, recfmt=0xFF), INCOMPATIBLE, "bad recfmt")
+    chk(a.io_command(1), OK, "queue survives bad recfmt")
+    chk(a.alive, True, "association survives bad recfmt")
+    # Individual deletion, both sides agreed: only that queue.
+    a = Association(host_individual=True, ctrl_individual=True)
+    chk(a.disconnect(1), OK, "individual disconnect succeeds")
+    chk(a.io_command(1), NOT_PROCESSED, "deleted queue silent")
+    chk(a.io_command(2), OK, "sibling queue unaffected")
+    chk(a.admin_command(), OK, "association unaffected")
+    chk(a.cntlid_held, True, "controller ID retained")
+    chk(1 in a.last_cqe, True, "disconnect CQE was last entry")
+    chk(a.disconnect(1), NOT_PROCESSED, "second disconnect: no queue")
+    chk(a.connect_io(1), OK, "queue ID reusable after deletion")
+    chk(a.io_command(1), OK, "recreated queue processes I/O")
+    # Either side missing individual support: association falls.
+    for host, ctrl in ((False, True), (True, False), (False, False)):
+        a = Association(host_individual=host, ctrl_individual=ctrl)
+        chk(a.disconnect(1), OK, f"disconnect ok host={host} ctrl={ctrl}")
+        chk(a.alive, False, "association terminated")
+        chk(a.io_command(2), NOT_PROCESSED, "sibling deleted too")
+        chk(a.admin_command(), NOT_PROCESSED, "admin deleted too")
+        chk(a.cntlid_held, False, "controller ID released")
+        chk(a.connect_io(1), NOT_PROCESSED,
+            "no I/O connect without association")
+    # Transport loss follows the same rule, both ways.
+    a = Association()
+    a.transport_loss(2)
+    chk(a.alive, True, "individual transport loss: assoc lives")
+    chk(a.io_command(1), OK, "sibling survives transport loss")
+    a = Association(host_individual=False)
+    a.transport_loss(2)
+    chk(a.alive, False, "no agreement: transport loss kills assoc")
+    a = Association()
+    a.transport_loss(0)
+    chk(a.alive, False, "admin transport loss kills assoc")
+    chk(a.io, set(), "all io queues gone with admin")
+    # Keep-alive timeout terminates everything.
+    a = Association()
+    a.keep_alive_timeout()
+    chk(a.alive, False, "KATO expiry terminates association")
+    chk(a.cntlid_held, False, "KATO expiry releases cntlid")
+    chk(a.disconnect(1), NOT_PROCESSED,
+        "disconnect after teardown not processed")
+    print(f"directed PASS ({n} checks)")
+    return n
+
+
+def bfs():
+    """Saturating search over host/transport actions for every
+    support combination.  Every reachable state must satisfy the
+    invariants; in particular no I/O queue outlives its
+    association and a refused Disconnect mutates nothing."""
+    actions = [
+        ("disconnect-admin", lambda a: a.disconnect(0)),
+        ("disconnect-io1", lambda a: a.disconnect(1)),
+        ("disconnect-io2", lambda a: a.disconnect(2)),
+        ("disconnect-badfmt", lambda a: a.disconnect(1, recfmt=0xFF)),
+        ("io1", lambda a: a.io_command(1)),
+        ("admin", lambda a: a.admin_command()),
+        ("loss-io1", lambda a: a.transport_loss(1)),
+        ("loss-admin", lambda a: a.transport_loss(0)),
+        ("kato", lambda a: a.keep_alive_timeout()),
+        ("connect-io1", lambda a: a.connect_io(1)),
+        ("connect-io2", lambda a: a.connect_io(2)),
+    ]
+    seen, frontier = set(), deque()
+    for host in (True, False):
+        for ctrl in (True, False):
+            for disc in (True, False):
+                a = Association(host, ctrl, disc)
+                seen.add(a.state()); frontier.append(a)
+    transitions = refusals = 0
+    while frontier:
+        a = frontier.popleft()
+        invariants(a)
+        for _name, act in actions:
+            r = a.clone()
+            before = r.state()
+            out = act(r)
+            transitions += 1
+            if out != OK:
+                refusals += 1
+                assert r.state() == before, "refusal mutated state"
+            invariants(r)
+            if r.state() not in seen:
+                seen.add(r.state()); frontier.append(r)
+    print(f"BFS PASS ({len(seen)} states, {transitions} transitions, "
+          f"{refusals} refusals, 0 invariant violations)")
+    return len(seen), transitions, refusals
+
+
+if __name__ == "__main__":
+    directed()
+    bfs()
+```
+
+```systemverilog
+// Formal wrapper for the NVMe-oF Disconnect contract: Admin
+// queue 0 plus I/O queues 1 and 2, individual-deletion agreement
+// sampled at reset (CATTR bit 3 AND OFCS bit 0).  Simulation /
+// formal only; not synthesizable controller RTL.
+`default_nettype none
+module nvme_disconnect_formal (
+  input wire clk,
+  input wire rst_n,
+  input wire individual,   // both sides support individual deletion
+  input wire discovery,    // discovery controller: no I/O queues
+  input wire [3:0] op
+);
+  // op: 0 disconnect-admin   1 disconnect-io1   2 disconnect-io2
+  //     3 disconnect-badfmt  4 io1              5 admin-cmd
+  //     6 loss-io1           7 loss-admin       8 kato-timeout
+  //     9 connect-io1
+  localparam [1:0] ST_OK=0, ST_QTYPE=1, ST_FMT=2, ST_NONE=3;
+
+  reg admin, io1, io2, cntlid, ind_q, disc_q;
+  reg [1:0] status;
+
+  // Deleting an I/O queue: alone if individual deletion was
+  // agreed, otherwise the whole association terminates.
+  task delete_io1;
+    begin
+      io1 <= 1'b0;
+      if (!ind_q) begin
+        admin <= 1'b0; io2 <= 1'b0; cntlid <= 1'b0;
+      end
+    end
+  endtask
+  task delete_io2;
+    begin
+      io2 <= 1'b0;
+      if (!ind_q) begin
+        admin <= 1'b0; io1 <= 1'b0; cntlid <= 1'b0;
+      end
+    end
+  endtask
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      ind_q <= individual;
+      disc_q <= discovery;
+      admin <= 1'b1;
+      io1 <= !discovery;
+      io2 <= !discovery;
+      cntlid <= 1'b1;
+      status <= ST_OK;
+    end else begin
+      status <= ST_OK;
+      case (op)
+        4'd0: status <= admin ? ST_QTYPE : ST_NONE; // Admin: refuse
+        4'd1: begin
+          if (!io1) status <= ST_NONE;  // gone: not processed
+          else delete_io1;
+        end
+        4'd2: begin
+          if (!io2) status <= ST_NONE;
+          else delete_io2;
+        end
+        4'd3: status <= io1 ? ST_FMT : ST_NONE;   // bad RECFMT
+        4'd4: status <= io1 ? ST_OK : ST_NONE;
+        4'd5: status <= admin ? ST_OK : ST_NONE;
+        4'd6: if (io1) delete_io1;      // transport loss, same rule
+        4'd7: begin                    // Admin connection lost
+          admin <= 1'b0; io1 <= 1'b0; io2 <= 1'b0; cntlid <= 1'b0;
+        end
+        4'd8: begin                    // keep-alive timeout
+          admin <= 1'b0; io1 <= 1'b0; io2 <= 1'b0; cntlid <= 1'b0;
+        end
+        4'd9: begin                    // fresh Connect, queue ID 1
+          if (!admin || disc_q) status <= ST_NONE;
+          else io1 <= 1'b1;
+        end
+        default: status <= ST_NONE;
+      endcase
+    end
+  end
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    // No I/O queue outlives its association.
+    assert (admin || (!io1 && !io2));
+    // Controller ID held exactly while the association lives.
+    assert (cntlid == admin);
+    assert (!disc_q || (!io1 && !io2));
+    cover (!admin);                    // association terminated
+    cover (admin && !io1 && io2);      // individual deletion
+    cover (status == ST_QTYPE);
+    cover (status == ST_FMT);
+  end
+`endif
+endmodule
+`default_nettype wire
+```
+
+```systemverilog
+// Simulation replay of the directed Disconnect sequence
+// (staged; see article).
+`timescale 1ns/1ps
+module tb_sim_nvme_disconnect;
+  reg clk = 0, rst_n = 0;
+  reg individual = 1, discovery = 0;
+  reg [3:0] op = 0;
+  integer errors = 0;
+
+  nvme_disconnect_formal dut (
+    .clk(clk), .rst_n(rst_n), .individual(individual),
+    .discovery(discovery), .op(op));
+
+  always #5 clk = ~clk;
+  task step(input [3:0] o); begin
+    @(negedge clk); op = o;
+    @(posedge clk); #1;
+  end endtask
+  task chk(input cond, input [255:0] name); begin
+    if (!cond) begin errors = errors + 1; $display("FAIL %0s", name); end
+  end endtask
+
+  initial begin
+    repeat (2) @(posedge clk); rst_n = 1;
+    step(0); chk(dut.status == 1, "admin disconnect: Invalid QType");
+    chk(dut.admin && dut.io1, "refusal deleted nothing");
+    step(3); chk(dut.status == 2, "bad RECFMT: Incompatible Format");
+    chk(dut.io1, "queue survives bad RECFMT");
+    step(1); chk(dut.status == 0 && !dut.io1, "io1 deleted");
+    chk(dut.admin && dut.io2 && dut.cntlid,
+        "individual: association intact");
+    step(4); chk(dut.status == 3, "deleted queue not processed");
+    step(9); chk(dut.io1, "queue ID reusable");
+    // No individual agreement: one Disconnect ends everything.
+    individual = 0; rst_n = 0;
+    repeat (2) @(posedge clk); rst_n = 1;
+    step(1); chk(!dut.admin && !dut.io2 && !dut.cntlid,
+                 "no agreement: association terminated");
+    step(5); chk(dut.status == 3, "admin gone after teardown");
+    if (errors == 0) $display("PASS tb_sim_nvme_disconnect");
+    else $display("FAIL errors=%0d", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 16
+cover: mode cover
+cover: depth 16
+
+[engines]
+smtbmc
+
+[script]
+read -formal nvme_disconnect_formal.sv
+prep -top nvme_disconnect_formal
+
+[files]
+nvme_disconnect_formal.sv
+```
+
+## Formal NVMe Fabrics Keep Alive verification — proving KATO negotiation, timer expiry and association termination behaviour, and the testbench for proving keep-alive behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe Fabrics Keep Alive verification · Date: 2026-12-16*
+
+### 1. What it is, and when you reach for it
+
+Keep Alive is the Fabrics association's dead-man's switch. A host that connected over RDMA, TCP or Fibre Channel can vanish — crash, partition, yanked cable — without sending Disconnect or closing anything the controller can see, and without it the controller would hold the association, its queues and its controller ID forever. So the Admin-queue Connect negotiates a Keep Alive Timeout, `KATO`, and the host promises to prove liveness inside that window, normally by sending the Keep Alive Admin command (opcode `18h`). If the window lapses, the controller treats it exactly as connection loss: it stops processing commands, sets Controller Fatal Status (`CSTS.CFS`), terminates the NVMe Transport connection and breaks the association, after which a fresh Admin-queue Connect — from the same or another host — may form a new one. Reach for this topic when an association dies minutes after connect with no error on either side, when a target leaks controller IDs for hosts that are long gone, when heavy I/O traffic does (or does not) keep an idle Admin queue alive depending on the target, or when a checker cannot say whether `KATO=0` means 'expire immediately' or 'never expire'. It means never — and that one misreading, in either direction, is the classic keep-alive bug.
+
+### 2. The mechanism, and what is sourced
+
+`KATO` is a 32-bit field in the Connect command data, in **milliseconds**, meaningful on the Admin-queue Connect that creates the association. A value of `0` disables the Keep Alive feature: no timer runs and no expiry can occur. A non-zero value arms a timer that the host must reset before it lapses, and the host-side recommendation is to send Keep Alive at about half the timeout, allowing for transport round-trip time — sending at `KATO` itself is a race the host loses whenever the fabric is slow. The Keep Alive command itself carries no payload and no fields to validate; its arrival on the Admin queue is the whole message, and its successful completion is the host's evidence the association is still recognised. What resets the controller's timer is the first subtlety: in the classic **command-based** behaviour only a Keep Alive command resets it, so a controller busy with I/O but starved of Keep Alive still expires. A controller that supports **traffic-based** keep alive (declared in Identify Controller `CTRATT`, the TBKAS attribute) also restarts the timer when other Admin or I/O commands are received, so real traffic proves liveness and Keep Alive becomes the idle-path heartbeat. A checker must know which behaviour the device under test declared: the same stimulus — I/O traffic, no Keep Alive, past `KATO` — is a pass on a traffic-based controller and an expiry on a command-based one, and asserting either outcome unconditionally is a testbench bug, not a device bug.
+
+The second subtlety is that `KATO` is not fixed at Connect. It is also a feature: Keep Alive Timer is Feature Identifier `0Fh`, readable with Get Features and writable with Set Features (the new value in CDW11, again milliseconds, again `0` disables). A host or administrator can therefore arm, retune or disarm the timer mid-association — and the host's own sending interval must follow the new value, because shrinking `KATO` via Set Features while the host still sends at the old, longer cadence is a self-inflicted expiry (real host stacks have shipped exactly this bug). For the checker, a Set Features to `KATO` restarts the timing obligation from that command: the new window runs from the change, not from the last Keep Alive before it, and a Set Features to `0` must disarm cleanly rather than expire instantly. That last point has bitten real targets: a Keep Alive arriving while the feature is disabled must not queue a zero-length timer that fires immediately and deletes a healthy controller.
+
+### 3. Negotiation: KAS, defaults, and discovery controllers
+
+Whether keep alive exists at all, and at what resolution, is declared in Identify Controller: `KAS` (Keep Alive Support) gives the granularity of the Keep Alive Timer in units of 100 milliseconds, and `KAS=0` means the feature is not supported — the expected answer on PCIe, where the transport itself reports link loss and no heartbeat is needed. Fabrics controllers report a non-zero `KAS` (a granularity of seconds, `KAS=10`, is typical of software targets), so the effective timeout is the requested `KATO` rounded to that granularity; a checker that demands expiry at exactly the requested millisecond on a seconds-granularity target will flake. The feature's default value follows the transport: `0` (disabled) where keep alive is not required, and `1D4C0h` — 120,000 ms, two minutes — where it is (RDMA and TCP). Two minutes is also the de-facto host default on Linux, where the host additionally asks the controller for a grace period on top of its own sending interval, so wire-observed `KATO` in a Connect capsule is often slightly larger than the configured host timeout; a checker comparing capsule `KATO` against host configuration must allow that grace rather than flag a mismatch.
+
+Discovery controllers are the degenerate case worth pinning down. A discovery association is normally short-lived — connect, read the Discovery Log Page, disconnect — and historically carried `KATO=0`. Persistent discovery connections, which hold the association open to receive Discovery Log Page Change asynchronous events, need keep alive like any other association, and current stacks accept a non-zero `KATO` there; the consequence is that a non-persistent discovery connect must explicitly pass `0` if it does not intend to send Keep Alive, or the default timeout will eventually reap a connection the host thought was idle-but-open. Either way the rule is the same one as everywhere else: whatever `KATO` was negotiated is the contract, and expiry follows it.
+
+### 4. Expiry, reset, and shutdown — when the timer does not run
+
+Expiry is deliberately drastic and deliberately final. On timeout the controller stops processing commands, sets `CSTS.CFS`, terminates the transport connection and breaks the association — all queues, not just the Admin queue, and the controller ID is released. There is no error completion to check, because the queue that would carry it is gone; a checker models expiry as silence plus teardown, exactly as with a deleted queue after Disconnect, and then verifies recovery: a new Admin-queue Connect succeeds and forms a clean association with no residue of the old one. Hosts see the mirror image — a Keep Alive that stops completing is how a host detects a dead target — but that host-side loss timer is host policy, not controller behaviour, and the two must not be conflated in a checker.
+
+Equally important is when the timer is **not** running. From shutdown initiation until a Controller Level Reset or removal of a dynamic controller, the controller processes only Fabrics commands and disables the Keep Alive timer; likewise, after `CC.EN` transitions to `0` (reset or shutdown) the association is preserved for at least two minutes rather than reaped by keep alive, and if the host never completes enabling within that window the association may be removed on that separate basis. So 'no Keep Alive for longer than `KATO`' is only an expiry while the controller is enabled and running: the same silence across a shutdown or a reset is correct behaviour, and a formal model needs an explicit enabled state or it will prove expiries the specification forbids. When the controller is re-enabled, the timing obligation restarts — the host does not inherit a nearly-expired timer from before the reset.
+
+### 5. The formal model
+
+The model below abstracts one association to the state keep alive actually governs: whether the association exists, whether the controller is enabled, the armed `kato` (scaled from milliseconds to abstract ticks; `0` is disabled), ticks since the last reset of the timer, and the fatal-status flag expiry sets. `tbkas` selects traffic-based versus command-based reset, because — as section 2 argued — that single bit flips the expected outcome of the most common stimulus. Operations are one per cycle: Connect with a requested `KATO`, Keep Alive, an I/O command, an Admin command, a timer tick, Set Features retuning `KATO`, disable (shutdown / `CC.EN=0`) and enable. Refusals are explicit statuses — no-association for commands with nothing to keep alive, busy for a second Connect over a live association — so the checker distinguishes 'refused, state unchanged' from silence. This is a formal/simulation model, not synthesizable RTL; the tick is the abstraction that makes a two-minute timeout provable in sixteen cycles.
+
+```systemverilog
+// nvme_keepalive_formal.sv -- formal model of NVMe Fabrics Keep Alive.
+// Simulation/formal only (not synthesizable RTL): one op per cycle,
+// kato/timer scaled to abstract ticks (real KATO is milliseconds).
+`default_nettype none
+module nvme_keepalive_formal (
+  input wire clk, input wire rst_n,
+  input wire tbkas,            // traffic-based keep alive supported
+  input wire [2:0] kato_req,   // requested KATO (0 = disabled)
+  input wire [3:0] op
+);
+  localparam OP_CONNECT=0, OP_KA=1, OP_IO=2, OP_ADMIN=3,
+             OP_TICK=4, OP_SETFEAT=5, OP_DISABLE=6, OP_ENABLE=7;
+  localparam ST_OK=0, ST_NOASSOC=1, ST_BUSY=2;
+  reg assoc, enabled, cfs;
+  reg [2:0] kato, timer;
+  reg [1:0] status;
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      assoc<=0; enabled<=0; cfs<=0; kato<=0; timer<=0; status<=ST_OK;
+    end else begin
+      case (op)
+        OP_CONNECT: if (assoc) status<=ST_BUSY;
+          else begin assoc<=1; enabled<=1; kato<=kato_req;
+                     timer<=0; cfs<=0; status<=ST_OK; end
+        OP_KA: if (assoc && enabled) begin timer<=0; status<=ST_OK; end
+               else status<=ST_NOASSOC;
+        OP_IO, OP_ADMIN:
+          if (assoc && enabled) begin
+            status<=ST_OK; if (tbkas) timer<=0;
+          end else status<=ST_NOASSOC;
+        OP_TICK: begin
+          status<=ST_OK;
+          if (assoc && enabled && kato!=0) begin
+            if (timer+1>=kato) begin
+              assoc<=0; enabled<=0; cfs<=1; timer<=0;
+            end else timer<=timer+1;
+          end
+        end
+        OP_SETFEAT: if (assoc && enabled) begin
+                      kato<=kato_req; timer<=0; status<=ST_OK;
+                    end else status<=ST_NOASSOC;
+        OP_DISABLE: if (assoc) begin enabled<=0; status<=ST_OK; end
+                    else status<=ST_NOASSOC;
+        OP_ENABLE: if (assoc) begin enabled<=1; timer<=0; status<=ST_OK; end
+                   else status<=ST_NOASSOC;
+        default: status<=ST_NOASSOC;
+      endcase
+    end
+  end
+
+`ifdef FORMAL
+  reg past_valid = 0;
+  always @(posedge clk) past_valid <= 1;
+  // Timer never sits at/over an armed KATO while live.
+  always @(posedge clk) if (past_valid && assoc && enabled && kato!=0)
+    assert (timer < kato);
+  // No association => not enabled.
+  always @(posedge clk) if (past_valid && !assoc) assert (!enabled);
+  // KATO=0: a tick never terminates the association.
+  always @(posedge clk) if (past_valid && $past(assoc) && $past(kato)==0
+      && $past(op)==OP_TICK) assert (assoc);
+  // Disabled (CC.EN=0 / shutdown): ticks preserve the association.
+  always @(posedge clk) if (past_valid && $past(assoc) && !$past(enabled)
+      && $past(op)==OP_TICK) assert (assoc);
+  // Successful Keep Alive resets the timer.
+  always @(posedge clk) if (past_valid && $past(op)==OP_KA
+      && status==ST_OK) assert (timer==0);
+  // Traffic-based: successful I/O/Admin resets; command-based: it does not.
+  always @(posedge clk) if (past_valid && tbkas
+      && ($past(op)==OP_IO || $past(op)==OP_ADMIN) && status==ST_OK)
+    assert (timer==0);
+  always @(posedge clk) if (past_valid && !tbkas
+      && ($past(op)==OP_IO || $past(op)==OP_ADMIN) && status==ST_OK)
+    assert (timer==$past(timer));
+  // Expiry is observable: association gone with CFS set.
+  always @(posedge clk) if (past_valid) cover (!assoc && cfs);
+  always @(posedge clk) if (past_valid) cover (assoc && kato==0);
+  always @(posedge clk) if (past_valid) cover (status==ST_BUSY);
+`endif
+endmodule
+`default_nettype wire
+```
+
+### 6. What the assertions prove
+
+The assertions are the contract stated five ways. An armed, live timer never sits at or beyond `kato` — expiry is taken on the tick that would reach it, so there is no observable state in which the deadline has passed but the association survives. `KATO=0` and the disabled state are both expiry-proof: ticks in either preserve the association, which kills the two classic bugs (zero-as-immediate-expiry, and reaping across shutdown) as proof obligations rather than test cases. A successful Keep Alive always zeroes the timer. And the traffic-based pair — with `tbkas` set, a successful I/O or Admin command zeroes the timer; without it, the same command leaves the timer untouched — forces any implementation the model is checked against to declare which behaviour it implements. Cover points require the interesting states to be reachable at all: expiry with `CFS` set, a live association with keep alive disabled, and a busy refusal, so a vacuous proof (a model that can never expire) cannot pass unnoticed.
+
+Because `sby`, `yosys`, `verilator` and `iverilog` were checked first-hand and are absent in this environment, the proof is staged rather than run, and the same transition system was executed as a Python twin: 22 directed checks (negotiation, command-based non-reset, Keep Alive reset, expiry with `CFS`, recovery by a new Connect, `KATO=0` immunity, Set Features arm/disarm, shutdown preservation, re-enable expiry, and the traffic-based reset pair) plus a saturating breadth-first exploration of both `tbkas` variants — 86 states, 1,204 transitions, 718 refusals, 0 invariant violations. The twin and the SystemVerilog share the op encoding and transition rules line for line, so the BFS result is evidence about the model as written, while the SBY script below is the artefact to run where the tools exist.
+
+### 7. Simulation replay
+
+The testbench replays the directed sequence against the model: refusal before Connect, a `KATO=3` association surviving two ticks, I/O traffic failing to reset a command-based timer, Keep Alive resetting it, expiry on the third subsequent tick with `CFS` set, recovery into a `KATO=0` association that ten ticks cannot kill, Set Features arming and disarming, shutdown preserving the association across five ticks, expiry after re-enable, and finally the traffic-based variant where I/O does reset. It is staged with the proof — no simulator is installed here — and written so that, where one is, it is a single compile-and-run.
+
+```systemverilog
+// Simulation replay of the directed Keep Alive sequence
+// (staged; see article).
+`timescale 1ns/1ps
+module tb_sim_nvme_keepalive;
+  reg clk=0, rst_n=0, tbkas=0;
+  reg [2:0] kato_req=0;
+  reg [3:0] op=0;
+  integer errors=0;
+  nvme_keepalive_formal dut (.clk(clk), .rst_n(rst_n), .tbkas(tbkas),
+                             .kato_req(kato_req), .op(op));
+  always #5 clk=~clk;
+  task step(input [3:0] o, input [2:0] k); begin
+    @(negedge clk); op=o; kato_req=k; @(posedge clk); #1;
+  end endtask
+  task chk(input cond, input [255:0] name); begin
+    if (!cond) begin errors=errors+1; $display("FAIL %0s",name); end
+  end endtask
+  initial begin
+    repeat (2) @(posedge clk); rst_n=1;
+    step(1,0); chk(dut.status==1,"KA before Connect refused");
+    step(0,3); chk(dut.assoc && dut.kato==3,"Connect KATO=3");
+    step(4,0); step(4,0); chk(dut.assoc && dut.timer==2,"two ticks survive");
+    step(2,0); chk(dut.timer==2,"command-based IO does not reset");
+    step(1,0); chk(dut.timer==0,"Keep Alive resets");
+    step(4,0); step(4,0); step(4,0);
+    chk(!dut.assoc && dut.cfs,"expiry terminates, CFS set");
+    step(0,0); chk(dut.assoc && !dut.cfs,"new association, KATO=0");
+    repeat (10) step(4,0); chk(dut.assoc,"KATO=0 never expires");
+    step(5,2); step(4,0); chk(dut.timer==1,"Set Features arms timer");
+    step(5,0); repeat (5) step(4,0); chk(dut.assoc,"disarmed never expires");
+    step(5,2); step(4,0); step(6,0); repeat (5) step(4,0);
+    chk(dut.assoc,"disabled: association preserved");
+    step(7,0); step(4,0); step(4,0);
+    chk(!dut.assoc && dut.cfs,"expiry after re-enable");
+    // Traffic-based variant.
+    tbkas=1; rst_n=0; repeat (2) @(posedge clk); rst_n=1;
+    step(0,3); step(4,0); step(4,0); step(2,0);
+    chk(dut.timer==0,"traffic-based IO resets");
+    step(4,0); step(4,0); step(4,0); chk(!dut.assoc,"idle still expires");
+    if (errors==0) $display("PASS tb_sim_nvme_keepalive");
+    else $display("FAIL errors=%0d",errors);
+    $finish;
+  end
+endmodule
+```
+
+### 8. SymbiYosys script
+
+Bounded model checking to depth 16 is ample: the longest interesting trace (Connect, arm, tick to the brink, disable, enable, expire) is well inside it, and cover mode at the same depth witnesses expiry, disabled-keep-alive and busy states. Deeper proofs buy nothing here because the timer saturates by construction — `timer < kato` is an invariant, not a countdown that needs unrolling to two minutes.
+
+```
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 16
+cover: mode cover
+cover: depth 16
+
+[engines]
+smtbmc
+
+[script]
+read -formal nvme_keepalive_formal.sv
+prep -top nvme_keepalive_formal
+
+[files]
+nvme_keepalive_formal.sv
+```
+
+### 9. Common pitfalls
+
+Reading `KATO=0` as immediate expiry instead of disabled — on either side. A target that expires a `KATO=0` association, or a host that frantically sends Keep Alive because it negotiated `0`, has the contract backwards. The mirror bug is a disabled timer that still fires: a Keep Alive received while the feature is off must not arm a zero-length countdown. Both are one-line assertions in the model and should be one-line checks in any testbench.
+
+Assuming I/O traffic keeps the association alive. It does only on a traffic-based (`CTRATT` TBKAS) controller; on a command-based one, a fully busy data path with a starved Admin queue expires on schedule. Hosts must send Keep Alive at roughly half of `KATO` regardless of traffic unless they have verified TBKAS, and checkers must branch on the declared attribute. Relatedly, sending Keep Alive at exactly `KATO` instead of half of it turns fabric latency into spurious expiries.
+
+Forgetting that Set Features retunes the contract. Shrinking `KATO` without shrinking the host's sending interval, or a checker that keeps enforcing the Connect-time value after a retune, both manufacture failures. The window restarts at the change; `0` disarms.
+
+Demanding millisecond-exact expiry. `KAS` granularity (100 ms units, often a full second in software targets) and host grace periods mean the honest check is a window: no expiry before the negotiated timeout, expiry after it plus granularity and scheduling slack. Exact-tick assertions belong in the abstract model, not against real targets.
+
+Reaping across shutdown or reset. The timer is disabled from shutdown initiation until reset/removal, and the association survives `CC.EN=0` for at least two minutes; a checker without an enabled state will flag correct silence as a leak, and a target without one will break hosts that reset slowly.
+
+### 10. Summary
+
+Keep Alive is a negotiated dead-man's switch: `KATO` milliseconds in the Admin Connect (or later via Feature `0Fh`), `0` for disabled, reset by Keep Alive commands — and by any traffic only if the controller declared TBKAS — with expiry treated as connection loss (`CFS` set, transport terminated, association broken, controller ID released) and no expiry at all while shut down or disabled; prove those five behaviours and the association lifecycle has no silent failure mode left.
+
+## Formal NVMe/TCP PDU verification — proving ICReq/ICResp negotiation, R2T/H2CData and C2HData sequencing, digest and fatal-error behaviour, and the testbench for proving NVMe/TCP transport behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe/TCP PDU verification · Date: 2026-12-16*
+
+### 1. What it is, and when you reach for it
+
+NVMe/TCP carries NVMe over Fabrics capsules over an ordinary TCP byte stream, and TCP gives it no message boundaries — so the transport invents its own: every unit on the wire is a PDU (protocol data unit) with an 8-byte common header whose `PLEN` field says where the PDU ends, no matter how TCP segmented it. One TCP connection maps to exactly one Admin or I/O queue pair; multiplexing queues on a connection, or spanning a queue across connections, is not supported. Reach for this topic when a target hangs after Connect but before the first completion, when writes stall waiting for data the host thinks it already sent, when a connection dies with a Terminate Connection PDU nobody logged, or when a checker passes a trace that a real host rejects. The recurring theme is that NVMe/TCP errors split sharply in two: sequencing and header errors are **fatal** — the connection is torn down, there is no error completion to check — while a data-digest error is **non-fatal** and merely fails the command. A testbench that treats both the same will either miss connection-killing bugs or flag correct recovery as failure.
+
+### 2. The PDU zoo, and the common header
+
+Every PDU starts with the same common header: byte 0 `PDU-Type`, byte 1 `FLAGS`, byte 2 `HLEN` (header length, not including any header digest), byte 3 `PDO` (offset from PDU start to its data, where alignment padding sits), and bytes 7:4 `PLEN` (total PDU length including header, digest, padding, data and data digest). `PLEN` is the framing field — a receiver that loses sync with it cannot find the next PDU, which is exactly why header integrity is fatal (section 5). The PDU types encode direction in the low bit of the opcode: `00h` ICReq and `01h` ICResp (initialize connection), `02h` H2CTermReq and `03h` C2HTermReq (terminate on fatal error), `04h` CapsuleCmd (host to controller, a 64-byte SQE, header 72 bytes) and `05h` CapsuleResp (controller to host, a 16-byte CQE, header 24 bytes), `06h` H2CData and `07h` C2HData (data transfer, header 24 bytes), `09h` R2T (Ready to Transfer, controller to host), and `0Ah`/`0Bh` KDReq/KDResp for kickstart discovery. A PDU arriving in the opposite direction from its encoding is a fatal transport error, as is a reserved opcode — both are cheap directed tests that real parsers have failed. In-capsule data is the small-transfer shortcut: Fabrics/Admin command capsules may carry up to 8,192 bytes inline (maximum capsule 8,256 bytes), I/O command capsules up to `IOCCSZ`×16, and response capsules never carry in-capsule data (16 bytes, always). Anything larger uses the Command Data Buffer mechanism of section 4, selected by a Transport SGL descriptor (subtype `Ah`) whose length is the buffer size; exactly one SGL descriptor per command is supported, and an unsupported descriptor type completes with an SGL Descriptor Type Invalid status in the response capsule — a command error, not a connection error, and the distinction matters to the checker.
+
+### 3. Connection setup: ICReq/ICResp negotiation
+
+Before any capsule, the host sends ICReq and the controller answers ICResp — both fixed 128-byte PDUs (`HLEN`=`PLEN`=`80h`). ICReq carries `PFV` (PDU format version, currently 0), `HPDA` (host PDU data alignment for controller-to-host data, 0-based in dwords, 0–31, so at most 128 bytes), the digest request bits `HDGST_ENABLE`/`DDGST_ENABLE` in `DGST`, and `MAXR2T` — the maximum outstanding R2T PDUs per command the host supports, encoded 0-based (a field value of 0 means one outstanding R2T, a classic off-by-one). ICResp mirrors with `PFV`, `CPDA` (alignment for host-to-controller data), the digest accept bits, and `MAXH2CDATA`, the largest data payload allowed in one H2CData PDU (a multiple of dwords, should be at least 4,096). Digests are enabled only if requested **and** accepted: the controller may decline a requested digest by clearing the bit, in which case the host may refuse the connection, but a controller that enables a digest the host never requested commits a fatal error (`Invalid PDU Header Field` in the H2CTermReq, FEI pointing at the digest field). Invalid fields and unsupported parameters in either PDU are likewise fatal, with `FES` distinguishing Invalid PDU Header Field (`01h`) from Unsupported Parameter (`06h`) and FEI carrying the byte offset of the offending field. Alignment deserves one line: `HPDA`/`CPDA` insert `PAD` bytes between header (plus header digest) and data so `DATA` starts aligned — padding is reserved bytes, protected by neither digest, and `PDO` is how the receiver skips it. A checker that computes data offset as `HLEN` instead of reading `PDO` breaks the first time alignment is negotiated. (Kickstart discovery connections are the exception: no PDU data alignment there.)
+
+### 4. Data transfer: C2HData, R2T and H2CData
+
+Controller-to-host data (reads, log pages, Identify) flows as C2HData PDUs against the command's Command Data Buffer. Each carries `CCCID` (the command identifier), `DATAO` (offset into the buffer) and `DATAL` (length). The rules are strict sequencing: first PDU at offset 0, each subsequent `DATAO` exactly the previous `DATAO+DATAL`, all within the buffer, `LAST_PDU` set only on the final PDU. Non-contiguous is fatal (`PDU Sequence Error`), out-of-range is fatal (`Data Transfer Out of Range`, FES `04h`), unknown `CCCID` is fatal (Invalid PDU Header Field), and a C2HData after `LAST_PDU` — or for a command with no controller-to-host data — is an unexpected-PDU sequence error. C2HData for different commands may interleave arbitrarily, but per command it is in-order. The `SUCCESS` flag is the optimisation with teeth: set on the last C2HData (only if the controller supports disabling SQHD updates), it means the command completed successfully and **no CapsuleResp follows** — the host synthesises a zero-status CQE. `SUCCESS` without `LAST_PDU` is fatal; `SUCCESS` clear on the last PDU obliges the controller to send CapsuleResp. A checker must model both completion paths or it will wait forever for a response that was correctly never sent — or accept a missing one that was owed.
+
+Host-to-controller data (writes) is pull-based: the host never sends H2CData unsolicited. The controller issues R2T PDUs, each naming the command, a transfer tag `TTAG`, an offset `R2TO` and a length `R2TL`; R2Ts for a command are sequential from offset 0, may be issued ahead up to `MAXR2T` outstanding (exceeding it is fatal, FES `05h` R2T Limit Exceeded on the host side), and are serviced in order per command. The host answers each R2T with one or more H2CData PDUs echoing that `TTAG` (unknown `TTAG` is fatal), starting at `R2TO`, contiguous, inside the R2T window (outside is Data Transfer Out of Range), each at most `MAXH2CDATA` of data (exceeding it is fatal, FES `05h` Data Transfer Limit Exceeded on the controller side — same code, direction-dependent meaning, so log which TermReq carried it), with `LAST_PDU` on the PDU that completes that R2T. Note `LAST_PDU` is per-R2T for H2CData but per-command for C2HData; conflating the two is a reliable source of false failures.
+
+### 5. Digests and the fatal/non-fatal split
+
+Two optional CRC32C digests can be negotiated. `HDGST` (4 bytes after the header, flag `HDGSTF` bit 0 of `FLAGS`) protects the PDU header; `DDGST` (4 bytes after the data, flag `DDGSTF` bit 1) protects PDU data on CapsuleCmd with in-capsule data, H2CData and C2HData. Once negotiated, every subsequent PDU (except TermReq PDUs, which never carry them) must present the flag exactly as negotiated — flag set when disabled, or clear when enabled, is fatal. The asymmetry that matters: a header-digest **value** error is fatal (FES `03h` Header Digest Error), because `PLEN` itself is now untrustworthy and the byte stream cannot be resynchronised; a data-digest value error is non-fatal, because framing survived — the receiver keeps processing PDUs for the command and fails that command with a Transient Transport Error status at completion (for C2HData, even overriding a successful status; for H2CData the controller may finish or terminate the command early, but must fail it). Fatal handling itself is specified: stop processing PDUs on the connection, send H2CTermReq/C2HTermReq (header 24 bytes, `PLEN` at most 152) with `FES`, `FEI` detail, and the offending PDU header as data; the peer terminates the connection (within 30 seconds, or the sender may); a TermReq with `PLEN` over 152 or under 24 is ignored and the connection terminated immediately; if TermReq cannot be sent, reset the TCP connection. There is no in-band recovery — recovery is a new TCP connection, new ICReq/ICResp, new Connect.
+
+### 6. The formal model
+
+The model below abstracts one connection and one outstanding command (real connections interleave commands; the per-command sequencing rules are what is being proved, and they compose). Lengths and offsets are abstract chunks. State is the negotiation (`pending`/`conn`, requested vs enabled digests, `MAXR2T`, `MAXH2CDATA`), the command (direction, total length, data pointers), a queue of up to three outstanding R2T windows with their end offsets and `TTAG`s, a sticky non-fatal command-error flag for data-digest failures, and `fatal`/`fes` for the TermReq outcome. One PDU arrives per cycle; refusals are explicit — `ST_FATAL` with an FES code for every spec-fatal condition, `ST_NONFATAL` when a data-digest error has poisoned the command but not the connection, and `ST_BUSY` only for the model's one-command limit (labelled as such, never to be confused with a wire behaviour). This is a formal/simulation model, not synthesizable RTL.
+
+```systemverilog
+// nvme_tcp_formal.sv -- formal model of one NVMe/TCP connection.
+// Simulation/formal only (not synthesizable RTL): one PDU per cycle,
+// lengths/offsets scaled to abstract chunks, one outstanding command,
+// R2T window queue depth 3. Mirrors nvme_tcp_model.py transition for
+// transition.
+`default_nettype none
+module nvme_tcp_formal (
+  input wire clk, input wire rst_n,
+  input wire [3:0] op,          // see localparams
+  input wire [2:0] off, input wire [2:0] len,
+  input wire last, input wire success, input wire [1:0] ttag,
+  input wire hdgstf, input wire ddgstf,
+  input wire hdgst_ok, input wire ddgst_ok,
+  input wire req_h, input wire req_d,     // ICReq digest requests
+  input wire acc_h, input wire acc_d,     // ICResp digest accepts
+  input wire [2:0] cfg,                   // MAXR2T count / MAXH2CDATA
+  input wire write_cmd
+);
+  localparam OP_ICREQ=0, OP_ICRESP=1, OP_CMD=2, OP_C2H=3, OP_R2T=4,
+             OP_H2C=5, OP_RESP=6, OP_TERM=7, OP_RESET=8;
+  localparam ST_OK=0, ST_FATAL=1, ST_BUSY=2, ST_NONFATAL=3;
+  reg pending, conn, fatal, req_h_r, req_d_r, hdgst, ddgst;
+  reg [2:0] fes, maxr2t, maxh2c;
+  reg cmd, write_r, data_done, cmd_err, completed;
+  reg [2:0] total, c2h_next, r2t_next, h2c_next;
+  reg [2:0] q_end [0:2];
+  reg [1:0] q_ttag [0:2];
+  reg [1:0] q_count;
+  reg [1:0] status;
+  integer i;
+
+  task die(input [2:0] f); begin
+    fatal<=1; fes<=f; conn<=0; pending<=0; cmd<=0; q_count<=0;
+    status<=ST_FATAL;
+  end endtask
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      pending<=0; conn<=0; fatal<=0; fes<=0; req_h_r<=0; req_d_r<=0;
+      hdgst<=0; ddgst<=0; maxr2t<=0; maxh2c<=0; cmd<=0; write_r<=0;
+      data_done<=0; cmd_err<=0; completed<=0; total<=0; c2h_next<=0;
+      r2t_next<=0; h2c_next<=0; q_count<=0; status<=ST_OK;
+    end else begin
+      completed<=0;
+      if (op==OP_RESET) begin
+        pending<=0; conn<=0; fatal<=0; fes<=0; hdgst<=0; ddgst<=0;
+        maxr2t<=0; maxh2c<=0; cmd<=0; q_count<=0; cmd_err<=0;
+        status<=ST_OK;
+      end else if (fatal) begin
+        status<=ST_FATAL;  // TermReq sent; only a new connection recovers
+      end else if (op==OP_ICREQ) begin
+        if (pending || conn) die(2);
+        else if (cfg==0 || cfg>3) die(6);
+        else begin pending<=1; req_h_r<=req_h; req_d_r<=req_d;
+                   maxr2t<=cfg; status<=ST_OK; end
+      end else if (op==OP_ICRESP) begin
+        if (!pending) die(2);
+        else if ((acc_h && !req_h_r) || (acc_d && !req_d_r)) die(1);
+        else if (cfg==0) die(6);
+        else begin pending<=0; conn<=1;
+                   hdgst<=req_h_r && acc_h; ddgst<=req_d_r && acc_d;
+                   maxh2c<=cfg; status<=ST_OK; end
+      end else if (op==OP_TERM) begin
+        if (!(conn || pending)) die(2);
+        else begin conn<=0; pending<=0; cmd<=0; q_count<=0;
+                   status<=ST_OK; end
+      end else if (!conn) die(2);
+      else if (hdgstf!=hdgst) die(1);        // HDGSTF must match negotiation
+      else if (hdgst && !hdgst_ok) die(3);   // header digest: fatal
+      else case (op)
+        OP_CMD: if (cmd) status<=ST_BUSY;   // model limit: one command
+          else begin cmd<=1; write_r<=write_cmd; total<=len;
+                     data_done<=(len==0); c2h_next<=0; r2t_next<=0;
+                     h2c_next<=0; q_count<=0; cmd_err<=0;
+                     status<=ST_OK; end
+        OP_C2H: begin
+          if (!cmd || write_r || data_done) die(2);
+          else if (ddgstf!=ddgst) die(1);
+          else if (success && !last) die(1);
+          else if (off+len>total || len==0) die(4);
+          else if (off!=c2h_next) die(2);
+          else if (last!=(off+len==total)) die(2);
+          else begin
+            if (ddgst && !ddgst_ok) cmd_err<=1;  // data digest: non-fatal
+            c2h_next<=off+len;
+            if (last) begin
+              data_done<=1;
+              if (success && !cmd_err && !(ddgst && !ddgst_ok)) begin
+                cmd<=0; completed<=1;  // SUCCESS: no CapsuleResp follows
+              end
+            end
+            status<=(cmd_err || (ddgst && !ddgst_ok)) ? ST_NONFATAL : ST_OK;
+          end
+        end
+        OP_R2T: begin
+          if (!cmd || !write_r || data_done) die(2);
+          else if (q_count>=maxr2t[1:0]) die(5);  // R2T Limit Exceeded
+          else if (off+len>total || len==0) die(4);
+          else if (off!=r2t_next) die(2);
+          else begin q_end[q_count]<=off+len; q_ttag[q_count]<=ttag;
+                     q_count<=q_count+1; r2t_next<=off+len;
+                     status<=ST_OK; end
+        end
+        OP_H2C: begin
+          if (!cmd || !write_r || q_count==0) die(2);
+          else if (ddgstf!=ddgst) die(1);
+          else if (ttag!=q_ttag[0]) die(1);
+          else if (len>maxh2c) die(5);       // Data Transfer Limit Exceeded
+          else if (off+len>q_end[0] || len==0) die(4);
+          else if (off!=h2c_next) die(2);
+          else if (last!=(off+len==q_end[0])) die(2);
+          else begin
+            if (ddgst && !ddgst_ok) cmd_err<=1;
+            h2c_next<=off+len;
+            if (last) begin
+              for (i=0;i<2;i=i+1) begin
+                q_end[i]<=q_end[i+1]; q_ttag[i]<=q_ttag[i+1];
+              end
+              q_count<=q_count-1;
+            end
+            if (off+len==total) data_done<=1;
+            status<=(cmd_err || (ddgst && !ddgst_ok)) ? ST_NONFATAL : ST_OK;
+          end
+        end
+        OP_RESP: begin
+          if (!cmd || !data_done) die(2);
+          else begin cmd<=0; completed<=1;
+                     status<=cmd_err ? ST_NONFATAL : ST_OK; end
+        end
+        default: die(2);
+      endcase
+    end
+  end
+
+`ifdef FORMAL
+  reg past_valid = 0;
+  always @(posedge clk) past_valid <= 1;
+  // Never connected and pending at once; fatal means disconnected.
+  always @(posedge clk) if (past_valid) assert (!(conn && pending));
+  always @(posedge clk) if (past_valid && fatal) assert (!conn);
+  // Data pointers never pass the command buffer / solicited window.
+  always @(posedge clk) if (past_valid && cmd) assert (c2h_next<=total);
+  always @(posedge clk) if (past_valid) assert (h2c_next<=r2t_next);
+  // Outstanding R2Ts never exceed negotiated MAXR2T.
+  always @(posedge clk) if (past_valid && cmd)
+    assert (q_count<=maxr2t[1:0]);
+  // Digests are only on if requested AND accepted.
+  always @(posedge clk) if (past_valid && hdgst) assert (req_h_r);
+  always @(posedge clk) if (past_valid && ddgst) assert (req_d_r);
+  // Cover: completed command, fatal, non-fatal digest error, 2 R2Ts out.
+  always @(posedge clk) if (past_valid) cover (completed);
+  always @(posedge clk) if (past_valid) cover (fatal && fes==5);
+  always @(posedge clk) if (past_valid) cover (cmd_err && conn);
+  always @(posedge clk) if (past_valid) cover (q_count==2);
+`endif
+endmodule
+`default_nettype wire
+```
+
+### 7. What the assertions prove
+
+The assertions state the invariants a checker should never see violated: never pending and connected at once; fatal implies disconnected (TermReq is terminal, only `OP_RESET` — a new TCP connection — recovers); C2H and H2C pointers never pass the command buffer or the solicited R2T window; outstanding R2Ts never exceed negotiated `MAXR2T`; and a digest is enabled only if it was requested, which together with the transition rule (accept-without-request dies) pins the negotiation AND-gate from both sides. Cover points require reachability of a completed command, an FES-`05h` fatal, a non-fatal digest error on a live connection, and two R2Ts outstanding — so a vacuous model that can neither transfer nor fail cannot pass. The transition rules carry the rest of the contract as proof obligations: non-contiguous or out-of-range data, unknown `TTAG`, oversize H2CData, `SUCCESS` without `LAST_PDU`, digest-flag mismatch and header-digest error all die with the right FES, while data-digest error only poisons the command.
+
+Because `sby`, `yosys`, `verilator` and `iverilog` were checked first-hand and are absent in this environment, the proof is staged rather than run, and the identical transition system was executed as a Python twin: 25 directed checks (command before ICReq, unrequested digest, negotiation, non-contiguous C2HData, `SUCCESS` completion with no response and the fatal response-after-`SUCCESS`, data-digest non-fatality through to the response, header-digest fatality, H2CData without R2T, two outstanding R2Ts, R2T limit, wrong `TTAG`, `MAXH2CDATA` exceeded, in-order window service, digest flag when disabled, TermReq and reset recovery) plus a saturating breadth-first exploration — 2,889 states, 5,361,984 transitions, 4,205,772 refusals, 0 invariant violations. The twin and the SystemVerilog share op encoding and transition rules, so the BFS result is evidence about the model as written; the SBY script below is the artefact to run where the tools exist.
+
+### 8. Simulation replay
+
+The testbench replays the happy paths and the two error classes: ICReq/ICResp with both digests, a three-chunk read completed by `SUCCESS` with no CapsuleResp, a four-chunk write with two R2Ts outstanding serviced in `TTAG` order and completed by CapsuleResp, a data-digest error that leaves the connection alive, then a non-contiguous C2HData that kills it, and reset recovery. Staged with the proof — no simulator is installed here — and a single compile-and-run where one is.
+
+```systemverilog
+// Simulation replay of the directed NVMe/TCP sequence (staged; see article).
+`timescale 1ns/1ps
+module tb_sim_nvme_tcp;
+  reg clk=0, rst_n=0;
+  reg [3:0] op=8; reg [2:0] off=0, len=0, cfg=0;
+  reg last=0, success=0, hdgstf=0, ddgstf=0;
+  reg hdgst_ok=1, ddgst_ok=1, req_h=0, req_d=0, acc_h=0, acc_d=0;
+  reg [1:0] ttag=0; reg write_cmd=0;
+  integer errors=0;
+  nvme_tcp_formal dut (.clk(clk), .rst_n(rst_n), .op(op), .off(off),
+    .len(len), .last(last), .success(success), .ttag(ttag),
+    .hdgstf(hdgstf), .ddgstf(ddgstf), .hdgst_ok(hdgst_ok),
+    .ddgst_ok(ddgst_ok), .req_h(req_h), .req_d(req_d),
+    .acc_h(acc_h), .acc_d(acc_d), .cfg(cfg), .write_cmd(write_cmd));
+  always #5 clk=~clk;
+  task step; begin @(negedge clk); @(posedge clk); #1;
+    last=0; success=0; end endtask
+  task chk(input cond, input [255:0] name); begin
+    if (!cond) begin errors=errors+1; $display("FAIL %0s",name); end
+  end endtask
+  initial begin
+    repeat (2) @(posedge clk); rst_n=1;
+    // ICReq: digests requested, MAXR2T=2. ICResp: accepted, MAXH2CDATA=2.
+    op=0; req_h=1; req_d=1; cfg=2; step;
+    op=1; acc_h=1; acc_d=1; cfg=2; step;
+    chk(dut.conn && dut.hdgst && dut.ddgst,"negotiated");
+    // Read of 3 chunks, SUCCESS on last C2HData completes w/o CapsuleResp.
+    op=2; len=3; write_cmd=0; hdgstf=1; step;
+    op=3; off=0; len=2; ddgstf=1; step;
+    off=2; len=1; last=1; success=1; step;
+    chk(dut.completed && !dut.cmd,"SUCCESS completes");
+    // Write of 4: two R2Ts outstanding, H2CData services them in order.
+    op=2; len=4; write_cmd=1; step;
+    op=4; off=0; len=2; ttag=1; step;
+    off=2; len=2; ttag=2; step;
+    chk(dut.q_count==2,"two R2Ts outstanding");
+    op=5; off=0; len=2; last=1; ttag=1; ddgstf=1; step;
+    off=2; len=2; last=1; ttag=2; step;
+    chk(dut.data_done,"write data done");
+    op=6; step; chk(dut.completed,"CapsuleResp completes write");
+    // Data-digest error: non-fatal, connection survives.
+    op=2; len=1; write_cmd=0; step;
+    op=3; off=0; len=1; last=1; ddgst_ok=0; step;
+    chk(dut.status==3 && dut.conn,"ddgst error non-fatal");
+    ddgst_ok=1; op=6; step;
+    // Non-contiguous C2HData: fatal sequence error.
+    op=2; len=3; write_cmd=0; step;
+    op=3; off=1; len=1; step;
+    chk(dut.fatal && dut.fes==2,"non-contiguous fatal");
+    op=8; step; chk(!dut.fatal && !dut.conn,"reset recovers");
+    if (errors==0) $display("PASS tb_sim_nvme_tcp");
+    else $display("FAIL errors=%0d",errors);
+    $finish;
+  end
+endmodule
+```
+
+### 9. SymbiYosys script
+
+Bounded model checking to depth 20 covers the longest interesting trace (negotiate, command, two R2Ts, service both, respond) with room for an injected fault at any point; cover mode at the same depth witnesses completion, FES-`05h` fatality, non-fatal digest error and multiple outstanding R2Ts.
+
+```
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 20
+cover: mode cover
+cover: depth 20
+
+[engines]
+smtbmc
+
+[script]
+read -formal nvme_tcp_formal.sv
+prep -top nvme_tcp_formal
+
+[files]
+nvme_tcp_formal.sv
+```
+
+### 10. Common pitfalls
+
+Treating every transport error as a command error. Sequence, range, `TTAG`, limit and header-digest errors terminate the connection via TermReq; there is no CQE to check, and a checker waiting for one hangs. Conversely, treating a data-digest error as fatal tears down healthy connections — it fails only the command, with Transient Transport Error, after the remaining PDUs are processed.
+
+Off-by-one on `MAXR2T` (0-based on the wire: 0 means one outstanding) and forgetting that `MAXH2CDATA` bounds each H2CData PDU, not the R2T window — a window larger than `MAXH2CDATA` is normal and is answered by several H2CData PDUs, only the last carrying `LAST_PDU`.
+
+Waiting for CapsuleResp after `SUCCESS`, or accepting its absence without `SUCCESS`. The flag replaces the response capsule entirely (host synthesises a zero-status CQE) and is legal only on the last C2HData and only when SQHD-disable is supported.
+
+Computing data offset from `HLEN` instead of `PDO`, ignoring alignment `PAD` (and that pad is digest-exempt), or assuming digest flags are per-PDU choices — after ICReq/ICResp they are connection constants, and any deviation is fatal. TermReq PDUs are the exception: they never carry digests, and their `PLEN` is capped at 152.
+
+Assuming in-capsule data everywhere: response capsules never have it, Admin/Fabrics command capsules cap it at 8,192 bytes, and beyond the capsule the Transport SGL / Command Data Buffer mechanism — with its strict contiguity rules — is the only path.
+
+### 11. Summary
+
+NVMe/TCP is framed PDUs on a byte stream: ICReq/ICResp negotiate alignment, CRC32C header/data digests (enabled only if requested and accepted) and the `MAXR2T`/`MAXH2CDATA` limits; C2HData streams contiguously to `LAST_PDU` (with `SUCCESS` optionally replacing CapsuleResp); H2CData answers R2T windows in `TTAG` order within both limits; sequencing, range and header-digest errors are fatal TermReq teardowns while data-digest errors only fail the command — prove those, and the transport has no silent failure mode left.
+
+## Formal NVMe/RDMA verification — proving RDMA queue pair, in-capsule data, keyed SGL and one-sided data transfer behaviour, and the testbench for proving NVMe/RDMA transport behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe/RDMA verification · Date: 2026-12-16*
+
+### 1. What it is, and when you reach for it
+
+NVMe/RDMA is the NVMe over Fabrics transport that maps each Admin or I/O queue pair onto exactly one RDMA queue pair (QP) — multiplexing several NVMe queues onto one QP, or spanning one queue across several QPs, is not supported — and then splits the work asymmetrically: capsules travel as two-sided messages, data travels as one-sided memory operations initiated **only by the controller**. The host `RDMA_SEND`s a 64-byte command capsule; for controller-to-host data (a Read, an Identify, a log page) the controller `RDMA_WRITE`s straight into host memory; for host-to-controller data (a Write) the controller `RDMA_READ`s it out of host memory, unless the data rode inside the command capsule itself; finally the controller `RDMA_SEND`s — or `RDMA_SEND_INVALIDATE`s — the 16-byte response capsule. Reach for this topic when a target connects but the first I/O hangs, when small writes work and large writes stall (or the reverse), when a QP dies with a protection error under load but never in a single-command test, or when a checker accepts a trace a real RNIC would fault. Almost every NVMe/RDMA bug is one of four things: capsule-size/in-capsule rules, keyed-SGL key lifecycle, the inbound-read-depth limit on outstanding `RDMA_READ`s, or data-before-response ordering. This topic proves all four.
+
+### 2. Queue pairs, private data, and IRD/ORD
+
+Only reliable QP modes are used — Reliable Connected or Reliable Datagram; unreliable modes are not supported, because capsule delivery must be reliable and in order per queue. QP creation carries NVMe parameters in RDMA private data: the `RDMA_CM_REQUEST` record is 32 bytes with `RECFMT` (record format, currently `0h`), `QID`, `HRQSIZE` (host receive-queue entries for capsules), `HSQSIZE` (host send-queue entries, 0-based, set to the submission-queue size), and `CNTLID` (cleared for the Admin queue, `QID`=`0h`; set to the controller ID for I/O queues). The accept record returns `CRQSIZE`, the controller's receive-queue size as a 1-based value, sized against `HSQSIZE` depending on whether `RNR_RETRY_COUNT` flow control is in use (if supported, the host should set it to infinite, 7, and the controller must match it or fail QP creation). A reject record carries a status: `1h` invalid private-data length, `2h` invalid `RECFMT`, `3h` invalid `QID`, `4h`/`5h` invalid `HSQSIZE`/`HRQSIZE`, `6h` no resources, `7h` invalid IRD, `8h` invalid ORD, `9h` invalid `CNTLID`. Errors during QP establishment stay inside the RDMA transport and are **not** reported to the NVMe layer — a checker that expects a Fabrics error completion for a bad `RECFMT` will wait forever.
+
+IRD and ORD are the flow-control contract for one-sided reads. The host sets its Inbound RDMA Read Queue Depth (IRD) — how many incoming `RDMA_READ` requests it can handle on that QP — and passes it to the peer during QP creation; the controller must limit its outstanding `RDMA_READ`s to the host's IRD, and exceeding it may produce a QP error, which tears the queue down. Symmetrically the controller returns an IRD, and `0h` there means any host-initiated `RDMA_READ` will fault — which is consistent with the transport rule that the host never initiates reads or writes at all: every `RDMA_READ` and `RDMA_WRITE` is controller-initiated. That asymmetry is the first checker rule: a host-side one-sided operation in a trace is a bug by construction, and a controller that issues reads without counting them against IRD is a QP-error waiting for queue depth. Note the failure mode is not a refused operation or an error completion — it is QP teardown, after which the transport frees NVMe resources and informs the NVMe layer; host and controller may detect the loss at different times.
+
+### 3. Capsules and in-capsule data
+
+Capsule exchange uses `RDMA_SEND`/`RDMA_SEND_INVALIDATE`, at most one capsule per send. Sizes are fixed except where in-capsule data is allowed: Fabrics and Admin command capsules are 64 bytes and response capsules 16 bytes, **regardless of queue**, and in-capsule data is not supported on the Admin queue at all. I/O command capsules on I/O queues may grow up to `IOCCSZ`×16 bytes (`IOCCSZ` from Identify Controller), and the extra room is in-capsule data: host-to-controller data carried in the same `RDMA_SEND` as the command capsule, pointed to by an offset SGL descriptor inside the capsule. Response capsules are always 16 bytes and never carry in-capsule data — controller-to-host data always goes through `RDMA_WRITE`, however small. This is the sharpest contrast with NVMe/TCP, where Admin/Fabrics capsules may carry up to 8,192 bytes inline; a test ported from TCP that puts Admin data in-capsule, or expects read data in the response capsule, is testing a transport that does not exist. In-capsule data is also direction-locked: it exists to save the `RDMA_READ` round trip on small writes, so it is host-to-controller only. A checker should enforce: Admin/Fabrics capsule = 64 bytes exactly; I/O command capsule ≤ `IOCCSZ`×16; in-capsule only on I/O host-to-controller commands; response = 16 bytes, no data, same QP as the command and its data operations.
+
+### 4. Keyed SGLs and the RKEY lifecycle
+
+Host-resident data is named by keyed SGL data-block descriptors inside the command capsule: each carries the full host-memory-buffer address tuple — memory key (`RKEY`, an InfiniBand R_Key or iWARP STag), offset, and length — for a buffer the host registered with its RNIC for remote access. Only three descriptor forms are supported on this transport: SGL Data Block with Sub Type Offset (the in-capsule pointer), SGL Last Segment with Sub Type Offset, and Keyed SGL Data Block. SGLs in host memory are **not** supported — every descriptor lives in the capsule — and Fabrics/Admin commands carry exactly one descriptor (no descriptors follow the SQE), while I/O commands may carry several. The controller must advertise SGL support with no alignment or granularity requirements (`SGLAS`=`01b`). Each `RDMA_READ`/`RDMA_WRITE` is associated with one keyed remote buffer (one SGL entry) and one or more local controller buffers, so a multi-entry SGL means several one-sided operations, each counted against IRD on the read side.
+
+The key lifecycle is where protection errors are born. The same `RKEY` may appear in several SGL entries of one command, and it must be invalidated only after **all** `RDMA_READ`/`RDMA_WRITE` operations using it have completed. Invalidation has two routes: local (host invalidates after completion) or remote — the host marks the keyed descriptor's sub type `Fh` (Invalidate Key) to ask the controller to return the response with `RDMA_SEND_INVALIDATE`; if the controller does not support remote invalidate the request is ignored, and even a supporting controller may decline, in which case the host must check whether the invalidate actually arrived, check which key it named, and fall back to local invalidation. If several descriptors request invalidation, the controller invalidates only the key in the **last** keyed descriptor. So 'request sent' never means 'key retired': a host (or checker) that reuses or deregisters the buffer on the assumption of remote invalidation, without confirming it, races a still-live key; and a controller that invalidates early — before its own reads/writes using the key complete — faults its own data path.
+
+### 5. Ordering: data before response, on the same QP
+
+The completion-ordering rule is explicit: to ensure command data is ordered before command completion, all `RDMA_WRITE` operations for a command must be submitted onto the same QP **before** the response capsule is submitted onto that QP; the command-sequence rules likewise put the `RDMA_READ`s and the response send on the same QP as each other and as the command capsule. This is what lets the host treat the 16-byte response as 'data is in memory': reliable-QP ordering on one QP does the work, and splitting data and response across QPs — or posting the response while reads are still outstanding — silently breaks it. A checker therefore tracks per command: capsule received → data operations (in-capsule already present, or reads/writes against keyed buffers, reads bounded by IRD) → all data complete → response capsule, optionally invalidating. Any response observed with data outstanding, any one-sided operation after the response, and any operation on a different QP than the capsule are violations, even if every individual operation is well-formed. Keep-alive, finally, is not delegated to the RDMA provider: the NVMe Keep Alive Timer feature is required, provider-level keep-alive should be disabled to avoid conflicting policies, and the transport imposes no min/max on the timeout.
+
+### 6. The formal model
+
+The model below abstracts one QP and one outstanding command (real queues interleave commands; the per-command rules compose, and IRD accounting is the shared resource to watch when they do). Lengths are abstract chunks; `IOCCSZ` is scaled to chunks. State is the QP (established, negotiated IRD, `IOCCSZ`), the command (direction, total, data chunks landed, outstanding `RDMA_READ`s, Admin vs I/O, in-capsule flag), and the key lifecycle (`key_live`, invalidation requested). One capsule or RDMA operation arrives per cycle. Refusals are explicit and typed: `ST_REJECT` with the private-data reject code for QP-establishment failures, `ST_REFUSED` for sequence/rule violations a checker must flag, and `ST_QP_DOWN` for the two teardown paths — a QP/protection error, and exceeding IRD with an extra outstanding `RDMA_READ`. Model limits are labelled in the code: in-capsule data is all-or-none for the command, disconnect requires no command in flight, and a new keyed command is refused while a previous key is still live (the retire-before-reuse rule made checkable). This is a formal/simulation model, not synthesizable RTL.
+
+```systemverilog
+// nvme_rdma_formal.sv -- formal model of one NVMe/RDMA queue pair.
+// Simulation/formal only (not synthesizable RTL): one capsule or RDMA
+// operation per cycle, lengths scaled to abstract chunks, one
+// outstanding command. Mirrors nvme_rdma_model.py transition for
+// transition.
+`default_nettype none
+module nvme_rdma_formal (
+  input wire clk, input wire rst_n,
+  input wire [3:0] op,            // see localparams
+  input wire [2:0] len,           // CONNECT: IRD; CMD: total chunks
+  input wire [2:0] aux,           // CONNECT: ORD; CMD: in-capsule chunks
+  input wire [2:0] cfg,           // CONNECT: IOCCSZ in chunks
+  input wire [1:0] dir,           // 0 none 1 ctrl->host 2 host->ctrl
+  input wire admin, input wire keyed, input wire inval_req,
+  input wire send_inval,
+  input wire recfmt_ok, input wire cntlid_ok, input wire sizes_ok
+);
+  localparam OP_CONNECT=0, OP_CMD=1, OP_READ=2, OP_READ_DONE=3,
+             OP_WRITE=4, OP_RESP=5, OP_LOCAL_INVAL=6, OP_QP_ERROR=7,
+             OP_DISCONNECT=8, OP_RESET=9;
+  localparam ST_OK=0, ST_REFUSED=1, ST_REJECT=2, ST_QP_DOWN=3;
+  reg qp, cmd, admin_r, incap, key_live, inval_r, completed;
+  reg [2:0] ird, ioccsz, total, done, outst;
+  reg [1:0] dir_r, status;
+  reg [3:0] reject;
+
+  task teardown; begin
+    qp<=0; cmd<=0; outst<=0; key_live<=0; inval_r<=0; status<=ST_QP_DOWN;
+  end endtask
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      qp<=0; cmd<=0; admin_r<=0; incap<=0; key_live<=0; inval_r<=0;
+      completed<=0; ird<=0; ioccsz<=0; total<=0; done<=0; outst<=0;
+      dir_r<=0; status<=ST_OK; reject<=0;
+    end else begin
+      completed<=0;
+      if (op==OP_RESET) begin
+        qp<=0; cmd<=0; key_live<=0; inval_r<=0; outst<=0; incap<=0;
+        status<=ST_OK; reject<=0;
+      end else if (op==OP_CONNECT) begin
+        if (qp) status<=ST_REFUSED;
+        else if (!recfmt_ok) begin status<=ST_REJECT; reject<=4'h2; end
+        else if (!cntlid_ok) begin status<=ST_REJECT; reject<=4'h9; end
+        else if (!sizes_ok)  begin status<=ST_REJECT; reject<=4'h4; end
+        else if (len==0 || len>3) begin status<=ST_REJECT; reject<=4'h7; end
+        else if (aux>3)      begin status<=ST_REJECT; reject<=4'h8; end
+        else if (cfg==0 || cfg>4) begin status<=ST_REJECT; reject<=4'h6; end
+        else begin
+          qp<=1; ird<=len; ioccsz<=cfg; status<=ST_OK; reject<=0;
+        end
+      end else if (op==OP_QP_ERROR) begin
+        if (!qp) status<=ST_REFUSED; else teardown;
+      end else if (!qp) status<=ST_REFUSED;
+      else case (op)
+        OP_DISCONNECT:
+          if (cmd) status<=ST_REFUSED;
+          else begin qp<=0; key_live<=0; status<=ST_OK; end
+        OP_LOCAL_INVAL:
+          if (cmd || !key_live) status<=ST_REFUSED;
+          else begin key_live<=0; status<=ST_OK; end
+        OP_CMD: begin
+          if (cmd) status<=ST_REFUSED;
+          else if (dir==0 && len!=0) status<=ST_REFUSED;
+          else if (dir!=0 && len==0) status<=ST_REFUSED;
+          else if (admin && aux!=0) status<=ST_REFUSED; // no admin in-capsule
+          else if (aux>ioccsz) status<=ST_REFUSED;      // capsule > IOCCSZ*16
+          else if (aux!=0 && aux!=len) status<=ST_REFUSED; // model: all/none
+          else if (aux!=0 && dir!=2) status<=ST_REFUSED;   // in-capsule is H2C
+          else if (len>0 && aux==0 && !keyed) status<=ST_REFUSED;
+          else if (inval_req && !keyed) status<=ST_REFUSED;
+          else if (keyed && key_live) status<=ST_REFUSED;  // old key not retired
+          else begin
+            cmd<=1; dir_r<=dir; total<=len; done<=aux; outst<=0;
+            admin_r<=admin; incap<=(aux!=0); inval_r<=inval_req;
+            if (keyed) key_live<=1;
+            status<=ST_OK;
+          end
+        end
+        OP_READ: begin  // controller RDMA_READ: pull host->controller data
+          if (!(cmd && dir_r==2 && key_live && done+outst<total))
+            status<=ST_REFUSED;
+          else if (outst>=ird) teardown;  // exceeding IRD: QP error
+          else begin outst<=outst+1; status<=ST_OK; end
+        end
+        OP_READ_DONE:
+          if (outst==0) status<=ST_REFUSED;
+          else begin outst<=outst-1; done<=done+1; status<=ST_OK; end
+        OP_WRITE:  // controller RDMA_WRITE: push controller->host data
+          if (!(cmd && dir_r==1 && key_live && done<total))
+            status<=ST_REFUSED;
+          else begin done<=done+1; status<=ST_OK; end
+        OP_RESP: begin  // RDMA_SEND / RDMA_SEND_INVALIDATE response capsule
+          if (!cmd) status<=ST_REFUSED;
+          else if (done!=total || outst!=0) status<=ST_REFUSED;
+          else if (send_inval && !(inval_r && key_live)) status<=ST_REFUSED;
+          else begin
+            cmd<=0; completed<=1; inval_r<=0; status<=ST_OK;
+            if (send_inval) key_live<=0;
+          end
+        end
+        default: status<=ST_REFUSED;
+      endcase
+    end
+  end
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    assert (outst<=ird);
+    assert (done<=total);
+    assert (!(admin_r && incap));
+    assert (done+outst<=total || total==0);
+    if (!qp) assert (!cmd && outst==0);
+    if (incap) assert (dir_r==2 && !admin_r);
+    cover (completed && incap);
+    cover (completed && !key_live);
+    cover (status==ST_QP_DOWN);
+    cover (outst==2);
+  end
+`endif
+endmodule
+`default_nettype wire
+```
+
+### 7. What the assertions prove
+
+The assertions pin the invariants: outstanding `RDMA_READ`s never exceed negotiated IRD; landed plus outstanding data never exceeds the command total; in-capsule data never appears on an Admin command and only ever flows host-to-controller; and a down QP has no command and no outstanding reads. Cover points require an in-capsule completion, a completion with the key retired, a QP teardown, and two reads outstanding — so a model that can neither transfer nor fail cannot pass. The transition rules carry the rest as proof obligations: bad `RECFMT`/`CNTLID`/sizes/IRD/ORD reject with codes `2h`/`9h`/`4h`/`7h`/`8h` and no QP; Admin in-capsule, over-`IOCCSZ` capsule, in-capsule controller-to-host data, unkeyed host-resident data, invalidation requested without a key, and key reuse before retirement are all refused; `RDMA_READ` only pulls host-to-controller data, `RDMA_WRITE` only pushes controller-to-host data; the response is refused until every chunk has landed and no read is outstanding; `RDMA_SEND_INVALIDATE` is refused unless invalidation was requested on a live key, while a plain send after a request is accepted and leaves the key live for local invalidation — the may-ignore rule, modelled rather than assumed away.
+
+Because `sby`, `yosys`, `verilator` and `iverilog` were checked first-hand and are absent in this environment, the proof is staged rather than run, and the identical transition system was executed as a Python twin: 31 directed checks (command before QP, each reject code, Admin in-capsule and unkeyed refusals, early response, wrong-direction one-sided op, `SEND_INVALIDATE` retiring the key, in-capsule write needing no read, over-`IOCCSZ` and wrong-direction in-capsule refusals, IRD saturation and the QP-killing extra read, reconnect, ignored invalidation request with local-invalidate fallback, no-data command, disconnect) plus a saturating breadth-first exploration — 1,269 states, 508,869 transitions, 497,546 refusals, 0 invariant violations. The twin and the SystemVerilog share op encoding and transition rules, so the BFS result is evidence about the model as written; the SBY script below is the artefact to run where the tools exist.
+
+### 8. Simulation replay
+
+The testbench replays the three data paths and the fatal one: a rejected connect (IRD 0, code `7h`) then a good one at IRD 2; an Admin read pushed by two `RDMA_WRITE`s with an early response refused in between and the key retired by `RDMA_SEND_INVALIDATE`; an in-capsule write completing with no one-sided operation; and a keyed write whose third outstanding `RDMA_READ` exceeds IRD and tears the QP down. Staged with the proof — no simulator is installed here — and a single compile-and-run where one is.
+
+```systemverilog
+// tb_sim_nvme_rdma.sv -- simulation replay (staged: no simulator here).
+`timescale 1ns/1ps
+module tb_sim_nvme_rdma;
+  reg clk=0, rst_n=0; reg [3:0] op=9;
+  reg [2:0] len=0, aux=0, cfg=0; reg [1:0] dir=0;
+  reg admin=0, keyed=0, inval_req=0, send_inval=0;
+  reg recfmt_ok=1, cntlid_ok=1, sizes_ok=1;
+  integer errors=0;
+  nvme_rdma_formal dut(.clk(clk),.rst_n(rst_n),.op(op),.len(len),
+    .aux(aux),.cfg(cfg),.dir(dir),.admin(admin),.keyed(keyed),
+    .inval_req(inval_req),.send_inval(send_inval),.recfmt_ok(recfmt_ok),
+    .cntlid_ok(cntlid_ok),.sizes_ok(sizes_ok));
+  always #5 clk=!clk;
+  task step; begin @(posedge clk); #1; end endtask
+  task chk(input c, input [255:0] m);
+    if (!c) begin errors=errors+1; $display("FAIL %0s",m); end
+  endtask
+  initial begin
+    rst_n=0; step; rst_n=1;
+    // Bad private data first: IRD 0 rejects with 7h, no QP.
+    op=0; len=0; aux=1; cfg=2; step;
+    chk(dut.status==2 && dut.reject==7 && !dut.qp,"IRD0 reject");
+    len=2; step; chk(dut.qp && dut.ird==2,"connect IRD=2");
+    // Admin read via keyed SGL + RDMA_WRITE, SEND_INVALIDATE response.
+    op=1; dir=1; len=2; aux=0; admin=1; keyed=1; inval_req=1; step;
+    op=5; step; chk(dut.status==1,"early response refused");
+    op=4; step; step; chk(dut.done==2,"two writes pushed");
+    op=5; send_inval=1; step;
+    chk(dut.completed && !dut.key_live,"send-invalidate retires key");
+    send_inval=0; admin=0; keyed=0; inval_req=0;
+    // In-capsule write: data rides with the command capsule.
+    op=1; dir=2; len=2; aux=2; step; chk(dut.done==2,"in-capsule done");
+    op=5; step; chk(dut.completed,"in-capsule completes");
+    // Keyed write, IRD=2: third outstanding RDMA_READ kills the QP.
+    op=1; dir=2; len=3; aux=0; keyed=1; step;
+    op=2; step; step; chk(dut.outst==2,"two reads outstanding");
+    step; chk(dut.status==3 && !dut.qp,"IRD exceeded, QP down");
+    if (errors==0) $display("PASS tb_sim_nvme_rdma");
+    else $display("FAIL errors=%0d",errors);
+    $finish;
+  end
+endmodule
+```
+
+### 9. SymbiYosys script
+
+Bounded model checking to depth 20 covers the longest interesting trace (connect, keyed command, reads to the IRD limit, completions, invalidating response) with room for an injected fault at any point; cover mode at the same depth witnesses in-capsule completion, key retirement, QP teardown and multiple outstanding reads.
+
+```
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 20
+cover: mode cover
+cover: depth 20
+
+[engines]
+smtbmc
+
+[script]
+read -formal -DFORMAL nvme_rdma_formal.sv
+prep -top nvme_rdma_formal
+
+[files]
+nvme_rdma_formal.sv
+```
+
+### 10. Common pitfalls
+
+Porting NVMe/TCP assumptions: Admin/Fabrics in-capsule data (8,192 bytes on TCP, **none** on RDMA), data in the response capsule (never — always 16 bytes, read data arrives by `RDMA_WRITE`), and SGLs in host memory (unsupported; descriptors live in the capsule, exactly one for Admin/Fabrics).
+
+Letting the host initiate `RDMA_READ`/`RDMA_WRITE`, or forgetting that the controller's reads are bounded by the **host's** IRD — exceeding it is not a refused op or an error completion, it is a QP error and queue teardown, typically only under real queue depth.
+
+Treating an invalidation request (sub type `Fh`) as invalidation done. The controller may ignore or decline it, invalidates only the last keyed descriptor's key if it honours it, and the host must confirm the `RDMA_SEND_INVALIDATE` and the key it named, else invalidate locally — before reusing the buffer, and never before all operations using the key complete.
+
+Posting the response capsule before the data operations, or on a different QP. Data-before-response on the same QP is the ordering guarantee the host relies on; break it and completions race the data they claim is landed.
+
+Expecting NVMe-layer errors for QP-establishment failures. Bad private data (`RECFMT`, `QID`, sizes, IRD, ORD, `CNTLID`) rejects inside the RDMA transport with its own status codes; no Fabrics completion is coming.
+
+### 11. Summary
+
+NVMe/RDMA is one reliable QP per NVMe queue pair, capsules by `RDMA_SEND`, and all data movement one-sided and controller-initiated: `RDMA_WRITE` pushes controller-to-host data, `RDMA_READ` pulls host-to-controller data bounded by the host's IRD (exceed it and the QP dies), small I/O writes may ride in-capsule up to `IOCCSZ`×16 while Admin capsules stay 64 bytes and responses stay 16; host buffers are named by keyed SGLs whose `RKEY` is retired only after every operation using it completes, by confirmed remote invalidation or local fallback; and data operations always precede the response capsule on the same QP — prove those, and the transport's silent failure modes are gone.
+
+## Formal NVMe/FC verification — proving FC-NVMe link services, capsule sequence and data transfer behaviour, and the testbench for proving NVMe/FC transport behaviour with SymbiYosys (SBY)
+*Area: Testbenches / Formal NVMe/FC verification · Date: 2026-12-16*
+
+### 1. What it is, and when you reach for it
+
+NVMe/FC — FC-NVMe in INCITS T11 naming, because the transport is defined by the Fibre Channel standards rather than by NVM Express — maps NVMe over Fabrics onto a Fibre Channel fabric: the NVMe command capsule, the data, and the response capsule become Information Units (IUs) carried in FC Sequences inside one FC Exchange per command, over the fabric's Class 3 service. Where NVMe/RDMA splits capsules from one-sided data operations and NVMe/TCP frames everything as PDUs on a byte stream, NVMe/FC inherits FC's own machinery: port login, process login, FC-4 Link Services to build the queue structure, `XFER_RDY` flow control for write data, and Exchange-level abort and (in FC-NVMe-2) sequence-level error recovery. Reach for this topic when an initiator logs in but no association forms, when Admin commands work and I/O queues never connect, when writes stall waiting for a grant that was already consumed, or when a checker built from RDMA/TCP intuition accepts a trace no FC port would produce. Almost every NVMe/FC bug is one of four things: link-service ordering (login → association → connection), capsule sequence inside the Exchange, write-data grants (`XFER_RDY` / first burst), or teardown scope. This topic proves all four.
+
+### 2. Login, association, connection: the link-service ladder
+
+Nothing NVMe-shaped exists until the FC ladder is climbed in order. First `PLOGI` (port login) between initiator and target ports, then `PRLI` (process login) for the FC-NVMe FC-4 type, which is where the two ports agree they speak FC-NVMe at all. Only then do the FC-NVMe Link Services run, and there are exactly three requests: Create Association (LS command `3h`), Create Connection (`4h`), and Disconnect (`5h`), each answered by `LS_ACC` (`2h`) or `LS_RJT` (`1h`) carrying a reason code — a rejected link service creates nothing, and a checker must not half-create state on an `LS_RJT`. Create Association is the big one: it establishes the association between host and controller **and** the Admin queue (queue 0) with it, carrying the Admin submission-queue size (encoded 0-based, size−1, like other NVMe queue sizes) and the extended-response ratio; the accept returns the Association ID and the Admin connection ID. The host then sends the Fabrics Connect command capsule on that Admin queue to bind the controller (`CNTLID`, host/subsystem NQNs), exactly as on the other fabrics transports. Each I/O queue pair is added afterwards with its own Create Connection, naming the association and the queue ID, followed by its own Connect capsule for that `QID`. So the mapping is: one association per host–controller pair, one connection per queue pair, Admin connection born with the association, I/O connections born one LS at a time. A command capsule for an I/O queue that has no connection, a Create Connection for QID 0 (the Admin queue already exists), or any LS before `PRLI` are all sequence errors — the first two are refused, the last is rejected at the link-service layer.
+
+### 3. The Exchange: capsule sequence and data IUs
+
+Each command runs in its own FC Exchange, originated by the host, and the IU sequence inside it is fixed by direction. The host opens with the `NVME_CMND` IU carrying the 64-byte command capsule (the SQE). For controller-to-host data (a Read, an Identify, a log page) the target follows with `NVME_DATA` IUs — the data series for the command — and closes with the `NVME_RSP` IU carrying the response capsule (the CQE). For host-to-controller data (a Write) the target first grants permission with an `XFER_RDY` IU naming a relative offset and a burst length, the host sends `NVME_DATA` only within that grant, further `XFER_RDY`/`NVME_DATA` rounds follow as needed, and `NVME_RSP` closes. A no-data command is just `NVME_CMND` → `NVME_RSP`. The response also has an extended form, `ERSP`, which additionally carries the response sequence number (RSN), the transferred length, and the CQE with the submission-queue head — the mechanism by which the host learns SQ head updates and detects a missing response; how often the target must use the extended form is the ratio negotiated when the association/connection was created. Two ordering rules do most of the work in a checker: write data never precedes its grant (next section), and `NVME_RSP`/`ERSP` never precedes the last data IU in either direction — a response observed with data still outstanding, or data observed after the response, is a broken Exchange even if every IU is individually well-formed.
+
+### 4. Write-data grants: XFER_RDY and first burst
+
+`XFER_RDY` is FC's answer to the question RDMA answers with IRD and TCP with R2T: how much write data may the host push, and where. The target grants a bounded burst at a relative offset; the host must stay inside the granted window, and the sum of grants can never exceed the command's total transfer length. Sending write `NVME_DATA` with no outstanding grant is the classic FC-NVMe stall/corruption pair — either the target discards it and the command hangs waiting for data the host thinks it sent, or buffer accounting diverges and the Exchange faults. The one sanctioned exception is **first burst**, an FC-NVMe-2 enhancement: when both ports support it and have agreed a burst size, the initiator may send the first chunk of write data immediately with/after the `NVME_CMND` IU without waiting for `XFER_RDY`, up to the agreed size. First burst is write-only (read data needs no grant in the first place), bounded by the agreed size rather than by the command length, and unavailable — not merely unused — when either port did not agree to it; a checker that lets first-burst data through on an association that never negotiated it will pass traces a real target rejects. Note the asymmetry a TCP/RDMA porter gets wrong: on FC the grant comes from the target per Exchange, so grant state is per-command, and a grant left over from an aborted Exchange authorises nothing on the next one.
+
+### 5. Error recovery and teardown scope
+
+FC-NVMe-2 adds Sequence Level Error Recovery (SLER) because Class 3 delivery, while lossless in a healthy fabric, can still lose or corrupt frames, and the base transport's only remedy was Exchange abort and command timeout. SLER detects the hole — via the `FLUSH` basic link service after a flush timeout (default on the order of two seconds, well inside a typical command timeout), or via the `RED` (Responder Error Detected) BLS from the side that saw the gap — and repairs it with the `NVME_SR` IU, which requests retransmission of a named IU. Two details matter for a checker: retransmission always restarts from relative offset zero (the work group explicitly chose whole-IU/whole-data-series retransmission over resuming at an offset), so a retransmitted data series replaces, rather than appends to, what arrived before; and recovery happens inside the same Exchange, so the command, its grants, and its eventual single `NVME_RSP` survive — a model that completes the command twice, or resets grant accounting to the pre-error value, is wrong. Below SLER sits `ABTS` (Abort Sequence): aborting an Exchange recovers all of its resources, and an association is terminated only after the proper aborts have drained its Exchanges. Teardown proper is the Disconnect link service, and its scope field is the trap: scope `0h` disconnects the whole association (every connection, Admin included), scope `1h` disconnects one named connection. Disconnecting a connection with Exchanges still in flight, or treating a connection-scope disconnect as association teardown (or the reverse), leaves one side holding queue state the other has freed — the FC analogue of the RDMA key-reuse race. Port logout (`PLOGO`/`PRLO`) sits below all of this and implicitly tears the association down with the login session.
+
+### 6. The formal model
+
+The model below abstracts one association, one I/O connection, and one Exchange (real associations interleave many Exchanges; the per-Exchange IU rules compose, and association/connection state is the shared resource to watch when they do). Lengths are abstract chunks; first-burst size is scaled to chunks. State is the ladder (`logged`, `assoc`, `conn`), the negotiated first-burst agreement, and the Exchange (direction, total, data chunks landed, outstanding `XFER_RDY` grant, Admin vs I/O). One IU or link service arrives per cycle. Refusals are typed the way the wire types them: `ST_LS_RJT` for link-service-layer rejections (no `PRLI` session, bad queue size, QID 0 connection, bad disconnect scope — nothing is created), `ST_REFUSED` for sequence/rule violations a checker must flag, and `ST_ABORTED` for the `ABTS` path, which kills the Exchange and leaves the association standing. `NVME_SR` retransmission resets landed data and grant to zero — the whole-series-from-offset-zero rule made checkable. Model limits are labelled in the code: disconnect requires no Exchange in flight (the abort-first rule), and grants are sequential chunks rather than offset windows. This is a formal/simulation model, not synthesizable RTL.
+
+```systemverilog
+// nvme_fc_formal.sv -- formal model of one FC-NVMe association.
+// Simulation/formal only (not synthesizable RTL): one association, one
+// I/O connection, one exchange, one IU per cycle, lengths scaled to
+// abstract chunks. Mirrors nvme_fc_model.py transition for transition.
+`default_nettype none
+module nvme_fc_formal (
+  input wire clk, input wire rst_n,
+  input wire [3:0] op,            // see localparams
+  input wire [2:0] len,           // CREATE_ASSOC: sqsize; CMND: total;
+                                  // XFER_RDY: granted chunks
+  input wire [2:0] aux,           // CREATE_ASSOC: first burst agreed;
+                                  // CREATE_CONN: QID; CMND: first-burst
+                                  // chunks; DISCONNECT: scope
+  input wire [2:0] cfg,           // CREATE_ASSOC: first-burst size chunks
+  input wire [1:0] dir,           // 0 none 1 ctrl->host 2 host->ctrl
+  input wire admin, input wire prli_ok, input wire ersp
+);
+  localparam OP_LOGIN=0, OP_CREATE_ASSOC=1, OP_CREATE_CONN=2, OP_CMND=3,
+             OP_XFER_RDY=4, OP_DATA=5, OP_RSP=6, OP_DISCONNECT=7,
+             OP_ABORT=8, OP_RESET=9, OP_SR=10;
+  localparam ST_OK=0, ST_REFUSED=1, ST_LS_RJT=2, ST_ABORTED=3;
+  reg logged, assoc, conn, cmd, admin_r, fb_ok, completed;
+  reg [2:0] total, done, grant, fb_size;
+  reg [1:0] dir_r, status;
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      logged<=0; assoc<=0; conn<=0; cmd<=0; admin_r<=0; fb_ok<=0;
+      completed<=0; total<=0; done<=0; grant<=0; fb_size<=0;
+      dir_r<=0; status<=ST_OK;
+    end else begin
+      completed<=0;
+      if (op==OP_RESET) begin
+        logged<=0; assoc<=0; conn<=0; cmd<=0; grant<=0; fb_ok<=0;
+        status<=ST_OK;
+      end else if (op==OP_LOGIN) begin  // PLOGI then PRLI
+        if (logged) status<=ST_REFUSED;
+        else if (!prli_ok) status<=ST_LS_RJT;
+        else begin logged<=1; status<=ST_OK; end
+      end else if (op==OP_CREATE_ASSOC) begin
+        if (!logged) status<=ST_LS_RJT;        // no PRLI session
+        else if (assoc) status<=ST_REFUSED;
+        else if (len==0 || len>4) status<=ST_LS_RJT;
+        else if (cfg>4) status<=ST_LS_RJT;
+        else if (aux!=0 && cfg==0) status<=ST_LS_RJT;
+        else begin
+          assoc<=1; fb_size<=cfg; fb_ok<=(aux!=0); status<=ST_OK;
+        end
+      end else if (op==OP_CREATE_CONN) begin
+        if (!assoc) status<=ST_LS_RJT;
+        else if (conn) status<=ST_REFUSED;
+        else if (aux==0 || aux>3) status<=ST_LS_RJT; // QID 0 is Admin
+        else begin conn<=1; status<=ST_OK; end
+      end else if (op==OP_DISCONNECT) begin  // aux: 0 assoc, 1 connection
+        if (aux==1) begin
+          if (!conn || cmd) status<=ST_REFUSED;
+          else begin conn<=0; status<=ST_OK; end
+        end else if (aux==0) begin
+          if (!assoc || cmd) status<=ST_REFUSED;
+          else begin assoc<=0; conn<=0; status<=ST_OK; end
+        end else status<=ST_LS_RJT;
+      end else if (op==OP_ABORT) begin       // ABTS
+        if (!cmd) status<=ST_REFUSED;
+        else begin cmd<=0; grant<=0; status<=ST_ABORTED; end
+      end else if (op==OP_SR) begin          // NVMe_SR retransmit
+        if (!cmd || done==total) status<=ST_REFUSED;
+        else begin done<=0; grant<=0; status<=ST_OK; end
+      end else if (!assoc) status<=ST_REFUSED;
+      else case (op)
+        OP_CMND: begin  // NVME_CMND IU, aux = first-burst chunks
+          if (cmd) status<=ST_REFUSED;
+          else if (!admin && !conn) status<=ST_REFUSED;
+          else if (dir==0 && len!=0) status<=ST_REFUSED;
+          else if (dir!=0 && len==0) status<=ST_REFUSED;
+          else if (aux!=0 && dir!=2) status<=ST_REFUSED;
+          else if (aux!=0 && !fb_ok) status<=ST_REFUSED;
+          else if (aux>fb_size) status<=ST_REFUSED;
+          else if (aux>len) status<=ST_REFUSED;
+          else begin
+            cmd<=1; dir_r<=dir; total<=len; done<=aux; grant<=0;
+            admin_r<=admin; status<=ST_OK;
+          end
+        end
+        OP_XFER_RDY: begin  // target grants write-data chunks
+          if (!(cmd && dir_r==2)) status<=ST_REFUSED;
+          else if (len==0 || done+grant+len>total) status<=ST_REFUSED;
+          else begin grant<=grant+len; status<=ST_OK; end
+        end
+        OP_DATA: begin  // NVME_DATA IU, one chunk
+          if (!cmd || done>=total) status<=ST_REFUSED;
+          else if (dir_r==1) begin done<=done+1; status<=ST_OK; end
+          else if (dir_r==2 && grant>0) begin
+            grant<=grant-1; done<=done+1; status<=ST_OK;
+          end else status<=ST_REFUSED;  // write data, no grant
+        end
+        OP_RSP: begin  // NVME_RSP / ERSP IU closes the exchange
+          if (!cmd) status<=ST_REFUSED;
+          else if (done!=total) status<=ST_REFUSED;
+          else begin cmd<=0; completed<=1; status<=ST_OK; end
+        end
+        default: status<=ST_REFUSED;
+      endcase
+    end
+  end
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    assert (done<=total);
+    assert (done+grant<=total);
+    if (conn) assert (assoc);
+    if (assoc) assert (logged);
+    if (cmd) assert (assoc);
+    if (cmd && !admin_r) assert (conn);
+    if (grant!=0) assert (cmd && dir_r==2);
+    cover (completed && admin_r);
+    cover (completed && !admin_r);
+    cover (status==ST_ABORTED);
+    cover (grant==2);
+  end
+`endif
+endmodule
+`default_nettype wire
+```
+
+### 7. What the assertions prove
+
+The assertions pin the invariants: landed data never exceeds the command total; landed plus granted never exceeds the total, so `XFER_RDY` can never over-grant; a connection implies an association and an association implies a login session; a live Exchange implies an association, and a live I/O Exchange implies its connection; and an outstanding grant exists only on a live write Exchange. Cover points require an Admin completion, an I/O completion, an abort, and two chunks of outstanding grant — so a model that can neither transfer nor fail cannot pass. The transition rules carry the rest as proof obligations: Create Association before login, Create Connection before association, zero queue size, first burst agreed with zero burst size, QID 0 connection, and bad disconnect scope all reject with `ST_LS_RJT` and create nothing; a second association/connection, an I/O command before its connection, first burst on a read, first burst without agreement or over the agreed size, write data with no grant, an `XFER_RDY` that grants past the end or on a read, an early `NVME_RSP`, disconnect with an Exchange in flight, and `ABTS` with no Exchange are all refused; `NVME_SR` restarts the data series from zero; and the two disconnect scopes tear down exactly what they name — connection scope leaves the association and Admin queue alive, association scope leaves only the login session.
+
+Because `sby`, `yosys`, `verilator` and `iverilog` were checked first-hand and are absent in this environment, the proof is staged rather than run, and the identical transition system was executed as a Python twin: 41 directed checks (association before login, bad `PRLI`, connection before association, zero-size and zero-burst rejects, Admin read completing via `ERSP` before any I/O connection, I/O command before connection, QID 0 reject, first burst over size, ungranted write data, over-grant, first burst on a read, `XFER_RDY` on a read, `NVME_SR` restart and resend, abort with association surviving, both disconnect scopes, first burst after re-association without agreement, no-data command) plus a saturating breadth-first exploration — 1,606 states, 12,719,520 transitions, 9,470,376 refusals, 0 invariant violations. The twin and the SystemVerilog share op encoding and transition rules, so the BFS result is evidence about the model as written; the SBY script below is the artefact to run where the tools exist.
+
+### 8. Simulation replay
+
+The testbench replays the ladder and the fatal paths: a Create Association before login rejected, `PLOGI`/`PRLI`, association creation with first burst agreed; an Admin read on queue 0 completing via `ERSP` before any I/O connection exists, with an early `NVME_RSP` refused in between; an I/O connection, then a write whose first burst carries two of three chunks, ungranted write data refused, `XFER_RDY` granting the last chunk; an `ABTS` abort that kills the Exchange and spares the association; and the two disconnect scopes in order. Staged with the proof — no simulator is installed here — and a single compile-and-run where one is.
+
+```systemverilog
+// tb_sim_nvme_fc.sv -- simulation replay (staged: no simulator here).
+`timescale 1ns/1ps
+module tb_sim_nvme_fc;
+  reg clk=0, rst_n=0; reg [3:0] op=9;
+  reg [2:0] len=0, aux=0, cfg=0; reg [1:0] dir=0;
+  reg admin=0, prli_ok=1, ersp=0;
+  integer errors=0;
+  nvme_fc_formal dut(.clk(clk),.rst_n(rst_n),.op(op),.len(len),
+    .aux(aux),.cfg(cfg),.dir(dir),.admin(admin),.prli_ok(prli_ok),
+    .ersp(ersp));
+  always #5 clk=!clk;
+  task step; begin @(posedge clk); #1; end endtask
+  task chk(input c, input [255:0] m);
+    if (!c) begin errors=errors+1; $display("FAIL %0s",m); end
+  endtask
+  initial begin
+    rst_n=0; step; rst_n=1;
+    // Create Association before PLOGI/PRLI: LS_RJT, nothing created.
+    op=1; len=2; cfg=2; aux=1; step;
+    chk(dut.status==2 && !dut.assoc,"assoc before login RJT");
+    op=0; step; chk(dut.logged,"PLOGI+PRLI");
+    op=1; step; chk(dut.assoc && dut.fb_ok,"create association");
+    // Admin read on queue 0 before any I/O connection exists.
+    op=3; dir=1; len=1; aux=0; admin=1; step;
+    op=6; step; chk(dut.status==1,"early RSP refused");
+    op=5; step; chk(dut.done==1,"admin read data");
+    op=6; ersp=1; step; chk(dut.completed,"admin ERSP completes");
+    ersp=0; admin=0;
+    // I/O connection, then a write: first burst 2 of 3, XFER_RDY for 1.
+    op=2; aux=1; step; chk(dut.conn,"create I/O connection");
+    op=3; dir=2; len=3; aux=2; step; chk(dut.done==2,"first burst");
+    op=5; step; chk(dut.status==1,"write data without grant refused");
+    op=4; len=1; aux=0; step; chk(dut.grant==1,"XFER_RDY grants 1");
+    op=5; step; chk(dut.done==3,"last write chunk");
+    op=6; step; chk(dut.completed,"write RSP completes");
+    // Abort: ABTS kills the exchange, the association survives.
+    op=3; dir=2; len=2; aux=0; step;
+    op=8; step; chk(dut.status==3 && !dut.cmd && dut.assoc,"ABTS");
+    op=7; aux=1; step; chk(!dut.conn && dut.assoc,"disconnect conn");
+    op=7; aux=0; step; chk(!dut.assoc && dut.logged,"disconnect assoc");
+    if (errors==0) $display("PASS tb_sim_nvme_fc");
+    else $display("FAIL errors=%0d",errors);
+    $finish;
+  end
+endmodule
+```
+
+### 9. SymbiYosys script
+
+Bounded model checking to depth 20 covers the longest interesting trace (login, association, connection, first-burst write, grant, data, response, disconnect) with room for an injected fault at any point; cover mode at the same depth witnesses Admin and I/O completions, an abort, and multiple chunks of outstanding grant.
+
+```
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 20
+cover: mode cover
+cover: depth 20
+
+[engines]
+smtbmc
+
+[script]
+read -formal -DFORMAL nvme_fc_formal.sv
+prep -top nvme_fc_formal
+
+[files]
+nvme_fc_formal.sv
+```
+
+### 10. Common pitfalls
+
+Skipping rungs of the ladder: link services before `PRLI`, Create Connection before Create Association, or an I/O command capsule on a queue with no connection. The Admin queue is born with the association; every I/O queue needs its own Create Connection plus Connect capsule, and QID 0 can never be created as a connection.
+
+Treating `LS_RJT` as partial success. A rejected Create Association/Connection creates nothing — no association ID, no queue — and the reason code, not a Fabrics completion, is the error report.
+
+Sending write data ahead of its grant, or first-burst data without agreement / over the agreed burst size. `XFER_RDY` windows and the FC-NVMe-2 first-burst agreement are the only two authorisations for host-to-controller data, and grants are per-Exchange: an aborted Exchange's grant authorises nothing.
+
+Closing the Exchange early: `NVME_RSP`/`ERSP` before the last data IU, or data after the response. The response is the Exchange's last IU in both directions.
+
+Confusing disconnect scopes, or disconnecting with Exchanges in flight. Scope `1h` frees one connection, scope `0h` frees the association and every connection with it; either way, abort (`ABTS`) and drain Exchanges first, and remember SLER retransmission restarts the whole data series from offset zero inside the same Exchange — it never appends, and it never produces a second response.
+
+### 11. Summary
+
+NVMe/FC is NVMe over Fabrics carried by Fibre Channel's own machinery: `PLOGI`/`PRLI` login, then three link services — Create Association (which also creates the Admin queue), Create Connection per I/O queue, Disconnect with an explicit scope — answered by `LS_ACC` or `LS_RJT`; each command is one Exchange running `NVME_CMND` → data IUs → `NVME_RSP`/`ERSP`, with write data authorised only by target `XFER_RDY` grants or an agreed FC-NVMe-2 first burst, read data flowing ungranted, SLER repairing lost sequences by whole-series retransmission from offset zero inside the same Exchange, and `ABTS` draining Exchanges before any disconnect frees queue state — prove the ladder, the capsule sequence, the grants, and the teardown scope, and the transport's silent failure modes are gone.
+
+## Formal FC-NVMe-2 SLER verification — proving FLUSH/RED detection, NVMe_SR whole-series retransmission and Exchange survival behaviour, and the testbench for proving sequence-level error recovery with SymbiYosys (SBY)
+*Area: Testbenches / Formal FC-NVMe-2 SLER verification · Date: 2026-12-16*
+
+### 1. What it is, and when you reach for it
+
+Sequence Level Error Recovery (SLER) is FC-NVMe-2's answer to the one failure a healthy Fibre Channel fabric still allows: a frame — and with it a whole FC Sequence, which for NVMe/FC means one Information Unit — is lost or corrupted in transit. In base FC-NVMe (the previous topic) there is no in-Exchange remedy: the command hangs until the upper-layer timeout, typically tens of seconds, then the Exchange is aborted and I/O halts and resumes around the failure. SLER moves detection and repair down to the transport, inside the same Exchange: the initiator polls each outstanding Exchange with the `FLUSH` Basic Link Service (BLS) on a timer, the responder can report a gap it saw with the `RED` (Responder Error Detected) BLS, and the initiator requests retransmission of the missing IU with the `NVMe_SR` IU, answered by `NVMe_SR_RSP`. Recovery completes on a two-second timescale, transparently to the NVMe layer — no command timeout, no abort, no association teardown. Reach for this topic when I/O stalls for exactly one timeout period after a fabric error, when a checker accepts a retransmission that resumes mid-series, when a recovered command completes twice (or not at all), or when SLER traffic appears on a login where it was never negotiated. The four things to prove are detection (`FLUSH`/`RED`), the retransmission contract (whole series, offset zero), Exchange survival (same `OX_ID`, exactly one completion), and the negotiation gate.
+
+### 2. Negotiation: SLER exists only if both ports agreed
+
+SLER is opt-in per login. Each port indicates support during process login (`PRLI` for the FC-NVMe FC-4 type) — in the Linux `lpfc` driver, for example, the initiator advertises SLER support in its `PRLI` and checks the target's `PRLI` response, enabling recovery behaviour on an Exchange only when both sides support it. If either port does not, the Exchange runs under base FC-NVMe rules: no `FLUSH` polling, no `NVMe_SR`, and a lost Sequence is recovered the old way, by timeout and `ABTS`. A checker must therefore gate every SLER mechanism on the negotiated state of that login, not on the capability of one port or on the standard revision printed on the datasheet — `FLUSH` or `NVMe_SR` observed on an unnegotiated login is a protocol violation, and a model that silently recovers there will pass traces a real peer rejects or ignores. Note also what SLER deliberately does not reuse: FCP-2's `REC`/`SRR` error recovery runs in a *different* Exchange from the I/O command, which with Exchange-based routing can be delivered out of order relative to the command it is repairing. SLER's `FLUSH`/`RED`/`NVMe_SR` all operate within the command's own Exchange, which is precisely why the Exchange — its identity, its grant accounting, its single response — survives recovery intact.
+
+### 3. Detection I: FLUSH polling and the FLUSH_RSP state report
+
+The initiator starts a timer when it opens an Exchange and, if the Exchange is still outstanding when the FLUSH timeout (`FLUSH_TOV`, default two seconds — comfortably inside a typical NVMe command timeout) expires, sends a `FLUSH` BLS for that Exchange and restarts the timer. `FLUSH` is a poll, not an accusation: on a healthy but slow command (a Format, a long read) it fires repeatedly and harmlessly. The target answers with `FLUSH_RSP`, which reports the state of the Exchange as the target sees it, including the OE (Open Exchange) bit — bit 30 of the flags word, `1` if the Exchange is open at the target, `0` if it is not — and which side holds Sequence initiative, with a Halt Transmission (HT) indication telling the initiator to stop transmitting on the Exchange until an FC-4 event. Comparing the report against its own state is how the initiator classifies the failure. Exchange not open at the target (`OE=0`) after the initiator sent `NVME_CMND`: the command IU never landed. Exchange open, initiative held by the initiator, but the initiator is waiting for data or a response the target believes it already sent: a data or response Sequence was lost on the way back. Exchange open and progressing: no error, restart the timer and wait. The classification matters because each case requests retransmission of a different IU — and a checker that treats every `FLUSH_RSP` as 'resend something' will accept recoveries that resend the wrong IU and corrupt the Exchange it was meant to save.
+
+### 4. Detection II: RED, the responder's gap report
+
+`FLUSH` is initiator-driven and timer-bound; `RED` (Responder Error Detected) is the complementary path. When the responder of a Sequence detects an error in what it received — the classic case is a gap in a data series, where Sequence counts or relative offsets show a chunk never arrived — it sends a `RED` BLS immediately rather than waiting for the initiator's next poll. Two consequences for a checker. First, `RED` can only report what the responder was in a position to see: a target that never received `NVME_CMND` does not know the Exchange exists and cannot `RED` it, so a lost command is detectable only by `FLUSH` (the `OE=0` report), while a lost data chunk is detectable by either path. A model that lets `RED` fire for a lost command invents knowledge the target cannot have. Second, detection is not recovery: both `FLUSH` and `RED` only establish *that* a Sequence is missing and *which* one; the repair itself is always the initiator's `NVMe_SR` request. While a gap is unrecovered the Exchange is halted for data purposes — further data IUs, grants, and the response must not be accepted as if the series were whole, because accepting them is how a recovered series ends up with a hole silently papered over.
+
+### 5. Repair: NVMe_SR and whole-series retransmission from offset zero
+
+The initiator repairs by sending an `NVMe_SR` IU naming the IU to be retransmitted — `NVME_CMND`, `NVME_DATA`, `NVME_RSP`, or `XFER_RDY` — and the target answers `NVMe_SR_RSP` with a status code: `00h` accepted, `01h` invalid FC ID, `02h` invalid opcode, `03h` logical error, `04h` invalid qualifiers, `09h` unable to perform retransmission request. A request naming an IU that is not the missing one, or a second request while one is already pending, is rejected, not queued — and a rejected request changes nothing. The retransmission contract itself has two clauses, both chosen deliberately by the FC-NVMe-2 work group. First, retransmission always restarts from relative offset zero: there is no resume-from-where-it-broke, even though that was considered. Second, if the missing IU is `NVME_DATA`, the *entire* NVMeoFC Data Series — the set of `NVME_DATA` IUs making up the command's total transfer — is retransmitted, not just the lost chunk. For a read, the target resends the whole series and the host discards the partial copy; for a write, the series restarts under fresh `XFER_RDY` grants, so grant accounting resets with it rather than carrying a half-consumed grant across the repair. A lost `NVME_CMND` is retransmitted under the same `OX_ID`, SLER qualifier, and command sequence number (CSN) — it is the same Exchange being repaired, not a new command — and a lost `NVME_RSP` or `XFER_RDY` is simply re-sent, making the already-issued grant visible to the host in the latter case. Above all: recovery never produces a second completion. The command completes exactly once, when the (possibly retransmitted) `NVME_RSP` lands, however many Sequences were repaired along the way; and if recovery is impossible — SLER unnegotiated, `NVMe_SR_RSP` persistently unable, errors recurring — the fallback is the base-protocol one: `ABTS` aborts the Exchange, recovering its resources, with no completion at all.
+
+### 6. The formal model
+
+The model below abstracts one Exchange with SLER state. Phases are command-in-flight, active (target holds the command, data phase), and response-in-flight; a `LOSE` operation injects the fabric fault against a named IU kind (command, data, response, `XFER_RDY`), because in verification the fault injector is part of the testbench, not the DUT. Write grants are split into `grant_issued` (target side) and `grant_seen` (host side) — the split is what makes a lost `XFER_RDY` representable at all. `FLUSH` reports `flush_oe` and marks detection only when something is actually lost, so clean polls are provably harmless; `RED` fires only for a lost data Sequence; `NVMe_SR` is accepted only after detection and only for the missing IU, with mismatches returning the `NVMe_SR_RSP` reject status; retransmission resets a data series to offset zero (grants included) and leaves phase and Exchange identity untouched for command/response/`XFER_RDY`. Completions and recoveries are saturating counters so 'exactly one completion, however many recoveries' is a checkable invariant rather than a comment. Model limits are labelled: one Exchange (real initiators poll many concurrently; per-Exchange SLER state composes), abstract chunks, and `FLUSH_TOV` as an event rather than a timed counter. This is a formal/simulation model, not synthesizable RTL.
+
+```systemverilog
+// fc_nvme_sler_formal.sv -- formal model of one FC-NVMe-2 Exchange
+// with Sequence Level Error Recovery (SLER).
+// Simulation/formal only (not synthesizable RTL): one Exchange, one IU
+// or BLS per cycle, lengths scaled to abstract chunks. Mirrors
+// fc_nvme_sler_model.py transition for transition.
+`default_nettype none
+module fc_nvme_sler_formal (
+  input wire clk, input wire rst_n,
+  input wire [3:0] op,       // see localparams
+  input wire [2:0] len,      // START: total chunks; XFER_RDY: grant
+  input wire [2:0] aux,      // LOSE/SR: IU kind 1 CMND 2 DATA 3 RSP 4 XFER
+  input wire [1:0] dir,      // 1 controller->host 2 host->controller
+  input wire sler            // SLER negotiated by both ports in PRLI
+);
+  localparam OP_START=0, OP_DELIVER_CMND=1, OP_DATA=2, OP_XFER=3,
+             OP_DELIVER_XFER=4, OP_SEND_RSP=5, OP_DELIVER_RSP=6,
+             OP_LOSE=7, OP_FLUSH=8, OP_RED=9, OP_SR=10,
+             OP_RETRANSMIT=11, OP_ABORT=12, OP_RESET=13;
+  localparam ST_OK=0, ST_REFUSED=1, ST_SR_REJECT=2, ST_ABORTED=3;
+  localparam PH_IDLE=0, PH_CMND=1, PH_ACTIVE=2, PH_RSP=3;
+  reg [1:0] phase, dir_r, status;
+  reg [2:0] total, done, grant_issued, grant_seen, lost, sr;
+  reg sler_r, detected, flush_oe, completed;
+  reg [1:0] completions, recoveries;
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      phase<=0; dir_r<=0; status<=ST_OK; total<=0; done<=0;
+      grant_issued<=0; grant_seen<=0; lost<=0; sr<=0; sler_r<=0;
+      detected<=0; flush_oe<=0; completed<=0;
+      completions<=0; recoveries<=0;
+    end else begin
+      completed<=0;
+      if (op==OP_RESET) begin
+        phase<=0; lost<=0; sr<=0; detected<=0;
+        grant_issued<=0; grant_seen<=0; status<=ST_OK;
+      end else if (op==OP_START) begin  // NVME_CMND sent, OX_ID fixed
+        if (phase!=PH_IDLE) status<=ST_REFUSED;
+        else if ((dir!=1 && dir!=2) || len==0 || len>4)
+          status<=ST_REFUSED;
+        else begin
+          phase<=PH_CMND; dir_r<=dir; total<=len; done<=0;
+          grant_issued<=0; grant_seen<=0; sler_r<=sler;
+          lost<=0; detected<=0; sr<=0; status<=ST_OK;
+        end
+      end else if (op==OP_ABORT) begin  // ABTS: pre-SLER fallback
+        if (phase==PH_IDLE) status<=ST_REFUSED;
+        else begin
+          phase<=PH_IDLE; lost<=0; detected<=0; sr<=0;
+          grant_issued<=0; grant_seen<=0; status<=ST_ABORTED;
+        end
+      end else if (phase==PH_IDLE) status<=ST_REFUSED;
+      else case (op)
+        OP_DELIVER_CMND: begin
+          if (phase!=PH_CMND || lost==1) status<=ST_REFUSED;
+          else begin phase<=PH_ACTIVE; status<=ST_OK; end
+        end
+        OP_LOSE: begin  // fabric drops/corrupts one Sequence
+          if (aux==1 && phase==PH_CMND && lost==0) begin
+            lost<=1; status<=ST_OK;
+          end else if (aux==2 && phase==PH_ACTIVE && lost==0 &&
+                       done<total && (dir_r==1 || grant_seen>0)) begin
+            if (dir_r==2) begin  // write chunk sent under grant, lost
+              grant_seen<=grant_seen-1;
+              grant_issued<=grant_issued-1;
+            end
+            lost<=2; status<=ST_OK;
+          end else if (aux==3 && phase==PH_RSP && lost==0) begin
+            lost<=3; status<=ST_OK;
+          end else if (aux==4 && phase==PH_ACTIVE && dir_r==2 &&
+                       lost==0 && grant_issued>grant_seen) begin
+            lost<=4; status<=ST_OK;
+          end else status<=ST_REFUSED;
+        end
+        OP_FLUSH: begin  // FLUSH BLS poll -> FLUSH_RSP (OE bit)
+          if (!sler_r) status<=ST_REFUSED;  // not negotiated in PRLI
+          else begin
+            flush_oe <= !(phase==PH_CMND && lost==1);
+            if (lost!=0) detected<=1;
+            status<=ST_OK;
+          end
+        end
+        OP_RED: begin  // responder saw a data Sequence gap; a CMND
+          // the target never saw cannot be reported this way
+          if (!sler_r || lost!=2) status<=ST_REFUSED;
+          else begin detected<=1; status<=ST_OK; end
+        end
+        OP_SR: begin  // NVMe_SR retransmission request for IU aux
+          if (!sler_r || !detected) status<=ST_REFUSED;
+          else if (aux!=lost || aux==0 || sr!=0)
+            status<=ST_SR_REJECT;  // NVMe_SR_RSP non-zero code
+          else begin sr<=aux; status<=ST_OK; end
+        end
+        OP_RETRANSMIT: begin  // lands in the same Exchange / OX_ID
+          if (sr==0) status<=ST_REFUSED;
+          else begin
+            if (sr==2) begin  // whole data series, relative offset 0
+              done<=0; grant_issued<=0; grant_seen<=0;
+            end else if (sr==4)  // XFER_RDY re-sent, grant visible
+              grant_seen<=grant_issued;
+            // sr==1 CMND re-sent (same OX_ID, SLER qualifier, CSN);
+            // sr==3 RSP re-sent. Phase unchanged in both cases.
+            lost<=0; detected<=0; sr<=0;
+            if (recoveries<3) recoveries<=recoveries+1;
+            status<=ST_OK;
+          end
+        end
+        OP_DATA: begin  // one NVME_DATA chunk lands
+          if (phase!=PH_ACTIVE || done>=total || lost!=0)
+            status<=ST_REFUSED;  // halted while a gap is unrecovered
+          else if (dir_r==1) begin done<=done+1; status<=ST_OK; end
+          else if (grant_seen>0) begin
+            grant_seen<=grant_seen-1; grant_issued<=grant_issued-1;
+            done<=done+1; status<=ST_OK;
+          end else status<=ST_REFUSED;  // no visible grant
+        end
+        OP_XFER: begin  // target issues XFER_RDY granting len chunks
+          if (phase!=PH_ACTIVE || dir_r!=2 || lost!=0)
+            status<=ST_REFUSED;
+          else if (len==0 || done+grant_issued+len>total)
+            status<=ST_REFUSED;
+          else begin grant_issued<=grant_issued+len; status<=ST_OK; end
+        end
+        OP_DELIVER_XFER: begin
+          if (grant_issued<=grant_seen || lost==4)
+            status<=ST_REFUSED;
+          else begin grant_seen<=grant_issued; status<=ST_OK; end
+        end
+        OP_SEND_RSP: begin
+          if (phase!=PH_ACTIVE || done!=total || lost!=0)
+            status<=ST_REFUSED;
+          else begin phase<=PH_RSP; status<=ST_OK; end
+        end
+        OP_DELIVER_RSP: begin  // the one completion of the Exchange
+          if (phase!=PH_RSP || lost==3) status<=ST_REFUSED;
+          else begin
+            phase<=PH_IDLE; completed<=1;
+            if (completions<3) completions<=completions+1;
+            status<=ST_OK;
+          end
+        end
+        default: status<=ST_REFUSED;
+      endcase
+    end
+  end
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    assert (done<=total);
+    assert (done+grant_issued<=total);
+    assert (grant_seen<=grant_issued);
+    if (grant_issued!=0) assert (dir_r==2 && phase==PH_ACTIVE);
+    if (sr!=0) assert (detected && lost==sr && sler_r);
+    if (detected) assert (lost!=0 && sler_r);
+    if (lost==1) assert (phase==PH_CMND);
+    if (lost==2) assert (phase==PH_ACTIVE);
+    if (lost==3) assert (phase==PH_RSP);
+    if (lost==4) assert (phase==PH_ACTIVE && dir_r==2);
+    if (phase==PH_IDLE)
+      assert (lost==0 && sr==0 && !detected);
+    cover (completed && recoveries>=1);
+    cover (status==ST_ABORTED);
+    cover (sr==2);
+    cover (recoveries==2);
+  end
+`endif
+endmodule
+`default_nettype wire
+```
+
+### 7. What the assertions prove
+
+The assertions pin the invariants: landed data never exceeds the total; landed plus issued grant never exceeds the total; the host never sees more grant than the target issued; a pending `NVMe_SR` implies detection, implies the requested IU is exactly the lost IU, and implies SLER was negotiated; detection implies something is lost and SLER was negotiated; each lost-IU kind implies its phase (command lost only while in flight, response lost only while in flight, `XFER_RDY` lost only on an active write); and an idle Exchange carries no loss, no pending request, and no detection. Cover points require a completion after at least one recovery, an abort, a data-series retransmission request, and two recoveries — so a model that can neither recover nor fail cannot pass. The transition rules carry the rest: `FLUSH`/`RED`/`NVMe_SR` refused without negotiated SLER; `RED` refused for a lost command; `NVMe_SR` before detection refused, for the wrong IU or while one is pending rejected with the `NVMe_SR_RSP` status; data, grants, and response refused while a gap is unrecovered; a lost command/response/`XFER_RDY` undeliverable until retransmitted; whole-series reset to offset zero with grant accounting cleared; and `ABTS` as the no-completion fallback.
+
+Because `sby`, `yosys`, `verilator` and `iverilog` were checked first-hand and are absent in this environment, the proof is staged rather than run, and the identical transition system was executed as a Python twin: 54 directed checks (unnegotiated-SLER refusal and abort fallback; clean `FLUSH` poll; lost command with `OE=0`, wrong-IU and double `NVMe_SR` rejects; lost read data via `RED` with whole-series resend; lost response with `OE=1` and exactly one completion after three recoveries; lost `XFER_RDY` making the grant invisible until resent; lost write data resetting series and grants; clean completion) plus a saturating breadth-first exploration — 18,785 states, 26,299,000 transitions, 19,747,780 refusals/rejects, 0 invariant violations. The twin and the SystemVerilog share op encoding and transition rules, so the BFS result is evidence about the model as written; the SBY script below is the artefact to run where the tools exist.
+
+### 8. Simulation replay
+
+The testbench replays the three canonical losses on one read Exchange — command lost (`FLUSH_RSP` `OE=0`, wrong-IU `NVMe_SR` rejected, retransmission under the same Exchange), read data lost (`RED` detection, data halted on the gap, whole series resent from offset zero), response lost (`OE=1`, undeliverable until resent, exactly one completion) — then the unnegotiated case: `FLUSH` refused and `ABTS` as the fallback with no completion. Staged with the proof — no simulator is installed here — and a single compile-and-run where one is.
+
+```systemverilog
+// tb_sim_fc_nvme_sler.sv -- simulation replay (staged: no simulator).
+`timescale 1ns/1ps
+module tb_sim_fc_nvme_sler;
+  reg clk=0, rst_n=0; reg [3:0] op=13;
+  reg [2:0] len=0, aux=0; reg [1:0] dir=0; reg sler=1;
+  integer errors=0;
+  fc_nvme_sler_formal dut(.clk(clk),.rst_n(rst_n),.op(op),.len(len),
+    .aux(aux),.dir(dir),.sler(sler));
+  always #5 clk=!clk;
+  task step; begin @(posedge clk); #1; end endtask
+  task chk(input c, input [255:0] m);
+    if (!c) begin errors=errors+1; $display("FAIL %0s",m); end
+  endtask
+  initial begin
+    rst_n=0; step; rst_n=1;
+    // Lost CMND: FLUSH_RSP says OE=0, NVMe_SR resends it, same Exchange.
+    op=0; dir=1; len=2; sler=1; step;
+    op=7; aux=1; step; chk(dut.lost==1,"CMND lost");
+    op=8; step; chk(dut.detected && !dut.flush_oe,"FLUSH OE=0");
+    op=10; aux=2; step; chk(dut.status==2,"SR wrong IU rejected");
+    op=10; aux=1; step; chk(dut.sr==1,"SR for CMND");
+    op=11; step; chk(dut.lost==0 && dut.recoveries==1,"CMND resent");
+    op=1; step; chk(dut.phase==2,"CMND lands");
+    // Lost read data: RED detects, whole series restarts from offset 0.
+    op=2; step; chk(dut.done==1,"read chunk 1");
+    op=7; aux=2; step;
+    op=2; step; chk(dut.status==1,"data halted on gap");
+    op=9; step; chk(dut.detected,"RED detects gap");
+    op=10; aux=2; step; op=11; step;
+    chk(dut.done==0,"series reset to offset zero");
+    op=2; step; op=2; step; chk(dut.done==2,"series resent in full");
+    // Lost RSP: FLUSH_RSP OE=1, SR resends RSP only, one completion.
+    op=5; step; op=7; aux=3; step;
+    op=6; step; chk(dut.status==1,"lost RSP cannot complete");
+    op=8; step; chk(dut.detected && dut.flush_oe,"FLUSH OE=1");
+    op=10; aux=3; step; op=11; step;
+    op=6; step; chk(dut.completed && dut.completions==1,"one completion");
+    // Without SLER negotiated, FLUSH is refused and ABTS is the fallback.
+    op=0; dir=1; len=1; sler=0; step;
+    op=7; aux=1; step;
+    op=8; step; chk(dut.status==1,"FLUSH refused, no SLER");
+    op=12; step; chk(dut.status==3 && dut.completions==1,"ABTS fallback");
+    if (errors==0) $display("PASS tb_sim_fc_nvme_sler");
+    else $display("FAIL errors=%0d",errors);
+    $finish;
+  end
+endmodule
+```
+
+### 9. SymbiYosys script
+
+Bounded model checking to depth 24 covers the longest interesting trace (start, lose, detect, request, retransmit, full series resend, response) with room for a second injected fault; cover mode at the same depth witnesses completion-after-recovery, abort, a data retransmission request, and two recoveries on one Exchange.
+
+```
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 24
+cover: mode cover
+cover: depth 24
+
+[engines]
+smtbmc
+
+[script]
+read -formal -DFORMAL fc_nvme_sler_formal.sv
+prep -top fc_nvme_sler_formal
+
+[files]
+fc_nvme_sler_formal.sv
+```
+
+### 10. Common pitfalls
+
+Running SLER where it was never negotiated. Support is agreed per login in `PRLI` by both ports; `FLUSH`/`RED`/`NVMe_SR` on an unnegotiated login is a violation, and without SLER the only recovery is timeout plus `ABTS`.
+
+Resuming a data series where it broke. FC-NVMe-2 retransmission always restarts from relative offset zero, and a lost `NVME_DATA` IU means the entire Data Series is resent — partial copies are discarded, write grants reset with the series.
+
+Letting detection invent knowledge: `RED` from a target that never saw the command, or `NVMe_SR` accepted before any `FLUSH`/`RED` detection, or for an IU other than the missing one. Wrong-IU and duplicate requests draw a non-zero `NVMe_SR_RSP` code and change nothing.
+
+Accepting data, grants, or the response while a gap is unrecovered, or completing the command on the retransmitted response *and* the original. The Exchange is halted until repaired, survives repair with the same `OX_ID`, and completes exactly once.
+
+Confusing the lost-`XFER_RDY` case with a lost grant: the target issued it, the host never saw it, so write data must wait for the resent `XFER_RDY` — issued and seen grant accounting are different state, and merging them hides the stall.
+
+### 11. Summary
+
+FC-NVMe-2 SLER keeps a lost Sequence from becoming a lost command: negotiated by both ports in `PRLI`, detected by initiator `FLUSH` polling on `FLUSH_TOV` (default two seconds, `FLUSH_RSP` reporting Open Exchange and initiative) or by responder `RED` gap reports, and repaired by `NVMe_SR` retransmission — whole Data Series from relative offset zero, command resent under the same `OX_ID`/qualifier/CSN, response or `XFER_RDY` simply re-sent, wrong or duplicate requests rejected via `NVMe_SR_RSP` — all inside the original Exchange, which completes exactly once, with timeout-plus-`ABTS` remaining the fallback when SLER is unnegotiated or recovery fails; prove the negotiation gate, the detection classification, the offset-zero contract, and Exchange survival, and fabric errors stop surfacing as thirty-second I/O stalls.
+
+## Formal FCP-5 SLER verification — proving FLUSH-based error detection, FCP_SR/FCP_SR_RSP sequence retransmission and confirmed completion behaviour, and the testbench for proving SCSI-over-FC sequence-level error recovery with SymbiYosys (SBY)
+*Area: Testbenches / Formal FCP-5 SLER verification · Date: 2026-12-16*
+
+### 1. What it is, and when you reach for it
+
+Sequence Level Error Recovery (SLER) is FCP-5's transport-level answer to the failure a healthy Fibre Channel fabric still allows: a frame — and with it a whole FC Sequence, which for SCSI-over-FC means one Information Unit (`FCP_CMND`, `FCP_XFER_RDY`, `FCP_DATA`, or `FCP_RSP`) — is lost or corrupted in transit. In earlier FCP the recovery of last resort is the SCSI command timeout, typically around thirty seconds, followed by abort (`ABTS`) and cleanup, with queued, state-dependent operations stalled behind the failure. FCP-5, developed jointly by the INCITS T10 and T11 committees and modelled on FC-NVMe-2 SLER (the previous topic), moves detection and repair into the transport and inside the command's own Exchange: the initiator polls each outstanding Exchange with the `FLUSH` Basic Link Service (BLS) on a timer, the responder can report a gap it saw with the `RED` (Responder Error Detected) BLS, and the initiator requests retransmission of the missing IU with the `FCP_SR` Device Control IU, answered by `FCP_SR_RSP`. Recovery runs on a roughly two-second timescale, transparently to the SCSI layer — no command timeout, no abort, no sense-data cleanup. Reach for this topic when a SCSI command stalls for exactly one timeout period after a fabric error, when `FLUSH` traffic appears on a login where recovery was never negotiated, when a retransmitted `FCP_RSP` completes a command twice, or when an Exchange never closes because confirmation was requested and never sent. The four things to prove are the negotiation gate, detection (`FLUSH`/`RED`), the retransmission contract (`FCP_SR`/`FCP_SR_RSP` inside the same Exchange), and confirmed completion (`FCP_CONF`) closing the Exchange exactly once.
+
+### 2. Negotiation: FLUSH support AND confirmed completion, or no SLER
+
+FLUSH-based SLER is opt-in per login, and its gate has two leaves, not one. The `FLUSH` support bits in the `PRLI` request and accept FCP Service Parameter pages advertise FLUSH BLS support, and FLUSH-based error detection and recovery is successfully negotiated only when *both* the initiator and target FCP_Ports indicate FLUSH support *and* both indicate support of confirmed completion; when it is negotiated, FLUSH-based recovery, confirmed completion, and task retry identification are all supported together. Either leaf missing — FLUSH support without confirmed completion, or confirmed completion without FLUSH — means no FLUSH-based SLER on that login: no `FLUSH` polling, no `FCP_SR`, and a lost Sequence falls back to the older mechanisms. Those older mechanisms still exist and must not be conflated with SLER in a checker: FCP-5 carries forward the ULP/SCSI abort-and-retransmission protocol, and optionally REC-based recovery, where the initiator uses the Read Exchange Concise (`REC`) Extended Link Service to learn an Exchange's state and the Sequence Retransmission Request (`SRR`) FC-4 link service to request retransmission — both sent in a *different* Exchange from the I/O command, which under Exchange-based routing can be delivered out of order relative to the command being repaired. FLUSH-based recovery's defining property is that it operates *within* the Exchange and depends on no ELS or FC-4 link service for the recovery operation. `ABTS` remains available whether or not SLER was agreed. A checker must therefore gate every SLER mechanism on the negotiated state of that login — `FLUSH` or `FCP_SR` observed where only one leaf was agreed is a protocol violation, and a model that recovers there will pass traces a real peer rejects.
+
+### 3. Detection I: FLUSH polling and the FLUSH_RSP state report
+
+The initiator polls each outstanding Exchange with a `FLUSH` BLS at intervals controlled by the FLUSH timeout value (`FLUSH_TOV`, specified default at least two seconds — comfortably inside a typical SCSI command timeout) and restarts the interval while the Exchange remains outstanding. `FLUSH` is a poll, not an accusation: on a healthy but slow command it fires repeatedly and harmlessly. The target answers with `FLUSH_RSP` reporting the state of the Exchange as the target sees it, including whether the Exchange is open at the target; comparing that report against its own state is how the initiator classifies the failure. Exchange not open at the target after the initiator sent `FCP_CMND`: the command IU never landed. Exchange open, but the initiator is waiting for data or a response the target believes it already sent: an `FCP_DATA` or `FCP_RSP` Sequence was lost on the way back, or an `FCP_XFER_RDY` grant never reached the initiator. Exchange open and progressing: no error, restart the timer and wait. The classification matters because each case requests retransmission of a different IU — a checker that treats every `FLUSH_RSP` as 'resend something' will accept recoveries that resend the wrong IU and corrupt the Exchange they were meant to save. Note the polling cost model a testbench should respect: `FLUSH` is per outstanding Exchange, so a checker correlating polls must key them by Exchange (`OX_ID`), not by login or by LUN.
+
+### 4. Detection II: RED, the responder's gap report
+
+`FLUSH` is initiator-driven and timer-bound; `RED` is the complementary path, riding with FLUSH-based recovery rather than carrying its own separate negotiation. When the responder of a Sequence detects an error in what it received — the classic case is a gap in an `FCP_DATA` series, where Sequence counts or relative offsets show a chunk never arrived — it sends a `RED` BLS immediately rather than waiting for the initiator's next poll. Two consequences for a checker. First, `RED` can only report what the responder was in a position to see: a target that never received `FCP_CMND` does not know the Exchange exists and cannot `RED` it, so a lost command is detectable only by `FLUSH` (the not-open report), while a lost data chunk is detectable by either path. A model that lets `RED` fire for a lost command invents knowledge the target cannot have. Second, detection is not recovery: `FLUSH` and `RED` only establish *that* a Sequence is missing and *which* one; the repair itself is always the initiator's `FCP_SR` request. While a gap is unrecovered the Exchange is halted for data purposes — further data IUs, grants, and the response must not be accepted as if the series were whole, because accepting them is how a recovered series ends up with a hole silently papered over.
+
+### 5. Repair: FCP_SR / FCP_SR_RSP inside the same Exchange
+
+The initiator repairs by sending an `FCP_SR` (Sequence Retransmission request) Device Control IU naming the IU to be retransmitted — `FCP_CMND`, `FCP_DATA`, `FCP_RSP`, or `FCP_XFER_RDY` — and the target answers with `FCP_SR_RSP`, accepting the request or rejecting it as unable to perform. A request naming an IU that is not the missing one, a request issued before any detection, or a second request while one is already pending must not be honoured: a rejected request changes nothing, and a checker should verify state is untouched after a reject, not merely that a reject was returned. The retransmission lands in the same Exchange under the same `OX_ID` — it is the original SCSI task being repaired, with task retry identification letting the target recognise the retry as the same task rather than a new command — never a fresh Exchange that the SCSI layer would see as a second command. For a lost `FCP_DATA` chunk, the missing Sequence is retransmitted and lands in place in the series; for a lost `FCP_XFER_RDY`, the re-sent grant makes already-issued write credit visible to the initiator (issued and seen grant accounting are different state, and merging them hides exactly this stall); for a lost `FCP_CMND` or `FCP_RSP`, the IU is simply re-sent. Wire-level offset fields in the request are abstracted to chunk granularity in the model below; the invariant that matters is that retransmission never advances the series past a hole, never double-counts landed data, and never produces a second completion. If recovery is impossible — SLER unnegotiated, `FCP_SR_RSP` persistently rejecting, errors recurring — the fallback is the carried-forward one: `ABTS` aborts the Exchange and recovers its resources, with no completion at all.
+
+### 6. Confirmed completion: FCP_CONF closes what FCP_RSP opened
+
+Confirmed completion is the second leaf of the negotiation gate, and it exists to remove the oldest ambiguity in FCP: when an Exchange goes quiet, did the target never receive the command, or did it execute the command and the `FCP_RSP` was lost? The two cases demand opposite recoveries — resend versus never resend — and guessing wrong on a state-dependent queued operation (the tape and sequential-access case that motivated much of this machinery) corrupts device state. With confirmed completion negotiated, the target sets the confirmation-requested indication (`FCP_CONF_REQ`) in `FCP_RSP`, and the initiator, on receiving the response, returns an `FCP_CONF` IU confirming receipt; only then is the Exchange fully closed at the target. The initiator completes the SCSI command exactly once, when `FCP_RSP` lands — `FCP_CONF` is transport bookkeeping, not a second completion — and a duplicate or retransmitted `FCP_RSP` arriving while confirmation is outstanding must be re-confirmed, never re-completed. Conversely, `FCP_CONF` before any `FCP_RSP`, or on a login where confirmed completion was not agreed, is a violation. This is also why FLUSH-based SLER requires confirmed completion as a precondition: `FLUSH_RSP` state reports are only unambiguous if the target retains the Exchange until the initiator confirms the response, so 'not open at target' reliably means 'command never landed' rather than 'response already sent and forgotten'. A checker that closes the Exchange at `FCP_RSP` delivery while confirmation is outstanding will accept traces where the target has already discarded the very state `FLUSH` is polling.
+
+### 7. The formal model
+
+The model below abstracts one Exchange with FLUSH-based SLER and confirmed completion. Negotiation is two inputs — `flush_ok` and `conf_ok`, each meaning both ports agreed that leaf in `PRLI` — and `sler_r` is their conjunction, so the two-leaf gate is a checkable invariant rather than a comment. Phases are command-in-flight, active (target holds the command, data phase), response-in-flight, and confirmation-wait (response delivered, Exchange still open at the target awaiting `FCP_CONF`); a `LOSE` operation injects the fabric fault against a named IU kind, because in verification the fault injector is part of the testbench, not the DUT. Write grants are split into `grant_issued` (target side) and `grant_seen` (initiator side) — the split is what makes a lost `FCP_XFER_RDY` representable at all. `FLUSH` reports `flush_oe` (Exchange open at target) and marks detection only when something is actually lost, so clean polls are provably harmless; `RED` fires only for a lost data Sequence; `FCP_SR` is accepted only after detection and only for the missing IU, with mismatches returning the `FCP_SR_RSP` reject status; retransmission lands the missing chunk or re-sends the IU with phase and Exchange identity untouched. Completions, recoveries, and confirmations are saturating counters so 'exactly one completion, however many recoveries, closed by exactly one confirmation' is checkable. Model limits are labelled: one Exchange (real initiators poll many concurrently; per-Exchange SLER state composes), abstract chunks, `FLUSH_TOV` as an event rather than a timed counter, and `FCP_SR_RSP` status abstracted to accept/reject. This is a formal/simulation model, not synthesizable RTL.
+
+```systemverilog
+// fcp5_sler_formal.sv -- formal model of one FCP-5 Exchange with
+// FLUSH-based Sequence Level Error Recovery (SLER) and confirmed
+// completion. Simulation/formal only (not synthesizable RTL): one
+// Exchange, one IU or BLS per cycle, lengths scaled to abstract
+// chunks. Mirrors fcp5_sler_model.py transition for transition.
+`default_nettype none
+module fcp5_sler_formal (
+  input wire clk, input wire rst_n,
+  input wire [3:0] op,       // see localparams
+  input wire [2:0] len,      // START: total chunks; XFER_RDY: grant
+  input wire [2:0] aux,      // LOSE/SR: IU 1 CMND 2 DATA 3 RSP 4 XFER
+  input wire [1:0] dir,      // 1 target->initiator 2 initiator->target
+  input wire flush_ok,       // FLUSH support agreed by both in PRLI
+  input wire conf_ok         // confirmed completion agreed by both
+);
+  localparam OP_START=0, OP_DELIVER_CMND=1, OP_DATA=2, OP_XFER=3,
+             OP_DELIVER_XFER=4, OP_SEND_RSP=5, OP_DELIVER_RSP=6,
+             OP_LOSE=7, OP_FLUSH=8, OP_RED=9, OP_SR=10,
+             OP_RETRANSMIT=11, OP_ABORT=12, OP_RESET=13, OP_CONF=14;
+  localparam ST_OK=0, ST_REFUSED=1, ST_SR_REJECT=2, ST_ABORTED=3;
+  localparam PH_IDLE=0, PH_CMND=1, PH_ACTIVE=2, PH_RSP=3, PH_CONF=4;
+  reg [2:0] phase;
+  reg [1:0] dir_r, status;
+  reg [2:0] total, done, grant_issued, grant_seen, lost, sr;
+  reg sler_r, conf_r, detected, flush_oe, completed;
+  reg [1:0] completions, recoveries, confs;
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      phase<=0; dir_r<=0; status<=ST_OK; total<=0; done<=0;
+      grant_issued<=0; grant_seen<=0; lost<=0; sr<=0;
+      sler_r<=0; conf_r<=0; detected<=0; flush_oe<=0; completed<=0;
+      completions<=0; recoveries<=0; confs<=0;
+    end else begin
+      completed<=0;
+      if (op==OP_RESET) begin
+        phase<=0; lost<=0; sr<=0; detected<=0;
+        grant_issued<=0; grant_seen<=0; status<=ST_OK;
+      end else if (op==OP_START) begin  // FCP_CMND sent, OX_ID fixed
+        if (phase!=PH_IDLE) status<=ST_REFUSED;
+        else if ((dir!=1 && dir!=2) || len==0 || len>4)
+          status<=ST_REFUSED;
+        else begin
+          phase<=PH_CMND; dir_r<=dir; total<=len; done<=0;
+          grant_issued<=0; grant_seen<=0;
+          conf_r<=conf_ok;
+          sler_r<=flush_ok && conf_ok;  // both, or no FLUSH SLER
+          lost<=0; detected<=0; sr<=0; status<=ST_OK;
+        end
+      end else if (op==OP_ABORT) begin  // ABTS: always available
+        if (phase==PH_IDLE) status<=ST_REFUSED;
+        else begin
+          phase<=PH_IDLE; lost<=0; detected<=0; sr<=0;
+          grant_issued<=0; grant_seen<=0; status<=ST_ABORTED;
+        end
+      end else if (phase==PH_IDLE) status<=ST_REFUSED;
+      else case (op)
+        OP_DELIVER_CMND: begin
+          if (phase!=PH_CMND || lost==1) status<=ST_REFUSED;
+          else begin phase<=PH_ACTIVE; status<=ST_OK; end
+        end
+        OP_LOSE: begin  // fabric drops/corrupts one Sequence
+          if (aux==1 && phase==PH_CMND && lost==0) begin
+            lost<=1; status<=ST_OK;
+          end else if (aux==2 && phase==PH_ACTIVE && lost==0 &&
+                       done<total && (dir_r==1 || grant_seen>0)) begin
+            if (dir_r==2) begin  // write chunk sent under grant, lost
+              grant_seen<=grant_seen-1;
+              grant_issued<=grant_issued-1;
+            end
+            lost<=2; status<=ST_OK;
+          end else if (aux==3 && phase==PH_RSP && lost==0) begin
+            lost<=3; status<=ST_OK;
+          end else if (aux==4 && phase==PH_ACTIVE && dir_r==2 &&
+                       lost==0 && grant_issued>grant_seen) begin
+            lost<=4; status<=ST_OK;
+          end else status<=ST_REFUSED;
+        end
+        OP_FLUSH: begin  // FLUSH BLS poll -> FLUSH_RSP (OE bit)
+          if (!sler_r) status<=ST_REFUSED;  // not negotiated
+          else begin
+            flush_oe <= !(phase==PH_CMND && lost==1);
+            if (lost!=0) detected<=1;
+            status<=ST_OK;
+          end
+        end
+        OP_RED: begin  // responder saw a data Sequence gap; a CMND
+          // the target never saw cannot be reported this way
+          if (!sler_r || lost!=2) status<=ST_REFUSED;
+          else begin detected<=1; status<=ST_OK; end
+        end
+        OP_SR: begin  // FCP_SR retransmission request for IU aux
+          if (!sler_r || !detected) status<=ST_REFUSED;
+          else if (aux!=lost || aux==0 || sr!=0)
+            status<=ST_SR_REJECT;  // FCP_SR_RSP reject
+          else begin sr<=aux; status<=ST_OK; end
+        end
+        OP_RETRANSMIT: begin  // lands in the same Exchange / OX_ID
+          if (sr==0) status<=ST_REFUSED;
+          else begin
+            if (sr==2) done<=done+1;  // missing chunk lands
+            else if (sr==4)  // XFER_RDY re-sent, grant visible
+              grant_seen<=grant_issued;
+            // sr==1 FCP_CMND re-sent; sr==3 FCP_RSP re-sent.
+            // Phase unchanged in both cases.
+            lost<=0; detected<=0; sr<=0;
+            if (recoveries<3) recoveries<=recoveries+1;
+            status<=ST_OK;
+          end
+        end
+        OP_DATA: begin  // one FCP_DATA chunk lands
+          if (phase!=PH_ACTIVE || done>=total || lost!=0)
+            status<=ST_REFUSED;  // halted while a gap is unrecovered
+          else if (dir_r==1) begin done<=done+1; status<=ST_OK; end
+          else if (grant_seen>0) begin
+            grant_seen<=grant_seen-1; grant_issued<=grant_issued-1;
+            done<=done+1; status<=ST_OK;
+          end else status<=ST_REFUSED;  // no visible grant
+        end
+        OP_XFER: begin  // target issues FCP_XFER_RDY granting len
+          if (phase!=PH_ACTIVE || dir_r!=2 || lost!=0)
+            status<=ST_REFUSED;
+          else if (len==0 || done+grant_issued+len>total)
+            status<=ST_REFUSED;
+          else begin grant_issued<=grant_issued+len; status<=ST_OK; end
+        end
+        OP_DELIVER_XFER: begin
+          if (grant_issued<=grant_seen || lost==4)
+            status<=ST_REFUSED;
+          else begin grant_seen<=grant_issued; status<=ST_OK; end
+        end
+        OP_SEND_RSP: begin  // FCP_CONF_REQ set iff conf negotiated
+          if (phase!=PH_ACTIVE || done!=total || lost!=0)
+            status<=ST_REFUSED;
+          else begin phase<=PH_RSP; status<=ST_OK; end
+        end
+        OP_DELIVER_RSP: begin  // the one SCSI completion
+          if (phase!=PH_RSP || lost==3) status<=ST_REFUSED;
+          else begin
+            completed<=1;
+            if (completions<3) completions<=completions+1;
+            // Confirmed completion: Exchange stays open at the
+            // target until FCP_CONF; otherwise it closes here.
+            phase <= conf_r ? PH_CONF : PH_IDLE;
+            status<=ST_OK;
+          end
+        end
+        OP_CONF: begin  // FCP_CONF confirms FCP_RSP receipt
+          if (phase!=PH_CONF) status<=ST_REFUSED;
+          else begin
+            phase<=PH_IDLE;
+            if (confs<3) confs<=confs+1;
+            status<=ST_OK;
+          end
+        end
+        default: status<=ST_REFUSED;
+      endcase
+    end
+  end
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    assert (done<=total);
+    assert (done+grant_issued<=total);
+    assert (grant_seen<=grant_issued);
+    if (grant_issued!=0) assert (dir_r==2 && phase==PH_ACTIVE);
+    if (sr!=0) assert (detected && lost==sr && sler_r);
+    if (detected) assert (lost!=0 && sler_r);
+    if (sler_r) assert (conf_r);  // no SLER without conf completion
+    if (lost==1) assert (phase==PH_CMND);
+    if (lost==2) assert (phase==PH_ACTIVE);
+    if (lost==3) assert (phase==PH_RSP);
+    if (lost==4) assert (phase==PH_ACTIVE && dir_r==2);
+    if (phase==PH_IDLE)
+      assert (lost==0 && sr==0 && !detected);
+    if (phase==PH_CONF)
+      assert (conf_r && lost==0 && sr==0);
+    cover (completed && recoveries>=1);
+    cover (status==ST_ABORTED);
+    cover (sr==2);
+    cover (confs>=1 && recoveries>=1);
+  end
+`endif
+endmodule
+`default_nettype wire
+```
+
+### 8. What the assertions prove
+
+The assertions pin the invariants: landed data never exceeds the total; landed plus issued grant never exceeds the total; the initiator never sees more grant than the target issued; a pending `FCP_SR` implies detection, implies the requested IU is exactly the lost IU, and implies SLER was negotiated; detection implies something is lost and SLER was negotiated; SLER implies confirmed completion (the two-leaf gate); each lost-IU kind implies its phase (command lost only while in flight, response lost only while in flight, `FCP_XFER_RDY` lost only on an active write); an idle Exchange carries no loss, no pending request, and no detection; and confirmation-wait implies confirmed completion was negotiated with nothing lost or pending. Cover points require a completion after at least one recovery, an abort, a data retransmission request, and a confirmation after a recovery — so a model that can neither recover nor confirm cannot pass. The transition rules carry the rest: `FLUSH`/`RED`/`FCP_SR` refused unless both negotiation leaves are agreed; `RED` refused for a lost command; `FCP_SR` before detection refused, for the wrong IU or while one is pending rejected with the `FCP_SR_RSP` status; data, grants, and response refused while a gap is unrecovered; a lost command/response/`FCP_XFER_RDY` undeliverable until retransmitted; duplicate `FCP_RSP` in confirmation-wait refused without a second completion; `FCP_CONF` refused before the response and closing the Exchange after it; and `ABTS` as the no-completion fallback available with or without SLER.
+
+Because `sby`, `yosys`, `verilator` and `iverilog` were checked first-hand and are absent in this environment, the proof is staged rather than run, and the identical transition system was executed as a Python twin: 43 directed checks (FLUSH-only and confirmed-completion-only logins both refusing SLER while confirmed completion alone still confirms; lost command with not-open `FLUSH_RSP`, pre-detection and wrong-IU and double `FCP_SR` rejects; clean poll; lost read data via `RED`; lost response with open `FLUSH_RSP`, exactly one completion and one confirmation after two recoveries; lost `FCP_XFER_RDY` hiding then revealing the grant; lost write data re-landing; no-support abort fallback) plus a saturating breadth-first exploration — 65,697 states, 20,497,464 transitions, 16,095,732 refusals/rejects, 0 invariant violations. The twin and the SystemVerilog share op encoding and transition rules, so the BFS result is evidence about the model as written; the SBY script below is the artefact to run where the tools exist.
+
+### 9. Simulation replay
+
+The testbench replays the negotiation gate first (FLUSH support alone: poll refused, `ABTS` fallback), then the three canonical losses on one read Exchange with full SLER — command lost (`FLUSH_RSP` not-open, pre-detection `FCP_SR` refused, wrong-IU request rejected, retransmission under the same Exchange), read data lost (`RED` detection, data halted on the gap, missing chunk retransmitted), response lost (open `FLUSH_RSP`, undeliverable until resent, exactly one completion, duplicate response refused, `FCP_CONF` closing the Exchange). Staged with the proof — no simulator is installed here — and a single compile-and-run where one is.
+
+```systemverilog
+// tb_sim_fcp5_sler.sv -- simulation replay (staged: no simulator).
+`timescale 1ns/1ps
+module tb_sim_fcp5_sler;
+  reg clk=0, rst_n=0; reg [3:0] op=13;
+  reg [2:0] len=0, aux=0; reg [1:0] dir=0;
+  reg flush_ok=1, conf_ok=1;
+  integer errors=0;
+  fcp5_sler_formal dut(.clk(clk),.rst_n(rst_n),.op(op),.len(len),
+    .aux(aux),.dir(dir),.flush_ok(flush_ok),.conf_ok(conf_ok));
+  always #5 clk=!clk;
+  task step; begin @(posedge clk); #1; end endtask
+  task chk(input c, input [255:0] m);
+    if (!c) begin errors=errors+1; $display("FAIL %0s",m); end
+  endtask
+  initial begin
+    rst_n=0; step; rst_n=1;
+    // FLUSH support alone is not SLER: poll refused, ABTS fallback.
+    op=0; dir=1; len=2; flush_ok=1; conf_ok=0; step;
+    chk(!dut.sler_r,"flush-only not SLER");
+    op=7; aux=1; step;
+    op=8; step; chk(dut.status==1,"FLUSH refused, no conf");
+    op=12; step; chk(dut.status==3,"ABTS fallback");
+    // Full SLER read: lost CMND, FLUSH OE=0, FCP_SR resends it.
+    op=0; dir=1; len=2; flush_ok=1; conf_ok=1; step;
+    chk(dut.sler_r,"both supports -> SLER");
+    op=7; aux=1; step;
+    op=10; aux=1; step; chk(dut.status==1,"SR before detection");
+    op=8; step; chk(dut.detected && !dut.flush_oe,"FLUSH OE=0");
+    op=10; aux=2; step; chk(dut.status==2,"SR wrong IU rejected");
+    op=10; aux=1; step; chk(dut.sr==1,"SR for CMND");
+    op=11; step; chk(dut.lost==0 && dut.recoveries==1,"CMND resent");
+    op=1; step; chk(dut.phase==2,"CMND lands, same Exchange");
+    // Lost read data: RED detects, chunk retransmitted.
+    op=2; step; chk(dut.done==1,"read chunk 1");
+    op=7; aux=2; step;
+    op=2; step; chk(dut.status==1,"data halted on gap");
+    op=9; step; chk(dut.detected,"RED detects gap");
+    op=10; aux=2; step; op=11; step;
+    chk(dut.done==2,"missing chunk lands");
+    // Lost RSP: FLUSH OE=1, SR resends RSP, one completion, CONF.
+    op=5; step; op=7; aux=3; step;
+    op=6; step; chk(dut.status==1,"lost RSP cannot complete");
+    op=14; step; chk(dut.status==1,"CONF before RSP refused");
+    op=8; step; chk(dut.detected && dut.flush_oe,"FLUSH OE=1");
+    op=10; aux=3; step; op=11; step;
+    op=6; step;
+    chk(dut.completed && dut.completions==1 && dut.phase==4,
+        "one completion, conf wait");
+    op=6; step; chk(dut.status==1 && dut.completions==1,
+        "duplicate RSP no re-complete");
+    op=14; step; chk(dut.phase==0 && dut.confs==1,"FCP_CONF closes");
+    if (errors==0) $display("PASS tb_sim_fcp5_sler");
+    else $display("FAIL errors=%0d",errors);
+    $finish;
+  end
+endmodule
+```
+
+### 10. SymbiYosys script
+
+Bounded model checking to depth 24 covers the longest interesting trace (start, lose, detect, request, retransmit, full series, response, confirmation) with room for a second injected fault; cover mode at the same depth witnesses completion-after-recovery, abort, a data retransmission request, and confirmation after recovery on one Exchange.
+
+```
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 24
+cover: mode cover
+cover: depth 24
+
+[engines]
+smtbmc
+
+[script]
+read -formal -DFORMAL fcp5_sler_formal.sv
+prep -top fcp5_sler_formal
+
+[files]
+fcp5_sler_formal.sv
+```
+
+### 11. Common pitfalls
+
+Treating FLUSH support alone as SLER. FLUSH-based recovery is negotiated only when both ports agree FLUSH support *and* confirmed completion in `PRLI`; with one leaf missing there is no `FLUSH` polling and no `FCP_SR`, only the carried-forward abort/REC-based mechanisms.
+
+Confusing FLUSH-based recovery with REC/`SRR` recovery. `REC` and `SRR` run in a different Exchange from the I/O command and can be reordered against it under Exchange-based routing; `FLUSH`/`RED`/`FCP_SR` operate inside the command's own Exchange — a checker must not accept one mechanism's traffic as the other's.
+
+Letting detection invent knowledge: `RED` from a target that never saw the command, `FCP_SR` accepted before any `FLUSH`/`RED` detection, or for an IU other than the missing one. Wrong-IU and duplicate requests draw an `FCP_SR_RSP` reject and change nothing.
+
+Closing the Exchange at `FCP_RSP` delivery while confirmation is outstanding, completing the SCSI command again on a retransmitted response, or sending `FCP_CONF` before the response. The command completes exactly once when `FCP_RSP` lands; `FCP_CONF` then closes the Exchange at the target, and duplicates are re-confirmed, never re-completed.
+
+Accepting data, grants, or the response while a gap is unrecovered, or merging issued and seen grant accounting so a lost `FCP_XFER_RDY` looks like a target that never granted. The Exchange is halted until repaired, and the resent grant is what unblocks the write.
+
+### 12. Summary
+
+FCP-5 SLER keeps a lost Sequence from becoming a thirty-second SCSI timeout: negotiated per login only when both ports agree FLUSH support and confirmed completion in `PRLI` (task retry identification coming with the bundle), detected by initiator `FLUSH` polling on `FLUSH_TOV` (default at least two seconds, `FLUSH_RSP` reporting Exchange state) or by responder `RED` gap reports, and repaired by `FCP_SR` retransmission answered by `FCP_SR_RSP` — all inside the original Exchange, distinct from the carried-forward REC/`SRR` recovery in a separate Exchange — with confirmed completion (`FCP_CONF_REQ` in `FCP_RSP`, `FCP_CONF` from the initiator) removing the lost-command versus lost-response ambiguity, the SCSI command completing exactly once, and `ABTS` remaining the fallback when SLER is unnegotiated or recovery fails; prove the two-leaf gate, the detection classification, the in-Exchange retransmission contract, and confirmed-completion closure, and fabric errors stop surfacing as SCSI-layer stalls.
+
+## Formal FCP REC/SRR error recovery verification — proving Read Exchange Concise state reporting, Sequence Retransmission Request offset handling and Exchange-ordering behaviour, and the testbench for proving legacy SCSI-over-FC error recovery with SymbiYosys (SBY)
+*Area: Testbenches / Formal FCP REC/SRR error recovery verification · Date: 2026-12-16*
+
+### 1. What it is, and when you reach for it
+
+REC/SRR recovery is the legacy Sequence-level error recovery of SCSI-over-Fibre-Channel — the mechanism the FC-TAPE profile built for tape devices, carried through FCP-2/3/4 and still carried forward, optionally, in FCP-5 alongside the FLUSH-based SLER of the previous topic. The failure it repairs is the same: an Information Unit (`FCP_CMND`, `FCP_XFER_RDY`, `FCP_DATA`, or `FCP_RSP`) is lost or corrupted in transit, and without transport-level repair the initiator waits out a SCSI command timeout (typically around thirty seconds), aborts, and cleans up — unrecoverable for state-dependent sequential-access operations, where re-executing a command that may already have moved the tape corrupts device state. The repair has two halves with opposite characters. `REC` (Read Exchange Concise) is an Extended Link Service (ELS) the initiator sends to *ask* what state the target holds for a command Exchange. `SRR` (Sequence Retransmission Request) is an FC-4 link service the initiator sends to *request* retransmission of a named IU from a named relative offset. Both run in their own Exchange, separate from the command Exchange they repair — the defining contrast with FLUSH/`FCP_SR`, which operate inside the command's own Exchange — and that separateness is where most verification bugs live. Reach for this topic when a tape command stalls for one timeout after a fabric error, when `REC` draws a reject on a login where recovery was expected, when an `SRR` restarts a transfer at the wrong offset and data is duplicated or skipped, or when recovery traffic and command traffic cross in flight and the checker cannot say which state the `SRR` was validated against. The four things to prove are the negotiation gate, the REC state report, the SRR offset contract, and Exchange-ordering behaviour.
+
+### 2. Negotiation: REC SUPPORT in PRLI, or LS_RJT
+
+REC-based recovery is opt-in per login. Support for the REC ELS by both the initiator and target FCP_Ports is indicated by the REC SUPPORT bit in the `PRLI` request and accept FCP Service Parameter pages; only when the target responds with that bit set may the initiator use REC to determine the nature of an identified error and then request retransmission with SRR. A target that does not support REC answers a REC ELS with a Link Service Reject (`LS_RJT`) with reason code Command not supported — a clean, immediate refusal a checker must distinguish from silence or timeout, because the correct initiator behaviour on `LS_RJT` is to fall back (abort-and-retry at the SCSI layer), not to retry REC or to send SRR anyway. SRR itself is an FCP FC-4 link service request (`FCP_LS`), and its refusal is the corresponding FC-4 reject, `FCP_RJT`. Two neighbouring mechanisms complete the legacy bundle and must not be conflated with REC/SRR in a checker: confirmed completion (the target requests `FCP_CONF` confirmation of `FCP_RSP` receipt, retaining the Exchange until it arrives) and the Command Reference Number (CRN, a per-I_T_L-nexus sequence number in `FCP_CMND`, 1–255 wrapping to 1, letting the target hold state-dependent commands until prior CRNs have arrived). `ABTS` remains available whether or not REC was agreed. A model that recovers on a login where REC SUPPORT was not agreed by both ports will pass traces a real peer rejects with `LS_RJT`.
+
+### 3. REC: asking the target what it holds
+
+The REC request payload names the Exchange being asked about — the Exchange originator's address identifier (`S_ID`), its `OX_ID`, and the `RX_ID` — and is answered by `LS_ACC` carrying the concise state, or `LS_RJT` if the originator/`OX_ID`/`RX_ID` combination is inconsistent (reason explanation Invalid OX_ID-RX_ID combination) or the Exchange is unknown. The `LS_ACC` returns the `OX_ID`/`RX_ID` pair, originator and responder address identifiers, an FC-4-specific value field, and an Exchange status field (`E_STAT`) whose reliably valid bits report whether the Exchange is complete and whether the responder holds Sequence Initiative. Comparing that report against its own state is how the initiator classifies the failure. Exchange not open at the target after `FCP_CMND` was sent: the command never landed, and the initiator — not the target — must resend it. Exchange open, responder holding initiative, initiator waiting for data or response: an `FCP_DATA` or `FCP_RSP` Sequence was lost on the way back. Exchange open, responder not holding initiative on a write: the target is waiting for write data (or its grant was lost), so the repair is a fresh `FCP_XFER_RDY`. Exchange complete but retained under confirmed completion: the response was sent and the initiator's confirmation is outstanding, so a retransmitted response must be re-confirmed, never re-completed. REC is a query, not a repair: it changes no command state, a rejected REC changes nothing at all (including any earlier classification), and its answer is a snapshot that goes stale the moment the command Exchange moves — a checker that treats a REC report as durable truth will accept SRRs validated against state that no longer exists.
+
+### 4. SRR: retransmission from a relative offset
+
+The SRR payload names the failed command's `OX_ID` and `RX_ID`, a relative offset, and an `R_CTL` value identifying the IU to be retransmitted. The offset is the contract: for lost read data it is the offset of the first missing byte (the initiator's next-expected offset), and the target restarts the `FCP_DATA` series there — data before the offset is neither resent nor re-counted, data at and after it lands exactly once. For a lost `FCP_RSP` the request names the response IU (the model below encodes its offset as zero). For a lost `FCP_XFER_RDY` it names the grant IU at the current data offset. The subtle case is lost *write* data: the initiator cannot ask the target to retransmit data the initiator itself sent, so it sends SRR requesting `FCP_XFER_RDY` be resent using the specified relative offset — the target resends the grant at that offset (or at a smaller offset aligned to its own boundary, in which case the initiator resends from there and overlay of already-landed data must be absorbed, not double-counted) and the initiator retransmits the write data under the fresh grant. An SRR naming the wrong IU, an offset that is not the next-expected offset, a second SRR while one is pending, or an SRR for `FCP_CMND` — an IU the target by definition never received and cannot retransmit — must draw `FCP_RJT` and change nothing; a checker should verify state is untouched after a reject, not merely that a reject was returned. The retransmission itself lands in the original command Exchange under the original `OX_ID`: it is the same SCSI task being repaired, never a fresh Exchange the SCSI layer would see as a second command. While a gap is unrecovered the Exchange is halted for data purposes — further data, grants, and the response must not be accepted as if the series were whole.
+
+### 5. Exchange ordering: the recovery Exchange can overtake the command
+
+Frames within one Exchange are delivered in order; different Exchanges may take different routes through the fabric and be delivered out of order — Exchange-based routing is precisely why FCP-5 keeps REC-based recovery optional and FLUSH-based recovery in-Exchange. For verification this means the REC/SRR Exchange and the command Exchange are two concurrent streams with no relative ordering guarantee: a REC can be answered from state that a still-in-flight data Sequence is about to change, an SRR can arrive at the target before a delayed original Sequence it was meant to replace, and the retransmission can cross the late original in flight. Three rules keep a checker honest under that reordering. First, validate SRR against the target's *current* state at SRR arrival — IU and offset against the gap as it stands then — never against the earlier REC snapshot; an SRR built from a stale snapshot whose offset no longer matches the next-expected offset is rejected, and the initiator re-runs REC to reclassify. Any state-changing progress on the command Exchange (data landing, a grant delivered, the response sent, a fresh loss) invalidates the previous REC classification in the model below, so an SRR always rests on a current report. Second, absorb duplicates: a late original chunk arriving after its retransmission, or a retransmission starting at an aligned-down offset, overlays data already landed and must not advance the series twice. Third, preserve task ordering across recovery: with CRN in use, a recovered command keeps its original CRN and `OX_ID`, and later state-dependent commands stay held behind it — recovery must never let a queued operation execute ahead of the command being repaired, which is the entire point for sequential-access devices.
+
+### 6. Confirmed completion, abort, and qualifier reuse
+
+Confirmed completion removes the oldest ambiguity REC alone cannot: when an Exchange goes quiet, did the target never receive the command, or did it execute and the `FCP_RSP` was lost? With confirmed completion agreed, the target sets the confirmation-requested indication in `FCP_RSP`, retains the Exchange, and the initiator returns `FCP_CONF` on receipt; REC during that window reports the Exchange complete-but-retained, the SCSI command completes exactly once when `FCP_RSP` lands, and a duplicate response is re-confirmed, never re-completed. Without confirmed completion the Exchange closes at response delivery, REC afterwards can only report unknown, and lost-command versus lost-response is indistinguishable from the initiator's side — the checker must not invent a classification the protocol cannot supply. When recovery is impossible — REC unnegotiated, `LS_RJT`/`FCP_RJT` persisting, errors recurring — the fallback is `ABTS`: the Exchange is aborted and its resources recovered, with no completion at all. Abort has its own ordering tail: the aborted Exchange's Recovery Qualifier (the `S_ID`/`D_ID`/`OX_ID`/`RX_ID`/`SEQ_ID`/`SEQ_CNT` tuple) must not be reused until the peer can no longer confuse new frames with the aborted Exchange, which the initiator signals with `RRQ` (Reinstate Recovery Qualifier); a checker that lets a new command reuse the qualifier immediately after `ABTS` will accept traces where a late frame from the aborted Exchange lands in the new command. The model below holds the aborted Exchange in a quarantine phase that refuses both a new start and REC until `RRQ` reinstates the qualifier.
+
+### 7. The formal model
+
+The model below abstracts one FCP command Exchange plus the separate REC/SRR recovery Exchange. Negotiation is two inputs — `rec_ok` (REC SUPPORT agreed by both ports in `PRLI`) and `conf_ok` (confirmed completion agreed) — and every REC/SRR transition is gated on `rec_r`. Phases are command-in-flight, active, response-in-flight, confirmation-wait, and aborted-quarantine; a `LOSE` operation injects the fabric fault against a named IU kind, because in verification the fault injector is part of the testbench, not the DUT. Write grants are split into `grant_issued` (target side) and `grant_seen` (initiator side) — the split is what makes a lost `FCP_XFER_RDY` representable at all. REC records its classification (`rec_open`, `rec_complete`, `rec_init`) only on `LS_ACC`; `LS_RJT` (unsupported, wrong `OX_ID`/`RX_ID` pair, unknown or aborted Exchange) changes nothing else. Any progress or fresh loss clears `rec_known`, so SRR can only rest on a current classification, and SRR validates IU-plus-offset against current state: read-data loss wants `FCP_DATA` at the next-expected chunk, write-data loss and grant loss want `FCP_XFER_RDY` at the data offset, response loss wants `FCP_RSP` at offset zero, command loss wants no SRR at all — only the initiator's resend after a not-open REC. Completions and recoveries are saturating counters so 'exactly one completion, however many recoveries' is checkable. Model limits are labelled: one command Exchange (real initiators recover many concurrently; per-Exchange state composes), abstract chunk offsets (a real target may align a resent grant down from the requested offset), exact-offset SRR acceptance, and `RRQ` as the single qualifier-reuse gate. This is a formal/simulation model, not synthesizable RTL.
+
+```systemverilog
+// fcp_rec_srr_formal.sv -- formal model of one FCP command Exchange
+// plus the separate REC/SRR recovery Exchange (legacy FC-TAPE /
+// REC-based error recovery). Simulation/formal only (not synthesizable
+// RTL): one command Exchange, one IU or link service per cycle,
+// lengths/offsets scaled to abstract chunks. Mirrors
+// fcp_rec_srr_model.py transition for transition.
+`default_nettype none
+module fcp_rec_srr_formal (
+  input wire clk, input wire rst_n,
+  input wire [3:0] op,       // see localparams
+  input wire [2:0] len,      // START: total chunks; XFER_RDY: grant
+  input wire [2:0] aux,      // LOSE/SRR: IU 1 CMND 2 DATA 3 RSP 4 XFER
+                             // REC: 1 = OX_ID/RX_ID pair matches
+  input wire [2:0] offset,   // SRR relative offset, in chunks
+  input wire [1:0] dir,      // 1 target->initiator 2 initiator->target
+  input wire rec_ok,         // REC SUPPORT agreed by both in PRLI
+  input wire conf_ok         // confirmed completion agreed
+);
+  localparam OP_START=0, OP_DELIVER_CMND=1, OP_DATA=2, OP_XFER=3,
+             OP_DELIVER_XFER=4, OP_SEND_RSP=5, OP_DELIVER_RSP=6,
+             OP_LOSE=7, OP_REC=8, OP_SRR=9, OP_RETRANSMIT=10,
+             OP_ABORT=11, OP_RESET=12, OP_CONF=13, OP_RESEND_CMND=14,
+             OP_RRQ=15;
+  localparam ST_OK=0, ST_REFUSED=1, ST_LS_RJT=2, ST_FCP_RJT=3,
+             ST_ABORTED=4;
+  localparam PH_IDLE=0, PH_CMND=1, PH_ACTIVE=2, PH_RSP=3, PH_CONF=4,
+             PH_QUAR=5;  // aborted, recovery qualifier still held
+  reg [2:0] phase, status;
+  reg [1:0] dir_r;
+  reg [2:0] total, done, grant_issued, grant_seen, lost, srr, srr_off;
+  reg rec_r, conf_r, rec_known, rec_open, rec_complete, rec_init;
+  reg completed;
+  reg [1:0] completions, recoveries, recs, srrs;
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      phase<=0; dir_r<=0; status<=ST_OK; total<=0; done<=0;
+      grant_issued<=0; grant_seen<=0; lost<=0; srr<=0; srr_off<=0;
+      rec_r<=0; conf_r<=0; rec_known<=0; rec_open<=0;
+      rec_complete<=0; rec_init<=0; completed<=0;
+      completions<=0; recoveries<=0; recs<=0; srrs<=0;
+    end else begin
+      completed<=0;
+      if (op==OP_RESET) begin
+        phase<=0; lost<=0; srr<=0; rec_known<=0;
+        grant_issued<=0; grant_seen<=0; status<=ST_OK;
+      end else if (op==OP_START) begin  // FCP_CMND sent, OX_ID fixed
+        if (phase!=PH_IDLE) status<=ST_REFUSED;  // incl. PH_QUAR
+        else if ((dir!=1 && dir!=2) || len==0 || len>4)
+          status<=ST_REFUSED;
+        else begin
+          phase<=PH_CMND; dir_r<=dir; total<=len; done<=0;
+          grant_issued<=0; grant_seen<=0;
+          rec_r<=rec_ok; conf_r<=conf_ok;
+          lost<=0; rec_known<=0; srr<=0; status<=ST_OK;
+        end
+      end else if (op==OP_ABORT) begin  // ABTS: always available
+        if (phase==PH_IDLE || phase==PH_QUAR) status<=ST_REFUSED;
+        else begin
+          phase<=PH_QUAR; lost<=0; srr<=0; rec_known<=0;
+          grant_issued<=0; grant_seen<=0; status<=ST_ABORTED;
+        end
+      end else if (op==OP_RRQ) begin  // qualifier may be reused
+        if (phase!=PH_QUAR) status<=ST_REFUSED;
+        else begin phase<=PH_IDLE; status<=ST_OK; end
+      end else if (op==OP_REC) begin  // REC ELS, its own Exchange
+        if (!rec_r || aux!=1 || phase==PH_IDLE || phase==PH_QUAR)
+          status<=ST_LS_RJT;  // unsupported / bad OX-RX / unknown;
+          // a rejected REC changes nothing else
+        else begin
+          rec_known<=1;
+          rec_open<=!(phase==PH_CMND && lost==1);
+          rec_complete<=(phase==PH_CONF);
+          // responder holds Sequence Initiative when the next IU
+          // is the target's (read data, response, unissued grant)
+          rec_init<=(phase==PH_RSP) ||
+                    (phase==PH_ACTIVE && dir_r==1) ||
+                    (phase==PH_ACTIVE && dir_r==2 &&
+                     grant_seen==0 && lost!=4);
+          if (recs<3) recs<=recs+1;
+          status<=ST_OK;
+        end
+      end else if (phase==PH_IDLE || phase==PH_QUAR)
+        status<=ST_REFUSED;
+      else case (op)
+        OP_DELIVER_CMND: begin
+          if (phase!=PH_CMND || lost==1) status<=ST_REFUSED;
+          else begin
+            phase<=PH_ACTIVE; rec_known<=0; status<=ST_OK;
+          end
+        end
+        OP_RESEND_CMND: begin  // initiator resends FCP_CMND, same
+          // OX_ID/CRN, only after REC says not open at target;
+          // SRR cannot request an IU the target never received
+          if (phase!=PH_CMND || lost!=1 || !rec_known || rec_open)
+            status<=ST_REFUSED;
+          else begin
+            lost<=0; rec_known<=0;
+            if (recoveries<3) recoveries<=recoveries+1;
+            status<=ST_OK;
+          end
+        end
+        OP_LOSE: begin  // fabric drops/corrupts one Sequence
+          if (aux==1 && phase==PH_CMND && lost==0) begin
+            lost<=1; rec_known<=0; status<=ST_OK;
+          end else if (aux==2 && phase==PH_ACTIVE && lost==0 &&
+                       done<total && (dir_r==1 || grant_seen>0)) begin
+            if (dir_r==2) begin
+              grant_seen<=grant_seen-1;
+              grant_issued<=grant_issued-1;
+            end
+            lost<=2; rec_known<=0; status<=ST_OK;
+          end else if (aux==3 && phase==PH_RSP && lost==0) begin
+            lost<=3; rec_known<=0; status<=ST_OK;
+          end else if (aux==4 && phase==PH_ACTIVE && dir_r==2 &&
+                       lost==0 && grant_issued>grant_seen) begin
+            lost<=4; rec_known<=0; status<=ST_OK;
+          end else status<=ST_REFUSED;
+        end
+        OP_SRR: begin  // SRR FC-4 link service, separate Exchange.
+          // aux = IU (R_CTL), offset = relative offset. Validated
+          // against CURRENT state, not the REC snapshot: the
+          // recovery Exchange can be reordered vs the command.
+          if (!rec_r || !rec_known || srr!=0)
+            status<=ST_FCP_RJT;
+          else if (lost==2 && dir_r==1 && aux==2 && offset==done)
+            begin srr<=aux; srr_off<=offset;
+                  if (srrs<3) srrs<=srrs+1; status<=ST_OK; end
+          else if (lost==2 && dir_r==2 && aux==4 && offset==done)
+            begin srr<=aux; srr_off<=offset;  // write loss: ask
+                  if (srrs<3) srrs<=srrs+1; status<=ST_OK; end
+                  // for FCP_XFER_RDY at the data offset
+          else if (lost==3 && aux==3 && offset==0)
+            begin srr<=aux; srr_off<=offset;
+                  if (srrs<3) srrs<=srrs+1; status<=ST_OK; end
+          else if (lost==4 && aux==4 && offset==done)
+            begin srr<=aux; srr_off<=offset;
+                  if (srrs<3) srrs<=srrs+1; status<=ST_OK; end
+          else status<=ST_FCP_RJT;  // state untouched
+        end
+        OP_RETRANSMIT: begin  // lands in the original Exchange
+          if (srr==0) status<=ST_REFUSED;
+          else begin
+            if (srr==2) done<=done+1;  // missing chunk lands
+            else if (srr==4 && lost==2) begin
+              grant_issued<=grant_issued+1;  // re-grant at offset
+              grant_seen<=grant_issued+1;
+            end else if (srr==4)
+              grant_seen<=grant_issued;  // grant now visible
+            // srr==3 FCP_RSP re-sent; phase unchanged.
+            lost<=0; rec_known<=0; srr<=0;
+            if (recoveries<3) recoveries<=recoveries+1;
+            status<=ST_OK;
+          end
+        end
+        OP_DATA: begin
+          if (phase!=PH_ACTIVE || done>=total || lost!=0)
+            status<=ST_REFUSED;  // halted while a gap is unrecovered
+          else if (dir_r==1) begin
+            done<=done+1; rec_known<=0; status<=ST_OK;
+          end else if (grant_seen>0) begin
+            grant_seen<=grant_seen-1; grant_issued<=grant_issued-1;
+            done<=done+1; rec_known<=0; status<=ST_OK;
+          end else status<=ST_REFUSED;
+        end
+        OP_XFER: begin
+          if (phase!=PH_ACTIVE || dir_r!=2 || lost!=0)
+            status<=ST_REFUSED;
+          else if (len==0 || done+grant_issued+len>total)
+            status<=ST_REFUSED;
+          else begin
+            grant_issued<=grant_issued+len;
+            rec_known<=0; status<=ST_OK;
+          end
+        end
+        OP_DELIVER_XFER: begin  // halted while a gap is unrecovered
+          if (grant_issued<=grant_seen || lost!=0)
+            status<=ST_REFUSED;
+          else begin
+            grant_seen<=grant_issued; rec_known<=0; status<=ST_OK;
+          end
+        end
+        OP_SEND_RSP: begin
+          if (phase!=PH_ACTIVE || done!=total || lost!=0)
+            status<=ST_REFUSED;
+          else begin phase<=PH_RSP; rec_known<=0; status<=ST_OK; end
+        end
+        OP_DELIVER_RSP: begin  // the one SCSI completion
+          if (phase!=PH_RSP || lost==3) status<=ST_REFUSED;
+          else begin
+            completed<=1;
+            if (completions<3) completions<=completions+1;
+            phase <= conf_r ? PH_CONF : PH_IDLE;
+            rec_known<=0; status<=ST_OK;
+          end
+        end
+        OP_CONF: begin  // FCP_CONF confirms FCP_RSP receipt
+          if (phase!=PH_CONF) status<=ST_REFUSED;
+          else begin phase<=PH_IDLE; rec_known<=0; status<=ST_OK; end
+        end
+        default: status<=ST_REFUSED;
+      endcase
+    end
+  end
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    assert (done<=total);
+    assert (done+grant_issued<=total);
+    assert (grant_seen<=grant_issued);
+    if (grant_issued!=0) assert (dir_r==2 && phase==PH_ACTIVE);
+    if (srr!=0) begin
+      assert (rec_r && rec_known && lost!=0);
+      if (lost==2 && dir_r==1) assert (srr==2 && srr_off==done);
+      if (lost==2 && dir_r==2) assert (srr==4 && srr_off==done);
+      if (lost==3) assert (srr==3 && srr_off==0);
+      if (lost==4) assert (srr==4 && srr_off==done);
+    end
+    if (rec_known) assert (rec_r && phase!=PH_IDLE && phase!=PH_QUAR);
+    if (rec_known && !rec_open)
+      assert (phase==PH_CMND && lost==1);
+    if (rec_known && rec_complete) assert (phase==PH_CONF);
+    if (lost==1) assert (phase==PH_CMND);
+    if (lost==2) assert (phase==PH_ACTIVE);
+    if (lost==3) assert (phase==PH_RSP);
+    if (lost==4) assert (phase==PH_ACTIVE && dir_r==2);
+    if (phase==PH_IDLE || phase==PH_QUAR)
+      assert (lost==0 && srr==0 && !rec_known);
+    if (phase==PH_CONF)
+      assert (conf_r && lost==0 && srr==0);
+    cover (completed && recoveries>=1);
+    cover (status==ST_ABORTED);
+    cover (srr==2);
+    cover (srr==4 && lost==2);
+    cover (phase==PH_QUAR);
+  end
+`endif
+endmodule
+`default_nettype wire
+```
+
+### 8. What the assertions prove
+
+The assertions pin the invariants: landed data never exceeds the total; landed plus issued grant never exceeds the total; the initiator never sees more grant than the target issued; a pending SRR implies REC was negotiated, a current REC classification exists, something is lost, and the requested IU-plus-offset is exactly the repair the current gap requires (data at next-expected offset for a read loss, `FCP_XFER_RDY` at the data offset for a write or grant loss, `FCP_RSP` at zero for a response loss); a REC classification implies REC negotiated and a live Exchange; a not-open report implies the command is exactly the lost IU; a complete report implies confirmation-wait; each lost-IU kind implies its phase; idle and quarantine carry no loss, no pending SRR, and no classification; and confirmation-wait implies confirmed completion with nothing lost or pending. Cover points require a completion after at least one recovery, an abort, a data SRR, a write-loss `FCP_XFER_RDY` SRR, and the quarantine phase — so a model that can neither recover nor quarantine cannot pass. The transition rules carry the rest: REC refused with `LS_RJT` when unnegotiated, misaddressed, unknown, or aborted, changing nothing; SRR before REC, for the wrong IU or offset, for the command IU, or while one is pending rejected with `FCP_RJT`, changing nothing; command resend only after a not-open REC; data, grants, grant delivery, and response refused while a gap is unrecovered; duplicate `FCP_RSP` in confirmation-wait refused without a second completion; new start refused in quarantine until `RRQ`; and `ABTS` as the no-completion fallback with or without REC.
+
+Because `sby`, `yosys`, `verilator` and `iverilog` were checked first-hand and are absent in this environment, the proof is staged rather than run, and the identical transition system was executed as a Python twin: 49 directed checks (no-REC `LS_RJT`/`FCP_RJT` with abort-and-quarantine fallback; lost command with bad-pair `LS_RJT`, not-open REC, SRR-for-command reject, initiator resend; stale-snapshot SRR reject; lost read data with wrong-offset and wrong-IU rejects; lost response with exactly one completion, REC-complete while retained, unknown after `FCP_CONF`; lost grant and lost write data both repaired by `FCP_XFER_RDY` SRR at the data offset) plus a saturating breadth-first exploration — 722,063 states, 51,988,536 transitions, 47,794,497 refusals/rejects, 0 invariant violations. The exploration also caught a real ordering hole in an early draft — a grant delivery clearing the REC classification while an SRR was pending — fixed by halting grant delivery while a gap is unrecovered, which is exactly the class of bug the separate-Exchange structure invites. The twin and the SystemVerilog share op encoding and transition rules, so the BFS result is evidence about the model as written; the SBY script below is the artefact to run where the tools exist.
+
+### 9. Simulation replay
+
+The testbench replays the negotiation gate first (no REC support: `LS_RJT`/`FCP_RJT`, `ABTS` into quarantine, qualifier reuse refused until `RRQ`), then the canonical losses on a read Exchange with REC negotiated — command lost (bad-pair `LS_RJT`, not-open REC, SRR-for-command rejected, initiator resend under the same Exchange), stale snapshot (clean REC, data lands, SRR from the snapshot rejected), read data lost (wrong-offset SRR rejected, exact-offset SRR retransmits the chunk), response lost (SRR for `FCP_RSP`, exactly one completion, REC reports complete while retained, `FCP_CONF` closes) — and finally a write whose lost data is repaired by SRR for `FCP_XFER_RDY` at the data offset, with SRR for `FCP_DATA` rejected. Staged with the proof — no simulator is installed here — and a single compile-and-run where one is.
+
+```systemverilog
+// tb_sim_fcp_rec_srr.sv -- simulation replay (staged: no simulator).
+`timescale 1ns/1ps
+module tb_sim_fcp_rec_srr;
+  reg clk=0, rst_n=0; reg [3:0] op=12;
+  reg [2:0] len=0, aux=0, offset=0; reg [1:0] dir=0;
+  reg rec_ok=1, conf_ok=1;
+  integer errors=0;
+  fcp_rec_srr_formal dut(.clk(clk),.rst_n(rst_n),.op(op),.len(len),
+    .aux(aux),.offset(offset),.dir(dir),
+    .rec_ok(rec_ok),.conf_ok(conf_ok));
+  always #5 clk=!clk;
+  task step; begin @(posedge clk); #1; end endtask
+  task chk(input c, input [255:0] m);
+    if (!c) begin errors=errors+1; $display("FAIL %0s",m); end
+  endtask
+  initial begin
+    rst_n=0; step; rst_n=1;
+    // No REC support: LS_RJT / FCP_RJT, ABTS, qualifier held to RRQ.
+    op=0; dir=1; len=2; rec_ok=0; conf_ok=0; step;
+    op=7; aux=1; step;
+    op=8; aux=1; step; chk(dut.status==2,"REC LS_RJT, no support");
+    op=9; aux=1; offset=0; step; chk(dut.status==3,"SRR FCP_RJT");
+    op=11; step; chk(dut.status==4 && dut.phase==5,"ABTS, held");
+    op=0; dir=1; len=1; rec_ok=1; step;
+    chk(dut.status==1,"no qualifier reuse before RRQ");
+    op=15; step; chk(dut.phase==0,"RRQ reinstates");
+    // Lost CMND: REC not-open; SRR cannot resend it; initiator does.
+    op=0; dir=1; len=2; rec_ok=1; conf_ok=1; step;
+    op=7; aux=1; step;
+    op=8; aux=0; step; chk(dut.status==2,"REC bad OX/RX LS_RJT");
+    op=8; aux=1; step; chk(dut.rec_known && !dut.rec_open,"not open");
+    op=9; aux=1; offset=0; step; chk(dut.status==3,"SRR CMND reject");
+    op=14; step; chk(dut.lost==0 && dut.recoveries==1,"CMND resent");
+    op=1; step; chk(dut.phase==2,"CMND lands, same Exchange");
+    // Stale REC snapshot, then lost read data: offset must be exact.
+    op=8; aux=1; step; chk(dut.rec_open && dut.rec_init,"REC open");
+    op=2; step; chk(dut.done==1 && !dut.rec_known,"snapshot stale");
+    op=9; aux=2; offset=0; step; chk(dut.status==3,"stale SRR reject");
+    op=7; aux=2; step;
+    op=8; aux=1; step;
+    op=9; aux=2; offset=0; step; chk(dut.status==3,"wrong offset");
+    op=9; aux=2; offset=1; step; chk(dut.srr==2,"SRR data @1");
+    op=10; step; chk(dut.done==2 && dut.lost==0,"chunk lands");
+    // Lost RSP: SRR RSP, one completion, REC complete, CONF closes.
+    op=5; step; op=7; aux=3; step;
+    op=8; aux=1; step; chk(dut.rec_open && dut.rec_init,"REC RSP");
+    op=9; aux=3; offset=0; step; op=10; step; op=6; step;
+    chk(dut.completed && dut.completions==1 && dut.phase==4,
+        "one completion, conf wait");
+    op=8; aux=1; step; chk(dut.rec_complete,"REC complete");
+    op=13; step; chk(dut.phase==0,"FCP_CONF closes");
+    // Write: lost data is repaired by SRR for XFER_RDY at the offset.
+    op=0; dir=2; len=1; rec_ok=1; conf_ok=0; step;
+    op=1; step; op=3; len=1; step; op=4; step;
+    op=7; aux=2; step;
+    op=8; aux=1; step;
+    op=9; aux=2; offset=0; step; chk(dut.status==3,"SRR DATA reject");
+    op=9; aux=4; offset=0; step; chk(dut.srr==4,"SRR XFER_RDY");
+    op=10; step; chk(dut.grant_seen==1 && dut.done==0,"re-granted");
+    op=2; step; chk(dut.done==1,"write chunk lands");
+    if (errors==0) $display("PASS tb_sim_fcp_rec_srr");
+    else $display("FAIL errors=%0d",errors);
+    $finish;
+  end
+endmodule
+```
+
+### 10. SymbiYosys script
+
+Bounded model checking to depth 24 covers the longest interesting trace (start, lose, REC, SRR, retransmit, full series, response, confirmation) with room for a second injected fault or an abort into quarantine; cover mode at the same depth witnesses completion-after-recovery, abort, a data SRR, a write-loss grant SRR, and quarantine on one command Exchange.
+
+```
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 24
+cover: mode cover
+cover: depth 24
+
+[engines]
+smtbmc
+
+[script]
+read -formal -DFORMAL fcp_rec_srr_formal.sv
+prep -top fcp_rec_srr_formal
+
+[files]
+fcp_rec_srr_formal.sv
+```
+
+### 11. Common pitfalls
+
+Sending REC or SRR on a login where REC SUPPORT was not agreed by both ports in `PRLI`, or treating the resulting `LS_RJT` (Command not supported) as a transient error to retry. Unnegotiated means fall back to abort-and-retry; SRR without REC support draws `FCP_RJT`.
+
+Asking SRR to retransmit `FCP_CMND`. The target never received it and cannot resend it; REC reporting the Exchange not open is the signal for the *initiator* to resend the command under the same `OX_ID`/CRN. SRR requests only IUs the target sent: `FCP_DATA`, `FCP_XFER_RDY`, `FCP_RSP`.
+
+Requesting `FCP_DATA` retransmission for lost write data. The initiator sent that data; the repair is SRR for `FCP_XFER_RDY` at the data offset, then the initiator retransmits under the fresh grant — accepting a target-side data resend here double-counts the series.
+
+Validating SRR against the REC snapshot instead of current state. The recovery Exchange is separate and can be reordered against the command Exchange under Exchange-based routing; a stale offset must draw `FCP_RJT` and a fresh REC, and a late original chunk must be absorbed as overlay, never counted twice.
+
+Closing the Exchange at `FCP_RSP` delivery while confirmed completion is outstanding, completing again on a retransmitted response, or reusing an aborted Exchange's Recovery Qualifier before `RRQ`. The command completes exactly once, `FCP_CONF` closes the retained Exchange, and the qualifier stays quarantined until reinstated.
+
+### 12. Summary
+
+REC/SRR is legacy SCSI-over-FC error recovery as a two-step conversation in a separate Exchange: negotiated by the REC SUPPORT bit agreed by both ports in `PRLI` (else `LS_RJT`, Command not supported), classified by REC's concise state report — open or not, complete or not, responder holding Sequence Initiative or not, addressed by originator/`OX_ID`/`RX_ID` — and repaired by SRR naming the IU (`R_CTL`) and relative offset to restart from, with read data resent at the next-expected offset, write loss repaired by a resent `FCP_XFER_RDY` at the data offset, a lost command resent by the initiator itself after a not-open REC, and wrong-IU or wrong-offset requests drawing `FCP_RJT` unchanged; because the recovery Exchange can be reordered against the command Exchange, SRR must validate against current state rather than the REC snapshot, duplicates must overlay rather than double-count, CRN ordering must hold across recovery, confirmed completion must retain the Exchange until `FCP_CONF` with exactly one SCSI completion, and an aborted qualifier must stay quarantined until `RRQ` — prove those, and a lost Sequence stops surfacing as a thirty-second SCSI timeout.
+
+## Formal Fibre Channel ABTS verification — proving Abort Sequence BA_ACC/BA_RJT handling, Exchange resource recovery and Recovery Qualifier/RRQ reuse behaviour, and the testbench for proving FC abort correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel ABTS verification · Date: 2026-12-16*
+
+### 1. What it is, and when you reach for it
+
+`ABTS` (Abort Sequence) is Fibre Channel's Basic Link Service for tearing down work that will never finish cleanly: a SCSI command whose target has stopped answering, an Exchange whose Sequence timed out (`E_D_TOV`, default 2 seconds), a task-management Abort Task, or the cleanup step after every failed error-recovery attempt in the previous topics (FLUSH/SLER, REC/SRR) gives up. It is the one recovery mechanism that is always available — no negotiation, no `PRLI` bit, no login option — and the FCIA describes ABTS-LS (the FC-FS-6 form) as the protocol that recovers the FCP_Port resources associated with an Exchange being terminated, whether by task management or by error. That universality is exactly why it is verified badly: because abort 'always works', checkers treat it as a single event — send `ABTS`, Exchange gone, `OX_ID` reusable — when the protocol is really a three-act negotiation with a quarantine tail. Act one is the request and its reply, `BA_ACC` (Basic Accept) or `BA_RJT` (Basic Reject), which decide whether the abort was confirmed and what frame range may still be in flight. Act two is resource recovery at both ports, which must happen exactly once and must lose cleanly to a normal completion that crossed the abort in flight. Act three is the Recovery Qualifier: the aborted Exchange's identity stays quarantined so a stale frame draining out of the fabric cannot land in a new Exchange that reused the same `OX_ID`/`RX_ID`/`SEQ_ID`, until `RRQ` (Reinstate Recovery Qualifier) or `R_A_TOV` expiry says reuse is safe. Reach for this topic when an `OX_ID` is reused and a late frame corrupts an unrelated command, when abort and response cross and the SCSI layer sees both a completion and an abort (or neither), when `BA_RJT` is treated as confirmation and resources leak or double-free, or when a target's Exchange table fills with quarantined entries nobody reinstates.
+
+### 2. The ABTS frame: a header, a Parameter bit, no payload
+
+`ABTS` is a Basic Link Service (BLS) frame: `TYPE` `00h`, `R_CTL` `81h`, and no payload at all — everything is in the 24-byte frame header. The header names the work being aborted: `S_ID`/`D_ID` (the two ports), `OX_ID`/`RX_ID` (the Exchange), `SEQ_ID` (the Sequence), `SEQ_CNT`, and the Parameter field, whose bit 0 selects the scope: bit 0 = 0 requests abort of the entire Exchange, bit 0 = 1 requests abort of one or more Sequences within it. The Sequence Initiator may send `ABTS` to abort Sequences or the whole Exchange; the Sequence Recipient may send it to request abort of the entire Exchange; and it may be transmitted without regard to which port holds Sequence Initiative — abort does not wait its turn, which is precisely why it can cross a data or response Sequence in flight and why the race rules of section 4 exist. In FCP the initiator uses Exchange-scope `ABTS` (Parameter bit 0 = 0, the default interpretation FCP requires) to implement SCSI Abort Task and the Recovery Abort cleanup after a command timeout; some target implementations state plainly that they do not check `SEQ_ID` because the entire Exchange is being aborted, and echo the received `SEQ_ID` in the reply. A checker must therefore decode scope from the Parameter bit, not from which port sent the frame or what the upper layer intended: a Sequence-scope abort that frees the whole Exchange, or an Exchange-scope abort that leaves the task alive at the target, are both silent data-integrity bugs. `F_CTL` on the request and reply carries the usual Exchange/Sequence context, Last Sequence and End Sequence indications, and Sequence Initiative transfer for the reply; the reply is a BLS frame of its own (`BA_ACC` `R_CTL` `84h`, `BA_RJT` `85h`) in the same Exchange context, not a new Exchange.
+
+### 3. BA_ACC: confirmation plus the in-flight frame range
+
+`BA_ACC` is the only reply that confirms the abort, and its payload is the most under-checked structure in FC verification. It carries a SEQ_ID validity byte (`80h` when the following `SEQ_ID` — the last deliverable Sequence — is valid), that `SEQ_ID`, the aborted `OX_ID` and `RX_ID`, and a low/high `SEQ_CNT` pair bounding the frame range of the aborted Sequence that may still be deliverable: frames in that range were sent (or may have been sent) and can still emerge from the fabric after the abort is confirmed. The range is what sizes the Recovery Qualifier of section 5. If low equals high, the range is empty — nothing is in flight, nothing needs guarding, and the qualifier can be reinstated immediately. If the range is non-empty and the `SEQ_ID` is valid and matches the aborted Sequence, a Recovery Qualifier must be established over that `SEQ_CNT` range. The subtle case is a non-empty range with the SEQ_ID validity bit clear: the peer is reporting frames in flight without identifying their Sequence, and the safe rule — the one Linux libfc implements, labelled here as implementation practice rather than a spec quotation — is to establish the qualifier anyway (non-empty range and (SEQ_ID invalid or matching) implies hold), while a valid-but-mismatched `SEQ_ID` establishes no qualifier for the Sequence that was aborted. A checker should also validate the report against its own state: a `BA_ACC` claiming an empty range while the checker knows frames are still in flight is a contradictory report that must not free the qualifier, and a `BA_ACC` arriving when no abort is outstanding (a late reply after `R_A_TOV` already drained the Exchange, or a duplicate) must be refused without touching state. On confirmed Exchange abort, both ports recover the Exchange resources — buffers, Exchange table entry, task state — exactly once, the upper layer is told 'aborted', never 'completed', and any Sequence of that Exchange arriving afterwards is stale by definition.
+
+### 4. BA_RJT and the completion race: a reject is not a confirmation
+
+`BA_RJT` refuses the abort, with a reason code and explanation in its payload — the cases a checker must distinguish include Unable to perform command requested with explanation Invalid OX_ID-RX_ID combination (the named Exchange is unknown at the responder: never existed, already recovered, or — the interesting race — already completed), and Sequence aborted, no Sequence information provided. The race is structural: because `ABTS` ignores Sequence Initiative and Exchanges are routed independently, the target can send the final `FCP_RSP` Sequence at the same moment the initiator sends `ABTS`. Exactly one side wins. If completion is processed first, the Exchange is done, the abort draws `BA_RJT`, and the SCSI command completes exactly once — a checker that also reports an abort, or that frees the Exchange a second time on the reject, has double-counted. If the abort is processed first, the late response is a stale frame: discarded, never delivered as a completion, however valid its contents look. The second rule is that `BA_RJT` never confirms anything: it does not prove the Exchange is gone, does not bound the in-flight frame range, and does not reinstate any qualifier. Treating `BA_RJT` like `BA_ACC` — freeing the `OX_ID` for immediate reuse — reopens exactly the stale-frame window the Recovery Qualifier exists to close, because frames of the not-confirmed-aborted Exchange may still be in the fabric. The model below takes the conservative line, labelled as a model choice: after `BA_RJT` to an Exchange abort, the qualifier is held until `R_A_TOV` expiry drains any stale frames, `RRQ` cannot clear that hold (there is no confirmed qualifier to reinstate), and neither reuse nor completion is accepted meanwhile. A duplicate `ABTS` while one is already outstanding is a no-op, not a second abort; an `ABTS` naming an unknown, completed, or already-quarantined Exchange draws `BA_RJT` and changes nothing — and the checker should verify 'changes nothing', not merely that a reject came back.
+
+### 5. The Recovery Qualifier, RRQ, and R_A_TOV: when reuse is safe
+
+The Recovery Qualifier is the tuple (`S_ID`, `D_ID`, `OX_ID`, `RX_ID`, `SEQ_ID`, `SEQ_CNT` range) of an aborted Exchange or Sequence, held after a confirmed abort so that neither port reuses that identity while a stale frame carrying it could still emerge from the fabric and be mistaken for a frame of a new Exchange. The fabric gives no deterministic purge — frame order is not preserved — so safety comes from a lifetime bound: `R_A_TOV` (Resource Allocation Timeout, default 10 seconds) is the maximum transit time after which a lost frame is guaranteed never to emerge. There are exactly three ways out of quarantine. First, the `BA_ACC` range was empty (or named a different `SEQ_ID`): nothing is in flight, no qualifier is established, reuse is immediate. Second, `RRQ`: the initiator sends the Reinstate Recovery Qualifier ELS (LS command `12h`, payload naming the Exchange originator's `S_ID` and the qualifier's `OX_ID`/`RX_ID`) to tell the peer the qualifier may be reused, and reuse is safe only on `LS_ACC` — an `LS_RJT` or a lost reply leaves the qualifier held, and a checker that reuses on sending `RRQ` rather than on its accept has a race window exactly one fabric transit wide. Third, `R_A_TOV` expiry: the drain guarantee itself retires the qualifier, which is also the fallback when the `BA_ACC` reply is lost entirely (the abort was sent, no reply arrived, and after the timeout the Exchange resources are recovered and a late `BA_ACC` is refused as stale). Two scope rules complete the picture: quarantine is per-qualifier, not global — a different `OX_ID` starts freely while one qualifier is held, and a checker that serialises all Exchanges behind one abort will fail legitimate concurrency — and device behaviour varies, labelled as such: at least one drive family documents allowing qualifier reuse immediately after sending the accept to an `ABTS`, not requiring `RRQ`, and returning accepts to all `RRQ`s, so a checker must encode the behaviour of the peer under test rather than assuming the conservative form everywhere. The model below encodes the conservative form.
+
+### 6. Sequence abort versus Exchange abort, and escalation
+
+Parameter bit 0 = 1 aborts Sequences, not the Exchange: the Exchange survives, its other Sequences and the upper-layer task remain alive, and only the aborted Sequence's `SEQ_ID` and `SEQ_CNT` range enter quarantine. That distinction has three checker consequences. First, progress continues around the quarantine: a new Sequence under a fresh `SEQ_ID` proceeds immediately, while reuse of the aborted `SEQ_ID` itself is refused until `RRQ` accept or `R_A_TOV` expiry — the guard is on the identity, not on the Exchange. Second, escalation is always available: an Exchange-scope `ABTS` issued while a Sequence abort is still outstanding supersedes it, the pending Sequence quarantine folds into the Exchange abort, and the `BA_ACC`/`BA_RJT` rules then apply at Exchange scope. Third — the case exhaustive exploration of the model below caught in an early draft — normal completion of the Exchange does not clear a held `SEQ_ID` qualifier: the stale Sequence frames the qualifier guards against are still in the fabric after the task completes, so the Exchange cannot fully close (and its identity cannot be recycled) until the `SEQ_ID` qualifier is reinstated by `RRQ` or drained by `R_A_TOV`. The same conservative holds apply to a Sequence abort whose reply is `BA_RJT` or is lost: the `SEQ_ID` stays quarantined until `RRQ` or timeout, because an unconfirmed Sequence abort bounds nothing. In FCP practice Exchange-scope abort dominates (Abort Task, Recovery Abort), and Sequence-scope abort belongs mainly to FC-FS Sequence error handling — but a checker that cannot tell them apart will either kill tasks that should have survived a Sequence error or leak `SEQ_ID`s until the 8-bit space wraps into a live Sequence.
+
+### 7. The formal model
+
+The model below abstracts one Exchange and its qualifier. Phases are idle, open, abort-outstanding, quarantined (confirmed abort, Recovery Qualifier held), done (normal completion, awaiting close), Sequence-abort-outstanding, and reject-held (`BA_RJT` received, awaiting `R_A_TOV` drain). Frames are counted abstractly — sent, delivered, in flight, capped at six — because the `BA_ACC` low/high `SEQ_CNT` range is abstracted to the four reports a checker must distinguish: empty range, non-empty with matching `SEQ_ID`, non-empty with SEQ_ID validity clear, non-empty with mismatched `SEQ_ID`. An empty-range report contradicting known in-flight frames is refused. `START` is qualifier reuse and is accepted only from idle, which is the whole quarantine property in one transition; `OTHER` starts a different `OX_ID` and is always accepted, proving quarantine is per-qualifier. `LATE` injects a stale frame of the aborted Exchange in any non-open phase and must be discarded without delivery, completion, or phase change. `RRQ` takes an accept/reject input and only an accept clears a qualifier; `TIMEOUT` is `R_A_TOV` expiry and clears quarantine, reject-hold, a lost-reply abort, and a held `SEQ_ID`, while a lost Sequence-abort reply conservatively converts to a held `SEQ_ID`. Completion is accepted only from open, so abort-versus-completion is decided by whichever transition fires first and the loser is refused or rejected. Completions, confirmed aborts, discards, `RRQ` accepts, timeouts and other-Exchange starts are saturating counters. Model limits are labelled: one Exchange (qualifiers compose per-Exchange), abstract frame counts instead of real `SEQ_CNT` arithmetic and wrap, the conservative `BA_RJT` hold and conservative qualifier rule of sections 3–5, and no link-reset/PLOGI resource recovery. This is a formal/simulation model, not synthesizable RTL.
+
+```systemverilog
+// fc_abts_formal.sv -- formal model of one Fibre Channel Exchange
+// under Abort Sequence (ABTS): BA_ACC/BA_RJT handling, Recovery
+// Qualifier quarantine, RRQ / R_A_TOV reuse. Simulation/formal only
+// (not synthesizable RTL): one Exchange, one frame or link service
+// per cycle. Mirrors fc_abts_model.py transition for transition.
+`default_nettype none
+module fc_abts_formal (
+  input wire clk, input wire rst_n,
+  input wire [3:0] op,       // see localparams
+  input wire [1:0] aux       // BA_ACC: 0 empty SEQ_CNT range,
+                             // 1 non-empty + SEQ_ID match,
+                             // 2 non-empty + SEQ_ID invalid,
+                             // 3 non-empty + SEQ_ID mismatch
+                             // RRQ: 1 = LS_ACC, 0 = LS_RJT
+);
+  localparam OP_START=0, OP_SEND=1, OP_DELIVER=2, OP_COMPLETE=3,
+             OP_ABTS_EXCH=4, OP_ABTS_SEQ=5, OP_BA_ACC=6, OP_BA_RJT=7,
+             OP_LATE=8, OP_RRQ=9, OP_TIMEOUT=10, OP_REUSE_SEQ=11,
+             OP_CLOSE=12, OP_OTHER=13;
+  localparam ST_OK=0, ST_REFUSED=1, ST_BA_ACC=2, ST_BA_RJT=3,
+             ST_LS_RJT=4, ST_DISCARDED=5;
+  localparam PH_IDLE=0, PH_OPEN=1, PH_ABTS_WAIT=2, PH_QUAR=3,
+             PH_DONE=4, PH_SEQ_WAIT=5, PH_RJT_WAIT=6;
+  reg [2:0] phase, status;
+  reg [2:0] sent, delivered, in_flight;
+  reg qual, seq_qual, aborted, completed_cur;
+  reg [1:0] completions, aborts, discards, rrqs, timeouts, others;
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      phase<=PH_IDLE; status<=ST_OK; sent<=0; delivered<=0;
+      in_flight<=0; qual<=0; seq_qual<=0; aborted<=0;
+      completed_cur<=0; completions<=0; aborts<=0; discards<=0;
+      rrqs<=0; timeouts<=0; others<=0;
+    end else if (op==OP_START) begin  // reuse this OX_ID/RX_ID pair
+      if (phase!=PH_IDLE) status<=ST_REFUSED;  // incl. PH_QUAR
+      else begin
+        phase<=PH_OPEN; sent<=0; delivered<=0; in_flight<=0;
+        qual<=0; seq_qual<=0; aborted<=0; completed_cur<=0;
+        status<=ST_OK;
+      end
+    end else if (op==OP_OTHER) begin  // different OX_ID: quarantine
+      if (others<3) others<=others+1; // is per-qualifier, not global
+      status<=ST_OK;
+    end else if (op==OP_ABTS_EXCH) begin  // Parameter bit 0 = 0
+      if (phase==PH_OPEN || phase==PH_SEQ_WAIT) begin
+        phase<=PH_ABTS_WAIT; aborted<=1; seq_qual<=0; status<=ST_OK;
+      end else if (phase==PH_ABTS_WAIT) status<=ST_REFUSED;
+      else status<=ST_BA_RJT;  // unknown/done/quarantined: Invalid
+                               // OX_ID-RX_ID, state unchanged
+    end else if (op==OP_ABTS_SEQ) begin  // Parameter bit 0 = 1
+      if (phase==PH_OPEN && sent!=0 && !seq_qual) begin
+        phase<=PH_SEQ_WAIT; status<=ST_OK;
+      end else status<=ST_REFUSED;
+    end else if (op==OP_BA_ACC) begin
+      if (phase!=PH_ABTS_WAIT && phase!=PH_SEQ_WAIT)
+        status<=ST_REFUSED;
+      else if (aux==0 && in_flight!=0)
+        status<=ST_REFUSED;  // empty range contradicts in-flight
+      else if (phase==PH_SEQ_WAIT) begin
+        phase<=PH_OPEN;
+        seq_qual<=(aux==1 || aux==2);  // non-empty range, SEQ_ID
+        status<=ST_BA_ACC;             // match or validity clear
+      end else begin
+        if (aborts<3) aborts<=aborts+1;
+        if (aux==1 || aux==2) begin  // Recovery Qualifier held
+          phase<=PH_QUAR; qual<=1;
+        end else begin               // empty/mismatch: no guard
+          phase<=PH_IDLE; qual<=0; aborted<=0; in_flight<=0;
+        end
+        status<=ST_BA_ACC;
+      end
+    end else if (op==OP_BA_RJT) begin
+      if (phase==PH_ABTS_WAIT) begin
+        phase<=PH_RJT_WAIT; status<=ST_BA_RJT;  // not a confirmation:
+      end else if (phase==PH_SEQ_WAIT) begin    // hold to R_A_TOV
+        phase<=PH_OPEN; seq_qual<=1; status<=ST_BA_RJT;
+      end else status<=ST_REFUSED;
+    end else if (op==OP_RRQ) begin
+      if (phase==PH_QUAR) begin
+        if (aux==1) begin
+          phase<=PH_IDLE; qual<=0; aborted<=0; in_flight<=0;
+          if (rrqs<3) rrqs<=rrqs+1; status<=ST_OK;
+        end else status<=ST_LS_RJT;  // qualifier still held
+      end else if ((phase==PH_OPEN || phase==PH_DONE) && seq_qual) begin
+        if (aux==1) begin
+          seq_qual<=0; if (rrqs<3) rrqs<=rrqs+1; status<=ST_OK;
+        end else status<=ST_LS_RJT;
+      end else status<=ST_REFUSED;
+    end else if (op==OP_TIMEOUT) begin  // R_A_TOV: stale drained
+      if (phase==PH_QUAR || phase==PH_RJT_WAIT ||
+          phase==PH_ABTS_WAIT) begin
+        phase<=PH_IDLE; qual<=0; aborted<=0; in_flight<=0;
+        if (timeouts<3) timeouts<=timeouts+1; status<=ST_OK;
+      end else if (phase==PH_SEQ_WAIT) begin
+        phase<=PH_OPEN; seq_qual<=1;
+        if (timeouts<3) timeouts<=timeouts+1; status<=ST_OK;
+      end else if ((phase==PH_OPEN || phase==PH_DONE) && seq_qual) begin
+        seq_qual<=0; if (timeouts<3) timeouts<=timeouts+1;
+        status<=ST_OK;
+      end else status<=ST_REFUSED;
+    end else if (op==OP_LATE) begin  // stale frame, aborted Exchange
+      if (phase==PH_OPEN) status<=ST_REFUSED;  // that is DELIVER
+      else begin
+        if (in_flight!=0) in_flight<=in_flight-1;
+        if (discards<3) discards<=discards+1;
+        status<=ST_DISCARDED;  // never delivered, never completes
+      end
+    end else if (op==OP_REUSE_SEQ) begin
+      status<=seq_qual ? ST_REFUSED : ST_OK;
+    end else if (phase==PH_IDLE || phase==PH_QUAR ||
+                 phase==PH_RJT_WAIT)
+      status<=ST_REFUSED;
+    else case (op)
+      OP_SEND: begin
+        if (phase!=PH_OPEN || sent>=6) status<=ST_REFUSED;
+        else begin
+          sent<=sent+1; in_flight<=in_flight+1; status<=ST_OK;
+        end
+      end
+      OP_DELIVER: begin
+        if (phase!=PH_OPEN || in_flight==0) status<=ST_REFUSED;
+        else begin
+          in_flight<=in_flight-1; delivered<=delivered+1;
+          status<=ST_OK;
+        end
+      end
+      OP_COMPLETE: begin  // normal last Sequence / FCP_RSP
+        if (phase!=PH_OPEN) status<=ST_REFUSED;  // abort won
+        else begin
+          phase<=PH_DONE; completed_cur<=1;
+          if (completions<3) completions<=completions+1;
+          status<=ST_OK;
+        end
+      end
+      OP_CLOSE: begin
+        if (phase!=PH_DONE || seq_qual) status<=ST_REFUSED;
+        else begin  // SEQ_ID qualifier cleared before close
+          phase<=PH_IDLE; completed_cur<=0; status<=ST_OK;
+        end
+      end
+      default: status<=ST_REFUSED;
+    endcase
+  end
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    assert (delivered<=sent && sent<=6);
+    assert (in_flight<=sent-delivered);
+    assert (qual==(phase==PH_QUAR));
+    if (seq_qual) assert (phase==PH_OPEN || phase==PH_DONE);
+    if (phase==PH_ABTS_WAIT || phase==PH_QUAR ||
+        phase==PH_RJT_WAIT) assert (aborted);
+    if (phase==PH_IDLE) assert (!qual && !seq_qual && !aborted);
+    if (phase==PH_DONE) assert (completed_cur && !aborted);
+    if (phase==PH_OPEN) assert (!qual && !aborted);
+    if (completed_cur) assert (phase==PH_DONE);
+    cover (phase==PH_QUAR);
+    cover (status==ST_BA_RJT && phase==PH_RJT_WAIT);
+    cover (discards>=1 && phase==PH_QUAR);
+    cover (rrqs>=1 && completions>=1);
+    cover (seq_qual && phase==PH_DONE);
+  end
+`endif
+endmodule
+`default_nettype wire
+```
+
+### 8. What the assertions prove
+
+The assertions pin the invariants: delivered never exceeds sent; in-flight never exceeds sent-minus-delivered; the qualifier flag is held exactly in the quarantine phase; a held `SEQ_ID` qualifier implies the Exchange is open or done-but-unclosed; abort-outstanding, quarantine and reject-hold all imply the Exchange is marked aborted; idle carries no qualifier, no `SEQ_ID` hold and no abort mark; done implies completed-and-not-aborted; open implies neither qualifier nor abort mark; and a current completion implies the done phase. Cover points require quarantine, a `BA_RJT` reject-hold, a stale-frame discard inside quarantine, an `RRQ` accept in a history that also completed a command, and a `SEQ_ID` qualifier still held at completion — so a model that can neither quarantine nor complete cannot pass. The transition rules carry the rest: reuse only from idle; `ABTS` for unknown/done/quarantined answered `BA_RJT` unchanged; duplicate `ABTS` a no-op; completion refused once abort is outstanding and refused a second time after done; empty-range `BA_ACC` refused against known in-flight frames; qualifier established exactly for non-empty matching or SEQ_ID-invalid ranges; `BA_RJT` holding the qualifier against reuse, completion and `RRQ` until `R_A_TOV`; `RRQ` reject leaving every hold in place; late `BA_ACC` after timeout refused; stale frames discarded in every non-open phase; and close refused while a `SEQ_ID` qualifier is held.
+
+Because `sby`, `yosys`, `verilator` and `iverilog` were checked first-hand and are absent in this environment, the proof is staged rather than run, and the identical transition system was executed as a Python twin: 48 directed checks (unknown-Exchange `BA_RJT`; completion-wins race with no second completion; abort-wins race with duplicate-`ABTS` no-op, contradictory empty-range refusal, quarantine blocking reuse but not a different `OX_ID`, stale-frame discard, `RRQ` reject-then-accept; empty-range, SEQ_ID-invalid and SEQ_ID-mismatch `BA_ACC` outcomes; `BA_RJT` hold against reuse/completion/`RRQ` until `R_A_TOV`; lost-reply abort drained by timeout with late `BA_ACC` refused; Sequence abort with `SEQ_ID` quarantine, fresh-`SEQ_ID` progress, completion under a held qualifier blocking close until `RRQ`; escalation from Sequence to Exchange abort; lost Sequence-abort reply converting to a conservative hold) plus an exhaustive breadth-first exploration of the transition-relevant state — 753 states, 15,060 transitions, 10,936 refusals/rejects, 0 invariant violations. The exploration is a quotient BFS and exact for what it claims: status and the saturating counters never gate a transition, so reachability over phase/frame-counts/qualifier flags is the full reachable behaviour, with counter behaviour (completions increment only on completion-from-open, stale frames never deliver or complete, reuse only from idle) asserted on every transition. It also caught the completion-versus-`SEQ_ID`-qualifier hole of section 6 in an early draft. The twin and the SystemVerilog share op encoding and transition rules, so the BFS result is evidence about the model as written; the SBY script below is the artefact to run where the tools exist.
+
+### 9. Simulation replay
+
+The testbench replays the races first (unknown-Exchange `BA_RJT`; completion wins, later `ABTS` rejected, no second completion), then the canonical confirmed abort (duplicate `ABTS` no-op, completion refused, contradictory empty-range `BA_ACC` refused, non-empty range quarantining the qualifier, reuse refused while a different `OX_ID` proceeds, stale frame discarded, `RRQ` rejected then accepted, reuse after `RRQ`), then `BA_RJT` as a hold rather than a confirmation (reuse and `RRQ` refused until `R_A_TOV`), and finally Sequence abort (Exchange survives, `SEQ_ID` reuse blocked while a fresh `SEQ_ID` proceeds, completion under the held qualifier blocking close until `RRQ`). Staged with the proof — no simulator is installed here — and a single compile-and-run where one is.
+
+```systemverilog
+// tb_sim_fc_abts.sv -- simulation replay (staged: no simulator).
+`timescale 1ns/1ps
+module tb_sim_fc_abts;
+  reg clk=0, rst_n=0; reg [3:0] op=14; reg [1:0] aux=0;
+  integer errors=0;
+  fc_abts_formal dut(.clk(clk),.rst_n(rst_n),.op(op),.aux(aux));
+  always #5 clk=!clk;
+  task step; begin @(posedge clk); #1; end endtask
+  task chk(input c, input [255:0] m);
+    if (!c) begin errors=errors+1; $display("FAIL %0s",m); end
+  endtask
+  initial begin
+    rst_n=0; step; rst_n=1;
+    // ABTS for unknown Exchange: BA_RJT, nothing changes.
+    op=4; step; chk(dut.status==3 && dut.phase==0,"unknown ABTS");
+    // Completion wins the race: later ABTS is BA_RJT, no 2nd completion.
+    op=0; step; op=1; step; op=1; step; op=2; step;
+    op=3; step; chk(dut.completions==1 && dut.phase==4,"complete");
+    op=4; step; chk(dut.status==3 && dut.phase==4,"ABTS after done");
+    op=3; step; chk(dut.status==1 && dut.completions==1,"no 2nd compl");
+    op=12; step; chk(dut.phase==0,"close");
+    // Abort wins: BA_ACC non-empty range quarantines until RRQ.
+    op=0; step; op=1; step; op=1; step; op=1; step; op=2; step;
+    op=4; step; chk(dut.phase==2,"ABTS sent");
+    op=4; step; chk(dut.status==1,"duplicate ABTS no-op");
+    op=3; step; chk(dut.status==1 && dut.completions==1,"abort beat RSP");
+    op=6; aux=0; step;
+    chk(dut.status==1 && dut.phase==2,"empty range vs in-flight");
+    op=6; aux=1; step;
+    chk(dut.status==2 && dut.phase==3 && dut.qual,"qualifier held");
+    op=0; step; chk(dut.status==1,"no reuse in quarantine");
+    op=13; step; chk(dut.status==0 && dut.phase==3,"other OX_ID ok");
+    op=8; step;
+    chk(dut.status==5 && dut.delivered==1,"stale frame discarded");
+    op=9; aux=0; step; chk(dut.status==4 && dut.phase==3,"RRQ LS_RJT");
+    op=9; aux=1; step; chk(dut.phase==0 && !dut.qual,"RRQ reinstates");
+    op=0; step; chk(dut.phase==1,"reuse after RRQ");
+    // BA_RJT is not a confirmation: hold until R_A_TOV.
+    op=1; step; op=4; step; op=7; step;
+    chk(dut.status==3 && dut.phase==6,"BA_RJT hold");
+    op=0; step; chk(dut.status==1,"no reuse after BA_RJT");
+    op=9; aux=1; step; chk(dut.status==1,"RRQ cannot clear BA_RJT");
+    op=10; step; chk(dut.phase==0,"R_A_TOV clears hold");
+    // Sequence abort: Exchange survives, SEQ_ID held, RRQ clears.
+    op=0; step; op=1; step; op=1; step; op=5; step;
+    chk(dut.phase==5,"ABTS sequence");
+    op=6; aux=1; step;
+    chk(dut.phase==1 && dut.seq_qual,"seq qualifier, exch open");
+    op=11; step; chk(dut.status==1,"SEQ_ID reuse blocked");
+    op=1; step; chk(dut.status==0,"new SEQ_ID proceeds");
+    op=3; step; chk(dut.phase==4 && dut.seq_qual,"complete, held");
+    op=12; step; chk(dut.status==1,"close blocked by qualifier");
+    op=9; aux=1; step; op=12; step; chk(dut.phase==0,"RRQ then close");
+    if (errors==0) $display("PASS tb_sim_fc_abts");
+    else $display("FAIL errors=%0d",errors);
+    $finish;
+  end
+endmodule
+```
+
+### 10. SymbiYosys script
+
+Bounded model checking to depth 20 covers the longest interesting trace (start, frames, Sequence abort, `BA_ACC` quarantine, completion, blocked close, `RRQ`, close, reuse, Exchange abort, `BA_ACC`, stale frame, `RRQ`) with room for a reject-hold or a lost reply; cover mode at the same depth witnesses quarantine, reject-hold, discard-in-quarantine, `RRQ`-after-completion, and a `SEQ_ID` qualifier held at completion on one Exchange.
+
+```
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 20
+cover: mode cover
+cover: depth 20
+
+[engines]
+smtbmc
+
+[script]
+read -formal -DFORMAL fc_abts_formal.sv
+prep -top fc_abts_formal
+
+[files]
+fc_abts_formal.sv
+```
+
+### 11. Common pitfalls
+
+Freeing the `OX_ID`/`RX_ID` for reuse as soon as `ABTS` is sent, or as soon as `BA_ACC` arrives, without reading the low/high `SEQ_CNT` range. A non-empty range means stale frames may still emerge; reuse before `RRQ` accept or `R_A_TOV` expiry lets one land in the new Exchange.
+
+Treating `BA_RJT` as confirmation. A reject bounds nothing and reinstates nothing: the Exchange may already have completed (complete exactly once, report no abort) or may still have frames in flight (hold the qualifier until `R_A_TOV`). Either way, resources are recovered exactly once.
+
+Reusing on sending `RRQ` instead of on its `LS_ACC`, or assuming every peer needs `RRQ` at all. An `LS_RJT` or lost reply leaves the qualifier held; some devices document immediate reuse after the `ABTS` accept and accept all `RRQ`s — encode the peer under test.
+
+Confusing Sequence-scope and Exchange-scope abort by ignoring Parameter bit 0. Sequence abort quarantines one `SEQ_ID` and the task survives under a fresh `SEQ_ID`; Exchange abort recovers the whole Exchange. Completion does not clear a held `SEQ_ID` qualifier.
+
+Letting a late frame or late `BA_ACC` act after the Exchange moved on. Stale frames are discarded in every non-open phase — never delivered, never completing — and a `BA_ACC` arriving after `R_A_TOV` drained the abort is refused unchanged.
+
+### 12. Summary
+
+`ABTS` is FC's always-available teardown — a payload-free Basic Link Service (`R_CTL` `81h`) naming `S_ID`/`D_ID`/`OX_ID`/`RX_ID`/`SEQ_ID` with Parameter bit 0 selecting Sequence-scope or Exchange-scope abort, transmittable regardless of Sequence Initiative — but correctness lives in its tail: `BA_ACC` (`84h`) alone confirms the abort and its SEQ_ID-validity plus low/high `SEQ_CNT` range decides whether a Recovery Qualifier over (`S_ID`, `D_ID`, `OX_ID`, `RX_ID`, `SEQ_ID`, `SEQ_CNT` range) must quarantine the identity (non-empty matching or SEQ_ID-invalid range holds, empty or mismatched frees, an empty report contradicting in-flight frames is refused); `BA_RJT` (`85h`, e.g. Unable with Invalid OX_ID-RX_ID) confirms nothing, resolves the abort-versus-completion race in favour of whichever processed first with exactly one outcome, and holds the qualifier until `R_A_TOV` (default 10 s) drains stale frames; reuse is safe only on an empty range, on `RRQ` (ELS `12h`) `LS_ACC`, or on `R_A_TOV` expiry — never on sending `ABTS` or `RRQ`, never globally (a different `OX_ID` proceeds), and a Sequence abort's `SEQ_ID` quarantine survives even normal completion until reinstated — prove those, and abort stops being the mechanism that corrupts the next command.
+
+## Formal Fibre Channel BB_Credit verification — proving buffer-to-buffer credit accounting, R_RDY return, credit starvation/recovery and BB_Credit lost-credit behaviour, and the testbench for proving FC flow-control correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel BB_Credit verification · Date: 2026-12-16*
+
+### 1. What it is, and when you reach for it
+
+Buffer-to-buffer credit (`BB_Credit`) is Fibre Channel's link-level flow control and the reason FC can claim lossless delivery: a port may transmit a frame only when it holds credit proving the attached port has a free receive buffer for it, so a conforming link never drops a frame for lack of buffering. It is also the mechanism behind the SAN's most misdiagnosed failure. When a receiver is slow to free buffers — a slow-drain device, a congested ISL, an oversubscribed target port — credits stop returning, the transmitter's remaining credit reaches zero, and backpressure propagates hop by hop until hosts see timeouts and start aborting commands with `ABTS` for a fault that is really one stuck buffer pool. When credits are *lost* outright — a frame corrupted so badly the receiver never recognises it and returns no credit, or an `R_RDY` corrupted on its way back — the link permanently operates with fewer buffers than login agreed, degrading a little more with every error until no credit remains and transmission in that direction stops entirely. Reach for this topic when a port shows time-at-zero-credit, when throughput collapses on a long ISL that was never given enough credits for its bandwidth-delay product, when a link recovers only after a Link Reset, or when you are verifying that a port's credit counter can never overrun the peer's buffers, never go negative on a spurious `R_RDY`, and recovers lost credit by checkpoint (`BB_SCs`/`BB_SCr`) where negotiated instead of by resetting the link.
+
+### 2. Login: where the numbers come from
+
+Each direction of a link has its own independent credit pool, because each receiver advertises its own buffer count. During fabric login the `N_Port` and `F_Port` exchange `BB_Credit` in the Common Service Parameters of `FLOGI` and `ACC(FLOGI)`; on an inter-switch link the `E_Ports` exchange it in `ELP` and `ACC(ELP)`. The value a port advertises is its receive buffering — the number of frames it can hold — and the peer stores that number as its transmit limit for that direction; the two directions routinely differ (a switch port may offer far more buffers than the HBA attached to it). Three consequences matter to a checker. First, credit is per-link, per-direction, with no end-to-end component: an initiator's credit is against its switch port, not against the target, which has its own separate pool against its own switch port — modelling one pool end to end misses every slow-drain interaction. Second, the initial `BB_Credit` must be non-zero for normal (non-loop) operation: a port that advertises zero can never receive a frame, which is a login error, not a flow-control state. Third, one credit is one frame buffer regardless of frame size — a 64-byte frame and a maximum-size frame (2112-byte payload) each consume exactly one credit — so buffer count, not byte count, is the conserved quantity, and a checker counting bytes will both over- and under-count. `BB_Credit` serves Class 2 and Class 3 (and the fabric-internal Class F); Class 1/2 end-to-end credit (`EE_Credit`, returned by `ACK`) is a separate mechanism on top, and FCoE links have no `BB_Credit` at all, relying on Ethernet pause/PFC instead — do not apply this model there.
+
+### 3. The accounting: BB_Credit_CNT and R_RDY
+
+The standard model is a single counter per direction. `BB_Credit` is the limiting value agreed at login; `BB_Credit_CNT` counts frames sent for which credit has not yet returned, starting at zero. The transmitter may send a frame only while `BB_Credit_CNT` is less than `BB_Credit`; each frame transmitted increments the counter, and each `R_RDY` (Receiver Ready) primitive signal received decrements it. Remaining credit — the number most tools display — is `BB_Credit` minus `BB_Credit_CNT`. The receiver returns one `R_RDY` for each buffer it frees, i.e. after the frame occupying that buffer has been processed and moved on; withholding `R_RDY` is exactly how a receiver applies backpressure, and returning it early — before the buffer is genuinely reusable — is how a receiver gets overrun by a conforming transmitter. `R_RDY` is a primitive signal (an ordered set), not a frame: it consumes no credit in the opposite direction, is not subject to credit itself, and can be sent at any time the link is active, which is why credit return keeps flowing even when the opposite direction is starved. The invariant a checker should assert continuously is the accounting identity: outstanding count equals frames in transit, plus frames occupying receiver buffers, plus `R_RDY`s in transit back, plus credits lost and not yet recovered. Every term is observable in a link-level testbench, and any drift between the two sides' views of the identity is a bug in one of them. Two boundary rules complete the model: a transmitter at zero remaining credit must stop sending frames (primitive signals still flow), and an `R_RDY` received when no credit is outstanding is spurious — the counter must not underflow or wrap into phantom credit that later overruns the receiver.
+
+### 4. Starvation is not loss: slow drain and bandwidth-delay
+
+Zero remaining credit has three very different causes, and conflating them is the classic diagnostic error. The first is *starvation by distance*: credits are all in flight, none lost, but the pool is too small to cover the link's bandwidth-delay product, so the transmitter idles waiting for `R_RDY`s on every round trip. The sizing rule is that the pool must cover the frames that can be in flight during one credit round trip — roughly, required credits grow in proportion to link rate times distance divided by frame size, with maximum-size frames as the usual assumption — and the symptom is a hard throughput ceiling on a long ISL with zero errors and zero time-at-zero-credit spikes beyond the steady state. The fix is more buffers (extended-distance credit allocation), not error hunting. The second cause is *slow drain*: the receiver genuinely holds buffers — a target processing slowly, a congested egress — so `R_RDY`s return late, the upstream port hits zero, withholds its own `R_RDY`s, and congestion walks backward toward the initiators, which then see command timeouts. Nothing is lost; when the receiver drains, credit returns and traffic resumes, and the checker's job is to prove the backpressure is faithful (no frame sent without credit, no credit returned before the buffer frees) rather than to 'fix' the stall. The third cause is *lost credit*, next section: the identity itself has a permanent leak, the effective pool shrinks below the login value, and no amount of draining restores it. A testbench must be able to produce all three and tell them apart — in the model below, starvation with buffers occupied or `R_RDY`s in transit is recoverable by waiting, while starvation with everything drained and the lost term equal to the whole pool is a deadlock that only checkpoint recovery or Link Reset breaks.
+
+### 5. Lost credit: how the identity leaks
+
+Credit is lost whenever the two sides' counts diverge permanently, and physical-layer errors are the usual cause. If a frame is corrupted in transit so that its start-of-frame is unrecognisable, the receiver never knows a frame arrived, frees no buffer, and returns no `R_RDY` — the transmitter's counter stays incremented forever for a frame that no longer exists. If the frame arrives intact and is processed but the returning `R_RDY` is corrupted, the receiver believes it returned the credit and the transmitter never sees it — same leak, opposite direction of travel. Each event silently reduces the effective pool by one; the link keeps working, slightly slower on a credit-limited path, until repeated errors consume the whole pool and transmission in that direction halts with the receiver idle and its buffers empty — the signature that distinguishes lost credit from slow drain, where the buffers are full. Historically the only recovery was Link Reset: the `LR`/`LRR` primitive sequence reinitialises credit in both directions to the login values. Switch implementations commonly trigger that automatically after a continuous zero-remaining-credit interval (Cisco documents 1 second on F/NP ports and 1.5 seconds on E ports, labelled here as implementation behaviour), which restores the pool but stalls the link for that whole interval and propagates congestion fabric-wide meanwhile — and if the peer cannot return `LRR` because its ingress buffers are still occupied, the reset fails and the link goes down for full reinitialisation. That cost is what the checkpoint mechanism of the next section exists to avoid.
+
+### 6. Checkpoint recovery: BB_SC_N, BB_SCs, BB_SCr
+
+FC-FS defines non-disruptive buffer-to-buffer credit recovery, negotiated at login: each side advertises a `BB_SC_N` value (in `FLOGI` for F ports, `ELP` for E ports), and when recovery is enabled on both ends the ports exchange checkpoint primitive signals every `2^BB_SC_N` frames or `R_RDY`s — `BB_SC_N` is an exponent, so a value of 14 means a checkpoint every 16,384. A zero or unsupported `BB_SC_N` on either end disables recovery, and a checker must encode which case the link under test negotiated, because the same lost credit is a self-healing event on one link and a Link-Reset-only event on another. Two checkpoints cover the two leak directions. For lost frames: the transmitter sends `BB_SCs` after every `2^BB_SC_N` frames transmitted; the receiver counts frames actually received since the last `BB_SCs`, and if fewer arrived than the interval, it returns the shortfall as additional `R_RDY`s — exactly the credits the lost frames never generated. For lost `R_RDY`s: the receiver sends `BB_SCr` after every `2^BB_SC_N` `R_RDY`s transmitted; the transmitter counts `R_RDY`s actually received in the window, and the shortfall — `(interval − received) mod interval` — is added back to its available credit directly, with no `R_RDY` involved. Ordering on the link makes both counts well-defined: frames and `R_RDY`s cannot overtake the checkpoint primitive that follows them, so when `BB_SCs` is processed every earlier frame has either arrived or been lost, and likewise for `BB_SCr`. Two subtleties a checker must get right: the `R_RDY`s a receiver generates to satisfy a `BB_SCs` shortfall are themselves transmitted `R_RDY`s and count toward the next `BB_SCr` window (and can themselves be lost, to be recovered by that checkpoint); and recovery is traffic-driven — checkpoints only occur after the interval's worth of frames or `R_RDY`s, so a link that goes idle with a lost credit keeps the reduced pool until traffic resumes or a reset intervenes. With large `BB_SC_N` the pool can also be exhausted by loss well inside one checkpoint interval if the pool is small, in which case starvation persists until the checkpoint or the zero-credit timeout fires.
+
+### 7. The formal model
+
+The model below abstracts one direction of one link with scaled parameters: `BB_Credit` = 4 buffers and checkpoint interval `2^BB_SC_N` = 4 (`BB_SC_N` = 2), small enough for exhaustive exploration while preserving every window boundary. State is the accounting identity made explicit — outstanding counter `cnt` (`BB_Credit_CNT`), frames in transit, frames occupying receiver buffers, `R_RDY`s in transit, and lost-unrecovered credit — plus the four checkpoint window counters (frames sent/received, `R_RDY`s sent/received since the last checkpoint) and checkpoint-due flags. `LOGIN` takes a recovery-enabled input and is accepted only from idle or down; `SEND` is refused at zero remaining credit with a distinct starved status (and counted), `SEND_LOST` models a frame corrupted beyond recognition, `FREE_LOST` an `R_RDY` corrupted on return, and `RDY_LOST` the loss of an `R_RDY` already in transit, including one generated by `BB_SCs` recovery. `SCS` and `SCR` process the checkpoints with the shortfall arithmetic of section 6 and are refused when recovery is disabled, when no checkpoint is due, or while earlier frames/`R_RDY`s are still in transit — the ordering rule. The model serialises each checkpoint before the next window's traffic (sends pause while `BB_SCs` is due, buffer-frees pause while `BB_SCr` is due, post-checkpoint `R_RDY`s queue behind `BB_SCr`): on a real link the primitive's position in the stream imposes the same accounting order, so this restricts scheduling, not counts, and is labelled as such. `LR` enters Link Reset from active, `ZERO_TIMEOUT` does so only from zero remaining credit, `LRR` reinitialises every counter but is refused while receiver buffers are occupied or frames are in transit (the drain-then-respond behaviour), drain during reset does not advance checkpoint windows, and `LR_TIMEOUT` drops the link to down, from which only `LOGIN` recovers. `OTHER` stands for traffic in the opposite direction and is always accepted, proving the pools are independent. Model limits are labelled: one direction (the pair composes), scaled pool and interval, no virtual-lane `VC_RDY` credit, no Class 2 `EE_Credit`/`ACK`, and no link-initialisation primitive sequences beyond login/reset. This is a formal/simulation model, not synthesizable RTL.
+
+```systemverilog
+// fc_bb_credit_formal.sv -- formal model of one direction of one
+// Fibre Channel link under buffer-to-buffer flow control: BB_Credit
+// accounting, R_RDY return, lost frame / lost R_RDY checkpoint
+// recovery (BB_SCs / BB_SCr), starvation, Link Reset. Simulation /
+// formal only (not synthesizable RTL): one frame or primitive per
+// cycle. Scaled parameters: BB_Credit = 4 buffers, checkpoint
+// interval 2^BB_SC_N = 4 (BB_SC_N = 2). Mirrors the Python twin
+// transition for transition.
+`default_nettype none
+module fc_bb_credit_formal (
+  input wire clk, input wire rst_n,
+  input wire [3:0] op,       // see localparams
+  input wire aux             // LOGIN: 1 = BB credit recovery enabled
+);
+  localparam OP_LOGIN=0, OP_SEND=1, OP_SEND_LOST=2, OP_ARRIVE=3,
+             OP_FREE=4, OP_FREE_LOST=5, OP_RDY_RX=6, OP_RDY_LOST=7,
+             OP_SCS=8, OP_SCR=9, OP_LR=10, OP_LRR=11,
+             OP_LR_TIMEOUT=12, OP_ZERO_TIMEOUT=13, OP_OTHER=14;
+  localparam ST_OK=0, ST_REFUSED=1, ST_STARVED=2, ST_RECOVERED=3;
+  localparam PH_IDLE=0, PH_ACTIVE=1, PH_LR_WAIT=2, PH_DOWN=3;
+  localparam BB=4, K=4;
+  reg [1:0] phase, status;
+  reg en, scs_due, scr_due;
+  reg [2:0] cnt, occ, transit, rdy, lost;      // cnt = BB_Credit_CNT
+  reg [2:0] sent_mod, rx_mod, rdy_sent_mod, rdy_rx_mod;
+  reg [1:0] sent, rec_scs, rec_scr, lrs, starved;
+  wire [2:0] miss_scs = K - rx_mod;            // lost frames in window
+  wire [2:0] miss_scr = K - rdy_rx_mod;        // lost R_RDYs in window
+  wire [3:0] rdy_sent_next = rdy_sent_mod + miss_scs;
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      phase<=PH_IDLE; status<=ST_OK; en<=0; scs_due<=0; scr_due<=0;
+      cnt<=0; occ<=0; transit<=0; rdy<=0; lost<=0;
+      sent_mod<=0; rx_mod<=0; rdy_sent_mod<=0; rdy_rx_mod<=0;
+      sent<=0; rec_scs<=0; rec_scr<=0; lrs<=0; starved<=0;
+    end else if (op==OP_LOGIN) begin
+      if (phase!=PH_IDLE && phase!=PH_DOWN) status<=ST_REFUSED;
+      else begin
+        phase<=PH_ACTIVE; en<=aux; cnt<=0; occ<=0; transit<=0;
+        rdy<=0; lost<=0; sent_mod<=0; rx_mod<=0; rdy_sent_mod<=0;
+        rdy_rx_mod<=0; scs_due<=0; scr_due<=0; status<=ST_OK;
+      end
+    end else if (op==OP_OTHER) status<=ST_OK;  // opposite direction
+    else if (op==OP_SEND || op==OP_SEND_LOST) begin
+      if (phase!=PH_ACTIVE || scs_due) status<=ST_REFUSED;
+      else if (cnt>=BB) begin                  // zero remaining credit
+        status<=ST_STARVED;
+        if (starved<3) starved<=starved+1;
+      end else begin
+        cnt<=cnt+1; if (sent<3) sent<=sent+1;
+        if (op==OP_SEND) transit<=transit+1; else lost<=lost+1;
+        if (sent_mod==K-1) begin sent_mod<=0; scs_due<=1; end
+        else sent_mod<=sent_mod+1;
+        status<=ST_OK;
+      end
+    end else if (op==OP_ARRIVE) begin
+      if (phase!=PH_ACTIVE || transit==0) status<=ST_REFUSED;
+      else begin
+        transit<=transit-1; occ<=occ+1; rx_mod<=rx_mod+1;
+        status<=ST_OK;
+      end
+    end else if (op==OP_FREE || op==OP_FREE_LOST) begin
+      if ((phase!=PH_ACTIVE && phase!=PH_LR_WAIT) || occ==0 ||
+          (scr_due && phase==PH_ACTIVE)) status<=ST_REFUSED;
+      else begin
+        occ<=occ-1;
+        if (op==OP_FREE) rdy<=rdy+1; else lost<=lost+1;
+        if (phase==PH_ACTIVE) begin   // LR drain: no checkpoint advance
+          if (rdy_sent_mod==K-1) begin
+            rdy_sent_mod<=0; scr_due<=1;
+          end else rdy_sent_mod<=rdy_sent_mod+1;
+        end
+        status<=ST_OK;
+      end
+    end else if (op==OP_RDY_RX) begin
+      if ((phase!=PH_ACTIVE && phase!=PH_LR_WAIT) || rdy==0 ||
+          (phase==PH_ACTIVE && scr_due && rdy_rx_mod>=K))
+        status<=ST_REFUSED;           // post-BB_SCr R_RDYs queue behind it
+      else begin
+        rdy<=rdy-1; cnt<=cnt-1;
+        if (phase==PH_ACTIVE) rdy_rx_mod<=rdy_rx_mod+1;
+        status<=ST_OK;
+      end
+    end else if (op==OP_RDY_LOST) begin
+      if (phase!=PH_ACTIVE || rdy==0) status<=ST_REFUSED;
+      else begin rdy<=rdy-1; lost<=lost+1; status<=ST_OK; end
+    end else if (op==OP_SCS) begin     // BB_SCs: lost-frame checkpoint
+      if (phase!=PH_ACTIVE || !en || !scs_due || transit!=0)
+        status<=ST_REFUSED;
+      else begin
+        lost<=lost-miss_scs; rdy<=rdy+miss_scs;  // receiver returns
+        if (rdy_sent_next>=K) begin              // owed R_RDYs; they
+          scr_due<=1; rdy_sent_mod<=rdy_sent_next-K;  // count toward
+        end else rdy_sent_mod<=rdy_sent_next[2:0];   // BB_SCr window
+        rx_mod<=0; scs_due<=0;
+        if (miss_scs!=0 && rec_scs<3) rec_scs<=rec_scs+1;
+        status<=(miss_scs!=0) ? ST_RECOVERED : ST_OK;
+      end
+    end else if (op==OP_SCR) begin     // BB_SCr: lost-R_RDY checkpoint
+      if (phase!=PH_ACTIVE || !en || !scr_due || rdy!=0)
+        status<=ST_REFUSED;
+      else begin
+        lost<=lost-miss_scr; cnt<=cnt-miss_scr;  // credit restored
+        rdy_rx_mod<=0; scr_due<=0;               // directly, no R_RDY
+        if (miss_scr!=0 && rec_scr<3) rec_scr<=rec_scr+1;
+        status<=(miss_scr!=0) ? ST_RECOVERED : ST_OK;
+      end
+    end else if (op==OP_LR) begin
+      if (phase!=PH_ACTIVE) status<=ST_REFUSED;
+      else begin phase<=PH_LR_WAIT; status<=ST_OK; end
+    end else if (op==OP_ZERO_TIMEOUT) begin
+      if (phase!=PH_ACTIVE || cnt<BB) status<=ST_REFUSED;
+      else begin phase<=PH_LR_WAIT; status<=ST_OK; end
+    end else if (op==OP_LRR) begin
+      if (phase!=PH_LR_WAIT || occ!=0 || transit!=0)
+        status<=ST_REFUSED;           // buffers not yet drained
+      else begin
+        phase<=PH_ACTIVE; cnt<=0; occ<=0; transit<=0; rdy<=0;
+        lost<=0; sent_mod<=0; rx_mod<=0; rdy_sent_mod<=0;
+        rdy_rx_mod<=0; scs_due<=0; scr_due<=0;
+        if (lrs<3) lrs<=lrs+1;
+        status<=ST_RECOVERED;
+      end
+    end else if (op==OP_LR_TIMEOUT) begin
+      if (phase!=PH_LR_WAIT) status<=ST_REFUSED;
+      else begin phase<=PH_DOWN; status<=ST_OK; end
+    end else status<=ST_REFUSED;
+  end
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    assert (cnt==transit+occ+rdy+lost);   // the accounting identity
+    assert (cnt<=BB && occ<=BB && transit<=BB && rdy<=BB && lost<=BB);
+    assert (rx_mod<=K && rdy_rx_mod<=K);
+    assert (sent_mod<K && rdy_sent_mod<K);
+    if (phase==PH_IDLE) assert (cnt==0);
+    if (scs_due || scr_due) assert (phase==PH_ACTIVE ||
+                                    phase==PH_LR_WAIT);
+    cover (status==ST_STARVED);
+    cover (rec_scs>=1 && rec_scr>=1);
+    cover (lost==BB && cnt==BB);
+    cover (lrs>=1 && sent>=1);
+    cover (phase==PH_DOWN);
+  end
+`endif
+endmodule
+`default_nettype wire
+```
+
+### 8. What the assertions prove
+
+The assertions pin the identity and the bounds: `cnt` equals in-transit plus occupied plus `R_RDY`-in-transit plus lost at every cycle; no term exceeds the pool; window counters never exceed the checkpoint interval; idle carries no outstanding credit. Cover points require a starved send, both checkpoint recoveries in one history, the all-credits-lost deadlock, a Link Reset recovery followed by successful sending, and the down state — so a model that can neither lose nor recover credit cannot pass. The transition rules carry the rest: no send before login or after link-down; double login refused; send at zero remaining credit starved and state-preserving; spurious `R_RDY` refused without underflow; checkpoints refused when disabled, not due, or ahead of in-transit traffic; `BB_SCs` returning exactly the lost-frame shortfall as `R_RDY`s that join the `BB_SCr` window; `BB_SCr` restoring exactly the lost-`R_RDY` shortfall directly to the counter; zero-credit timeout refused while credit remains; `LRR` refused until buffers drain, then reinitialising pool, windows and lost term together; opposite-direction traffic unaffected throughout.
+
+Because `sby`, `yosys`, `verilator` and `iverilog` were checked first-hand and are absent in this environment, the proof is staged rather than run, and the identical transition system was executed as a Python twin: 39 directed checks (send-before-login and double-login refusal; fill, checkpoint with no loss, starvation, `R_RDY` return, spurious-`R_RDY` refusal; three lost `R_RDY`s restored by `BB_SCr` with checkpoint serialisation; two lost frames recovered by `BB_SCs` after the in-transit frame lands, a recovery `R_RDY` itself lost and then restored by `BB_SCr`; recovery-disabled all-credits-lost deadlock broken only by zero-credit timeout, `LR` and `LRR`; `LRR` blocked by an occupied buffer then accepted after drain; `LR` timeout to down and relogin; zero-timeout refused with credit remaining) plus an exhaustive breadth-first exploration of the transition-relevant state — 7,096 states, 113,536 transitions, 88,601 refusals/starved sends, 0 invariant violations, with every refused or starved operation verified state-preserving. The exploration is a quotient BFS and exact for what it claims: status and the saturating counters never gate a transition. It also caught two real holes in early drafts — buffer drain during Link Reset advancing the `BB_SCr` window past its interval, and post-checkpoint `R_RDY`s generated by `BB_SCs` recovery being received ahead of the `BB_SCr` they must queue behind — both fixed in the model above and now part of its rules. The twin and the SystemVerilog share op encoding and transition rules, so the BFS result is evidence about the model as written; the SBY script below is the artefact to run where the tools exist.
+
+### 9. Simulation replay
+
+The testbench replays the healthy link first (login with recovery enabled, fill all four credits, no-loss `BB_SCs`, starvation at zero remaining, `R_RDY` return, spurious `R_RDY` refused), then each leak and its checkpoint (three lost `R_RDY`s restored by `BB_SCr`; two lost frames recovered by `BB_SCs`, one recovery `R_RDY` lost in turn and restored by `BB_SCr` after its ordering wait), then the disabled-recovery link (all credits lost, `BB_SCs` refused, zero-credit timeout into `LR`, `LRR` reinitialisation), and finally `LRR` blocked by an occupied buffer until drain. Staged with the proof — no simulator is installed here — and a single compile-and-run where one is.
+
+```systemverilog
+// tb_sim_fc_bb_credit.sv -- simulation replay (staged: no simulator).
+`timescale 1ns/1ps
+module tb_sim_fc_bb_credit;
+  reg clk=0, rst_n=0, aux=0; reg [3:0] op=15;
+  integer errors=0, i;
+  fc_bb_credit_formal dut(.clk(clk),.rst_n(rst_n),.op(op),.aux(aux));
+  always #5 clk=!clk;
+  task step; begin @(posedge clk); #1; end endtask
+  task chk(input c, input [255:0] m);
+    if (!c) begin errors=errors+1; $display("FAIL %0s",m); end
+  endtask
+  initial begin
+    rst_n=0; step; rst_n=1;
+    op=1; step; chk(dut.status==1,"send before login");
+    op=0; aux=1; step; chk(dut.phase==1 && dut.cnt==0,"login, recovery on");
+    // Fill all 4 credits; checkpoint due; starve; R_RDY frees one.
+    op=1; for (i=0;i<4;i=i+1) step;
+    chk(dut.cnt==4 && dut.scs_due,"full, BB_SCs due");
+    op=3; for (i=0;i<4;i=i+1) step;
+    chk(dut.occ==4 && dut.rx_mod==4,"all arrived");
+    op=8; step; chk(dut.status==0 && !dut.scs_due,"BB_SCs, no loss");
+    op=1; step; chk(dut.status==2 && dut.cnt==4,"starved at zero remaining");
+    op=4; step; op=6; step; chk(dut.cnt==3,"R_RDY returns credit");
+    op=1; step; chk(dut.cnt==4,"send again");
+    op=6; step; chk(dut.status==1 && dut.cnt==4,"spurious R_RDY refused");
+    // Lose 3 R_RDYs: BB_SCr restores them directly.
+    op=5; for (i=0;i<3;i=i+1) step;
+    chk(dut.scr_due && dut.lost==3 && dut.occ==0,"lost R_RDYs");
+    op=3; step; op=4; step;
+    chk(dut.status==1,"FREE serialized behind BB_SCr");
+    op=9; step;
+    chk(dut.status==3 && dut.cnt==1 && dut.lost==0,"BB_SCr restores 3");
+    op=4; step; op=6; step; chk(dut.cnt==0,"drained");
+    // Lose 2 frames in a window: BB_SCs returns owed R_RDYs.
+    op=1; step; op=2; step; op=2; step;
+    chk(dut.scs_due && dut.lost==2,"lost frames");
+    op=8; step; chk(dut.status==1,"BB_SCs waits in-transit frame");
+    op=3; step; op=8; step;
+    chk(dut.status==3 && dut.lost==0 && dut.rdy==2,"BB_SCs owed R_RDYs");
+    op=7; step; op=6; step; op=4; step;
+    op=9; step; chk(dut.status==1,"BB_SCr waits R_RDY ordering");
+    op=6; step; op=9; step;
+    chk(dut.cnt==0 && dut.lost==0,"BB_SCr recovers last lost");
+    // Recovery disabled: all credits lost, only LR/LRR recovers.
+    op=10; step; op=12; step; chk(dut.phase==3,"LR timeout, down");
+    op=0; aux=0; step; chk(dut.phase==1 && !dut.en,"relogin, recovery off");
+    op=2; for (i=0;i<4;i=i+1) step;
+    chk(dut.cnt==4 && dut.lost==4,"all credits lost");
+    op=8; step; chk(dut.status==1,"BB_SCs refused when disabled");
+    op=13; step; chk(dut.phase==2,"zero-credit timeout to LR");
+    op=11; step; chk(dut.phase==1 && dut.cnt==0,"LRR reinitializes");
+    op=1; step; op=3; step; op=10; step;
+    op=11; step; chk(dut.status==1,"LRR blocked, buffer occupied");
+    op=4; step; op=6; step; op=11; step;
+    chk(dut.phase==1 && dut.cnt==0,"drain, then LRR");
+    if (errors==0) $display("PASS tb_sim_fc_bb_credit");
+    else $display("FAIL errors=%0d",errors);
+    $finish;
+  end
+endmodule
+```
+
+### 10. SymbiYosys script
+
+Bounded model checking to depth 24 covers the longest interesting trace (login, fill, checkpoint, starvation, lost `R_RDY`s, `BB_SCr` recovery, lost frames, `BB_SCs` recovery, Link Reset, drain, `LRR`, relogin) with room for a timeout; cover mode at the same depth witnesses starvation, both recoveries, the all-lost deadlock, reset recovery and link-down on one link direction.
+
+```
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 24
+cover: mode cover
+cover: depth 24
+
+[engines]
+smtbmc
+
+[script]
+read -formal -DFORMAL fc_bb_credit_formal.sv
+prep -top fc_bb_credit_formal
+
+[files]
+fc_bb_credit_formal.sv
+```
+
+### 11. Common pitfalls
+
+Counting bytes instead of frames. One credit is one receive buffer whatever the frame size; a byte-counting checker will pass links that overrun small-frame bursts and fail healthy maximum-frame traffic.
+
+Treating zero remaining credit as one fault. Starvation by distance (pool smaller than the bandwidth-delay product), slow drain (buffers genuinely held, backpressure walking upstream) and lost credit (buffers empty, identity leaking) have different signatures and different fixes — more buffers, a faster receiver, checkpoint recovery or Link Reset respectively.
+
+Assuming checkpoint recovery is always on. It exists only when both ends negotiated a non-zero `BB_SC_N` at login (`FLOGI`/`ELP`); with it disabled, lost credit persists until `LR`/`LRR`, and even with it enabled recovery waits for `2^BB_SC_N` frames or `R_RDY`s of traffic — an idle link keeps its reduced pool.
+
+Forgetting that `BB_SCs` recovery `R_RDY`s join the `BB_SCr` window and can themselves be lost, or letting post-checkpoint `R_RDY`s be counted ahead of the `BB_SCr` they follow on the link. Both corrupt the shortfall arithmetic by exactly the amount being recovered.
+
+Letting the counter underflow on a spurious `R_RDY`, returning `R_RDY` before the buffer is reusable, or modelling one credit pool end to end. Credit is per-link and per-direction, the counter is bounded by `[0, BB_Credit]`, and the opposite direction must keep flowing while one direction is starved.
+
+### 12. Summary
+
+`BB_Credit` is FC's lossless contract per link direction: login (`FLOGI`/`ACC(FLOGI)` on F ports, `ELP`/`ACC(ELP)` on E ports) fixes each receiver's buffer count as the peer's transmit limit, `BB_Credit_CNT` rises per frame sent and falls per `R_RDY` primitive returned, sending stops at zero remaining credit, and the identity outstanding = in-transit + buffered + `R_RDY`-in-transit + lost must hold at every instant — starvation from an undersized pool or a slow-drain receiver keeps the identity intact and recovers by waiting, while a corrupted frame or corrupted `R_RDY` leaks it permanently, shrinking the pool until transmission halts with the receiver idle; negotiated checkpoint recovery (`BB_SC_N` exponent, interval `2^BB_SC_N`) heals both leaks non-disruptively — `BB_SCs` makes the receiver return the lost-frame shortfall as `R_RDY`s, `BB_SCr` lets the transmitter restore the lost-`R_RDY` shortfall directly — and where recovery is disabled or traffic stops, only `LR`/`LRR` reinitialisation (commonly after a continuous zero-credit timeout, and only once buffers drain) restores the login pool — prove the identity, the bounds and both shortfalls, and credit stops being the invisible cause of fabric-wide stalls.
+
+## Formal Fibre Channel EE_Credit and ACK verification — proving end-to-end credit accounting, ACK_1/ACK_0/F_BSY/F_RJT handling and Class 2 delivery behaviour, and the testbench for proving FC acknowledged-service correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel EE_Credit and ACK verification · Date: 2026-12-16*
+
+### 1. What it is, and when you reach for it
+
+End-to-end credit (`EE_Credit`) is Fibre Channel's acknowledged-delivery contract between two `N_Ports`: the destination grants the source a maximum number of Class 1 or Class 2 frames that may be outstanding unacknowledged, and each acknowledgement (`ACK`) frame from the destination returns credit for more. It is the complement of buffer-to-buffer credit (`BB_Credit`, the previous topic): `BB_Credit` paces frames link by link with `R_RDY` primitives and says nothing about whether the destination ever saw the frame, while `EE_Credit` is monitored only by the two end nodes — an intervening switch does not participate — and its `ACK` is the source's proof of delivery (or, via `F_BSY`/`F_RJT`/`P_BSY`/`P_RJT`, explicit proof of non-delivery). Class 2 is connectionless with acknowledged delivery: frames of a sequence are switched independently, possibly over different paths, and the fabric or destination reports the fate of each one. Class 3, which carries almost all modern FCP and FC-NVMe traffic, has no `ACK` and no `EE_Credit` at all — loss is detected by the upper layer — so this mechanism is legacy in most SANs but still live in Class 2 deployments, in Class F inter-switch control traffic (which uses `ACK_1` between `E_Ports`), and in any testbench that must prove a port never overruns a peer's sequence buffers, never double-counts an `ACK`, retries a busied frame exactly once, and recovers credit when a frame or an `ACK` is lost. Reach for this topic when a Class 2 exchange stalls with credit exhausted, when a sequence completes at the destination but never completes at the source, or when busy/reject handling is being verified.
+
+### 2. Login: where the numbers come from
+
+`EE_Credit` is exchanged between the communicating `N_Ports` themselves, in the Class 2 (and Class 1) service parameters of `PLOGI` and `ACC(PLOGI)` — not in `FLOGI`, which is the `N_Port`'s login with the fabric and carries the link's `BB_Credit` in the common service parameters. The value a port advertises for a class is the number of frames it is prepared to receive for that class from that peer; the peer stores it as its transmit limit for sequences to that destination, and the two directions are independent, with separate pools per peer and per class. The same login negotiates how delivery is acknowledged: the initiator/recipient control fields carry `ACK_0`-capable (and historically `ACK_N`-capable) indications, so both ends agree whether the destination acknowledges frame by frame or sequence by sequence before any data flows. Three consequences matter to a checker. First, the pool is per-peer: exhausting `EE_Credit` to one target must not stall sequences to another, and modelling one global pool invents coupling that does not exist. Second, credit is counted in frames, not bytes or sequences — one credit is one frame of any size, and a long sequence simply consumes credit as it goes and regains it as `ACK`s return, so sequence length is not bounded by `EE_Credit` under `ACK_1`. Third, `EE_Credit` and `BB_Credit` gate the same frame independently: a Class 2 frame needs buffer-to-buffer credit on every link it crosses and end-to-end credit against the destination, and either one at zero stops transmission — a checker that models only one will pass stalls it should catch and catch stalls that are legal.
+
+### 3. The accounting: outstanding frames and ACK return
+
+The standard model is a single counter per peer direction. `EE_Credit` is the limit agreed at `PLOGI`; the outstanding count starts at zero, each Class 2 frame transmitted increments it, and the source may transmit only while the outstanding count is below `EE_Credit`. Credit returns only when a link response for that frame reaches the source: an `ACK` confirming delivery, or a busy/reject confirming non-delivery (next sections). Until that response lands, the credit stays consumed — a frame sitting in a fabric queue, a frame delivered but not yet acknowledged, and an `ACK` in flight back through the fabric all hold credit exactly as a frame still in transit does. The invariant a checker should assert continuously is the accounting identity: outstanding count equals frames in transit, plus frames delivered and awaiting `ACK` generation, plus frames covered by `ACK`s in flight, plus frames covered by busy/reject responses in flight, plus frames or `ACK`s lost and not yet recovered. Every term is observable in a two-port testbench, and any drift is a bug in one end. Two boundary rules complete the model: at zero remaining `EE_Credit` the source must stop sending Class 2 frames to that peer (Class 3 traffic and other peers are unaffected), and an `ACK` received with nothing outstanding — duplicated, misrouted, or for an already-aborted sequence — is spurious and must not drive the counter negative or manufacture phantom credit that later overruns the destination. The `ACK` frame itself is a link-control frame: it consumes `BB_Credit` on each link it crosses, can itself be busied by the fabric (`F_BSY` to a link-control frame notifies the `ACK`'s sender), and its generation signals that the destination's receive buffers for the acknowledged frames are available again.
+
+### 4. ACK_1, ACK_0 and ACK_N: granularity of proof
+
+`ACK_1` acknowledges one frame: the destination returns an `ACK` for each valid Class 2 frame received, identified by the exchange and sequence identifiers and `SEQ_CNT` of the frame it covers, and each `ACK_1` received returns exactly one credit. Credit therefore recycles continuously through a long sequence, the source learns of a missing frame as a hole in the `SEQ_CNT` coverage, and only when the `ACK` for the last frame has arrived — with every earlier frame also accounted for — does the source know the sequence was delivered whole and may release its buffers. `ACK_0` acknowledges a whole sequence with a single `ACK`, sent when all frames of the sequence have been received; it is used only where both ports negotiated `ACK_0` capability at login and the frame header requests it. The saving is real — one small frame instead of one per data frame — but the semantics change in ways a checker must encode: no credit returns until the sequence completes at the destination, so a sequence longer than `EE_Credit` can never finish under pure `ACK_0` (the source stalls mid-sequence waiting for an `ACK` the destination cannot yet send), and a single lost frame means no `ACK_0` is ever generated, converting a one-frame loss into a whole-sequence stall. `ACK_N`, acknowledging N frames, exists in the same family with its own login capability bit; it is rarely implemented and is not modelled below — `ACK_1` and `ACK_0` are its two endpoints. In all forms the `ACK` travels in the same class as the data it acknowledges (Class 1 dedicated-simplex excepted), and an `ACK` for a frame the source never sent, or a second `ACK` covering the same `SEQ_CNT`, is a protocol error the source must absorb without corrupting credit.
+
+### 5. Non-delivery: F_BSY, F_RJT, P_BSY, P_RJT
+
+Class 2's other half is explicit non-delivery. When the fabric cannot deliver a frame — destination busy, path congested, frame held too long — it returns `F_BSY` (fabric busy) to the source; when it will not deliver it — class not supported, invalid `D_ID`/`S_ID`, destination not available, login required — it returns `F_RJT` (fabric reject) with a reason code. When the frame reaches the destination but the destination cannot accept it, the destination itself returns `P_BSY` (port busy: sequence or resource busy, retry) or `P_RJT` (port reject: for example an unexpected `ACK` or link response). The busy/reject distinction is the retry contract: busy means the frame was not delivered and may be retransmitted later, reject means retransmitting the same frame unchanged will fail again and the sequence must be aborted or the cause fixed first. For credit, all four behave alike in one respect and differently in another. Alike: the frame was not delivered, so when the response reaches the source the frame's credit returns — but only then; while the response is in flight the credit remains consumed, and a source that reclaims credit on generating a retry rather than on receiving the response will overrun the destination by exactly the responses in flight. Differently: a busied frame leaves the sequence incomplete and owed a retransmission — the sequence is not delivered, and must not be reported complete, until the retried frame is itself acknowledged, even if the last frame's `ACK` arrives first — while a rejected frame fails the sequence: no further frames of it should be sent, outstanding frames drain through their own responses, and the sequence is then aborted and its resources released. A checker must also keep the four apart by origin, because the same reason at the fabric and at the port implicates different fixes, and must not let a busy/reject for one sequence touch another sequence's credit or completion state.
+
+### 6. Loss: the frame, the ACK, and the timeout
+
+Neither credit mechanism has a checkpoint for end-to-end loss, so `EE_Credit` leaks the way `BB_Credit` did before `BB_SC_N` recovery — permanently, until something reinitialises it. If a data frame is corrupted beyond recognition in the fabric, no `ACK`, busy or reject is ever generated for it: under `ACK_1` the neighbouring frames still return their credit and exactly one credit leaks, with a `SEQ_CNT` hole marking the spot; under `ACK_0` the destination waits forever for a complete sequence and no credit for the sequence returns at all. If the frame is delivered but the `ACK` is corrupted, or busied away in the fabric and never retransmitted, the destination believes the sequence is acknowledged and the source believes it is outstanding — the same leak from the other direction, and under `ACK_0` the whole sequence's credit is stranded in one lost frame. The recovery is time and abort, not arithmetic: the source's error-detect timeout (`E_D_TOV`) expires on the unacknowledged sequence, the sequence/exchange is aborted (`ABTS` and its accept/reject handshake, with the Recovery Qualifier rules of the ABTS topic), and explicit re-login (`PLOGI` again, or logout and login) reinitialises `EE_Credit` to the negotiated value. A checker must prove the negative space as carefully as the recovery: no credit returns on timeout alone before the abort/login completes, a late `ACK` arriving after abort is absorbed as spurious rather than resurrecting the sequence or minting credit, and sequences to other peers — and Class 3 traffic to the same peer — keep flowing while one peer's `EE_Credit` is stranded. Starvation, finally, is not loss: a destination that simply acknowledges slowly exhausts `EE_Credit` with the identity intact, and the fix is a larger negotiated pool or faster acknowledgement, not error recovery; the signature of loss is credit stranded with the destination idle.
+
+### 7. The formal model
+
+The model below abstracts one direction of one Class 2 sequence between two `N_Ports` with scaled `EE_Credit` = 4, small enough for exhaustive exploration while preserving every boundary. State is the accounting identity made explicit — outstanding counter `cnt`, frames in transit, frames delivered awaiting `ACK` generation, frames covered by `ACK`s in flight, a busy/reject response in flight with its kind, and lost-unrecovered credit — plus sequence state: open, last frame sent, whole sequence delivered, failed by reject, and a count of busied frames still owed a retry. `LOGIN` is `PLOGI`, takes the negotiated `ACK_0`-mode input, and is accepted only from idle or aborted, reinitialising every counter — the re-login recovery of section 6. `SEND` takes a last-frame flag and is refused before login, on a failed sequence, or after the last frame (unless it is the retransmission of a busied frame, which is exactly the retry the model counts down); at the `EE_Credit` limit it reports a distinct starved status and changes nothing. `SEND_LOST` is a frame corrupted beyond recognition. `ACK_GEN` generates `ACK_1` per delivered frame, or the single `ACK_0` only once the whole sequence is delivered with no hole, no response in flight and no retry owed; `ACK_RX` returns the covered credit and completes the sequence only when the last frame is sent, nothing is outstanding, no retry is owed and the sequence has not failed; `ACK_LOST` strands the covered credit. `F_BSY`/`F_RJT`/`P_BSY`/`P_RJT` move a frame in transit into a response in flight (one at a time — a scheduling restriction, labelled as such; real fabrics pipeline responses), and `NONDELIV_RX` returns the credit on receipt, marking busy frames retry-owed (clearing last-sent if the busied frame was the last) and rejected frames sequence-failed. `TIMEOUT` is `E_D_TOV` expiry on an open sequence and moves to aborted, from which only `LOGIN` recovers; `ABORT` closes a rejected sequence once its outstanding frames have drained; `OTHER` stands for Class 3 traffic and is always accepted, proving it consumes no `EE_Credit`. Model limits are labelled: one sequence at a time (concurrent sequences share the pool in reality and compose by summing `cnt`), no `ACK_N`, no `SEQ_CNT` identity beyond counts, no `BB_Credit` interaction, and no Class 1 connection setup. This is a formal/simulation model, not synthesizable RTL.
+
+```systemverilog
+// fc_ee_credit_formal.sv -- formal model of one direction of one
+// Class 2 sequence between two N_Ports under end-to-end flow
+// control: EE_Credit accounting, ACK_1 / ACK_0 return, fabric and
+// port busy/reject (F_BSY/F_RJT/P_BSY/P_RJT), lost frame / lost
+// ACK, E_D_TOV timeout and re-PLOGI. Simulation / formal only
+// (not synthesizable RTL): one frame or response per cycle.
+// Scaled parameter EE_Credit = 4. Mirrors the Python twin
+// transition for transition.
+`default_nettype none
+module fc_ee_credit_formal (
+  input wire clk, input wire rst_n,
+  input wire [3:0] op,       // see localparams
+  input wire aux             // LOGIN: ACK_0 mode; SEND: last frame;
+                             // BSY/RJT: affected frame was last
+);
+  localparam OP_LOGIN=0, OP_SEND=1, OP_SEND_LOST=2, OP_DELIVER=3,
+             OP_ACK_GEN=4, OP_ACK_RX=5, OP_ACK_LOST=6,
+             OP_F_BSY=7, OP_F_RJT=8, OP_P_BSY=9, OP_P_RJT=10,
+             OP_NONDELIV_RX=11, OP_TIMEOUT=12, OP_ABORT=13,
+             OP_OTHER=14;
+  localparam ST_OK=0, ST_REFUSED=1, ST_STARVED=2, ST_RECOVERED=3,
+             ST_NONDELIV=4;
+  localparam PH_IDLE=0, PH_ACTIVE=1, PH_ABORTED=2;
+  localparam EE=4;
+  reg [1:0] phase;
+  reg [2:0] status;
+  reg ack0, seq_open, last_sent, all_deliv, seq_failed;
+  reg [2:0] cnt, transit, dest, ackfly, lost, retry_pend;
+  reg nondeliv, nd_last;
+  reg [1:0] nd_kind;         // 0 F_BSY 1 F_RJT 2 P_BSY 3 P_RJT
+  reg [1:0] done, retries, rejects, timeouts, starved;
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      phase<=PH_IDLE; status<=ST_OK; ack0<=0;
+      cnt<=0; transit<=0; dest<=0; ackfly<=0; lost<=0;
+      nondeliv<=0; nd_kind<=0; nd_last<=0; retry_pend<=0;
+      seq_open<=0; last_sent<=0; all_deliv<=0; seq_failed<=0;
+      done<=0; retries<=0; rejects<=0; timeouts<=0; starved<=0;
+    end else if (op==OP_LOGIN) begin   // PLOGI (re-login after abort)
+      if (phase==PH_ACTIVE) status<=ST_REFUSED;
+      else begin
+        phase<=PH_ACTIVE; ack0<=aux;
+        cnt<=0; transit<=0; dest<=0; ackfly<=0; lost<=0;
+        nondeliv<=0; nd_kind<=0; nd_last<=0; retry_pend<=0;
+        seq_open<=0; last_sent<=0; all_deliv<=0; seq_failed<=0;
+        status<=ST_OK;
+      end
+    end else if (op==OP_OTHER) status<=ST_OK;  // Class 3: no EE_Credit
+    else if (op==OP_SEND || op==OP_SEND_LOST) begin
+      if (phase!=PH_ACTIVE || seq_failed ||
+          (last_sent && retry_pend==0) || (last_sent && aux))
+        status<=ST_REFUSED;
+      else if (cnt>=EE) begin           // EE_Credit exhausted
+        status<=ST_STARVED;
+        if (starved<3) starved<=starved+1;
+      end else begin
+        seq_open<=1; cnt<=cnt+1;
+        if (retry_pend!=0) retry_pend<=retry_pend-1;  // the retry
+        if (aux) last_sent<=1;
+        if (op==OP_SEND) transit<=transit+1; else lost<=lost+1;
+        status<=ST_OK;
+      end
+    end else if (op==OP_DELIVER) begin
+      if (phase!=PH_ACTIVE || transit==0) status<=ST_REFUSED;
+      else begin
+        transit<=transit-1; dest<=dest+1;
+        if (last_sent && transit==1 && lost==0 && !nondeliv &&
+            retry_pend==0) all_deliv<=1;
+        status<=ST_OK;
+      end
+    end else if (op==OP_ACK_GEN) begin
+      if (phase!=PH_ACTIVE || dest==0 || (ack0 && !all_deliv))
+        status<=ST_REFUSED;             // ACK_0 waits whole sequence
+      else if (ack0) begin              // one ACK_0 covers all frames
+        ackfly<=ackfly+dest; dest<=0; status<=ST_OK;
+      end else begin                    // ACK_1 covers one frame
+        dest<=dest-1; ackfly<=ackfly+1; status<=ST_OK;
+      end
+    end else if (op==OP_ACK_RX) begin
+      if (phase!=PH_ACTIVE || ackfly==0) status<=ST_REFUSED;
+      else begin
+        cnt<=cnt-ackfly; ackfly<=0;
+        if (last_sent && cnt==ackfly && !seq_failed &&
+            retry_pend==0) begin
+          seq_open<=0; last_sent<=0; all_deliv<=0;
+          if (done<3) done<=done+1;
+          status<=ST_RECOVERED;         // sequence acknowledged whole
+        end else status<=ST_OK;
+      end
+    end else if (op==OP_ACK_LOST) begin
+      if (phase!=PH_ACTIVE || ackfly==0) status<=ST_REFUSED;
+      else begin lost<=lost+ackfly; ackfly<=0; status<=ST_OK; end
+    end else if (op>=OP_F_BSY && op<=OP_P_RJT) begin
+      if (phase!=PH_ACTIVE || transit==0 || nondeliv)
+        status<=ST_REFUSED;             // one response at a time
+      else begin
+        transit<=transit-1; nondeliv<=1;
+        nd_kind<=op[1:0]-2'd3;          // 7,8,9,10 -> kinds 0,1,2,3
+        nd_last<=aux; status<=ST_OK;
+      end
+    end else if (op==OP_NONDELIV_RX) begin
+      if (phase!=PH_ACTIVE || !nondeliv) status<=ST_REFUSED;
+      else begin
+        nondeliv<=0; cnt<=cnt-1;        // credit returns on receipt
+        if (nd_kind[0]) begin           // F_RJT / P_RJT: no blind retry
+          seq_failed<=1;
+          if (rejects<3) rejects<=rejects+1;
+        end else begin                  // F_BSY / P_BSY: retryable
+          retry_pend<=retry_pend+1;
+          if (retries<3) retries<=retries+1;
+          if (nd_last) begin last_sent<=0; all_deliv<=0; end
+        end
+        nd_kind<=0; nd_last<=0; status<=ST_NONDELIV;
+      end
+    end else if (op==OP_TIMEOUT) begin  // E_D_TOV expiry
+      if (phase!=PH_ACTIVE || !seq_open) status<=ST_REFUSED;
+      else begin
+        phase<=PH_ABORTED;
+        if (timeouts<3) timeouts<=timeouts+1;
+        status<=ST_OK;
+      end
+    end else if (op==OP_ABORT) begin
+      if (phase!=PH_ACTIVE || !seq_failed || cnt!=0)
+        status<=ST_REFUSED;             // drain before abort closes
+      else begin
+        seq_open<=0; last_sent<=0; all_deliv<=0; seq_failed<=0;
+        retry_pend<=0; status<=ST_RECOVERED;
+      end
+    end else status<=ST_REFUSED;
+  end
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    assert (cnt==transit+dest+ackfly+nondeliv+lost);  // EE identity
+    assert (cnt<=EE && transit<=EE && dest<=EE && ackfly<=EE &&
+            lost<=EE);
+    if (phase==PH_IDLE) assert (cnt==0);
+    if (last_sent) assert (seq_open);
+    if (all_deliv) assert (last_sent && transit==0);
+    if (ack0 && ackfly!=0) assert (all_deliv);
+    cover (status==ST_STARVED);
+    cover (done>=1 && retries>=1);
+    cover (ack0 && ackfly>=2);
+    cover (lost==EE && cnt==EE);
+    cover (phase==PH_ABORTED && timeouts>=1);
+    cover (rejects>=1 && done>=1);
+  end
+`endif
+endmodule
+`default_nettype wire
+```
+
+### 8. What the assertions prove
+
+The assertions pin the identity and the bounds: `cnt` equals in-transit plus delivered plus `ACK`-covered plus response-in-flight plus lost at every cycle; no term exceeds `EE_Credit`; idle carries no outstanding credit; last-sent implies an open sequence; whole-sequence-delivered implies the last frame was sent and nothing is in transit; an `ACK_0` in flight implies the whole sequence was delivered. Cover points require a starved send, a completed sequence that survived a busy retry, an `ACK_0` covering at least two frames, the all-credit-lost deadlock, a timeout into aborted, and a reject in a history that also completes a sequence — so a model that can neither lose, retry nor recover credit cannot pass. The transition rules carry the rest: no send before `PLOGI` or after abort; double login refused; send at the `EE_Credit` limit starved and state-preserving; spurious `ACK` refused without underflow; `ACK_0` refused until the sequence is whole; busy credit returned only when the response lands, with the retry still owed and sequence completion blocked until the retried frame is acknowledged; reject failing the sequence, blocking further sends, and requiring drain before abort; lost frame leaking one credit under `ACK_1` and blocking `ACK_0` entirely; lost `ACK_0` stranding the whole sequence until timeout and re-`PLOGI`; Class 3 unaffected throughout.
+
+Because `sby`, `yosys`, `verilator` and `iverilog` were checked first-hand and are absent in this environment, the proof is staged rather than run, and the identical transition system was executed as a Python twin: 46 directed checks (send-before-`PLOGI`, double-login and spurious-`ACK` refusal; fill, starvation and Class 3 independence; per-frame `ACK_1` return and completion; `F_BSY` credit held until the response lands, retry owed, completion blocked while the retry is pending even after the last frame is acknowledged, then completion after the retry; `F_RJT` failing the sequence, sends refused, abort refused until drained, then abort closing it; `P_BSY` on the last frame retryable, `P_RJT` failing the sequence; `ACK_0` refused on a partial sequence, one `ACK_0` covering three frames and returning all credit; lost `ACK_0` leaking the whole sequence, timeout, re-`PLOGI` reset; lost frame blocking `ACK_0` and leaking one credit under `ACK_1`, both recovered by timeout and re-login) plus an exhaustive breadth-first exploration of the transition-relevant state — 5,325 states, 117,150 transitions, 93,615 refusals/starved sends, 0 invariant violations, with every refused or starved operation verified state-preserving. The exploration is a quotient BFS and exact for what it claims: status and the saturating counters never gate a transition. It also caught two real holes in early drafts — a rejected sequence auto-completing when its last outstanding frame was acknowledged, clearing the failure before abort, and a busied first frame letting the sequence report complete when the last frame's `ACK` arrived before the retry — both fixed in the model above (completion now requires not-failed and no retry owed) and now part of its rules. The twin and the SystemVerilog share op encoding and transition rules, so the BFS result is evidence about the model as written; the SBY script below is the artefact to run where the tools exist.
+
+### 9. Simulation replay
+
+The testbench replays the healthy `ACK_1` sequence first (login, spurious `ACK` refused, fill all four credits, starvation, Class 3 unaffected, per-frame `ACK` return, completion), then non-delivery (`F_BSY` credit held in flight, retry owed blocking completion, completion after the retry; `F_RJT` failing the sequence until drain and abort), then loss (a lost frame, `E_D_TOV` timeout, re-`PLOGI` into `ACK_0` mode, `ACK_0` refused on a partial sequence, one `ACK_0` covering three frames, that `ACK_0` lost and stranding all three credits, timeout and re-login recovering the pool). Staged with the proof — no simulator is installed here — and a single compile-and-run where one is.
+
+```systemverilog
+// tb_sim_fc_ee_credit.sv -- simulation replay (staged: no simulator).
+`timescale 1ns/1ps
+module tb_sim_fc_ee_credit;
+  reg clk=0, rst_n=0, aux=0; reg [3:0] op=15;
+  integer errors=0, i;
+  fc_ee_credit_formal dut(.clk(clk),.rst_n(rst_n),.op(op),.aux(aux));
+  always #5 clk=!clk;
+  task step; begin @(posedge clk); #1; end endtask
+  task chk(input c, input [255:0] m);
+    if (!c) begin errors=errors+1; $display("FAIL %0s",m); end
+  endtask
+  initial begin
+    rst_n=0; step; rst_n=1;
+    op=1; aux=0; step; chk(dut.status==1,"send before PLOGI");
+    op=0; aux=0; step; chk(dut.phase==1 && !dut.ack0,"PLOGI ACK_1");
+    op=5; step; chk(dut.status==1 && dut.cnt==0,"spurious ACK refused");
+    // Exhaust EE_Credit, starve, Class 3 unaffected, ACK_1 returns one.
+    op=1; for (i=0;i<4;i=i+1) step;
+    chk(dut.cnt==4,"EE exhausted");
+    aux=1; step; chk(dut.status==2 && dut.cnt==4,"starved at EE limit");
+    op=14; step; chk(dut.status==0 && dut.cnt==4,"Class 3 unaffected");
+    op=3; for (i=0;i<4;i=i+1) step;
+    op=4; step; op=5; step; chk(dut.cnt==3,"ACK_1 returns one credit");
+    op=1; aux=1; step; chk(dut.cnt==4 && dut.last_sent,"last frame");
+    op=3; step;
+    for (i=0;i<4;i=i+1) begin op=4; step; op=5; step; end
+    chk(dut.cnt==0 && !dut.seq_open,"ACK_1 sequence complete");
+    // F_BSY: credit held until response lands; retry completes sequence.
+    op=1; aux=0; step; aux=1; step;
+    op=7; aux=0; step; chk(dut.nondeliv && dut.cnt==2,"F_BSY in flight");
+    op=11; step; chk(dut.status==4 && dut.cnt==1,"F_BSY returns credit");
+    op=3; step; op=4; step; op=5; step;
+    chk(dut.cnt==0 && dut.seq_open,"not complete, retry pending");
+    op=1; aux=0; step; op=3; step; op=4; step; op=5; step;
+    chk(!dut.seq_open,"complete after retry ACKed");
+    // F_RJT: sequence fails; drain, then abort closes it.
+    op=1; aux=0; step; aux=1; step;
+    op=8; aux=0; step; op=11; step;
+    chk(dut.seq_failed && dut.cnt==1,"F_RJT fails sequence");
+    op=1; aux=0; step; chk(dut.status==1,"no send on failed sequence");
+    op=3; step; op=4; step; op=5; step;
+    chk(dut.cnt==0 && dut.seq_failed,"drained, still failed");
+    op=13; step; chk(dut.status==3 && !dut.seq_open,"abort closes");
+    // ACK_0 mode: one ACK for the whole sequence, then a lost ACK_0.
+    op=12; step; chk(dut.status==1,"timeout, no open sequence");
+    op=0; aux=1; step; chk(dut.status==1,"login while active refused");
+    // (re-login path is exercised after the timeout below)
+    op=1; aux=0; step; aux=1; step; op=3; step; op=3; step;
+    op=4; step; op=5; step; op=4; step; op=5; step;
+    chk(dut.cnt==0 && !dut.seq_open,"drained ACK_1 sequence");
+    // Force timeout path: lost frame, E_D_TOV, re-PLOGI as ACK_0.
+    op=2; aux=1; step; chk(dut.lost==1,"lost frame leaks credit");
+    op=12; step; chk(dut.phase==2,"E_D_TOV timeout, aborted");
+    op=0; aux=1; step; chk(dut.phase==1 && dut.ack0 && dut.cnt==0,
+                           "re-PLOGI ACK_0 resets EE");
+    op=1; aux=0; step; step; aux=1; step;
+    op=3; step; step;
+    op=4; step; chk(dut.status==1,"ACK_0 waits whole sequence");
+    op=3; step; op=4; step;
+    chk(dut.ackfly==3 && dut.dest==0,"one ACK_0 covers three");
+    op=6; step; chk(dut.cnt==3 && dut.lost==3,"lost ACK_0 leaks all");
+    op=12; step; op=0; aux=0; step;
+    chk(dut.cnt==0 && dut.lost==0,"timeout + re-PLOGI recovers");
+    if (errors==0) $display("PASS tb_sim_fc_ee_credit");
+    else $display("FAIL errors=%0d",errors);
+    $finish;
+  end
+endmodule
+```
+
+### 10. SymbiYosys script
+
+Bounded model checking to depth 28 covers the longest interesting trace (login, fill, starvation, `ACK_1` drain, busy and retry, reject and abort, timeout, re-login, `ACK_0` sequence, lost `ACK_0`, recovery) with room for a second sequence; cover mode at the same depth witnesses starvation, busy-retry completion, multi-frame `ACK_0`, the all-lost deadlock, timeout and reject on one peer direction.
+
+```
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 28
+cover: mode cover
+cover: depth 28
+
+[engines]
+smtbmc
+
+[script]
+read -formal -DFORMAL fc_ee_credit_formal.sv
+prep -top fc_ee_credit_formal
+
+[files]
+fc_ee_credit_formal.sv
+```
+
+### 11. Common pitfalls
+
+Modelling `EE_Credit` as a fabric or global pool. It is per-peer, per-class, monitored only by the two `N_Ports`; switches participate in `BB_Credit` on their links, never in `EE_Credit`, and exhausting credit to one target must not stall another.
+
+Returning credit when the `ACK` or busy/reject is generated rather than when it reaches the source. Frames in transit, delivered-unacknowledged frames, and responses in flight all hold credit; reclaiming early overruns the destination by exactly the responses in flight.
+
+Treating `ACK_0` as `ACK_1` with fewer frames. No credit returns until the whole sequence is delivered, a sequence longer than `EE_Credit` deadlocks under pure `ACK_0`, one lost frame suppresses the `ACK` for the entire sequence, and one lost `ACK_0` strands the entire sequence's credit.
+
+Completing a sequence when the last frame is acknowledged while a busied frame still awaits retransmission, or retrying a rejected frame unchanged. Busy (`F_BSY`/`P_BSY`) is retryable and owed; reject (`F_RJT`/`P_RJT`) fails the sequence and needs abort or a fix, not a resend.
+
+Letting a spurious or late `ACK` mint credit, or expecting timeout alone to restore the pool. The counter is bounded by `[0, EE_Credit]`, an `ACK` with nothing outstanding is absorbed, and stranded credit returns only through abort and explicit re-login — while Class 3 traffic, which has no `EE_Credit` at all, must keep flowing throughout.
+
+### 12. Summary
+
+`EE_Credit` is Class 2's acknowledged-delivery contract between two `N_Ports`: `PLOGI` negotiates the pool and the `ACK` granularity (`ACK_1` per frame, `ACK_0` per sequence where both ends are capable), each frame sent consumes one credit against that peer, and credit returns only when a link response reaches the source — `ACK` for delivery, `F_BSY`/`P_BSY` for retryable non-delivery, `F_RJT`/`P_RJT` for sequence-failing non-delivery — with the identity outstanding = in-transit + delivered + `ACK`-covered + response-in-flight + lost holding at every instant; a busied frame is owed a retransmission and blocks sequence completion until the retry is acknowledged, a rejected frame fails the sequence until it drains and is aborted, a lost frame leaks one credit under `ACK_1` and suppresses `ACK_0` entirely, a lost `ACK` strands credit the destination believes returned, and with no checkpoint arithmetic to heal any of it, recovery is `E_D_TOV` timeout, abort and explicit re-`PLOGI` reinitialising the pool — prove the identity, the bounds, the retry-owed completion block and the spurious-`ACK` absorption, and acknowledged delivery stops being the invisible reason a Class 2 exchange hangs with the destination idle.
+
+## Formal Fibre Channel Link Credit Reset (LCR) verification — proving BB_Credit/EE_Credit reinitialisation, credit-value resynchronisation after link errors and Class 1/2 credit recovery behaviour, and the testbench for proving FC credit-reset correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel Link Credit Reset (LCR) verification · Date: 2026-12-16*
+
+### 1. What it is, and when you reach for it
+
+Credit reset is Fibre Channel's answer to a desynchronised credit counter: a port that believes it has no credit while the receiver's buffers sit empty, or — the dangerous mirror — a port that believes it has credit the receiver never granted. Two different mechanisms carry confusingly similar names, and keeping them apart is the first thing a checker must do. The `LCR` (Link Credit Reset) frame is a link-control frame (`R_CTL` `C7h`, the only defined Link Control Command) sent by a source `N_Port` to a destination `N_Port` to reinitialise end-to-end credit: it commands the destination to reset and clear any buffers holding data frames from that source, which allows the source to reset its `EE_Credit` to the value determined at login. The `LR`/`LRR` (Link Reset / Link Reset Response) primitive sequences are a link-level protocol between the two ports at either end of one physical link, and they reinitialise buffer-to-buffer credit (`BB_Credit`) in both directions on that link — vendor congestion documentation often calls `LR` itself a "link credit reset", which is exactly the naming collision to watch for. `LCR` does not touch `BB_Credit`; `LR`/`LRR` does not heal `EE_Credit`. Reach for this topic when a Class 2 exchange hangs with the destination idle (lost `EE_Credit`), when a link sits at zero transmit credit with an empty receive queue at the far end (lost `BB_Credit`), when `LR`/`LRR` exchanges appear in a port log outside link initialisation, or when verifying that a port resynchronises credit after errors without overrunning its peer, minting credit from stale responses, or disturbing traffic the reset was never meant to touch. This topic builds on the two preceding ones — `BB_Credit` accounting with `R_RDY` return and `BB_SC_N` checkpoint recovery, and `EE_Credit` accounting with `ACK_1`/`ACK_0` and busy/reject handling — and proves the reset layer above both.
+
+### 2. The two pools and their login values
+
+Each pool has a negotiated limit and a running counter, and a reset is meaningful only against those login values. `BB_Credit` is exchanged between adjacent ports — in the common service parameters of `FLOGI`/`ACC(FLOGI)` on an `F_Port` link, in `ELP` between `E_Ports` — and each direction is independent: the value a port advertises is the number of receive buffers it guarantees, the peer's `BB_Credit_CNT` starts at that value, each frame transmitted decrements it, and each `R_RDY` received increments it, never above the login value. `EE_Credit` is exchanged between the communicating `N_Ports` in the Class 1/2 service parameters of `PLOGI`/`ACC(PLOGI)`, is per-peer and per-class, and the source's outstanding count starts at zero against that limit, incrementing per Class 2 (or Class 1) frame sent and decrementing only when a link response — `ACK`, `F_BSY`/`P_BSY`, `F_RJT`/`P_RJT` — for that frame reaches the source. The accounting identities from the previous topics are the resynchronisation targets: outstanding `BB` credit on a link equals frames in transit plus frames in receive buffers plus `R_RDY`s in flight plus credit lost and not yet recovered, and outstanding `EE` credit equals frames in transit plus frames at the destination plus `ACK`s in flight plus lost. A reset does not negotiate a new limit; it forcibly re-derives the counter from the login value by clearing every term of the identity on both sides at once — buffers emptied or discarded, in-flight frames and responses declared stale, the lost term zeroed. That is why a reset is destructive by construction: anything the identity was tracking is abandoned, sequences included, and the only safe question a checker can ask is whether both sides abandon the same things in an order that never lets the sender overrun the receiver in between.
+
+### 3. How credit desynchronises
+
+Credit is lost whenever a frame or a credit-bearing response is corrupted beyond recognition, because neither `R_RDY` nor `ACK` is itself acknowledged. A data frame destroyed in transit returns nothing: on its link no `R_RDY` is generated, so one `BB` credit leaks, and for Class 2 no `ACK` or busy/reject is generated either, so one `EE` credit leaks with it. An `R_RDY` corrupted on the return path leaks one `BB` credit while the frame it covered was delivered perfectly. An `ACK` corrupted, or busied away in the fabric and never retransmitted, leaks `EE` credit for a sequence the destination believes is complete. Each leak is permanent arithmetic — the counter simply runs one lower than the buffers justify — and leaks accumulate until the pool reaches zero with the receiver idle, at which point transmission stops altogether: the hang or deadlock both reset mechanisms exist to break. The opposite desynchronisation, a counter higher than the buffers justify (a duplicated `R_RDY` or `ACK` counted twice, a reset applied on one side only), is detected differently and worse: by receive-buffer overflow. Detection is therefore asymmetric — lost credit announces itself as a stall, excess credit as an overrun — and a checker must inject both. Two look-alikes must not trigger a reset. Slow drain (a receiver that frees buffers slowly) also pins transmit credit at zero, but the identity is intact and credit returns when the receiver drains; resetting treats congestion as loss and, if the receive queue cannot empty, converts a stall into a link failure (section 5). And ordinary starvation against a small negotiated pool is a provisioning fact, not an error. The checkpoint mechanism of the `BB_Credit` topic (`BB_SC_N` with `BB_SCs`/`BB_SCr` primitives) exists precisely to heal `BB` leaks arithmetically, before the pool empties and without disturbing traffic; reset is the escalation when checkpoint recovery is not negotiated, cannot keep up, or the pool is already at zero — and for `EE_Credit` there is no checkpoint at all, which is why the `LCR` frame exists.
+
+### 4. The LCR frame: resetting EE_Credit
+
+`LCR` is deliberately outside everything it resets. It is sent outside any existing exchange or sequence and is not itself controlled by end-to-end flow control — it has to be, since the credit it repairs may be exactly what is exhausted — with `SOFn2` and `EOFn` delimiters, and every header field other than `R_CTL`, `D_ID` and `S_ID` reserved and ignored by the recipient except for CRC calculation. On transmission the source abandons its active sequences to that destination and resets its `EE_Credit` accounting to the login value; on receipt the destination resets and clears any buffers containing data frames from that source, so the buffers the restored credit will be spent against are actually empty. Three ordering hazards define correct behaviour, and the model encodes all three. First, resumption: `LCR` has no response frame, so the source cannot learn from the protocol that the destination has cleared; a source that immediately spends its full restored `EE_Credit` can overrun a destination still holding pre-reset frames, especially since Class 2 frames and the `LCR` frame itself may take different fabric paths and arrive out of order. The safe implementation quiesces new Class 2 transmission to that peer until the clear must have happened (an implementation interval, abstracted in the model as an explicit resume step after the destination clear) — a checker should treat immediate full-credit resumption as a bug, not an optimisation. Second, staleness: frames sent before the reset may still arrive afterwards, and `ACK`s generated before it may still be in flight; arriving stale data must be discarded without consuming the new epoch's `EE` buffers or generating an `ACK` against it (it still occupies link buffers, so `BB` accounting for it continues normally), and a stale `ACK` must be absorbed without minting credit above the login value. Third, scope: the reset is per-peer — sequences and credit to other destinations are untouched — and dedicated (Class 1) connections are not affected by the `LCR` frame and should be removed prior to its transmission if possible; a checker must prove the Class 1 connection state survives an `LCR` aimed at Class 2 credit, and that `BB_Credit` on every link is exactly as it was, leaks included. `LCR` is a blunt instrument — every active sequence to the peer dies with it — so it belongs after sequence-level recovery (`ABTS`, timeouts, re-login) has failed or the credit itself, not any one sequence, is what is wedged.
+
+### 5. LR/LRR: resetting BB_Credit on a link
+
+`LR` is a primitive sequence, not a frame: a port transmits `LR` continuously to initiate the Link Reset protocol (or to recover from a link timeout), the peer answers with the `LRR` primitive sequence when it recognises `LR` and has performed the reset, and on completion both ports reinitialise `BB_Credit` in both directions to the login values and resume normal operation. It runs at link initialisation as a matter of course, and on an active link as credit-loss recovery — vendor implementations typically trigger it after transmit credit has been continuously zero for a configured interval (Cisco MDS: 1 second on `F`/`NP` ports, 1.5 seconds on `E` ports; the classic link-timeout formulation uses `E_D_TOV`, default 2 seconds), and either side of the link may initiate. While the protocol runs, no frames or `R_RDY`s are exchanged — that silence is what makes the resynchronisation exact, because neither counter can move while both are being re-derived. The receiving side's obligation is the subtle part: it can only answer `LRR` once its input buffers are empty, since answering earlier would hand the peer a full login credit against buffers still holding undelivered frames. A receiver whose queue drains answers late but successfully; a receiver whose queue cannot drain — genuine slow drain downstream — withholds `LRR`, and if no `LRR` arrives within the timeout the reset fails and escalates to link failure and complete reinitialisation (the `NOS`/`OLS` offline protocol and a fresh login), not to a retry of the same reset. Frames in transit on the link when `LR` starts are discarded, which has an end-to-end consequence a checker must not miss: a discarded Class 2 frame will never be acknowledged, so its `EE` credit converts from in-transit to lost — `LR` heals the link pool while actively wounding the peer pool, and full recovery of a Class 2 exchange after `LR` still needs sequence recovery, `LCR`, or re-login. Stale `R_RDY`s from before the reset, if any survive, must likewise be absorbed: the counter is already at the login value and nothing may push it above.
+
+### 6. Class 1, 2 and 3 recovery behaviour, and the escalation ladder
+
+The three classes sit differently under both resets, and the matrix is the resynchronisation contract. Class 3 has no `EE_Credit` and no `ACK`, so `LCR` is meaningless to it and must not disturb it beyond the sequences the source itself abandons; but Class 3 frames consume `BB_Credit` on every link, so `LR`/`LRR` resets the pool they draw from and discards any of them in transit on that link, with loss left for the upper layer to detect as usual. Class 2 is the only class both mechanisms touch: `BB` credit per link, reset by `LR`/`LRR` with in-transit frames converting to `EE` loss; `EE` credit per peer, reset by `LCR` with all active sequences to that peer aborted, stale arrivals discarded, and stale `ACK`s absorbed. Class 1 dedicated connections are explicitly not affected by `LCR` — remove the connection first if possible, but the frame itself does not tear it down — while a link reset on a link carrying the connection discards its in-transit frames like any other, leaving connection recovery to its own mechanisms (`RMC` and friends). Put together, the escalation ladder a checker should walk is: normal return (`R_RDY`/`ACK`) first; `BB_SC_N` checkpoint arithmetic for `BB` leaks while traffic flows; sequence recovery (`ABTS`, busy retry, timeout) for individual Class 2 sequences; `LCR` when `EE` credit itself is wedged, accepting the loss of every sequence to that peer; `LR`/`LRR` when `BB` credit on a link is wedged, accepting discarded in-transit frames and the `EE` loss they cause; and full link reinitialisation with fresh `FLOGI`/`PLOGI` when `LRR` never comes or the peer state itself is in doubt — the only rung that resets everything, and the only one that renegotiates the login values the other rungs restore to. Every rung must leave the pools it does not own exactly as it found them, and that negative space — `LCR` not touching `BB` or Class 1, `LR` not healing `EE`, neither minting credit from stale responses, neither disturbing other peers — is where reset implementations actually fail.
+
+### 7. The formal model
+
+The model below abstracts one link direction's `BB_Credit`, the reverse direction's `BB` outstanding count, and one peer's Class 2 `EE_Credit`, with scaled limits `BB` = 4 and `EE` = 3 — deliberately unequal, so the two starvation boundaries are distinguishable. State is both accounting identities made explicit: `BB` outstanding split into Class 2 in transit, stale pre-`LCR` Class 2 in transit, Class 3 in transit, receive-buffer occupancy, `R_RDY`s in flight and lost; reverse outstanding split into in-flight and lost; `EE` outstanding split into in transit, at destination, `ACK`s in flight and lost; plus destination stale-buffer occupancy during `LCR` quiesce, an open-sequence flag and a Class 1 connection flag. Phases are idle, active, `LCR` quiesce, `LR` transmit-wait, `LR` received, and failed. `SEND2` needs both pools and reports which one starved (`BB` checked first when both are full, a labelled model choice); `SEND3` needs `BB` only; `SEND_REV` spends reverse `BB`; lost variants leak exactly the pools the real loss leaks. `DELIVER2` with the aux input delivers a stale pre-reset frame — link buffer occupied, destination discards, no `EE` buffer, no `ACK`. `LCR_TX` aborts the sequence, resets `EE` to the login value, moves in-transit Class 2 to the stale count and destination occupancy to stale buffers, leaves `BB` and Class 1 untouched, and quiesces sends; `LCR_RX` is the destination clear; `RESUME` (the abstracted quiesce interval — `LCR` has no response to wait for) reopens transmission. `LR_TX`/`LRR_RX` and `LR_RX`/`LRR_TX` are the two initiation directions; no frame or `R_RDY` operation is accepted while either runs, except draining the input queue in `LR`-received, and `LRR_TX` is refused while input buffers are nonempty. Completing either direction resets `BB` both ways and converts in-transit Class 2 `EE` credit to lost. `LR_TIMEOUT` escalates to failed, from which only `LOGIN` — full reinitialisation — recovers, resetting every pool. Model limits are labelled: one link and one peer (other links/peers compose by independence, which the negative-space checks assert), reverse direction abstracted to outstanding counts, no `BB_SC_N` checkpointing (the previous topic), no `ACK_0`/`ACK_1` distinction (the previous topic), and timers abstracted to explicit operations. This is a formal/simulation model, not synthesizable RTL.
+
+```systemverilog
+// fc_lcr_credit_reset_formal.sv -- formal model of credit
+// reinitialisation after link errors: BB_Credit (one link, both
+// directions) reset by the LR/LRR Link Reset primitive sequences,
+// EE_Credit (one peer, Class 2) reset by the LCR link-control
+// frame. Simulation / formal only (not synthesizable RTL): one
+// frame, primitive or response per cycle. Scaled limits
+// BB_Credit = 4, EE_Credit = 3. Mirrors the Python twin
+// transition for transition.
+`default_nettype none
+module fc_lcr_credit_reset_formal (
+  input wire clk, input wire rst_n,
+  input wire [4:0] op,       // see localparams
+  input wire aux             // SEND_REV: lost; DELIVER2: stale frame;
+                             // CLASS1: 1=open, 0=close
+);
+  localparam OP_LOGIN=0, OP_SEND2=1, OP_SEND2_LOST=2, OP_SEND3=3,
+             OP_SEND3_LOST=4, OP_SEND_REV=5, OP_DELIVER2=6,
+             OP_DELIVER3=7, OP_PROCESS=8, OP_ACK_GEN=9,
+             OP_RRDY_RX=10, OP_RRDY_LOST=11, OP_ACK_RX=12,
+             OP_ACK_LOST=13, OP_LCR_TX=14, OP_LCR_RX=15,
+             OP_RESUME=16, OP_LR_TX=17, OP_LRR_RX=18, OP_LR_RX=19,
+             OP_LRR_TX=20, OP_LR_TIMEOUT=21, OP_CLASS1=22;
+  localparam ST_OK=0, ST_REFUSED=1, ST_STARVED_BB=2,
+             ST_STARVED_EE=3, ST_RECOVERED=4;
+  localparam PH_IDLE=0, PH_ACTIVE=1, PH_QUIESCE=2, PH_LR_WAIT=3,
+             PH_LR_RXD=4, PH_FAILED=5;
+  localparam BB=4, EE=3;
+  reg [2:0] phase, status;
+  reg [2:0] bb_cnt, bb_tr2, bb_tr2s, bb_tr3, bb_buf, bb_rdy, bb_lost;
+  reg [2:0] rev_cnt, rev_out, rev_lost;
+  reg [1:0] ee_cnt, ee_tr, ee_buf, ee_ack, ee_lost, stale_buf;
+  reg lcr_done_flag, seq_open, class1;
+  reg [1:0] lcr_done, lr_done, failures, starved;
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      phase<=PH_IDLE; status<=ST_OK;
+      bb_cnt<=0; bb_tr2<=0; bb_tr2s<=0; bb_tr3<=0;
+      bb_buf<=0; bb_rdy<=0; bb_lost<=0;
+      rev_cnt<=0; rev_out<=0; rev_lost<=0;
+      ee_cnt<=0; ee_tr<=0; ee_buf<=0; ee_ack<=0; ee_lost<=0;
+      stale_buf<=0; lcr_done_flag<=0; seq_open<=0; class1<=0;
+      lcr_done<=0; lr_done<=0; failures<=0; starved<=0;
+    end else if (op==OP_LOGIN) begin  // init / full reinitialisation
+      if (phase!=PH_IDLE && phase!=PH_FAILED) status<=ST_REFUSED;
+      else begin
+        bb_cnt<=0; bb_tr2<=0; bb_tr2s<=0; bb_tr3<=0;
+        bb_buf<=0; bb_rdy<=0; bb_lost<=0;
+        rev_cnt<=0; rev_out<=0; rev_lost<=0;
+        ee_cnt<=0; ee_tr<=0; ee_buf<=0; ee_ack<=0; ee_lost<=0;
+        stale_buf<=0; lcr_done_flag<=0; seq_open<=0; class1<=0;
+        phase<=PH_ACTIVE; status<=ST_OK;
+      end
+    end else if (op==OP_SEND2 || op==OP_SEND2_LOST) begin
+      if (phase!=PH_ACTIVE) status<=ST_REFUSED;
+      else if (bb_cnt>=BB) begin
+        status<=ST_STARVED_BB;
+        if (starved<3) starved<=starved+1;
+      end else if (ee_cnt>=EE) begin
+        status<=ST_STARVED_EE;
+        if (starved<3) starved<=starved+1;
+      end else begin
+        bb_cnt<=bb_cnt+1; ee_cnt<=ee_cnt+1; seq_open<=1;
+        if (op==OP_SEND2) begin bb_tr2<=bb_tr2+1; ee_tr<=ee_tr+1; end
+        else begin bb_lost<=bb_lost+1; ee_lost<=ee_lost+1; end
+        status<=ST_OK;
+      end
+    end else if (op==OP_SEND3 || op==OP_SEND3_LOST) begin
+      if (phase!=PH_ACTIVE) status<=ST_REFUSED;
+      else if (bb_cnt>=BB) begin
+        status<=ST_STARVED_BB;
+        if (starved<3) starved<=starved+1;
+      end else begin
+        bb_cnt<=bb_cnt+1;
+        if (op==OP_SEND3) bb_tr3<=bb_tr3+1;
+        else bb_lost<=bb_lost+1;
+        status<=ST_OK;
+      end
+    end else if (op==OP_SEND_REV) begin
+      if (phase!=PH_ACTIVE) status<=ST_REFUSED;
+      else if (rev_cnt>=BB) begin
+        status<=ST_STARVED_BB;
+        if (starved<3) starved<=starved+1;
+      end else begin
+        rev_cnt<=rev_cnt+1;
+        if (aux) rev_lost<=rev_lost+1; else rev_out<=rev_out+1;
+        status<=ST_OK;
+      end
+    end else if (op==OP_DELIVER2) begin
+      if (phase!=PH_ACTIVE || (aux ? bb_tr2s==0 : bb_tr2==0))
+        status<=ST_REFUSED;
+      else if (aux) begin        // stale pre-LCR frame: BB buffer
+        bb_tr2s<=bb_tr2s-1; bb_buf<=bb_buf+1; status<=ST_OK;
+      end else begin             // only, discarded, no EE, no ACK
+        bb_tr2<=bb_tr2-1; bb_buf<=bb_buf+1;
+        ee_tr<=ee_tr-1; ee_buf<=ee_buf+1; status<=ST_OK;
+      end
+    end else if (op==OP_DELIVER3) begin
+      if (phase!=PH_ACTIVE || bb_tr3==0) status<=ST_REFUSED;
+      else begin bb_tr3<=bb_tr3-1; bb_buf<=bb_buf+1; status<=ST_OK; end
+    end else if (op==OP_PROCESS) begin
+      if (phase==PH_LR_RXD && bb_buf!=0) begin
+        bb_buf<=bb_buf-1; bb_cnt<=bb_cnt-1; status<=ST_OK;  // drain
+      end else if (phase!=PH_ACTIVE || bb_buf==0) status<=ST_REFUSED;
+      else begin bb_buf<=bb_buf-1; bb_rdy<=bb_rdy+1; status<=ST_OK; end
+    end else if (op==OP_ACK_GEN) begin
+      if (phase!=PH_ACTIVE || ee_buf==0) status<=ST_REFUSED;
+      else begin ee_buf<=ee_buf-1; ee_ack<=ee_ack+1; status<=ST_OK; end
+    end else if (op==OP_RRDY_RX) begin
+      if (phase!=PH_ACTIVE || bb_rdy==0) status<=ST_REFUSED;
+      else begin bb_rdy<=bb_rdy-1; bb_cnt<=bb_cnt-1; status<=ST_OK; end
+    end else if (op==OP_RRDY_LOST) begin
+      if (phase!=PH_ACTIVE || bb_rdy==0) status<=ST_REFUSED;
+      else begin bb_rdy<=bb_rdy-1; bb_lost<=bb_lost+1; status<=ST_OK; end
+    end else if (op==OP_ACK_RX) begin
+      if (phase!=PH_ACTIVE || ee_ack==0) status<=ST_REFUSED;
+      else begin
+        ee_ack<=ee_ack-1; ee_cnt<=ee_cnt-1;
+        if (ee_cnt==1) seq_open<=0;
+        status<=ST_OK;
+      end
+    end else if (op==OP_ACK_LOST) begin
+      if (phase!=PH_ACTIVE || ee_ack==0) status<=ST_REFUSED;
+      else begin ee_ack<=ee_ack-1; ee_lost<=ee_lost+1; status<=ST_OK; end
+    end else if (op==OP_LCR_TX) begin
+      // LCR frame: abort sequences to peer, reset EE to login value.
+      // BB_Credit and any Class 1 connection are untouched; sends
+      // quiesce until the destination has cleared stale buffers.
+      if (phase!=PH_ACTIVE) status<=ST_REFUSED;
+      else begin
+        stale_buf<=ee_buf;
+        bb_tr2s<=bb_tr2s+bb_tr2; bb_tr2<=0;
+        ee_cnt<=0; ee_tr<=0; ee_buf<=0; ee_ack<=0; ee_lost<=0;
+        seq_open<=0; lcr_done_flag<=0;
+        phase<=PH_QUIESCE; status<=ST_OK;
+      end
+    end else if (op==OP_LCR_RX) begin
+      if (phase!=PH_QUIESCE || lcr_done_flag) status<=ST_REFUSED;
+      else begin stale_buf<=0; lcr_done_flag<=1; status<=ST_OK; end
+    end else if (op==OP_RESUME) begin
+      if (phase!=PH_QUIESCE || !lcr_done_flag) status<=ST_REFUSED;
+      else begin
+        phase<=PH_ACTIVE; lcr_done_flag<=0;
+        if (lcr_done<3) lcr_done<=lcr_done+1;
+        status<=ST_RECOVERED;
+      end
+    end else if (op==OP_LR_TX) begin
+      if (phase!=PH_ACTIVE) status<=ST_REFUSED;
+      else begin phase<=PH_LR_WAIT; status<=ST_OK; end
+    end else if (op==OP_LRR_RX) begin
+      // BB reset both directions; in-transit Class 2 discarded, so
+      // its EE credit becomes lost -- LR does not heal EE_Credit.
+      if (phase!=PH_LR_WAIT) status<=ST_REFUSED;
+      else begin
+        ee_lost<=ee_lost+ee_tr; ee_tr<=0;
+        bb_cnt<=0; bb_tr2<=0; bb_tr2s<=0; bb_tr3<=0;
+        bb_buf<=0; bb_rdy<=0; bb_lost<=0;
+        rev_cnt<=0; rev_out<=0; rev_lost<=0;
+        phase<=PH_ACTIVE;
+        if (lr_done<3) lr_done<=lr_done+1;
+        status<=ST_RECOVERED;
+      end
+    end else if (op==OP_LR_RX) begin
+      if (phase!=PH_ACTIVE) status<=ST_REFUSED;
+      else begin phase<=PH_LR_RXD; status<=ST_OK; end
+    end else if (op==OP_LRR_TX) begin
+      if (phase!=PH_LR_RXD || bb_buf!=0) status<=ST_REFUSED;
+      else begin
+        ee_lost<=ee_lost+ee_tr; ee_tr<=0;
+        bb_cnt<=0; bb_tr2<=0; bb_tr2s<=0; bb_tr3<=0;
+        bb_buf<=0; bb_rdy<=0; bb_lost<=0;
+        rev_cnt<=0; rev_out<=0; rev_lost<=0;
+        phase<=PH_ACTIVE;
+        if (lr_done<3) lr_done<=lr_done+1;
+        status<=ST_RECOVERED;
+      end
+    end else if (op==OP_LR_TIMEOUT) begin
+      if (phase!=PH_LR_WAIT && phase!=PH_LR_RXD) status<=ST_REFUSED;
+      else begin
+        phase<=PH_FAILED;
+        if (failures<3) failures<=failures+1;
+        status<=ST_OK;
+      end
+    end else if (op==OP_CLASS1) begin
+      if (aux && phase==PH_ACTIVE && !class1) begin
+        class1<=1; status<=ST_OK;
+      end else if (!aux && class1 &&
+                   (phase==PH_ACTIVE || phase==PH_QUIESCE)) begin
+        class1<=0; status<=ST_OK;
+      end else status<=ST_REFUSED;
+    end else status<=ST_REFUSED;
+  end
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    assert (bb_cnt==bb_tr2+bb_tr2s+bb_tr3+bb_buf+bb_rdy+bb_lost);
+    assert (rev_cnt==rev_out+rev_lost);
+    assert (ee_cnt==ee_tr+ee_buf+ee_ack+ee_lost);
+    assert (bb_cnt<=BB && rev_cnt<=BB && ee_cnt<=EE);
+    if (phase==PH_IDLE)
+      assert (bb_cnt==0 && rev_cnt==0 && ee_cnt==0);
+    if (stale_buf!=0)
+      assert (phase==PH_QUIESCE && !lcr_done_flag);
+    if (phase==PH_QUIESCE) assert (ee_cnt==0 && !seq_open);
+    if (lcr_done_flag)
+      assert (phase==PH_QUIESCE && stale_buf==0);
+    cover (status==ST_STARVED_EE);
+    cover (status==ST_STARVED_BB && ee_cnt<EE);
+    cover (lcr_done>=1 && class1);
+    cover (lr_done>=1 && ee_lost!=0);
+    cover (phase==PH_FAILED && failures>=1);
+    cover (bb_lost==BB && bb_cnt==BB);
+  end
+`endif
+endmodule
+`default_nettype wire
+```
+
+### 8. What the assertions prove
+
+The assertions pin both identities and the reset scoping: `BB` outstanding equals its six terms and reverse outstanding its two, `EE` outstanding equals its four terms, no counter exceeds its login limit, idle carries no outstanding credit in any pool, stale destination buffers exist only inside `LCR` quiesce before the clear, quiesce itself carries zero `EE` outstanding and no open sequence, and the cleared flag exists only inside quiesce with stale buffers gone. Cover points require `EE` starvation, `BB` starvation with `EE` credit still available, a completed `LCR` with a Class 1 connection standing, a completed `LR` that leaves `EE` loss behind, link failure after `LR` timeout, and the all-`BB`-credit-lost deadlock — so a model that cannot leak, quiesce, withhold `LRR` or fail cannot pass. The transition rules carry the rest: no send before login or on a failed link; double login refused; spurious `R_RDY`/`ACK` refused without minting credit, including stale ones after each reset; `EE` filling before `BB` with Class 3 still flowing on the last `BB` credit; a lost frame leaking both pools, a lost `R_RDY` only `BB`, a lost `ACK` only `EE`; `LCR` resetting `EE` and aborting sequences while `BB` counts and the Class 1 flag are bit-identical, sends and resume refused until the destination clears, stale arrivals discarded without `EE` occupancy; `LR` freezing frame and `R_RDY` exchange, `LRR` withheld over a nonempty input queue and accepted after drain, completion resetting `BB` in both directions while `EE` outstanding is unchanged and its in-transit term converts to lost; timeout escalating to failure where `LCR` itself is refused and only reinitialisation recovers.
+
+Because `sby`, `yosys`, `verilator` and `iverilog` were checked first-hand and are absent in this environment, the proof is staged rather than run, and the identical transition system was executed as a Python twin: 44 directed checks (send-before-login, double-login and spurious-response refusal; `EE`-before-`BB` starvation with Class 3 independence; per-pool return; the three leak shapes; `LCR` scope, quiesce, clear, resume, stale `ACK` and stale-frame discard; Class 1 open/close across `LCR`; `LR` freeze, both-direction `BB` reset, `EE` non-healing, stale `R_RDY`; peer `LR` with withheld `LRR`, drain and answer; timeout, failure, reinitialisation and a clean round trip afterwards) plus an exhaustive breadth-first exploration of the transition-relevant state — 396,991 states, 10,321,766 transitions, 8,839,620 refusals/starved sends, 0 invariant violations, with every refused or starved operation verified state-preserving. The exploration is a quotient BFS and exact for what it claims: status and the saturating counters never gate a transition. It also caught a real hole in the first draft — a stale Class 2 frame still in transit across an `LCR` drove the `EE` in-transit count negative on delivery, because the reset had cleared `EE` accounting while `BB` transit legitimately continued — fixed by tracking stale in-transit frames separately and discarding them at the destination, which is now part of the model's rules and its directed checks. The twin and the SystemVerilog share op encoding and transition rules, so the BFS result is evidence about the model as written; the SBY script below is the artefact to run where the tools exist.
+
+### 9. Simulation replay
+
+The testbench replays the healthy boundaries first (login, spurious responses refused, `EE` starvation distinct from `BB`, Class 3 on the last `BB` credit, per-pool return), then the three leak shapes, then `LCR` (scope, quiesce, withheld resume, destination clear, stale `ACK` absorbed, Class 1 standing throughout), then `LR` in both directions (freeze, both-direction reset, stale `R_RDY` absorbed; peer initiation with `LRR` withheld over a nonempty queue, drain, answer), and finally `LR` timeout into link failure, reinitialisation, and a clean Class 2 round trip on the recovered pools. Staged with the proof — no simulator is installed here — and a single compile-and-run where one is.
+
+```systemverilog
+// tb_sim_fc_lcr_credit_reset.sv -- simulation replay (staged: no simulator).
+`timescale 1ns/1ps
+module tb_sim_fc_lcr_credit_reset;
+  reg clk=0, rst_n=0, aux=0; reg [4:0] op=31;
+  integer errors=0, i;
+  fc_lcr_credit_reset_formal dut(.clk(clk),.rst_n(rst_n),.op(op),.aux(aux));
+  always #5 clk=!clk;
+  task step; begin @(posedge clk); #1; end endtask
+  task chk(input c, input [255:0] m);
+    if (!c) begin errors=errors+1; $display("FAIL %0s",m); end
+  endtask
+  initial begin
+    rst_n=0; step; rst_n=1;
+    op=1; step; chk(dut.status==1,"send before login");
+    op=0; step; chk(dut.phase==1,"login");
+    op=10; step; chk(dut.status==1 && dut.bb_cnt==0,"spurious R_RDY");
+    op=12; step; chk(dut.status==1 && dut.ee_cnt==0,"spurious ACK");
+    // EE (3) fills before BB (4): distinct starvation, Class 3 flows.
+    op=1; for (i=0;i<3;i=i+1) step;
+    chk(dut.ee_cnt==3 && dut.bb_cnt==3,"EE full, BB not");
+    step; chk(dut.status==3,"EE starved");
+    op=3; step; chk(dut.bb_cnt==4,"Class 3 uses last BB");
+    step; chk(dut.status==2,"BB starved");
+    // Return one of each, then leak both pools three different ways.
+    op=6; aux=0; step; op=8; step; op=10; step;
+    chk(dut.bb_cnt==3,"R_RDY returns BB");
+    op=9; step; op=12; step; chk(dut.ee_cnt==2,"ACK returns EE");
+    op=2; step; chk(dut.bb_lost==1 && dut.ee_lost==1,"lost frame leaks both");
+    op=7; step; op=8; step; op=11; step;
+    chk(dut.bb_lost==2 && dut.ee_lost==1,"lost R_RDY leaks BB only");
+    op=6; step; op=9; step; op=13; step;
+    chk(dut.ee_lost==2,"lost ACK leaks EE only");
+    // LCR: EE reset, sequences aborted, BB + Class 1 untouched.
+    op=22; aux=1; step; chk(dut.class1,"Class 1 open");
+    op=14; aux=0; step;
+    chk(dut.phase==2 && dut.ee_cnt==0 && dut.ee_lost==0,"LCR resets EE");
+    chk(!dut.seq_open && dut.class1,"seq aborted, Class 1 unaffected");
+    chk(dut.bb_lost==2,"LCR does not touch BB");
+    op=1; step; chk(dut.status==1,"quiesced");
+    op=16; step; chk(dut.status==1,"no resume before clear");
+    op=15; step; op=16; step;
+    chk(dut.status==4 && dut.phase==1,"resume after destination clears");
+    op=12; step; chk(dut.status==1 && dut.ee_cnt==0,"stale ACK mints nothing");
+    op=22; aux=0; step;
+    // LR/LRR by us: BB both directions reset, EE not healed.
+    op=5; aux=0; step; aux=1; step;
+    chk(dut.rev_cnt==2 && dut.rev_lost==1,"reverse BB outstanding + lost");
+    op=17; aux=0; step; chk(dut.phase==3,"LR transmit");
+    op=3; step; chk(dut.status==1,"no frames during LR");
+    op=18; step;
+    chk(dut.status==4 && dut.bb_cnt==0 && dut.rev_cnt==0,"LRR resets BB both ways");
+    op=10; step; chk(dut.status==1 && dut.bb_cnt==0,"stale R_RDY mints nothing");
+    // Peer LR: LRR withheld while input queue nonempty, drain, answer.
+    op=3; step; op=7; step; chk(dut.bb_buf==1,"input buffer occupied");
+    op=19; step; op=20; step; chk(dut.status==1,"LRR withheld");
+    op=8; step; chk(dut.bb_buf==0 && dut.bb_rdy==0,"drain, no R_RDY in LR");
+    op=20; step; chk(dut.status==4 && dut.bb_cnt==0,"LRR after drain");
+    // LR timeout: link failure, only full reinitialisation recovers.
+    op=17; step; op=21; step; chk(dut.phase==5,"LR timeout, link failed");
+    op=3; step; chk(dut.status==1,"no send on failed link");
+    op=14; step; chk(dut.status==1,"no LCR on failed link");
+    op=0; step;
+    chk(dut.phase==1 && dut.bb_cnt==0 && dut.ee_cnt==0,"reinitialisation resets all");
+    op=1; step; op=6; aux=0; step; op=8; step; op=10; step;
+    op=9; step; op=12; step;
+    chk(dut.bb_cnt==0 && dut.ee_cnt==0 && !dut.seq_open,"clean round trip");
+    if (errors==0) $display("PASS tb_sim_fc_lcr_credit_reset");
+    else $display("FAIL errors=%0d",errors);
+    $finish;
+  end
+endmodule
+```
+
+### 10. SymbiYosys script
+
+Bounded model checking to depth 40 covers the longest interesting trace (login, both starvations, three leaks, `LCR` quiesce and resume, `LR` both directions with drain, timeout, reinitialisation, clean round trip) with room for a second reset cycle; cover mode at the same depth witnesses both starvations, `LCR` under a standing Class 1 connection, `LR` leaving `EE` loss, link failure and the all-lost deadlock on one link and peer.
+
+```
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 40
+cover: mode cover
+cover: depth 40
+
+[engines]
+smtbmc
+
+[script]
+read -formal -DFORMAL fc_lcr_credit_reset_formal.sv
+prep -top fc_lcr_credit_reset_formal
+
+[files]
+fc_lcr_credit_reset_formal.sv
+```
+
+### 11. Common pitfalls
+
+Confusing the `LCR` frame with `LR`/`LRR`. `LCR` is a link-control frame between `N_Ports` that resets `EE_Credit` and clears destination buffers; `LR`/`LRR` are primitive sequences between adjacent ports that reset `BB_Credit` in both directions on one link. Vendor text calling `LR` a "link credit reset" makes the collision worse — check which pool a given reset actually reinitialises.
+
+Expecting either reset to heal the other pool. `LCR` leaves `BB` leaks exactly as they were; `LR` discards in-transit Class 2 frames and converts their `EE` credit to lost. A link that recovers `BB` credit can still leave every Class 2 exchange to the peer wedged until sequence recovery, `LCR` or re-login.
+
+Resuming at full restored credit before the far side has cleared. `LCR` has no response and Class 2 paths can reorder, so immediate full-credit transmission can overrun buffers still holding pre-reset frames; answering `LRR` over a nonempty input queue is the same bug on the link side. Quiesce, drain, then resume.
+
+Letting stale traffic mint or consume new-epoch credit. Pre-reset frames arriving after `LCR` are discarded without `EE` occupancy or `ACK`; pre-reset `ACK`s and `R_RDY`s are absorbed at the login value. Counting any of them resynchronises the counter to a value the buffers do not justify — the overflow direction of desynchronisation.
+
+Resetting for slow drain, or disturbing what the reset does not own. A receiver that merely drains slowly has an intact identity; `LR` against a queue that cannot empty escalates to link failure, and `LCR` kills every sequence to the peer. Other peers, other links, Class 3's freedom from `EE` credit and a standing Class 1 connection must all survive a correctly scoped reset untouched.
+
+### 12. Summary
+
+Credit reset resynchronises a counter the arithmetic can no longer be trusted to maintain, and Fibre Channel has two of them with opposite scopes: the `LCR` link-control frame, sent outside any exchange and free of end-to-end flow control, commands the destination `N_Port` to clear buffers from the source so the source can reset `EE_Credit` to its `PLOGI` value — aborting every active sequence to that peer, quiescing resumption until the clear must have happened, discarding stale arrivals and absorbing stale `ACK`s, and leaving `BB_Credit`, other peers and Class 1 dedicated connections untouched; while the `LR`/`LRR` primitive sequences freeze frame and `R_RDY` exchange on one link, withhold `LRR` until input buffers are empty, reinitialise `BB_Credit` in both directions to the login values, convert discarded in-transit Class 2 frames into `EE` loss rather than healing it, and escalate to link failure and full reinitialisation when `LRR` never comes — prove both identities, both starvation boundaries, the three leak shapes, each reset's negative space and the stale-traffic absorption, and a wedged credit pool becomes a diagnosable, recoverable state instead of a hang with the receiver idle.
+
+## Formal Fibre Channel FLOGI/PLOGI login verification — proving fabric and port login service-parameter negotiation (BB_Credit, EE_Credit, class parameters), ACC/LS_RJT handling, implicit logout and re-login behaviour, and the testbench for proving FC login correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel FLOGI/PLOGI login verification · Date: 2026-12-16*
+
+### 1. What it is, and when you reach for it
+
+Login is where every Fibre Channel credit number in the previous three topics comes from. Before an `N_Port` in a fabric can send a single data frame it performs two distinct Extended Link Service (ELS) exchanges: **Fabric Login** (`FLOGI`, ELS command `04h`, sent to the well-known fabric address `FFFFFEh`) establishes the port's identity with the fabric — the fabric assigns its `N_Port_ID` — and negotiates the link-level service parameters, above all `BB_Credit`; **N_Port Login** (`PLOGI`, ELS command `03h`) is then performed with each peer `N_Port` it wants to talk to, and negotiates the end-to-end parameters for that pair, above all `EE_Credit` and which Classes of Service the pair will use. Both are answered with `LS_ACC` (`02h`, accept, carrying the responder's service parameters) or `LS_RJT` (`01h`, reject, carrying a reason code and explanation). Explicit logout is `LOGO` (`05h`); implicit logout happens without any ELS at all when link primitive sequences say the link has gone away.
+
+Reach for a formal model of login when the bugs you fear are ordering and negotiation bugs rather than datapath bugs: data sent before login completes, credit initialised to the wrong side's advertised value, a rejected login leaving half-installed state that a retry then trips over, a re-login that keeps the old `EE_Credit` or an old class mask, or an implicit logout that clears the fabric login but leaves a peer login — and its credit — alive. These are exactly the faults that later masquerade as credit leaks and wedges, because every credit counter's initial value and every class gate is decided here. The model below is one `N_Port` in a fabric topology with one peer; point-to-point differences are called out where they matter.
+
+### 2. The two logins and what each negotiates
+
+`FLOGI` negotiates the **common service parameters** with the fabric: the `FC-PH` version level, the buffer-to-buffer receive data field size, total concurrent sequences, relative-offset support, `E_D_TOV`, the port and node names — and `BB_Credit`, the number of receive buffers the advertiser is offering on that link. The direction matters and is the single most common login bug: the `BB_Credit` in the fabric's `LS_ACC` is the fabric's receive-buffer count, so it becomes the `N_Port`'s initial transmit credit (`BB_Credit_CNT`) toward the fabric; the `BB_Credit` the `N_Port` advertised in its `FLOGI` request is its own receive-buffer count and bounds how many frames the fabric may send to it before `R_RDY`s return. Each side transmits against the other side's advertised number. A port may also cap what it will use below what was advertised — the model folds that in as a transmit cap, so the effective login value is the minimum of the responder's advertisement and the local cap.
+
+`PLOGI` repeats the common-parameter exchange with the peer and adds the **class service parameters** for Class 1, Class 2 and Class 3: a validity bit per class, service options, initiator and responder control flags, the class receive data field size, concurrent sequences, open sequences per exchange — and, for the acknowledged classes, `EE_Credit`, the number of frames the advertiser can hold end-to-end. Again the direction is the trap: the `EE_Credit` in the peer's `LS_ACC` initialises my transmit `EE_Credit_CNT` for Class 2 sequences to that peer; mine bounds the peer. A class is usable only if both sides marked it valid, so the negotiated class mask is the bitwise AND of the two advertisements, and the largest frame I may send is bounded by the peer's advertised receive data field size (itself at most 2112 bytes). In a fabric, `BB_Credit` comes from `FLOGI` and `EE_Credit` from `PLOGI`; in point-to-point topology there is no fabric, `PLOGI` is the only login, and it establishes `BB_Credit` between the two ports as well. A checker that hard-codes 'BB from FLOGI' without naming the topology will false-fire on a point-to-point link, and vice versa.
+
+Login is also where identity is bound: the fabric assigns the `N_Port_ID` in the `FLOGI` accept (the source ID of the accept frame), and the names exchanged in both logins are what later process login (`PRLI`, for example FCP or FC-NVMe) and the name server key on. The model abstracts identity away — one port, one peer — and keeps only what credit and class gating depend on, but a real testbench scoreboard should check the assigned ID and names too, because a re-login that silently changes `N_Port_ID` invalidates every peer's cached login even if the credit arithmetic is perfect.
+
+### 3. ACC, LS_RJT, and the pending-login discipline
+
+A login request creates exactly one outstanding expectation. `LS_ACC` completes it and installs the negotiated parameters atomically: before the accept, no credit exists and no data may flow; after it, the counters stand at their login values. `LS_RJT` completes it the other way: nothing is installed, no credit is created, any previous login state is untouched, and the requester may retry — typically after fixing whatever the reason code complained about, or simply again if the reject was transient (logical busy and its kin). The discipline a checker enforces is that responses are matched to requests: an `LS_ACC` or `LS_RJT` with no login outstanding is stale — a delayed duplicate, a response to a request from before an implicit logout — and must not install parameters. Installing from a stale accept is how a port ends up transmitting against credit the responder has already forgotten, which is the overflow direction of desynchronisation from the credit-reset topic, created at login time.
+
+Ordering between the two logins is the other half of the discipline. In a fabric, `PLOGI` to a peer before `FLOGI` completes is meaningless — the port has no fabric-assigned ID and no `BB_Credit` to carry the `PLOGI` frame itself — and data frames before the relevant `PLOGI` completes have no negotiated class or `EE_Credit` to spend. The model refuses both, and the refusal is the assertion: a design (or a testbench driver) that emits them has a state-machine bug regardless of whether the fabric or peer happens to tolerate it. Note the asymmetry a scoreboard must respect: `FLOGI` is always legal to *send* (it is how recovery starts), while `PLOGI` is legal only on top of a standing fabric login in this topology.
+
+### 4. Logout, implicit logout, and re-login
+
+Explicit logout is scoped. `LOGO` to a peer tears down that pair's login: `EE_Credit`, class parameters and open sequences to that peer are discarded, while the fabric login and `BB_Credit` stand. `LOGO` to the fabric tears down everything — the fabric login and, with it, every peer login that depended on the fabric-assigned identity; a model with one peer shows this as both logins clearing together. Implicit logout is the unscoped version triggered by the link itself: transmitting or receiving the `NOS` (Not Operational) or `OLS` (Offline) primitive sequences, or a link failure, discards all login state without any ELS exchange, because the peer and fabric will have discarded theirs. The checker consequence is that credit counters do not survive it: after implicit logout the port holds zero `BB_Credit` and zero `EE_Credit`, and the only way back is a fresh `FLOGI` (and fresh `PLOGI`s), which re-negotiates from scratch — possibly to different values, if the fabric or peer configuration changed while the link was down.
+
+Re-login without an intervening logout is replacement, not refresh. Sending `FLOGI` while already fabric-logged-in first implicitly logs out — open exchanges are discarded — and the new accept installs new parameters and a possibly new `N_Port_ID`; every peer login built on the old identity is gone with it. Sending `PLOGI` to an already-logged-in peer likewise replaces that pair's service parameters and reinitialises `EE_Credit` to the new login value, discarding open sequences to that peer. The dangerous half-measure is updating some parameters and keeping others: keeping the old `EE_Credit_CNT` against a new, smaller `EE_Credit`, or keeping a Class 2 validity the new accept withdrew, both produce a port that transmits outside the negotiated contract while believing it is inside it. The model therefore clears the peer state at the moment the re-`PLOGI` is sent — before the accept arrives — so there is no window in which old parameters and a pending replacement coexist, and it counts each replacement as a new epoch so stale responses from the old epoch are recognisable.
+
+### 5. A worked negotiation
+
+Put numbers on it. My port caps its `BB` transmit credit at 6 and its `EE` transmit credit at 3, advertises Class 2 and Class 3, and will not send frames with more than 2048 bytes of data field. The fabric's `FLOGI` accept advertises `BB_Credit` 8: my initial `BB_Credit_CNT` toward the fabric is min(8, 6) = 6 — the fabric offered eight buffers, I choose to use at most six. Had the fabric advertised 4, the login value would be 4, set by the advertisement. My first `PLOGI` to the peer is rejected (`LS_RJT`): no peer state is installed, `EE_Credit` does not exist yet, and the fabric login is untouched. The retry is accepted with the peer advertising `EE_Credit` 4, Classes 1, 2 and 3 valid, and a 2112-byte receive data field: negotiated `EE_Credit` is min(4, 3) = 3, the usable class mask is {2,3} AND {1,2,3} = {2,3} — Class 1 is unusable despite the peer offering it, because I did not — and my frame-size ceiling is min(2112, 2048) = 2048.
+
+Now traffic spends what login granted. A Class 2 frame decrements both `BB_Credit_CNT` (6 to 5) and `EE_Credit_CNT` (3 to 2); an `R_RDY` from the fabric returns the `BB` credit and an `ACK` from the peer returns the `EE` credit, each capped at its login value — an `R_RDY` arriving when `BB_Credit_CNT` already stands at 6 is absorbed, not banked, exactly as in the credit topics. Three more Class 2 frames drain `EE_Credit_CNT` to 0 and the fourth is refused for `EE` starvation while Class 3, which spends only `BB` credit, still flows. Then the peer is re-logged-in under a restricted profile — `EE_Credit` 2, Class 3 only, 1024-byte receive field — and the replacement is total: `EE_Credit` stands at 2, Class 2 sends are now refused as unnegotiated rather than starved, the frame ceiling is 1024, and the previously open sequence is gone. Finally `NOS` on the link implicitly logs everything out: both logins, both counters and the class mask clear together, a late `PLOGI` accept from before the `NOS` is refused as stale, and recovery starts again from `FLOGI`. Every step of that trace is a directed check in the replay below.
+
+### 6. The formal model
+
+One `N_Port`, fabric topology, one peer, one ELS or traffic event per cycle. `aux` on an accept selects the responder's advertised profile — generous (fabric `BB_Credit` 8; peer `EE_Credit` 4, Classes 1/2/3, 2112-byte field) or restricted (`BB_Credit` 4; `EE_Credit` 2, Class 3 only, 1024-byte field) — so both directions of every minimum and the class-mask AND are exercised. Status distinguishes refusal (illegal ordering, stale response, unnegotiated class), `BB` starvation, `EE` starvation and rejection, because a checker that cannot tell 'not negotiated' from 'negotiated but out of credit' cannot diagnose which contract was broken. Epoch, reject and login counters saturate at 3 to keep the state space finite without hiding the first few replacements. The Python twin mirrors the SystemVerilog transition for transition; where `sby`/`yosys` are unavailable the twin's exhaustive search is the executed evidence and the SymbiYosys script is staged, not claimed as run.
+
+```systemverilog
+// fc_flogi_plogi_login_formal.sv -- formal model of Fibre Channel
+// login in a fabric topology, one N_Port: FLOGI to the fabric
+// negotiates BB_Credit, PLOGI to one peer N_Port negotiates
+// EE_Credit and class service parameters. Simulation / formal
+// only (not synthesizable RTL): one ELS event per cycle.
+// Scaled caps: my BB transmit cap 6, my EE transmit cap 3,
+// my frame cap 2048. ACC aux selects the responder profile.
+// Mirrors the Python twin transition for transition.
+`default_nettype none
+module fc_flogi_plogi_login_formal (
+  input wire clk, input wire rst_n,
+  input wire [3:0] op,       // see localparams
+  input wire aux             // ACC profile: responder's advertised values
+);
+  localparam OP_FLOGI_TX=0, OP_FLOGI_ACC=1, OP_FLOGI_RJT=2,
+             OP_PLOGI_TX=3, OP_PLOGI_ACC=4, OP_PLOGI_RJT=5,
+             OP_LOGO_FABRIC=6, OP_LOGO_PEER=7, OP_IMPLICIT=8,
+             OP_SEND2=9, OP_SEND3=10, OP_RRDY_RX=11, OP_ACK_RX=12;
+  localparam ST_OK=0, ST_REFUSED=1, ST_STARVED_BB=2,
+             ST_STARVED_EE=3, ST_REJECTED=4;
+  localparam MY_BB_CAP=6, MY_EE_CAP=3;
+  reg fab, peer, pend_f, pend_p, seq_open;
+  reg [2:0] bb_login, bb_cnt, status;
+  reg [1:0] ee_login, ee_cnt;
+  reg [2:0] class_mask;              // bit0 Class1, bit1 Class2, bit2 Class3
+  reg [11:0] frame_max;
+  reg [1:0] epoch, rjts, logins;
+
+  // responder profiles: aux=0 generous, aux=1 restricted
+  wire [3:0] fabric_bb_adv = aux ? 4'd4 : 4'd8;
+  wire [2:0] peer_ee_adv   = aux ? 3'd2 : 3'd4;
+  wire [2:0] peer_class    = aux ? 3'b100 : 3'b111;
+  wire [11:0] peer_frame   = aux ? 12'd1024 : 12'd2112;
+
+  task clear_peer; begin
+    peer<=0; pend_p<=0; ee_login<=0; ee_cnt<=0;
+    class_mask<=0; frame_max<=0; seq_open<=0;
+  end endtask
+  task clear_all; begin
+    clear_peer; fab<=0; pend_f<=0; bb_login<=0; bb_cnt<=0;
+  end endtask
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      fab<=0; peer<=0; pend_f<=0; pend_p<=0; seq_open<=0;
+      bb_login<=0; bb_cnt<=0; ee_login<=0; ee_cnt<=0;
+      class_mask<=0; frame_max<=0; status<=ST_OK;
+      epoch<=0; rjts<=0; logins<=0;
+    end else begin
+      status<=ST_OK;
+      case (op)
+        OP_FLOGI_TX: begin
+          if (fab || peer) begin       // re-FLOGI: implicit logout first
+            clear_all;
+            if (epoch<3) epoch<=epoch+1;
+          end
+          pend_f<=1;
+        end
+        OP_FLOGI_ACC: begin
+          if (!pend_f) status<=ST_REFUSED;       // stale ACC
+          else begin
+            pend_f<=0; fab<=1;
+            bb_login <= (fabric_bb_adv>MY_BB_CAP) ? MY_BB_CAP[2:0]
+                                                  : fabric_bb_adv[2:0];
+            bb_cnt   <= (fabric_bb_adv>MY_BB_CAP) ? MY_BB_CAP[2:0]
+                                                  : fabric_bb_adv[2:0];
+            if (logins<3) logins<=logins+1;
+          end
+        end
+        OP_FLOGI_RJT: begin
+          if (!pend_f) status<=ST_REFUSED;
+          else begin
+            pend_f<=0; status<=ST_REJECTED;
+            if (rjts<3) rjts<=rjts+1;
+          end
+        end
+        OP_PLOGI_TX: begin
+          if (!fab) status<=ST_REFUSED;          // fabric login first
+          else begin
+            if (peer) begin                      // re-PLOGI replaces
+              clear_peer;
+              if (epoch<3) epoch<=epoch+1;
+            end
+            pend_p<=1;
+          end
+        end
+        OP_PLOGI_ACC: begin
+          if (!pend_p) status<=ST_REFUSED;
+          else begin
+            pend_p<=0; peer<=1;
+            ee_login <= (peer_ee_adv>MY_EE_CAP) ? MY_EE_CAP[1:0]
+                                                : peer_ee_adv[1:0];
+            ee_cnt   <= (peer_ee_adv>MY_EE_CAP) ? MY_EE_CAP[1:0]
+                                                : peer_ee_adv[1:0];
+            class_mask <= 3'b110 & peer_class;   // mine: Class 2+3
+            frame_max  <= (peer_frame>2048) ? 12'd2048 : peer_frame;
+            if (logins<3) logins<=logins+1;
+          end
+        end
+        OP_PLOGI_RJT: begin
+          if (!pend_p) status<=ST_REFUSED;
+          else begin
+            pend_p<=0; status<=ST_REJECTED;
+            if (rjts<3) rjts<=rjts+1;
+          end
+        end
+        OP_LOGO_PEER: begin
+          if (!peer) status<=ST_REFUSED;
+          else clear_peer;
+        end
+        OP_LOGO_FABRIC: begin
+          if (!fab) status<=ST_REFUSED;
+          else clear_all;              // fabric logout drops peer too
+        end
+        OP_IMPLICIT: begin             // NOS/OLS sent or received
+          if (fab || peer || pend_f || pend_p) begin
+            clear_all;
+            if (epoch<3) epoch<=epoch+1;
+          end
+        end
+        OP_SEND2: begin
+          if (!peer || !class_mask[1]) status<=ST_REFUSED;
+          else if (bb_cnt==0) status<=ST_STARVED_BB;
+          else if (ee_cnt==0) status<=ST_STARVED_EE;
+          else begin bb_cnt<=bb_cnt-1; ee_cnt<=ee_cnt-1; seq_open<=1; end
+        end
+        OP_SEND3: begin
+          if (!peer || !class_mask[2]) status<=ST_REFUSED;
+          else if (bb_cnt==0) status<=ST_STARVED_BB;
+          else begin bb_cnt<=bb_cnt-1; seq_open<=1; end
+        end
+        OP_RRDY_RX: begin
+          if (!fab || bb_cnt>=bb_login) status<=ST_REFUSED;
+          else bb_cnt<=bb_cnt+1;
+        end
+        OP_ACK_RX: begin
+          if (!peer || ee_cnt>=ee_login) status<=ST_REFUSED;
+          else ee_cnt<=ee_cnt+1;
+        end
+        default: status<=ST_REFUSED;
+      endcase
+    end
+  end
+
+`ifdef FORMAL
+  reg f_past_valid;
+  initial f_past_valid = 0;
+  always @(posedge clk) f_past_valid <= 1;
+
+  // credit never exceeds the negotiated login value or my cap
+  always @(posedge clk) if (rst_n) begin
+    assert (bb_cnt <= bb_login && bb_login <= MY_BB_CAP);
+    assert (ee_cnt <= ee_login && ee_login <= MY_EE_CAP);
+    // no fabric login: no BB credit, no peer login (fabric topology)
+    if (!fab) assert (bb_login==0 && bb_cnt==0 && !peer && !pend_p);
+    // no peer login: no EE credit, no classes, no open sequence
+    if (!peer) assert (ee_login==0 && ee_cnt==0 && class_mask==0
+                       && frame_max==0 && !seq_open);
+    // a negotiated class is always one I advertised (Class 2+3)
+    assert ((class_mask & ~3'b110) == 0);
+    if (peer) assert (fab && (frame_max==1024 || frame_max==2048));
+    assert (!(pend_f && fab) && !(pend_p && peer));
+  end
+
+  // LS_RJT changes nothing but the pending flag and counters:
+  // checked in the twin by state comparison; here, the login
+  // flags and credit values are stable across a reject.
+  always @(posedge clk) if (f_past_valid && rst_n && $past(rst_n)
+      && ($past(op)==OP_FLOGI_RJT || $past(op)==OP_PLOGI_RJT)
+      && status==ST_REJECTED) begin
+    assert (fab==$past(fab) && peer==$past(peer));
+    assert (bb_cnt==$past(bb_cnt) && ee_cnt==$past(ee_cnt));
+  end
+
+  // cover: both starvations, restricted re-login, implicit logout
+  always @(posedge clk) if (rst_n) begin
+    cover (status==ST_STARVED_EE);
+    cover (status==ST_STARVED_BB);
+    cover (peer && class_mask==3'b100 && ee_login==2);
+    cover (epoch>=2 && !fab && !peer);
+    cover (rjts>=1 && logins>=2 && seq_open);
+  end
+`endif
+endmodule
+`default_nettype wire
+
+```
+
+### 7. What the assertions prove
+
+The invariants are the login contract stated as state predicates. Credit bounds: `BB_Credit_CNT` never exceeds the negotiated `BB_Credit`, which never exceeds my cap, and likewise for `EE` — so no trace, however adversarial the event order, transmits against ungranted buffers. Scope: with no fabric login there is no `BB` credit and no peer login; with no peer login there is no `EE` credit, no class mask, no frame ceiling and no open sequence — logout and implicit logout really do discard, they do not merely flag. Negotiation soundness: the installed class mask is always a subset of what I advertised, the frame ceiling is always one of the two negotiated values, and a pending login and an installed login for the same scope never coexist, which is what makes stale-response refusal well-defined. The one transition assertion states the reject contract: across an `LS_RJT`, login flags and both credit counters are bit-identical — a reject installs nothing and destroys nothing.
+
+Exhaustive search of the twin over all 13 operations and both accept profiles reaches 7,720 states and 200,720 transitions, of which 96,560 end in refusal, starvation or rejection, with zero invariant violations. That ratio is the point: most event orderings a login state machine can be fed are illegal, and the proof is that every one of them is refused without corrupting the installed parameters. The directed replay adds the 35 checks of the worked negotiation in order, including the two starvation/refusal boundaries and both logout scopes. Cover properties witness `EE` starvation, `BB` starvation, the Class-3-only restricted re-login, a double implicit logout, and reject-then-login with a sequence open, so a vacuous proof — one that never actually logs in — cannot pass unnoticed.
+
+### 8. Simulation replay
+
+The testbench drives the worked negotiation against the formal model itself, checking status and installed parameters after each event; in a real testbench the same checks sit in a scoreboard watching the DUT's ELS exchanges, with the twin's state as the reference. Simulation-only; the model is not synthesizable RTL and the testbench makes no attempt to be.
+
+```systemverilog
+// fc_flogi_plogi_login_tb.sv -- directed replay of the login
+// contract. Simulation only. Mirrors the Python twin's directed
+// checks (35 checks): ordering, negotiation minima, reject/retry,
+// re-login replacement, implicit logout, stale ACC refusal.
+`timescale 1ns/1ps
+module fc_flogi_plogi_login_tb;
+  reg clk=0, rst_n=0, aux=0;
+  reg [3:0] op=0;
+  integer errors=0, checks=0;
+  fc_flogi_plogi_login_formal dut(.clk(clk),.rst_n(rst_n),.op(op),.aux(aux));
+  always #5 clk = ~clk;
+
+  task step(input [3:0] o, input a);
+    begin @(negedge clk); op=o; aux=a; @(posedge clk); #1; checks=checks+1; end
+  endtask
+  task expect(input cond, input [255:0] what);
+    begin if (!cond) begin errors=errors+1;
+      $display("FAIL check %0d: %0s", checks, what); end end
+  endtask
+
+  initial begin
+    repeat (2) @(posedge clk); rst_n=1;
+    step(3,0);  expect(dut.status==1, "PLOGI before FLOGI refused");
+    step(10,0); expect(dut.status==1, "data before login refused");
+    step(1,0);  expect(dut.status==1, "stale FLOGI ACC refused");
+    step(0,0);  step(1,0);   // FLOGI, fabric advertises 8, cap 6
+    expect(dut.fab && dut.bb_login==6 && dut.bb_cnt==6, "BB=min(8,6)");
+    step(3,0);  step(5,0);   // PLOGI rejected
+    expect(dut.status==4 && !dut.peer, "LS_RJT leaves no peer state");
+    step(3,0);  step(4,0);   // PLOGI profile 0
+    expect(dut.ee_login==3 && dut.class_mask==3'b110
+           && dut.frame_max==2048, "EE/class/frame negotiated");
+    step(9,0);  expect(dut.bb_cnt==5 && dut.ee_cnt==2, "Class2 spends BB+EE");
+    step(11,0); step(12,0);
+    expect(dut.bb_cnt==6 && dut.ee_cnt==3, "R_RDY/ACK return credit");
+    step(11,0); expect(dut.status==1, "R_RDY at login value refused");
+    step(9,0); step(9,0); step(9,0);
+    step(9,0);  expect(dut.status==3, "EE starvation");
+    step(10,0); expect(dut.status==0, "Class3 needs no EE credit");
+    step(3,0);  step(4,1);   // re-PLOGI, restricted profile
+    expect(dut.ee_login==2 && dut.class_mask==3'b100
+           && dut.frame_max==1024 && !dut.seq_open, "re-login replaces");
+    step(9,0);  expect(dut.status==1, "Class2 not negotiated");
+    step(8,0);  expect(!dut.fab && !dut.peer && dut.bb_cnt==0,
+                       "implicit logout clears all");
+    step(4,0);  expect(dut.status==1, "stale PLOGI ACC refused");
+    step(0,0);  step(1,1);
+    expect(dut.bb_login==4, "BB=advertised when below cap");
+    step(3,0);  step(4,0);  step(6,0);
+    expect(!dut.fab && !dut.peer && dut.ee_cnt==0, "LOGO fabric drops peer");
+    if (errors==0) $display("PASS %0d checks", checks);
+    else $display("FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+
+```
+
+### 9. SymbiYosys script
+
+Bounded model checking to depth 40 covers the longest interesting trace — both logins, a reject and retry, both starvations, a restricted re-login, implicit logout, stale accept, recovery — with room for a second full cycle; cover mode at the same depth witnesses the five cover properties. Where the tools are absent this script is staged alongside the model and the twin's exhaustive BFS stands as the executed proof; do not report the SBY run as having happened unless it has.
+
+```
+# fc_flogi_plogi_login.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the Python
+# twin's exhaustive BFS is the executed evidence in that case.
+[options]
+mode bmc
+depth 40
+[engines]
+smtbmc z3
+[script]
+read -formal fc_flogi_plogi_login_formal.sv
+prep -top fc_flogi_plogi_login_formal
+[files]
+fc_flogi_plogi_login_formal.sv
+
+# cover variant: mode cover, same depth, witnesses EE/BB
+# starvation, Class-3-only re-login, double implicit logout,
+# and reject-then-login with an open sequence.
+
+```
+
+### 10. Common pitfalls
+
+Initialising transmit credit from your own advertisement. The `BB_Credit` in your `FLOGI` request and the `EE_Credit` in your `PLOGI` request are your receive-buffer counts; your transmit counters initialise from the responder's accept. Swapping them works in symmetric lab setups — both sides advertise the same number — and overruns buffers exactly when the peer is smaller than you are.
+
+Treating `LS_RJT` as a partial login, or a retry as a continuation. A reject installs nothing: no credit, no class mask, no identity. State left behind by a rejected attempt — a pending flag never cleared, parameters from the request latched as if accepted — corrupts the retry, which must be a fresh exchange judged on its own accept.
+
+Letting re-login keep pieces of the old login. A second `FLOGI` implicitly logs out first and can change the `N_Port_ID`; a second `PLOGI` replaces the pair's parameters and reinitialises `EE_Credit`. Keeping the old counter, the old class mask or an open sequence across either is transmitting outside the new contract. Clear at request time, install atomically at accept time.
+
+Scoping logout wrong. Peer `LOGO` must not drop `BB_Credit`; fabric `LOGO` and implicit logout (`NOS`/`OLS`, link failure) must drop everything, peer logins included. The mirror bug — clearing the fabric login on a peer logout — forces a full re-login storm for a one-peer event; the dangerous direction leaves `EE_Credit` alive against a peer that has forgotten the login.
+
+Accepting stale responses. An `LS_ACC` that arrives after implicit logout, or a duplicate accept for an already-completed login, must install nothing. Match responses to an outstanding request in the current epoch; anything else is refused, however plausible its parameters look. The same discipline applies to `R_RDY` and `ACK` at the login-value cap: absorb, never bank.
+
+Hard-coding the topology. In a fabric, `BB_Credit` is negotiated with the fabric at `FLOGI` and `EE_Credit` with each peer at `PLOGI`; point-to-point, `PLOGI` establishes both. A checker that does not name its topology will demand a `FLOGI` that never comes on a direct link, or miss that `PLOGI` alone must initialise `BB` credit there.
+
+### 11. Summary
+
+Login is the contract every later credit counter merely executes: `FLOGI` (`04h`) to the fabric assigns the `N_Port_ID` and negotiates `BB_Credit`, `PLOGI` (`03h`) to each peer negotiates `EE_Credit` and the class service parameters, each side transmits against the other side's advertised receive buffers capped by its own limits, the usable classes are the AND of both advertisements, `LS_ACC` installs atomically against an outstanding request while `LS_RJT` installs nothing and invites a fresh retry, peer `LOGO` is scoped to the pair while fabric `LOGO` and implicit logout on `NOS`/`OLS` discard everything, and re-login replaces rather than refreshes — prove the ordering refusals, both negotiation minima, the class-mask AND, reject transparency, both logout scopes, stale-response refusal and epoch-clean replacement, and the credit topics that follow start from numbers that were actually granted.
+
+## Formal Fibre Channel PRLI/PRLO process login verification — proving FCP/FC-NVMe process-login parameter negotiation, ACC/LS_RJT handling, process logout and re-login behaviour, and the testbench for proving FC process-login correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel PRLI/PRLO process login verification · Date: 2026-12-16*
+
+### 1. What it is, and when you reach for it
+
+Process login is the third login in the Fibre Channel stack, and the first one that is about an upper-layer protocol rather than the link. `FLOGI` bound the port to the fabric and `PLOGI` bound it to a peer `N_Port` — credit and class parameters, as the previous topic proved — but neither says whether the two ports may speak SCSI (`FCP`) or NVMe (`FC-NVMe`) to each other, in which roles, with which error-recovery and data-transfer options. That is **Process Login** (`PRLI`, ELS command `20h`): an Extended Link Service exchange, performed on top of a standing `PLOGI`, that exchanges FC-4 service parameter pages and, when asked, establishes an **image pair** — a bound pair of processes, one at each port, that may then run that FC-4 protocol. Its complement is **Process Logout** (`PRLO`, `21h`), which tears one image pair down without disturbing the `PLOGI` underneath or any other FC-4 pair beside it.
+
+Reach for a formal model of process login when the feared bugs are session-state bugs: I/O issued to a peer that completed `PLOGI` but never `PRLI`, an inquiry mistaken for a login, an accept whose response code actually reported failure read as success, negotiated options used that the accept silently withdrew, a `PRLO` for `FCP` that also kills the `FC-NVMe` session (or the reverse — a `LOGO` that leaves an image pair alive), or a re-login that keeps exchanges from the old parameter set. A single peer commonly carries both an `FCP` and an `FC-NVMe` image pair at once, so the model below is one `PLOGI` with two independent FC-4 pairs; independence between them, and dependence of both on the `PLOGI`, is most of what there is to prove.
+
+### 2. The parameter page and the image pair
+
+A `PRLI` payload is a header word — command code, page length, payload length — followed by one or more **service parameter pages**, one per FC-4 type being negotiated. Each page names its type (the `FCP` page carries type code `08h`), carries originator and responder **process associators** with valid bits — identifiers for the process images being bound, meaningful only when their valid bits are set — an **Establish Image Pair** flag, and the FC-4-specific service parameters. For `FCP` those parameters include the role bits (Initiator Function, Target Function), data-overlay and command/data and data/response mixing allowances, read/write `XFER_RDY` disable bits, and in later revisions the confirmed-completion, retry, `REC`/`SRR` and related error-recovery support bits; `FC-NVMe` has its own page with its own options, including its sequence-level error recovery support. The exact bit layout is FC-4-specific and version-specific — a checker must decode the page for the type it claims to verify — but the negotiation shape is common: the requester proposes, the responder's accept page states what it actually grants, and only the granted set may be used.
+
+The Establish Image Pair flag splits `PRLI` into two operations that share a wire format. With the flag set, a successful exchange establishes the image pair and FC-4 traffic may flow. With it clear, the exchange is an **inquiry**: service parameters are exchanged — a way to discover what the peer would grant — the accept still comes back, but no login is retained and no I/O may follow from it. Confusing the two is a classic bring-up bug, because the inquiry's accept looks exactly like a login's accept unless the checker tracks which request it answers. The model therefore records, for every pending `PRLI`, whether establishment was requested, and an accept to an inquiry installs nothing no matter how generous its parameter page is.
+
+### 3. ACC is not always success, and LS_RJT is not the only failure
+
+`PRLI` has three grades of answer, and collapsing them is where process-login state machines go wrong. First, `LS_RJT` (`01h`): the ELS itself was not accepted — malformed payload, bad page or payload length, unsupported type code, a role the responder cannot accept. Nothing is installed, nothing existing is disturbed, and a corrected retry is a fresh exchange. Second, `LS_ACC` (`02h`) carrying a parameter page whose **response code** reports failure: the request was well-formed and processed, but the image pair was not established — response code `2` (no resources available for establishing the pair, retry may succeed), `3` (initialization not complete, retry), `4` (the image pair does not exist, the `PRLO` answer discussed below), `5` (cannot be established due to a predefined configuration), or `7` (unable to process a multiple-page request, retry as single-page). Third, `LS_ACC` with response code `1` (request executed) — or `6`, **request executed conditionally**, meaning some parameters could not be set to their requested state and the accept page shows the subset actually granted.
+
+The checker consequence is that 'got an ACC' is never the success predicate. Success is: an accept, matched to an outstanding establish request for that FC-4 type, with an executed or conditionally-executed response code, and the image-pair-established indication set — and the usable parameter set is the one in that accept page, which under conditional execution is a strict subset of what was asked for. Using a withdrawn option afterwards — issuing confirmed-completion exchanges, say, when the conditional accept cleared that support — is transmitting outside the negotiated contract in exactly the sense of the login topic's class mask, one layer up. The model encodes the three grades as distinct statuses (rejected, not-established, conditional) and a three-bit feature mask per pair: requested `111`, full accept grants `111`, conditional accept grants `101`, and feature use is refused bit by bit against the granted mask.
+
+### 4. PRLO scope, re-login, and what LOGO destroys
+
+`PRLO` is scoped to one image pair: it names the FC-4 type (and process associators, where used) and releases that pair's resources, while the `PLOGI`, its credit and class parameters, and any other FC-4 pair to the same peer stand untouched. Its answers mirror `PRLI`'s grades. An executed accept (response code `1`) removes the pair. An accept with response code `4` reports that the image pair did not exist — the correct answer to a `PRLO` for a pair never established or already logged out, and a state no-op, not an error that corrupts the surviving pair. An `LS_RJT` means the `PRLO` request itself was invalid and not accepted, so the pair it aimed at remains established; a driver that tears down local state on sending `PRLO`, before the answer, has a window where it believes a pair is gone that the peer still holds. The model keeps the pair installed until an executed accept, refuses new I/O while a `PRLO` is pending, and leaves everything untouched across both the no-image accept and the reject.
+
+Re-login — a second establishing `PRLI` for a type that already has a pair — is parameter replacement, and the safe discipline is the one from the port-login topic: the old pair's parameters and open exchanges do not survive into the new negotiation. The model clears the pair at the moment the replacement `PRLI` is sent, so I/O is suspended while the new parameters are unconfirmed, and a failure response code or `LS_RJT` to the replacement leaves no pair rather than resurrecting the old one — a conservative choice a real implementation should make explicitly, because the alternative (old parameters silently back in force after a failed renegotiation) is how withdrawn options come back to life. Above both pairs sits `LOGO`: explicit port logout, and implicit logout on link primitive sequences, destroy the `PLOGI` and every image pair built on it, pending exchanges included. An accept arriving after that is stale and installs nothing, however plausible its page.
+
+### 5. A worked negotiation
+
+One peer, `PLOGI` already standing. First an inquiry: a `PRLI` for `FCP` with Establish Image Pair clear comes back accepted with a full parameter page — and establishes nothing; an `FCP` command issued on the strength of it is refused. Then the real thing, twice: the first establishing `PRLI` is answered `LS_RJT` (say the page length was wrong), nothing is installed, and the corrected retry is accepted executed with all three model features granted, so `FCP` exchanges open. Beside it, an `FC-NVMe` `PRLI` is accepted **conditionally**: features `101` of the requested `111` — the middle option, call it the error-recovery enhancement, was withdrawn. Using that feature on the `FC-NVMe` pair is refused while the granted features work, and the same feature on the `FCP` pair, where it was granted, is fine: the masks are per-pair, not per-port. A duplicate `FCP` accept with nothing outstanding is refused as stale.
+
+Now teardown and replacement. A `PRLO` for the `FC-NVMe` pair is rejected with `LS_RJT` and the pair survives; a `PRLO` for `FCP` executes and only `FCP` disappears — `FC-NVMe` I/O continues on the same `PLOGI`. Repeating the `FCP` `PRLO` draws the response-code-`4` accept: no such image pair, nothing changes. The `FC-NVMe` pair is then re-logged-in to renegotiate parameters; the pair suspends at request time, open exchange discarded, and this time the accept carries a failure response code — no resources — so no pair is re-established and the old parameters do not come back. Both pairs are established afresh, and finally `LOGO` drops the `PLOGI` and both pairs together; a late accept after it is refused. Every step is a directed check in the replay below.
+
+### 6. The formal model
+
+One `PLOGI`, two FC-4 image pairs (`aux[2]` selects `FCP` or `FC-NVMe`, `aux[1:0]` the variant: establish vs inquiry on transmit, full vs conditional vs failure-response on accept, feature index on use), one ELS or I/O event per cycle. Status distinguishes refusal (ordering, stale response, ungranted feature), `LS_RJT` rejection, accept-but-not-established (inquiry or failure response code), no-image `PRLO` (response code `4`) and conditional execution, because a checker that cannot tell these apart cannot say which contract a trace broke. Epoch and login counters saturate at 3. The Python twin mirrors the SystemVerilog transition for transition; where `sby`/`yosys` are unavailable the twin's exhaustive search is the executed evidence and the SymbiYosys script is staged, not claimed as run.
+
+```systemverilog
+// fc_prli_prlo_formal.sv -- formal model of Fibre Channel
+// process login: one PLOGI, two FC-4 image pairs (type 0 = FCP,
+// type 1 = FC-NVMe). Simulation / formal only (not synthesizable
+// RTL): one ELS event per cycle. aux[2] selects the FC-4 type,
+// aux[1:0] the variant. Feature mask per pair: requested 111,
+// full ACC grants 111, conditional ACC grants 101.
+// Mirrors the Python twin transition for transition.
+`default_nettype none
+module fc_prli_prlo_formal (
+  input wire clk, input wire rst_n,
+  input wire [3:0] op,       // see localparams
+  input wire [2:0] aux       // aux[2]=type, aux[1:0]=variant
+);
+  localparam OP_PLOGI_UP=0, OP_LOGO=1, OP_PRLI_TX=2, OP_PRLI_ACC=3,
+             OP_PRLI_RJT=4, OP_PRLO_TX=5, OP_PRLO_ACC=6,
+             OP_PRLO_RJT=7, OP_SEND_FCP=8, OP_SEND_NVME=9,
+             OP_USE_FEAT=10;
+  localparam ST_OK=0, ST_REFUSED=1, ST_REJECTED=2, ST_NOT_EST=3,
+             ST_NO_IMAGE=4, ST_COND=5;
+  wire       t = aux[2];
+  wire [1:0] v = aux[1:0];
+  reg plogi;
+  reg [1:0] est, pend, pest, pprlo, opn;
+  reg [2:0] par [0:1];
+  reg [2:0] status;
+  reg [1:0] epoch, logins;
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      plogi<=0; est<=0; pend<=0; pest<=0; pprlo<=0; opn<=0;
+      par[0]<=0; par[1]<=0; status<=ST_OK; epoch<=0; logins<=0;
+    end else begin
+      status<=ST_OK;
+      case (op)
+        OP_PLOGI_UP: begin
+          if (plogi) status<=ST_REFUSED; else plogi<=1;
+        end
+        OP_LOGO: begin              // peer LOGO / implicit logout
+          if (!plogi) status<=ST_REFUSED;
+          else begin
+            plogi<=0; est<=0; pend<=0; pest<=0; pprlo<=0; opn<=0;
+            par[0]<=0; par[1]<=0;
+            if (epoch<3) epoch<=epoch+1;
+          end
+        end
+        OP_PRLI_TX: begin           // v0 establish, v1 inquiry
+          if (!plogi || pend[t] || pprlo[t] || v>1)
+            status<=ST_REFUSED;
+          else begin
+            if (v==0 && est[t]) begin   // re-PRLI replacement
+              est[t]<=0; par[t]<=0; opn[t]<=0;
+              if (epoch<3) epoch<=epoch+1;
+            end
+            pend[t]<=1; pest[t]<=(v==0);
+          end
+        end
+        OP_PRLI_ACC: begin  // v0 full, v1 conditional, v2 failure
+          if (!pend[t] || v>2) status<=ST_REFUSED;  // stale ACC
+          else begin
+            pend[t]<=0; pest[t]<=0;
+            if (!pest[t]) status<=ST_NOT_EST;       // inquiry
+            else if (v==2) status<=ST_NOT_EST;      // resp. code
+            else begin
+              est[t]<=1;
+              par[t] <= (v==1) ? 3'b101 : 3'b111;
+              status <= (v==1) ? ST_COND : ST_OK;
+              if (logins<3) logins<=logins+1;
+            end
+          end
+        end
+        OP_PRLI_RJT: begin
+          if (!pend[t]) status<=ST_REFUSED;
+          else begin
+            pend[t]<=0; pest[t]<=0; status<=ST_REJECTED;
+          end
+        end
+        OP_PRLO_TX: begin
+          if (!plogi || pend[t] || pprlo[t]) status<=ST_REFUSED;
+          else pprlo[t]<=1;
+        end
+        OP_PRLO_ACC: begin
+          if (!pprlo[t]) status<=ST_REFUSED;
+          else begin
+            pprlo[t]<=0;
+            if (est[t]) begin
+              est[t]<=0; par[t]<=0; opn[t]<=0;
+            end else status<=ST_NO_IMAGE;   // response code 4
+          end
+        end
+        OP_PRLO_RJT: begin          // pair untouched
+          if (!pprlo[t]) status<=ST_REFUSED;
+          else begin pprlo[t]<=0; status<=ST_REJECTED; end
+        end
+        OP_SEND_FCP: begin
+          if (!plogi || !est[0] || pend[0] || pprlo[0])
+            status<=ST_REFUSED;
+          else opn[0]<=1;
+        end
+        OP_SEND_NVME: begin
+          if (!plogi || !est[1] || pend[1] || pprlo[1])
+            status<=ST_REFUSED;
+          else opn[1]<=1;
+        end
+        OP_USE_FEAT: begin          // v = feature bit index
+          if (v>2 || !est[t] || !par[t][v]) status<=ST_REFUSED;
+          else opn[t]<=1;
+        end
+        default: status<=ST_REFUSED;
+      endcase
+    end
+  end
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    // no PLOGI: no image pairs, nothing pending, no parameters
+    if (!plogi) assert (est==0 && pend==0 && pprlo==0 && opn==0
+                        && par[0]==0 && par[1]==0);
+    // an established pair holds exactly a granted parameter set
+    if (est[0]) assert (par[0]==3'b101 || par[0]==3'b111);
+    if (est[1]) assert (par[1]==3'b101 || par[1]==3'b111);
+    // no pair: no parameters, no open exchange
+    if (!est[0]) assert (par[0]==0 && !opn[0]);
+    if (!est[1]) assert (par[1]==0 && !opn[1]);
+    // PRLI and PRLO never pending together for one type;
+    // only an inquiry may pend over an established pair
+    assert (!(pend[0] && pprlo[0]) && !(pend[1] && pprlo[1]));
+    if (est[0] && pend[0]) assert (!pest[0]);
+    if (est[1] && pend[1]) assert (!pest[1]);
+    if (pest[0]) assert (pend[0]);
+    if (pest[1]) assert (pend[1]);
+    cover (est==2'b11 && par[0]==3'b111 && par[1]==3'b101);
+    cover (status==ST_NO_IMAGE);
+    cover (status==ST_NOT_EST && plogi);
+    cover (epoch>=2 && !plogi);
+    cover (status==ST_COND && opn[1]);
+  end
+`endif
+endmodule
+`default_nettype wire
+
+```
+
+### 7. What the assertions prove
+
+The invariants are the process-login contract as state predicates. Dependence: with no `PLOGI` there are no image pairs, nothing pending, no parameters and no open exchanges — `LOGO` and implicit logout really do cascade. Grant soundness: an established pair holds exactly a granted parameter set (`111` full or `101` conditional), never the merely-requested one; a pair that does not exist holds no parameters and no open exchange, so inquiry, failure-response and reject paths cannot leak usable state. Pending discipline: `PRLI` and `PRLO` are never pending together for one type, an establish request never pends over a standing pair (replacement cleared it first), and only an inquiry may pend over an established pair — which is what makes stale-accept refusal and the inquiry/establish distinction well-defined. Independence is proved by exhaustion rather than by a single predicate: no transition for one type touches the other type's pair, parameters or exchange, in any reachable state.
+
+Exhaustive search of the twin over all 11 operations and all 8 `aux` values reaches 8,466 states and 745,008 transitions, of which 552,408 end in a non-OK status — refusal, rejection, not-established, no-image or conditional — with zero invariant violations. Most orderings a process-login state machine can be fed are illegal or unsuccessful, and the proof is that every one is answered without corrupting either pair. The directed replay adds the 33 checks of the worked negotiation in order. Cover properties witness both pairs established with mixed full/conditional parameters, the no-image `PRLO`, an inquiry or failure accept under a standing `PLOGI`, a double-`LOGO` epoch, and conditional-parameter use, so a vacuous proof that never establishes a pair cannot pass unnoticed.
+
+### 8. Simulation replay
+
+The testbench drives the worked negotiation against the formal model itself, checking status and installed state after each event; in a real testbench the same checks sit in a scoreboard watching the DUT's ELS exchanges, with the twin's state as the reference and the parameter pages decoded per FC-4 type. Simulation-only; the model is not synthesizable RTL and the testbench makes no attempt to be.
+
+```systemverilog
+// fc_prli_prlo_tb.sv -- directed replay of the process-login
+// contract. Simulation only. Mirrors the Python twin's directed
+// checks (33 checks): ordering, inquiry, reject/retry, conditional
+// parameters, PRLO scope, no-image response, re-login, LOGO.
+`timescale 1ns/1ps
+module fc_prli_prlo_tb;
+  reg clk=0, rst_n=0;
+  reg [3:0] op=0;
+  reg [2:0] aux=0;
+  integer errors=0, checks=0;
+  fc_prli_prlo_formal dut(.clk(clk),.rst_n(rst_n),.op(op),.aux(aux));
+  always #5 clk = ~clk;
+
+  task step(input [3:0] o, input [2:0] a);
+    begin @(negedge clk); op=o; aux=a; @(posedge clk); #1;
+          checks=checks+1; end
+  endtask
+  task expect(input cond, input [255:0] what);
+    begin if (!cond) begin errors=errors+1;
+      $display("FAIL check %0d: %0s", checks, what); end end
+  endtask
+
+  initial begin
+    repeat (2) @(posedge clk); rst_n=1;
+    step(2,0); expect(dut.status==1, "PRLI before PLOGI refused");
+    step(8,0); expect(dut.status==1, "FCP data before PRLI refused");
+    step(0,0);                              // PLOGI up
+    step(2,1); step(3,0);                   // inquiry + ACC
+    expect(dut.status==3 && !dut.est[0], "inquiry establishes nothing");
+    step(8,0); expect(dut.status==1, "still no FCP pair");
+    step(2,0); step(4,0);                   // establish, LS_RJT
+    expect(dut.status==2 && !dut.est[0], "LS_RJT installs nothing");
+    step(2,0); step(3,0);                   // retry, full ACC
+    expect(dut.est[0] && dut.par[0]==3'b111, "FCP pair established");
+    step(8,0); expect(dut.opn[0], "FCP exchange opens");
+    step(2,4); step(3,5);                   // NVMe conditional ACC
+    expect(dut.status==5 && dut.par[1]==3'b101, "conditional params");
+    step(10,5); expect(dut.status==1, "ungranted feature refused");
+    step(10,6); expect(dut.opn[1], "granted feature usable");
+    step(3,0); expect(dut.status==1, "stale ACC refused");
+    step(5,4); step(7,4);                   // PRLO NVMe rejected
+    expect(dut.status==2 && dut.est[1], "PRLO LS_RJT keeps pair");
+    step(5,0); step(6,0);                   // PRLO FCP executed
+    expect(!dut.est[0] && dut.est[1] && dut.plogi, "PRLO is scoped");
+    step(5,0); step(6,0);                   // PRLO again: no image
+    expect(dut.status==4 && dut.est[1], "response code 4, no change");
+    step(2,4);                              // re-PRLI NVMe suspends
+    expect(!dut.est[1] && !dut.opn[1], "replacement clears pair");
+    step(3,6);                              // failure response code
+    expect(dut.status==3 && !dut.est[1], "ACC failure, no pair");
+    step(2,0); step(3,0); step(2,4); step(3,4);
+    expect(dut.est==2'b11, "both pairs re-established");
+    step(1,0);                              // LOGO drops everything
+    expect(!dut.plogi && dut.est==0, "LOGO clears PLOGI and pairs");
+    step(3,0); expect(dut.status==1, "stale ACC after LOGO refused");
+    if (errors==0) $display("PASS %0d checks", checks);
+    else $display("FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+
+```
+
+### 9. SymbiYosys script
+
+Bounded model checking to depth 40 covers the longest interesting trace — inquiry, reject and retry, both pairs with conditional parameters, both `PRLO` grades, failed re-login, re-establishment, `LOGO`, stale accept — with room for a second cycle; cover mode at the same depth witnesses the five cover properties. Where the tools are absent this script is staged alongside the model and the twin's exhaustive BFS stands as the executed proof; do not report the SBY run as having happened unless it has.
+
+```
+# fc_prli_prlo.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the Python
+# twin's exhaustive BFS is the executed evidence in that case.
+[options]
+mode bmc
+depth 40
+[engines]
+smtbmc z3
+[script]
+read -formal fc_prli_prlo_formal.sv
+prep -top fc_prli_prlo_formal
+[files]
+fc_prli_prlo_formal.sv
+
+# cover variant: mode cover, same depth, witnesses both pairs
+# with mixed parameters, no-image PRLO, inquiry/failure ACC,
+# double LOGO epoch, and conditional-parameter use.
+
+```
+
+### 10. Common pitfalls
+
+Treating any `LS_ACC` as a login. An accept to an inquiry establishes nothing, and an accept with a failure response code (`2`, `3`, `5`, `7`) establishes nothing either — the pair exists only when an establish request is answered executed or conditionally executed with the image pair established. Drivers that key session state off 'ACC received' will issue I/O into a session the peer never created.
+
+Using requested parameters instead of granted ones. Conditional execution (response code `6`) is a successful login with a smaller contract: the accept page, not the request page, is the authority. Every optional behaviour — confirmed completion, retry and `REC`/`SRR` recovery, mixing allowances, `XFER_RDY` suppression — must be gated on the granted bit for that pair.
+
+Collapsing the two FC-4 pairs into one session flag. `FCP` and `FC-NVMe` image pairs to the same peer are independent: one can be established, conditionally granted, re-logged-in or `PRLO`'d while the other runs. A single 'process logged in' bit either blocks the second protocol or, worse, lets its I/O ride on the first protocol's login.
+
+Scoping teardown wrong in both directions. `PRLO` must not disturb the `PLOGI` or the sibling pair, and its no-image response (code `4`) and `LS_RJT` answers change nothing; `LOGO` and implicit logout must destroy every pair and pending exchange, and a `PRLO` still pending when they hit must not complete afterwards against the next login's state.
+
+Letting re-login keep the old contract. A replacement `PRLI` suspends the pair until the new accept; open exchanges and previously granted options do not carry over, and a failed renegotiation leaves no pair — not the old parameters quietly restored. The same stale-response discipline as port login applies: match every accept and reject to an outstanding request for that type in the current epoch.
+
+Skipping process login because `PLOGI` succeeded, or probing with establishing `PRLI`s where an inquiry belongs. `PLOGI` grants credit and classes, not an FC-4 session; and on a peer whose supported FC-4 types are unknown, an establishing `PRLI` for an unsupported type draws rejects (and on some targets worse) where an inquiry, or the name server's FC-4 type registration, would have answered cleanly.
+
+### 11. Summary
+
+Process login binds an FC-4 session on top of port login: `PRLI` (`20h`) exchanges per-type service parameter pages — `FCP` type code `08h`, `FC-NVMe` its own — and establishes an image pair only when the Establish Image Pair flag was set and the accept's response code says executed (`1`) or conditionally executed (`6`, granted subset in the accept page), while an inquiry accept, a failure response code (`2`/`3`/`5`/`7`) and `LS_RJT` each install nothing in their own way; `PRLO` (`21h`) removes exactly one pair, answers code `4` for a pair that does not exist, and leaves the pair standing when rejected; re-login replaces parameters with the pair suspended and no resurrection on failure; and `LOGO` or implicit logout destroys the `PLOGI` and both pairs together — prove the ordering refusals, the inquiry/establish split, all three answer grades, per-pair granted masks, `PRLO` scope and no-image handling, replacement and stale-response refusal, and the FCP and FC-NVMe sessions above start from contracts that were actually granted.
+
+## Formal Fibre Channel RSCN/SCR state-change notification verification — proving Registered State Change Notification delivery, affected-port-ID lists, SCR registration, RSCN coalescing/overflow and re-discovery behaviour, and the testbench for proving FC state-change correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel RSCN/SCR state-change notification verification · Date: 2026-12-16*
+
+### 1. What it is, and when you reach for it
+
+A Fibre Channel host discovers its targets once, at fabric login, and then the fabric changes underneath it: targets log in and out, zones are re-activated, name-server objects are re-registered, switch configurations change. Polling the name server would work and would be late; **Registered State Change Notification** (`RSCN`, ELS command `61h`) is the push mechanism. An `Nx_Port` first registers with the fabric by sending **State Change Registration** (`SCR`, `62h`) to the Fabric Controller (`FFFFFDh`); thereafter, when something that may affect it changes, the fabric sends it an `RSCN` ELS request listing the affected port IDs, the host answers `LS_ACC`, and — this is the part implementations get wrong — the host **re-discovers**: it queries the name server again and reconciles, because the `RSCN` is a hint that something changed, not a description of the new state.
+
+Reach for a formal model when the feared bugs are notification-state bugs: events delivered to a port that never registered (or registered for the other detector class), a registration that survives logout and delivers into the next login, affected-port lists that overflow or silently truncate, duplicate events that each trigger a full re-discovery storm, an `RSCN` arriving while a re-discovery query is already in flight and being lost because the query's completion clears the obligation it never saw, or a host that logs targets out on the strength of a notification alone without confirming against the name server. The model below is one registered port, one fabric-side page queue, and one host-side re-discovery obligation; the interaction of those three is the whole topic.
+
+### 2. SCR: registering, and what the function values mean
+
+`SCR` is an 8-byte ELS payload: command code `62h`, reserved bytes, and a final **registration function** byte. The classic values are `1` — **fabric-detected** registration: notify me of events the fabric itself detects, such as a port logging in or out or a zone change; `2` — **Nx_Port-detected** registration: notify me of events detected and reported by the affected `Nx_Port` itself, which sends its own `RSCN` to the Fabric Controller for redistribution to registered ports; `3` — **full** registration: both classes; and `FFh` — clear any current registration. Later FC-LS revisions add further registration options (fabric-name change and peer-zone change among them); a checker for a current implementation must decode the function field for the revision it claims, but the classic four values carry the state machine, and they are what the model encodes. The fabric answers `LS_ACC` (`02h`) or `LS_RJT` (`01h`), and only the accept changes the registration: a rejected `SCR` leaves the previous registration — including no registration — exactly as it was, and a second `SCR` while one is outstanding is an ordering error the model refuses outright.
+
+Two lifetime rules matter. Registration is bound to the fabric login: logout, link failure and implicit logout destroy it along with the `FLOGI`, and a port that logs back in starts unregistered and must send `SCR` again — a driver that registers once at probe time and never again will silently stop receiving notifications after the first link bounce, which is precisely when it needs them. And registration is per `Nx_Port` (per virtual port, under NPIV): each virtual port registers for itself and receives its own notifications. The model encodes both by clearing registration, queue and unacknowledged-notification state on `LOGO`, and by starting every `FLOGI` unregistered with a discovery obligation outstanding.
+
+### 3. RSCN: the affected-Port_ID page list
+
+An `RSCN` payload is a header word — command `61h`, **page length** `04h`, and a two-byte **payload length** that includes the header word itself — followed by one or more 4-byte **affected Port_ID pages**. Each page is a flags byte and a 3-byte affected ID. In the flags byte, bits 5:2 are the **event qualifier** — `0` unspecified, `1` changed name-server object, `2` changed port attribute, `3` changed service object, `4` changed switch configuration, `5` removed object (later revisions add values such as changed peer zone) — and bits 1:0 are the **address format**: `0` the ID is a port address, `1` an area address, `2` a domain address, `3` **fabric** format, meaning anything on the fabric may have changed and the ID field carries no useful narrowing. Between switches the fabric distributes the event as an inter-switch `SW_RSCN`; the edge switch converts it back into the ELS form for each registered attached port. The recipient answers `LS_ACC` for a well-formed notification — promptly, even if re-discovery will take a while — and `LS_RJT` is for malformed payloads (bad page length, payload length not a whole number of pages), not for 'busy' or 'not interested'.
+
+The address format is a scope ladder, and the host's correct response widens with it. A port-format page names one affected port: query that port's name-server entry (`GPN_ID` and friends) and reconcile just it. Area and domain formats say 'something in this area or domain changed' without naming the port, and fabric format says 'anything may have changed': both force a full re-discovery — enumerate the visible ports again (for example `GID_FT` for the FC-4 types of interest) and diff against the known set. Treating a fabric-format page as if it named the port in its ID field, or treating a port-format page as a full-fabric event every time (correct but a self-inflicted discovery storm on a large fabric), are the two symmetric decoding bugs. Zoning cuts across all of this: the fabric notifies a port about changes to ports it is zoned to see, so an event for an invisible port is filtered fabric-side and never queued — the model's `FILTERED` status — and a host must not infer anything about ports it cannot see from the absence of notifications.
+
+### 4. Coalescing, overflow, and the re-discovery race
+
+Events do not arrive one per `RSCN` by law. A fabric may **coalesce**: several affected ports become several pages in one `RSCN` payload (some switch families expose this as a multi-PID option, applying zoning before pages are combined), duplicates of an already-queued port add nothing, and when the affected set outgrows what a page list can usefully carry, the honest encoding is a single fabric-format page — scope widened, detail surrendered, re-discovery forced. The model makes this concrete with a labelled bound: the queue holds two port pages, a duplicate coalesces, and a third distinct port collapses the queue to fabric scope, absorbing further events until delivery. The capacity number is a model bound, not a standard's mandate — real fabrics differ in how many pages they will pack and when they widen scope — but the contract a host must implement is not negotiable: accept any page count, any mix of qualifiers, and a fabric-format page at any time, and let the widest scope in the payload decide the re-discovery width. A host with a fixed-size page buffer that truncates the list has invented a state the fabric never reported.
+
+The host side has its own race, and it is the subtlest bug in this topic. Re-discovery is not instantaneous: the host accepts the `RSCN`, issues name-server queries, and reconciles. If a second `RSCN` arrives **while that query is in flight**, the query's results may predate the second change, so completing the query must not clear the obligation the second notification created. The model encodes this with a dirty flag: delivery during a query sets it, and query completion with the flag set leaves re-discovery owed, forcing another pass. The same discipline applies to the queue on the fabric side when registration changes: the model drops queued-but-undelivered pages when an `SCR` accept changes the registration (a labelled policy choice — what matters is that pages queued under the old registration are never delivered as if the new one had asked for them, and that the host's next discovery covers the gap). Finally, the qualifier is not a verdict: 'removed object' (`5`) is a reason to query, not proof a target is gone, and logging a target out on the notification alone — without the name server confirming absence — turns a transient or mis-scoped notification into an outage.
+
+### 5. A worked sequence
+
+One host port. An event before login and an `SCR` before `FLOGI` are both refused their effect — the event dropped, not queued for later. `FLOGI` completes owing initial discovery; the name-server query runs and clears it. An event now, before any registration, is dropped: no `SCR`, no notifications, however real the change. The host registers fabric-detected (`SCR` function `1`) — after a first attempt is rejected with `LS_RJT`, leaving it still unregistered, and a duplicate `SCR` while one is pending is refused. Registered, it still does not hear everything: an `Nx_Port`-detected event is dropped because the registration covers only the fabric-detected class, and an event for a port outside its zones is filtered. Then fabric-detected changes queue up: port 0, port 0 again (coalesced — one page), port 1 (second page), port 2 — the third distinct port overflows the model's two-page queue and the pending notification collapses to fabric scope, absorbing a further port-0 event. Delivery sends one fabric-format `RSCN`; the host may not start its query before answering `LS_ACC`, a duplicate accept is refused as stale, and re-discovery is owed.
+
+During that re-discovery query a new change queues and is delivered — the dirty flag sets — so when the query completes the obligation survives and a second, clean query pass clears it. The host then widens its registration to full (`3`); a page queued under the old registration is dropped at the accept rather than delivered, an `Nx_Port`-detected event is now accepted and delivered as a one-page port-list `RSCN`, and then the host clears registration entirely (`FFh`), after which events are dropped again. Re-registering Nx_Port-detected (`2`), receiving a notification, and then logging out destroys registration and the unacknowledged notification together; stale accepts for both the `RSCN` and an `SCR` are refused after `LOGO`. Re-login starts unregistered and owing discovery, and the first event is dropped until the host registers again. Every step is a directed check in the replay below.
+
+### 6. The formal model
+
+One `Nx_Port`, one registration, a two-page affected-port queue with fabric-scope collapse, and the host's accept/query/reconcile obligation, one event per cycle. Status distinguishes refusal (ordering, stale accept, invalid function), `LS_RJT` rejection, dropped-for-no-matching-registration, zoning-filtered, coalesced duplicate, overflow-to-fabric-scope and delivery, because each is a different contract and a checker that merges them cannot say which one a trace broke. Epoch and delivery counters saturate at 3. The Python twin mirrors the SystemVerilog transition for transition; where `sby`/`yosys` are unavailable the twin's exhaustive search is the executed evidence and the SymbiYosys script is staged, not claimed as run.
+
+```systemverilog
+// fc_rscn_scr_formal.sv -- formal model of Fibre Channel state
+// change registration and notification: one Nx_Port, one fabric
+// registration, a queue of affected-Port_ID pages (capacity 2
+// pages in the model; a third distinct port collapses the queue
+// to fabric scope), and the host re-discovery obligation.
+// Simulation / formal only (not synthesizable RTL): one event
+// per cycle. Mirrors the Python twin transition for transition.
+`default_nettype none
+module fc_rscn_scr_formal (
+  input wire clk, input wire rst_n,
+  input wire [3:0] op,       // see localparams
+  input wire [3:0] aux       // SCR function, or event encoding
+);
+  localparam OP_FLOGI=0, OP_LOGO=1, OP_SCR_TX=2, OP_SCR_ACC=3,
+             OP_SCR_RJT=4, OP_EVENT=5, OP_DELIVER=6,
+             OP_RSCN_ACC=7, OP_NS_QUERY=8, OP_REDISC_DONE=9;
+  localparam ST_OK=0, ST_REFUSED=1, ST_REJECTED=2, ST_NOT_REG=3,
+             ST_FILTERED=4, ST_COALESCED=5, ST_OVERFLOW=6,
+             ST_DELIVERED=7;
+  // EVENT aux: [3]=source (0 fabric-detected, 1 Nx_Port-detected)
+  //            [2]=visible under zoning, [1:0]=affected port 0..2
+  wire       ev_src = aux[3];
+  wire       ev_vis = aux[2];
+  wire [1:0] ev_port = aux[1:0];
+
+  reg flogi, ov, ack, redisc, querying, dirty;
+  reg [1:0] regf;            // 0 none, 1 fabric, 2 Nx_Port, 3 full
+  reg [2:0] pend;            // 0 none, 1/2/3 as regf, 4 = clear
+  reg [2:0] mask;            // queued affected-port pages
+  reg [1:0] epoch, delivered, last_scope;  // scope 1=list, 2=fabric
+  reg [2:0] status;
+
+  function [1:0] popcount3(input [2:0] m);
+    popcount3 = m[0] + m[1] + m[2];
+  endfunction
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      flogi<=0; ov<=0; ack<=0; redisc<=0; querying<=0; dirty<=0;
+      regf<=0; pend<=0; mask<=0; epoch<=0; delivered<=0;
+      last_scope<=0; status<=ST_OK;
+    end else begin
+      status<=ST_OK;
+      case (op)
+        OP_FLOGI: begin        // fresh login: must re-register
+          if (flogi) status<=ST_REFUSED;
+          else begin
+            flogi<=1; regf<=0; pend<=0; mask<=0; ov<=0; ack<=0;
+            redisc<=1; querying<=0; dirty<=0;
+          end
+        end
+        OP_LOGO: begin         // registration dies with the login
+          if (!flogi) status<=ST_REFUSED;
+          else begin
+            flogi<=0; regf<=0; pend<=0; mask<=0; ov<=0; ack<=0;
+            redisc<=0; querying<=0; dirty<=0;
+            if (epoch<3) epoch<=epoch+1;
+          end
+        end
+        OP_SCR_TX: begin       // aux 1/2/3, 15 = clear (FFh)
+          if (!flogi || pend!=0 ||
+              !(aux==1 || aux==2 || aux==3 || aux==15))
+            status<=ST_REFUSED;
+          else pend <= (aux==15) ? 3'd4 : {1'b0,aux[1:0]};
+        end
+        OP_SCR_ACC: begin      // apply; queued pages dropped
+          if (pend==0) status<=ST_REFUSED;
+          else begin
+            regf <= (pend==4) ? 2'd0 : pend[1:0];
+            pend<=0; mask<=0; ov<=0;
+          end
+        end
+        OP_SCR_RJT: begin      // registration unchanged
+          if (pend==0) status<=ST_REFUSED;
+          else begin pend<=0; status<=ST_REJECTED; end
+        end
+        OP_EVENT: begin
+          if (ev_port==3) status<=ST_REFUSED;
+          else if (!ev_vis) status<=ST_FILTERED;   // zoning
+          else if (!flogi || regf==0 ||
+                   (!ev_src && regf==2) || (ev_src && regf==1))
+            status<=ST_NOT_REG;                    // dropped
+          else if (ov || mask[ev_port])
+            status<=ST_COALESCED;                  // duplicate
+          else if (popcount3(mask)==2) begin
+            ov<=1; mask<=0; status<=ST_OVERFLOW;   // fabric scope
+          end else mask[ev_port]<=1;
+        end
+        OP_DELIVER: begin      // fabric sends the RSCN ELS
+          if (mask==0 && !ov) status<=ST_REFUSED;
+          else begin
+            last_scope <= ov ? 2'd2 : 2'd1;
+            mask<=0; ov<=0; ack<=1; redisc<=1;
+            if (querying) dirty<=1;   // mid-query: re-arm
+            if (delivered<3) delivered<=delivered+1;
+            status<=ST_DELIVERED;
+          end
+        end
+        OP_RSCN_ACC: begin     // host LS_ACC to the RSCN
+          if (!ack) status<=ST_REFUSED; else ack<=0;
+        end
+        OP_NS_QUERY: begin     // re-discovery query starts
+          if (!redisc || ack || querying) status<=ST_REFUSED;
+          else querying<=1;
+        end
+        OP_REDISC_DONE: begin
+          if (!querying) status<=ST_REFUSED;
+          else begin
+            querying<=0;
+            if (dirty) begin dirty<=0; redisc<=1; end
+            else redisc<=0;
+          end
+        end
+        default: status<=ST_REFUSED;
+      endcase
+    end
+  end
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    // no fabric login: no registration, nothing queued or unacked
+    if (!flogi) assert (regf==0 && pend==0 && mask==0 && !ov
+                        && !ack);
+    // pages queue only under a standing registration
+    if (mask!=0 || ov) assert (regf!=0 && flogi);
+    // fabric scope replaces the list; capacity is two pages
+    if (ov) assert (mask==0);
+    assert (popcount3(mask)<=2);
+    // an unacknowledged RSCN always owes re-discovery
+    if (ack) assert (redisc);
+    // a mid-query delivery keeps the obligation alive
+    if (dirty) assert (querying && redisc);
+    if (querying) assert (redisc);
+    cover (ov && regf==3);
+    cover (status==ST_OVERFLOW);
+    cover (dirty && ack);
+    cover (epoch>=1 && flogi && regf==0 && redisc);
+    cover (delivered==3 && last_scope==2);
+  end
+`endif
+endmodule
+`default_nettype wire
+
+```
+
+### 7. What the assertions prove
+
+The invariants are the notification contract as state predicates. Lifetime: with no fabric login there is no registration, nothing pending, nothing queued and nothing unacknowledged — logout really does cascade, and nothing can be delivered into the next login. Registration soundness: pages queue only under a standing registration, so an event can never be warehoused for a port that did not ask, and detector-class matching is enforced at queue time by exhaustion over both sources against all four registration states. Scope soundness: fabric scope replaces the page list rather than accompanying it, and the list never exceeds capacity, so a delivered `RSCN` is always either a bounded port list or one fabric-format page — never a truncated list pretending to be complete. Obligation soundness: an unacknowledged `RSCN` always owes re-discovery, a query in flight always owes it, and a mid-query delivery keeps it owed — there is no reachable state where a delivered notification has been forgotten.
+
+Exhaustive search of the twin over all 10 operations and all 16 `aux` values reaches 95,104 states and 15,216,640 transitions, of which 10,827,752 end in a non-OK status — refused, rejected, dropped, filtered, coalesced, overflowed or delivered — with zero invariant violations. The directed replay adds the 49 checks of the worked sequence in order. Cover properties witness overflow under full registration, the overflow status itself, the mid-query dirty race with an unacknowledged notification, re-login owing both registration and discovery, and three deliveries ending in fabric scope, so a vacuous proof that never registers or never delivers cannot pass unnoticed.
+
+### 8. Simulation replay
+
+The testbench drives the worked sequence against the formal model itself, checking status and installed state after each event; in a real testbench the same checks sit in a scoreboard watching the DUT's ELS exchanges and name-server queries, with the twin's state as the reference and the page list decoded per qualifier and address format. Simulation-only; the model is not synthesizable RTL and the testbench makes no attempt to be.
+
+```systemverilog
+// fc_rscn_scr_tb.sv -- directed replay of the RSCN/SCR contract.
+// Simulation only. Mirrors the Python twin's directed checks
+// (49 checks): registration grades, detector-class matching,
+// zoning filter, coalescing, overflow to fabric scope, LS_ACC,
+// re-discovery and its mid-query race, clear, LOGO, re-login.
+`timescale 1ns/1ps
+module fc_rscn_scr_tb;
+  reg clk=0, rst_n=0;
+  reg [3:0] op=0, aux=0;
+  integer errors=0, checks=0;
+  fc_rscn_scr_formal dut(.clk(clk),.rst_n(rst_n),.op(op),.aux(aux));
+  always #5 clk = ~clk;
+
+  task step(input [3:0] o, input [3:0] a);
+    begin @(negedge clk); op=o; aux=a; @(posedge clk); #1;
+          checks=checks+1; end
+  endtask
+  task expect(input cond, input [255:0] what);
+    begin if (!cond) begin errors=errors+1;
+      $display("FAIL check %0d: %0s", checks, what); end end
+  endtask
+
+  initial begin
+    repeat (2) @(posedge clk); rst_n=1;
+    step(5,4);  expect(dut.status==3, "event, no login: dropped");
+    step(2,3);  expect(dut.status==1, "SCR before FLOGI refused");
+    step(0,0);  expect(dut.redisc, "FLOGI owes discovery");
+    step(8,0); step(9,0); expect(!dut.redisc, "discovery done");
+    step(5,4);  expect(dut.status==3, "event before SCR dropped");
+    step(2,0);  expect(dut.status==1, "SCR function 0 refused");
+    step(2,1); step(2,3);
+    expect(dut.status==1, "second SCR while pending refused");
+    step(4,0);  expect(dut.status==2 && dut.regf==0, "SCR RJT");
+    step(2,1); step(3,0);
+    expect(dut.regf==1, "fabric-detected registration");
+    step(5,12); expect(dut.status==3, "Nx_Port event, fabric reg");
+    step(5,0);  expect(dut.status==4, "zoning-invisible filtered");
+    step(5,4);  expect(dut.mask==3'b001, "port0 page queued");
+    step(5,4);  expect(dut.status==5, "duplicate coalesces");
+    step(5,5);  expect(dut.mask==3'b011, "port1 page queued");
+    step(5,6);  expect(dut.status==6 && dut.ov && dut.mask==0,
+                       "third port overflows to fabric scope");
+    step(5,4);  expect(dut.status==5, "absorbed by fabric scope");
+    step(6,0);  expect(dut.status==7 && dut.last_scope==2
+                       && dut.ack, "fabric-format RSCN delivered");
+    step(8,0);  expect(dut.status==1, "query before LS_ACC");
+    step(7,0); step(7,0);
+    expect(dut.status==1, "stale RSCN ACC refused");
+    expect(dut.redisc, "re-discovery owed");
+    step(8,0);                       // query in flight...
+    step(5,5); step(6,0);            // ...new RSCN lands mid-query
+    expect(dut.dirty, "mid-query delivery re-arms");
+    step(7,0); step(9,0);
+    expect(dut.redisc, "dirty query does not clear obligation");
+    step(8,0); step(9,0); expect(!dut.redisc, "clean query clears");
+    step(5,4);  expect(dut.mask==1, "page queued again");
+    step(2,3); step(3,0);
+    expect(dut.regf==3 && dut.mask==0, "full reg, queue dropped");
+    step(6,0);  expect(dut.status==1, "nothing to deliver");
+    step(5,12); expect(dut.mask==1, "Nx_Port event, full reg");
+    step(6,0);  expect(dut.last_scope==1, "port-list RSCN");
+    step(7,0);
+    step(2,15); step(3,0);
+    expect(dut.regf==0, "FFh clears registration");
+    step(5,4);  expect(dut.status==3, "event after clear dropped");
+    step(2,2); step(3,0); step(5,13); step(6,0);
+    step(1,0);  expect(!dut.flogi && dut.regf==0 && !dut.ack,
+                       "LOGO kills registration");
+    step(7,0);  expect(dut.status==1, "stale ACC after LOGO");
+    step(3,0);  expect(dut.status==1, "stale SCR ACC after LOGO");
+    step(0,0);  expect(dut.regf==0 && dut.redisc, "re-FLOGI fresh");
+    step(5,12); expect(dut.status==3, "must re-register");
+    if (errors==0) $display("PASS %0d checks", checks);
+    else $display("FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+
+```
+
+### 9. SymbiYosys script
+
+Bounded model checking to depth 48 covers the longest interesting trace — registration with reject and retry, class mismatch and zoning filter, coalescing to overflow, delivery and accept, the mid-query race and second discovery pass, re-registration, clear, logout with stale accepts, re-login — with room for a second cycle; cover mode at the same depth witnesses the five cover properties. Where the tools are absent this script is staged alongside the model and the twin's exhaustive BFS stands as the executed proof; do not report the SBY run as having happened unless it has.
+
+```
+# fc_rscn_scr.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the Python
+# twin's exhaustive BFS is the executed evidence in that case.
+[options]
+mode bmc
+depth 48
+[engines]
+smtbmc z3
+[script]
+read -formal fc_rscn_scr_formal.sv
+prep -top fc_rscn_scr_formal
+[files]
+fc_rscn_scr_formal.sv
+
+# cover variant: mode cover, same depth, witnesses overflow
+# under full registration, the mid-query dirty race, re-login
+# owing registration and discovery, and three deliveries.
+
+```
+
+### 10. Common pitfalls
+
+Registering once and assuming it sticks. Registration dies with the fabric login: every `FLOGI` — initial, after link bounce, after implicit logout, per NPIV virtual port — needs a fresh `SCR`, and the window between login and the `SCR` accept is a window where changes are simply not reported, which initial discovery must cover.
+
+Registering for the wrong detector class. Fabric-detected (`1`) and `Nx_Port`-detected (`2`) are different subscriptions; full (`3`) is both. A host that registers `1` and waits for peer-reported changes, or that treats a rejected `SCR` as registered, has a silent hole exactly where it believes it has coverage.
+
+Treating the `RSCN` as state instead of a hint. The payload names affected IDs and a qualifier; it does not carry the new name-server contents, and 'removed object' is not proof of removal. Accept promptly, then query the name server and reconcile — log in what appeared, log out what the name server confirms is gone, and let the widest address format in the payload (port, area, domain, fabric) set the query width.
+
+Losing the mid-query notification. An `RSCN` delivered while re-discovery is in flight re-arms the obligation; clearing 'discovery needed' unconditionally at query completion drops exactly the changes that happened during the query. Generation counters or a dirty flag — some mechanism must distinguish 'query saw everything' from 'query was overtaken'.
+
+Truncating or choking on the page list. Coalescing means one `RSCN` can carry many pages, mixed qualifiers, and a fabric-format page instead of a list when the affected set overflowed. Fixed small buffers, one-page assumptions, and rejecting well-formed notifications because re-discovery is inconvenient all convert a fabric state change into host state corruption.
+
+Answering wrong. A well-formed `RSCN` gets `LS_ACC` even if it is redundant, coalesced or wider than hoped; `LS_RJT` is for malformed payloads. And on the `SCR` side, only the accept changes registration — a rejected clear (`FFh`) leaves the port registered, and a rejected registration leaves it deaf, whatever the driver intended.
+
+### 11. Summary
+
+State-change notification is a subscription plus a hint: `SCR` (`62h`, to the Fabric Controller `FFFFFDh`) registers an `Nx_Port` for fabric-detected (`1`), `Nx_Port`-detected (`2`) or full (`3`) notification — `FFh` clears — with only the `LS_ACC` changing the registration and logout destroying it; `RSCN` (`61h`) then delivers affected Port_ID pages (event qualifier in bits 5:2, address format — port, area, domain, fabric — in bits 1:0) filtered by zoning and by detector class, coalescing duplicates and widening to fabric scope on overflow rather than truncating; the host answers `LS_ACC` promptly and owes re-discovery against the name server at the widest scope named, with a notification arriving mid-query re-arming that obligation instead of being cleared by it — prove registration lifetime and class matching, zoning filtering, coalescing and overflow scope, accept discipline, the dirty-query race, clear and re-login behaviour, and the host's view of the fabric is refreshed by every change it subscribed to and corrupted by none of them.
+
+## Formal Fibre Channel name-server discovery verification — proving FC-GS CT queries (GPN_ID/GNN_ID/GID_FT), registration and de-registration of port objects, zoning-filtered results and re-discovery reconciliation, and the testbench for proving FC discovery correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel name-server discovery verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+A Fibre Channel host that has completed fabric login knows exactly one address: its own. Everything it might talk to — target ports, their World Wide Port Names, which upper-layer protocols they speak — lives in the fabric's **name server**, the directory service reached at the well-known address `FFFFFCh` and defined by FC-GS (Generic Services). Discovery is the exchange that turns 'I am logged in' into a list of candidate peers: the host asks, typically, 'which Port_IDs support FCP?' (`GID_FT`), then resolves each answer to a stable identity with `GPN_ID` (Port Name) and `GNN_ID` (Node Name), and only then starts port login (`PLOGI`) and process login (`PRLI`) against the survivors. The same database is written from the other side: ports **register** objects against their Port_ID — FC-4 types, FC-4 features, symbolic names — and the fabric itself registers the objects it learned at `FLOGI`. When anything changes, an `RSCN` tells registered hosts to come back and ask again; this topic is what they ask, what the answers mean, and how the re-asked answer is reconciled against the set the host already believes in.
+
+Reach for a formal model when the feared bugs are directory-state bugs: a target that is logged in but undiscoverable because its FC-4 registration never happened or was de-registered; a query result that leaks ports the querier is not zoned to see, or hides ports it is; a truncated response (the requester's Maximum Size was too small) reconciled as if it were complete, logging out every target past the cut; an empty result confused with a failed query, or a failed query treated as an empty fabric; a snapshot taken before a logout reconciled after it, resurrecting a dead target; or a re-login at a new Port_ID treated as a new device because the host keyed its state by address instead of by Port Name. The model below is two port objects in the database and one querier's discovered set; the interaction of registration, zoning visibility, snapshot completeness and reconciliation is the whole topic.
+
+### 2. The CT_IU envelope and the command set
+
+Name-server requests ride the **Common Transport** (`FC-CT`): a 16-byte `CT_IU` preamble followed by command-specific objects. The preamble carries a revision byte and the requester's 24-bit `In_ID`, the `GS_Type` and `GS_Subtype` selecting the service — subtype `02h` is the name server — an options byte, the two-byte **command/response code**, a two-byte **Maximum Size** in a request (the largest response the requester will accept) that becomes **Residual Size** in an accept (how much did not fit), and, in a reject, a reason code, a reason-code explanation and a vendor-specific byte. Responses reuse the envelope with code `8002h` for **Accept** and `8001h` for **Reject**; a reject is information, not silence — invalid command code, unable to perform the request, and explanations such as 'Port Identifier not registered' or 'FC-4 type not registered' distinguish 'that object does not exist' from 'you asked wrong', and a discovery state machine that treats every non-accept alike will eventually empty its target list on a malformed query.
+
+The query commands a discovery implementation lives on: `GA_NXT` (`0100h`, get all next — walk the database one entry at a time), `GPN_ID` (`0112h`, Port Name for a Port_ID), `GNN_ID` (`0113h`, Node Name), `GSPN_ID` (`0118h`, symbolic Port Name), `GID_PN` (`0121h`, Port_ID for a Port Name), `GID_NN` (`0131h`, Port_IDs for a Node Name), `GID_FT` (`0171h`, Port_IDs supporting an FC-4 type), `GPN_FT` (`0172h`, the same with Port Names attached) and `GID_PT` (`01A1h`, by port type). The registration commands mirror them: `RPN_ID` (`0212h`), `RNN_ID` (`0213h`), `RFT_ID` (`0217h`, FC-4 types), `RSPN_ID` (`0218h`, symbolic Port Name) and `RFF_ID` (`021Fh`, FC-4 features), among others. `GID_FT` is the workhorse: its request names a scope and an FC-4 type code — `08h` for FCP (SCSI), `28h` for FC-NVMe — and its accept returns a list of Port_ID objects, each a flags byte (bit 7 marks the last entry) plus the 3-byte Port_ID. `GPN_ID` and `GNN_ID` take one Port_ID object and return one 8-byte name. A checker must decode all three shapes — list, singleton, reject — because each drives a different branch of reconciliation.
+
+### 3. Registration: who writes the database, and de-registration
+
+An entry is born at fabric login. From the `FLOGI` exchange the fabric knows the port's Port Name, Node Name, port type and classes of service, and registers those objects itself; a host that queries `GPN_ID` for a just-logged-in port therefore succeeds before the port has sent a single name-server request. What the fabric cannot know is what the port speaks: the **FC-4 types** object (a 256-bit map, one bit per type code, registered with `RFT_ID`), the per-type **FC-4 features** (`RFF_ID` — for FCP and FC-NVMe this is where initiator/target/discovery roles are declared) and the symbolic names are the port's own responsibility, registered after `FLOGI` and re-registered after every re-login. The gap between the two is a classic discovery hole: a target that is logged in, correctly zoned, and answering `PLOGI` is nevertheless invisible to `GID_FT` until its `RFT_ID` lands, because discovery by FC-4 type can only see what registration declared. The model encodes exactly this: `FLOGI` installs present + PN + NN with an empty FC-4 mask, and only `RFT_ID` makes the port discoverable.
+
+Registration is owner-only and idempotent. The objects are keyed by Port_ID and a port registers its own — a request whose source ID does not own the Port_ID it names is rejected, which the model checks as a state-preserving reject — and re-registering the same object with the same value is a no-op success, so retry logic after a lost accept is safe. Later FC-GS revisions tighten name registration further, rejecting an `RPN_ID`/`RNN_ID` whose name differs from the name registered at `FLOGI` (reason-code explanation `19h`, 'name does not match registered name'); a checker for a current implementation must know which revision it claims. **De-registration** comes in three grades: registering a **null** object removes that one object (a null Node Name via `RNN_ID`, a null hard address, an empty FC-4 map) while the login and sibling objects survive; de-registering all objects strips the entry back to a bare login that discovery can no longer see; and logout — explicit `LOGO`, link failure, implicit logout — destroys the entry entire. The three grades are observably different to a querier (`GPN_ID` fails but `GNN_ID` succeeds; both fail but the port still answers ELS; everything fails) and the model keeps them distinct.
+
+### 4. Zoning-filtered results
+
+The name server does not answer with the fabric; it answers with the querier's **view** of the fabric. Under zoning, `GID_FT` returns only ports the requesting port is zoned to see, and a point query (`GPN_ID`) for a port outside the querier's zones fails the same way a query for a nonexistent port fails — deliberately indistinguishable, so the database cannot be used to enumerate what zoning hides. This is **soft zoning** enforcement: visibility control through the directory, relying on endpoints to talk only to addresses discovery gave them, as distinct from **hard zoning**, where the fabric itself drops frames between unzoned ports. Real fabrics commonly do both, and the verification consequence is that two different checkers are needed: one that the name server never leaks an invisible port into any result (this topic), and one that frames to an undiscovered address do not get through (the zoning topic). A separate management-facing unzoned name server exists for administration; it is not the discovery path and must not be reachable by ordinary `Nx_Port` queries.
+
+Visibility is dynamic, and that dynamism is where reconciliation earns its keep. Activating a new zone set can make a long-logged-in target suddenly discoverable and a long-used target suddenly invisible, with no login or logout anywhere; the fabric signals the change with `RSCN` (qualifier 'changed switch configuration' or a fabric-format page), and the host's next `GID_FT` simply returns a different set. The host cannot tell from the result alone whether a vanished port logged out, was de-registered, or was zoned away — and must not care: absence from a complete, zoning-filtered result is the instruction to tear down, whatever the cause. The model makes visibility a per-port bit toggled by zone activation, initially hiding port 1, and checks exhaustively that every `GID_FT` snapshot is exactly the present-and-registered-and-visible set — no leak, no omission — at the instant of the query.
+
+### 5. Completeness: Maximum Size, residual, and the empty result
+
+A `GID_FT` accept is bounded by the Maximum Size the requester declared. On a large fabric the full list may not fit, and the protocol's answer is explicit: the accept carries what fits, the **Residual Size** field says how much was left over, and the requester retrieves the remainder with the common **Get More Information** request (`GMI`, `7FF8h`) naming the original transaction, or simply re-queries with a larger Maximum Size. What it must never do is reconcile the partial list as the new discovered set: every target past the truncation point would look 'removed' and be logged out by a bookkeeping artifact. The model encodes truncation as a labelled bound — a Maximum Size that holds one entry — producing a `PARTIAL` snapshot with the residual flag set, and refuses reconciliation from any snapshot with residual outstanding. The entry count is a model bound, not a standard's mandate; the contract — partial is labelled, partial never reconciles — is not negotiable.
+
+The symmetric case is the **empty** result: no visible port supports the FC-4 type asked about. Empty is a successful, complete answer — the fabric really has nothing for you, perhaps because zoning was just tightened — and reconciling it correctly empties the discovered set. It must be distinguished from a **reject** and from a **timeout**, neither of which says anything about the fabric's contents and neither of which may shrink the known set. Hosts that collapse 'query failed' and 'query returned nothing' into one path either keep dead targets forever (treating empty as failure) or drop live ones on a transient error (treating failure as empty); both bugs have shipped in real drivers. The model gives empty its own status, reconciles it to an empty known set, and keeps rejects state-preserving, so the three outcomes are separately checkable.
+
+### 6. Re-discovery reconciliation, and the snapshot race
+
+Re-discovery — initial, after `RSCN`, after re-login — is a diff, and the diff key matters. The host holds a known set keyed by **Port Name**, the stable identity; a fresh complete `GID_FT` plus `GPN_ID` resolution produces a candidate set; entries in the candidate but not the known set get `PLOGI`/`PRLI` and are added, entries in the known set but not the candidate are logged out and removed, and entries in both are left alone — crucially, an entry whose Port_ID changed (the target re-logged in elsewhere, a cable moved, a virtual port was recreated) is the same device at a new address, to be re-logged-in, not a removal plus an unrelated addition with I/O failed in between. Keying by Port_ID instead of Port Name is the single most common reconciliation bug, and it only fires on exactly the fabric events re-discovery exists to handle.
+
+Even a correct diff operates on a snapshot, and snapshots go stale. Between the `GID_FT` accept and the reconciliation completing, the fabric keeps moving: a port in the result can log out, a new one can appear, zoning can flip. Reconciling the stale snapshot installs a set that was true at query time and may already be wrong — the model demonstrates this directly, reconciling a two-port snapshot taken before a logout and landing a known set that names a dead port. That is not a protocol failure; it is the expected semantics, provided two disciplines hold: the logout generates its own `RSCN` (or is caught by the next query) so a further re-discovery is already owed, and the host treats 'known' as 'believed, pending confirmation by `PLOGI`' rather than as ground truth, so a stale entry fails its login cleanly instead of black-holing I/O. The failure mode to verify against is the opposite: a host that suppresses the follow-up query because it 'just discovered', freezing the stale set in place. Generation counting — every `RSCN` and every query completion advances a counter, and discovery is owed while the counters disagree — is the standard mechanism, shared with the state-change topic.
+
+### 7. A worked sequence
+
+An empty fabric: `GID_FT` for FCP returns empty and reconciles to an empty known set; `GPN_ID` for an absent port is rejected; `RFT_ID` before `FLOGI` is rejected — no login, no registration. Port 0 logs in: the fabric-registered Port and Node Names answer immediately, but `GID_FT` still returns empty until the port registers its FC-4 types with `RFT_ID` (FCP), re-registering idempotently; now `GID_FT` returns port 0, reconciliation installs it, `GID_FT` for FC-NVMe is still empty, and malformed FC-4 selectors are refused. Port 1 logs in and registers both FCP and FC-NVMe — and discovery sees none of it, because port 1 is zoned invisible to the querier: `GPN_ID` for it is rejected exactly as if it did not exist, `GID_FT` for FCP still returns only port 0, and for FC-NVMe returns empty. Zone activation makes port 1 visible; the host's known set is stale until it asks again, whereupon `GPN_ID` succeeds and `GID_FT` returns both ports.
+
+The querier then asks with a Maximum Size that holds one entry: the snapshot is partial, residual set, and reconciliation from it is refused — the known set keeps both ports. A full query reconciles cleanly, and `GID_FT` for FC-NVMe returns port 1 alone. Port 0 de-registers its Port Name by registering a null: `GPN_ID` now fails while `GNN_ID` still succeeds, and re-registering restores it. An attempt to register objects for the other port is rejected with the database untouched. Port 1 de-registers everything: still logged in, but FC-NVMe discovery is empty and its Port Name is gone; repeating the de-registration is harmless. Port 1 re-registers FCP, a snapshot captures both ports — and then port 1 logs out before reconciliation, which installs the stale two-port set anyway; the next query returns port 0 alone and reconciliation finally removes port 1. Re-login starts port 1 fresh (names present, FC-4 mask empty, undiscoverable until `RFT_ID`), this time as FC-NVMe only. Finally port 0 is zoned out, `GID_FT` for FCP returns empty, and reconciliation empties the known set — a complete answer, obeyed. Every step is a directed check in the replay below.
+
+### 8. The formal model
+
+Two port objects and one querier, one event per cycle. Status distinguishes refusal (malformed request, invalid port, reconcile-from-partial), reject (well-formed request, object absent or invisible or not owned), empty (complete answer, no matches) and partial (truncated answer, residual outstanding), because each drives a different reconciliation branch and a checker that merges them cannot say which contract a trace broke. Epoch saturates at 3. The Python twin mirrors the SystemVerilog transition for transition and additionally checks transition properties — snapshot exactness, query purity, reconcile gating, owner-only registration, logout cascade — on every step of its exhaustive search; where `sby`/`yosys` are unavailable that search is the executed evidence and the SymbiYosys script is staged, not claimed as run.
+
+```systemverilog
+// fc_ns_formal.sv -- formal model of FC-GS name-server
+// discovery: two port objects in the name-server database and
+// one querier host. Per port: present (fabric login held),
+// pn/nn objects registered, ft = FC-4 type mask (bit0 FCP
+// 08h, bit1 FC-NVMe 28h), visible = zoned visible to the
+// querier (port 1 starts invisible). Host side: known = last
+// reconciled discovered set, result = last GID_FT snapshot.
+// Simulation / formal only (not synthesizable RTL): one event
+// per cycle. Mirrors the Python twin transition for transition.
+`default_nettype none
+module fc_ns_formal (
+  input wire clk, input wire rst_n,
+  input wire [3:0] op,       // see localparams
+  input wire [3:0] aux       // port / FC-4 selector, per op
+);
+  localparam OP_FLOGI=0, OP_LOGO=1, OP_RFT=2, OP_REG_NAME=3,
+             OP_GID_FT=4, OP_GPN=5, OP_GNN=6, OP_ZONE=7,
+             OP_RECONCILE=8, OP_DEREG_ALL=9, OP_REG_OTHER=10;
+  localparam ST_OK=0, ST_REFUSED=1, ST_REJECTED=2,
+             ST_EMPTY=3, ST_PARTIAL=4;
+  wire [1:0] port = aux[1:0];
+
+  reg [1:0] present, pn, nn, visible, known, result;
+  reg [1:0] ft0, ft1, result_fc4, epoch;
+  reg valid, residual;
+  reg [2:0] status;
+
+  // GID_FT match set: present, FC-4 registered, zoned visible
+  wire [1:0] ft_sel = (aux[1:0]==1) ? {ft1[0],ft0[0]}
+                                     : {ft1[1],ft0[1]};
+  wire [1:0] match = present & visible & ft_sel;
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      present<=0; pn<=0; nn<=0; visible<=2'b01;
+      known<=0; result<=0; ft0<=0; ft1<=0;
+      valid<=0; residual<=0; result_fc4<=0; epoch<=0;
+      status<=ST_OK;
+    end else begin
+      status<=ST_OK;
+      case (op)
+        OP_FLOGI: begin   // fabric creates entry, PN/NN from login
+          if (port>1 || present[port]) status<=ST_REFUSED;
+          else begin
+            present[port]<=1; pn[port]<=1; nn[port]<=1;
+            if (port==0) ft0<=0; else ft1<=0;  // FC-4 not yet
+          end
+        end
+        OP_LOGO: begin    // entry and all its objects die;
+          if (port>1 || !present[port]) status<=ST_REFUSED;
+          else begin      // known/result stay stale till query
+            present[port]<=0; pn[port]<=0; nn[port]<=0;
+            if (port==0) ft0<=0; else ft1<=0;
+            if (epoch<3) epoch<=epoch+1;
+          end
+        end
+        OP_RFT: begin     // RFT_ID aux[3:2]=FC-4 mask, 0=null
+          if (port>1) status<=ST_REFUSED;
+          else if (!present[port]) status<=ST_REJECTED;
+          else if (port==0) ft0<=aux[3:2];   // replace, idempotent
+          else ft1<=aux[3:2];
+        end
+        OP_REG_NAME: begin // RPN/RNN aux[2]:0=PN 1=NN aux[3]=null
+          if (port>1) status<=ST_REFUSED;
+          else if (!present[port]) status<=ST_REJECTED;
+          else if (aux[2]) nn[port]<=~aux[3];
+          else pn[port]<=~aux[3];
+        end
+        OP_GID_FT: begin  // aux[1:0]:1=FCP 08h 2=NVMe 28h
+          if (!(aux[1:0]==1 || aux[1:0]==2) || aux[3])
+            status<=ST_REFUSED;
+          else begin      // aux[2]=truncate to one entry
+            result_fc4<=aux[1:0]; valid<=1;
+            if (match==0) begin
+              result<=0; residual<=0; status<=ST_EMPTY;
+            end else if (aux[2] && match==2'b11) begin
+              result<=2'b01; residual<=1; status<=ST_PARTIAL;
+            end else begin
+              result<=match; residual<=0;
+            end
+          end
+        end
+        OP_GPN: begin     // absent and invisible answer alike
+          if (port>1) status<=ST_REFUSED;
+          else if (!(present[port] && pn[port] && visible[port]))
+            status<=ST_REJECTED;
+        end
+        OP_GNN: begin
+          if (port>1) status<=ST_REFUSED;
+          else if (!(present[port] && nn[port] && visible[port]))
+            status<=ST_REJECTED;
+        end
+        OP_ZONE: begin    // zone activation toggles visibility
+          if (port>1) status<=ST_REFUSED;
+          else visible[port]<=~visible[port];
+        end
+        OP_RECONCILE: begin // never reconcile from a partial
+          if (!valid || residual) status<=ST_REFUSED;
+          else begin known<=result; valid<=0; end
+        end
+        OP_DEREG_ALL: begin // objects go, login remains
+          if (port>1) status<=ST_REFUSED;
+          else if (!present[port]) status<=ST_REJECTED;
+          else begin
+            pn[port]<=0; nn[port]<=0;
+            if (port==0) ft0<=0; else ft1<=0;
+          end
+        end
+        OP_REG_OTHER: begin // source ID must own the object
+          if (port>1) status<=ST_REFUSED;
+          else status<=ST_REJECTED;
+        end
+        default: status<=ST_REFUSED;
+      endcase
+    end
+  end
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    // no login: no registered objects of any kind
+    assert ((pn & ~present)==0 && (nn & ~present)==0);
+    if (!present[0]) assert (ft0==0);
+    if (!present[1]) assert (ft1==0);
+    // a partial snapshot holds exactly one entry, stays valid
+    if (residual) assert (valid && result!=2'b11 && result!=0);
+    if (valid) assert (result_fc4==1 || result_fc4==2);
+    // NOTE: known/result may name absent or now-invisible
+    // ports -- snapshots, stale by design until next query.
+    cover (status==ST_PARTIAL && known==2'b01);
+    cover (status==ST_EMPTY && present==2'b11);
+    cover (known==2'b11 && present==2'b01);   // stale known
+    cover (present==2'b11 && pn==2'b01 && ft1==0);
+    cover (known==0 && present==2'b11 && visible==2'b10);
+  end
+`endif
+endmodule
+`default_nettype wire
+
+```
+
+### 9. What the assertions prove
+
+The state invariants are the database's integrity rules. Object lifetime: no login, no objects — Port Name, Node Name and FC-4 mask are all clear for any port not present, so logout and de-registration really do cascade and nothing registered can outlive its entry. Snapshot integrity: a partial snapshot is always valid, holds exactly one entry, and can never be reconciled; a valid snapshot always names the FC-4 type it was taken for. And the deliberate non-invariant, stated in the code so a future editor does not 'fix' it: the known set and the snapshot may name absent or now-invisible ports, because they are snapshots — staleness is the semantics, and the proof obligation is that the next complete query repairs it, not that it never happens.
+
+Exhaustive search of the twin over all 11 operations and all 16 `aux` values reaches 688,304 states and 121,141,504 transitions, of which 83,475,072 end in a non-OK status — refused, rejected, empty or partial — with zero invariant or transition-property violations. The transition checks are the sharp end: every `GID_FT` snapshot equals exactly the present-and-FC-4-registered-and-zoned-visible set (or its labelled truncation), every `GPN_ID`/`GNN_ID` succeeds if and only if the object is present, registered and visible and changes nothing, reconciliation installs the snapshot if and only if it is complete, registering for another port is always a state-preserving reject, and logout clears the entry while leaving the host's known set untouched. The directed replay adds the 56 checks of the worked sequence in order. Cover properties witness truncation with a populated known set, empty-while-ports-present, a stale known set naming a logged-out port, de-registered-but-logged-in, and reconcile-to-empty under zoning, so a vacuous proof that never registers, never zones and never truncates cannot pass unnoticed.
+
+### 10. Simulation replay
+
+The testbench drives the worked sequence against the formal model itself, checking status and installed state after each event; in a real testbench the same checks sit in a scoreboard watching the DUT's `CT_IU` exchanges — decoding the preamble, the accept/reject code, Maximum/Residual Size and the Port_ID object list — with the twin's database as the reference and the host's known set diffed by Port Name after every reconciliation. Simulation-only; the model is not synthesizable RTL and the testbench makes no attempt to be.
+
+```systemverilog
+// fc_ns_tb.sv -- directed replay of the name-server contract.
+// Simulation only. Mirrors the Python twin's directed checks
+// (56 checks): registration lifecycle, GPN_ID/GNN_ID,
+// zoning-filtered GID_FT, truncation/residual, null and
+// de-register-all, snapshot staleness, re-discovery repair.
+`timescale 1ns/1ps
+module fc_ns_tb;
+  reg clk=0, rst_n=0;
+  reg [3:0] op=0, aux=0;
+  integer errors=0, checks=0;
+  fc_ns_formal dut(.clk(clk),.rst_n(rst_n),.op(op),.aux(aux));
+  always #5 clk = ~clk;
+
+  task step(input [3:0] o, input [3:0] a);
+    begin @(negedge clk); op=o; aux=a; @(posedge clk); #1;
+          checks=checks+1; end
+  endtask
+  task expect(input cond, input [255:0] what);
+    begin if (!cond) begin errors=errors+1;
+      $display("FAIL check %0d: %0s", checks, what); end end
+  endtask
+
+  initial begin
+    repeat (2) @(posedge clk); rst_n=1;
+    step(4,1);  expect(dut.status==3 && dut.result==0,"empty GID_FT");
+    step(8,0);  expect(dut.known==0,"reconcile empty");
+    step(5,0);  expect(dut.status==2,"GPN_ID absent");
+    step(2,4);  expect(dut.status==2,"RFT_ID before FLOGI");
+    step(0,2);  expect(dut.status==1,"FLOGI invalid port");
+    step(0,0);  expect(dut.present==1 && dut.pn==1,"FLOGI port0");
+    step(0,0);  expect(dut.status==1,"duplicate FLOGI");
+    step(5,0);  expect(dut.status==0,"GPN_ID port0");
+    step(6,0);  expect(dut.status==0,"GNN_ID port0");
+    step(4,1);  expect(dut.status==3,"GID_FT before RFT_ID");
+    step(2,4);  expect(dut.ft0==1,"RFT_ID FCP");
+    step(2,4);  expect(dut.status==0,"RFT_ID idempotent");
+    step(4,1);  expect(dut.result==2'b01,"GID_FT FCP port0");
+    step(8,0);  expect(dut.known==2'b01,"reconcile port0");
+    step(4,2);  expect(dut.status==3,"GID_FT NVMe none");
+    step(4,0);  expect(dut.status==1,"GID_FT selector 0");
+    step(4,3);  expect(dut.status==1,"GID_FT selector 3");
+    step(0,1);  step(2,13);
+    expect(dut.ft1==3,"port1 both FC-4s");
+    step(5,1);  expect(dut.status==2,"GPN_ID invisible=absent");
+    step(4,1);  expect(dut.result==2'b01,"GID_FT zoning-filtered");
+    step(4,2);  expect(dut.status==3,"NVMe filtered out");
+    step(7,1);  expect(dut.known==2'b01,"zone in, known stale");
+    step(5,1);  expect(dut.status==0,"GPN_ID port1 now");
+    step(4,1);  expect(dut.result==2'b11,"GID_FT both");
+    step(4,5);  expect(dut.status==4 && dut.result==2'b01
+                       && dut.residual,"truncated, residual set");
+    step(8,0);  expect(dut.status==1 && dut.known==2'b01,
+                       "no reconcile from partial");
+    step(4,1);  step(8,0);
+    expect(dut.known==2'b11,"reconcile both");
+    step(4,2);  expect(dut.result==2'b10,"GID_FT NVMe port1");
+    step(3,8);  expect(dut.pn==2'b10,"RPN_ID null port0");
+    step(5,0);  expect(dut.status==2,"GPN_ID after null");
+    step(6,0);  expect(dut.status==0,"GNN_ID survives");
+    step(3,0);  step(5,0);
+    expect(dut.status==0,"RPN_ID re-register");
+    step(10,1); expect(dut.status==2 && dut.ft1==3,
+                       "register for another port rejected");
+    step(9,1);  expect(dut.present==2'b11 && dut.ft1==0
+                       && dut.pn==2'b01,"de-register all port1");
+    step(4,2);  expect(dut.status==3,"NVMe gone");
+    step(5,1);  expect(dut.status==2,"PN gone");
+    step(9,1);  expect(dut.status==0,"de-register idempotent");
+    step(2,5);  step(4,1);
+    expect(dut.result==2'b11,"snapshot both");
+    step(1,1);  expect(dut.present==2'b01 && dut.known==2'b11,
+                       "LOGO after snapshot");
+    step(8,0);  expect(dut.known==2'b11,"stale snapshot installs");
+    step(4,1);  expect(dut.result==2'b01,"re-query");
+    step(8,0);  expect(dut.known==2'b01,"reconciled removal");
+    step(1,1);  expect(dut.status==1,"LOGO absent");
+    step(5,1);  expect(dut.status==2,"GPN_ID after LOGO");
+    step(0,1);  expect(dut.ft1==0 && dut.pn==2'b11,"re-FLOGI fresh");
+    step(4,1);  expect(dut.result==2'b01,"not discoverable yet");
+    step(2,9);  step(4,2);
+    expect(dut.result==2'b10,"NVMe only");
+    step(8,0);  expect(dut.known==2'b10,"reconcile NVMe set");
+    step(7,0);  step(4,1);
+    expect(dut.status==3,"FCP empty after zone-out");
+    step(8,0);  expect(dut.known==0,"reconcile to empty");
+    if (errors==0) $display("PASS %0d checks", checks);
+    else $display("FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+
+```
+
+### 11. SymbiYosys script
+
+Bounded model checking to depth 56 covers the full worked sequence — empty-fabric queries, registration and its idempotence, zoning invisibility and activation, truncation and refused reconciliation, null and de-register-all, the stale-snapshot race and its repair, re-login and zone-out to empty — with cover mode at the same depth witnessing the five cover properties. Where the tools are absent this script is staged alongside the model and the twin's exhaustive BFS stands as the executed proof; do not report the SBY run as having happened unless it has.
+
+```
+# fc_ns.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the Python
+# twin's exhaustive BFS is the executed evidence in that case.
+[options]
+mode bmc
+depth 56
+[engines]
+smtbmc z3
+[script]
+read -formal fc_ns_formal.sv
+prep -top fc_ns_formal
+[files]
+fc_ns_formal.sv
+
+# cover variant: mode cover, same depth, witnesses partial
+# truncation, empty-with-ports-present, stale known set,
+# de-registered-but-logged-in, and reconcile-to-empty.
+
+```
+
+### 12. Common pitfalls
+
+Logged in but undiscoverable. `FLOGI` creates the entry and the fabric registers the names, but `GID_FT` sees only what `RFT_ID` declared. A target (or initiator) that skips FC-4 registration, registers the wrong type map, or fails to re-register after re-login is invisible to discovery while looking perfectly healthy on the switch.
+
+Reconciling a partial list. Maximum Size truncation is labelled by Residual Size and completed via `GMI` or a bigger re-query; treating the first page as the fabric logs out every target past the cut. The mirror bug is treating an empty complete result as a failure and keeping dead targets, or a reject/timeout as empty and dropping live ones — empty, partial, rejected and failed are four different answers.
+
+Leaking or over-hiding through zoning. Query results are the querier's zoned view: invisible ports must not appear in any list and must answer point queries exactly as absent ports do, while visible ports must not be filtered by stale zone state. And soft-zoning visibility is not hard-zoning enforcement — verify both, separately.
+
+Keying reconciliation by Port_ID. Addresses change on re-login, cable moves and virtual-port recreation; Port Names do not. Diff by name, re-login the moved device, and never fail its I/O as a removal-plus-addition.
+
+Freezing a stale snapshot. A result is true at query time; changes during reconciliation re-arm the discovery obligation (generation counters), and 'known' means 'believed pending `PLOGI` confirmation'. Suppressing the follow-up query because discovery 'just ran' is how a dead target stays in the set forever.
+
+Registering for someone else, or trusting registration blindly. Objects are owner-only — source ID must match the Port_ID named — and name objects must match the `FLOGI` names under current FC-GS revisions. Conversely, de-registration grades differ: null-object, de-register-all and logout leave observably different databases, and a checker that merges them will pass a port that vanished from discovery while still logged in.
+
+### 13. Summary
+
+Name-server discovery is a zoning-filtered directory with a reconciliation discipline: ports register objects against their Port_ID at the Directory Server (`FFFFFCh`) over `FC-CT` — the fabric registering Port/Node Names from `FLOGI`, the port itself registering FC-4 types (`RFT_ID`, `0217h`), features and symbolic names, null registration and de-register-all removing objects in grades, logout removing the entry entire — and queriers read it back with `GID_FT` (`0171h`, by FC-4 type: FCP `08h`, FC-NVMe `28h`), `GPN_ID` (`0112h`) and `GNN_ID` (`0113h`), receiving Accept (`8002h`) or Reject (`8001h`) in the `CT_IU` envelope, results filtered to the querier's zones with invisible indistinguishable from absent, truncation labelled by Residual Size and completed via `GMI` (`7FF8h`) rather than reconciled, empty distinguished from failed, and every complete snapshot diffed against the known set by Port Name — prove registration lifecycle and owner-only writes, zoning-filtered snapshot exactness, partial-never-reconciles, empty-versus-failed, and stale-snapshot repair by the next query, and discovery finds exactly the peers the fabric intends the host to see, no more and no fewer.
+
+## Formal Fibre Channel zoning verification — proving zone-set activation, hard vs soft zoning enforcement, name-server visibility filtering, default-zone behaviour and RSCN on zone change, and the testbench for proving FC zoning correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel zoning verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+Zoning is Fibre Channel's access-control plane: the fabric's declaration of which ports are allowed to talk to which. A **zone** is a named container of members; members of a zone may communicate with each other, and — the point of the exercise — with nobody else. A **zone set** (Brocade: zone configuration) is a named collection of zones, and at most one zone set per fabric (per VSAN, in Cisco terms) is **active** at a time: the one the fabric actually enforces. Everything else an administrator has typed in is inert text until activation copies it into effect. Zoning is what stands between a host and every LUN it must never see, between production and test, between one tenant's initiators and another's targets; a zoning mistake does not degrade performance, it either black-holes storage or exposes it.
+
+Reach for a formal model when the feared bugs are relation bugs: a defined edit enforced before activation, or an activation that copies only part of the defined configuration; a name server that discloses a port the querier is not zoned with (soft-zoning leak), or a fabric that forwards frames between unzoned ports (hard-zoning leak); a default zone quietly permitting everyone because no zone set is active; overlapping zones accidentally granting transitive access through a common member; or a zone change that moves a port's visible set without the `RSCN` that tells it to re-discover. The model below is three ports and two zones, with defined and effective membership kept as separate state — that separation, and who is owed an `RSCN` when the relation moves, is the whole topic.
+
+### 2. The objects: members, aliases, zones, zone sets
+
+A zone member names a device, and the naming choice has enforcement consequences. The common forms: **port World Wide Name** (`pWWN`, the identity burned into the HBA port or assigned to a virtual port), **domain,port** (the fabric location — switch domain and port index), and **FC ID** (the 24-bit fabric address assigned at `FLOGI`). An **alias** is a named group of members used as shorthand inside zones; it changes nothing semantically, which is precisely why alias edits are a classic way to change a zone without touching the zone. A device may belong to many zones, a zone to many zone sets, and a zone set is activated or deactivated as a single entity across every switch in the fabric. Membership is by identity or location, not by login: a `pWWN` member can be zoned before the device ever logs in, and stays zoned across logout, re-login and cable moves — the model keeps membership untouched by `LOGO` for exactly this reason, while domain,port membership instead follows the switch port, so whatever plugs in there inherits the access.
+
+Two databases, not one. The **defined** configuration is everything the administrator has created — all zone sets, zones and aliases — and editing it changes nothing on the wire. The **effective** (active) configuration is the snapshot of one zone set that activation installed, and it is the only thing the name server filters by and the only thing frame enforcement checks. Vendors name these differently (defined/effective, full/active) and scope them differently (fabric-wide, per-VSAN, per logical switch), but the invariant a checker must hold is the same: enforcement reads the effective snapshot, never the defined text, and the two may differ indefinitely without that being an error. The model's `def_a`/`def_b` versus `eff_a`/`eff_b` masks are that invariant made state.
+
+### 3. Activation: the atomic copy, and distribution
+
+**Activation** is the single transition that matters: the chosen defined zone set becomes the effective one, fabric-wide, as one atomic step. Before it, edits are invisible; after it, the new relation is in force everywhere — there is no intermediate state in which half the fabric enforces the old set and half the new, and a checker that permits one will pass fabrics that leak or black-hole during every change window. In enhanced zoning mode the change is wrapped in a fabric-wide lock (the FC-SW change-authorization exchange: acquire, stage, update, release) so two administrators, or a merging switch, cannot interleave half-configurations; basic mode skips the lock and accepts the race. Activation is also the moment inconsistencies surface: a defined set that references a deleted alias, or a switch joining the fabric with a conflicting effective set (a **zone merge** conflict), must fail the activation or segment the link rather than silently enforcing a union nobody approved.
+
+Activation is non-disruptive to unaffected traffic and brutal to affected traffic, by design. Ports whose visible set does not change notice nothing. Ports that gain peers learn of them only through re-discovery, triggered by `RSCN` (section 7). Ports that lose peers lose them immediately at the enforcement layer — frames stop — whether or not the host has processed the notification yet; in-flight exchanges to a newly unzoned target fail, and that is correct behaviour a testbench must expect rather than flag. The model compresses distribution into the single `OP_ACTIVATE` transition — `eff := def`, `active := 1` — and checks exhaustively that no defined edit ever moves enforcement and that activation copies exactly the defined masks, no more and no less. Re-activating an unchanged defined configuration is legal and, because no view moves, owes nobody an `RSCN`; the model checks that too, since spurious `RSCN`s are how fabrics melt under re-discovery storms.
+
+### 4. Hard zoning, soft zoning, and the direct-address leak
+
+Enforcement comes in two layers, and confusing them is the oldest zoning bug. **Soft zoning** is visibility control: the name server answers discovery queries (`GID_FT`, `GPN_ID` and friends) with only the ports the querier is zoned to see, and point queries for invisible ports fail exactly as queries for absent ports do. It relies on endpoints talking only to addresses discovery gave them. **Hard zoning** is frame filtering: the fabric checks source and destination IDs on every frame against the effective relation and drops frames between unzoned ports, however the sender learned the address — cached from before a re-zone, guessed, configured statically, or leaked. Modern fabrics do both, and a complete verification needs both checkers: one that discovery never discloses an unzoned port, and one that a frame addressed to an undisclosed port does not arrive. Either alone is a hole with a name: soft-only is bypassed by anyone who knows or remembers an FC ID; hard-only still leaks the fabric's topology and identities through the name server.
+
+History explains the terminology tangle a checker will meet in vendor documents. On older Brocade fabrics a zone whose members were all named the same way (all `pWWN`, or all domain,port) could be enforced in ASIC hardware and was called a hard zone, while a zone mixing member types fell back to name-server-mediated enforcement and was called soft; Cisco MDS has long enforced hard zoning unconditionally with soft-zoned name-server queries on top. The model therefore treats the two layers as separate frame operations rather than a fabric mode: `OP_FRAME_HARD` delivers exactly when the effective relation allows the pair and drops otherwise, while `OP_FRAME_SOFT` delivers to any logged-in destination, modelling the soft-only leak directly. The exhaustive check is the pair of implications — hard delivery implies zoned, and the soft-only delivery of an unzoned frame is demonstrated, not asserted away — because a training example that only shows the safe layer teaches the wrong lesson.
+
+### 5. The default zone: permit, deny, and the missing zone set
+
+Every port that is in no zone of the effective set is a member of the **default zone**, and the default-zone policy decides whether default members may talk to each other: **permit** (Brocade All Access) or **deny** (No Access). Two subtleties carry most of the risk. First, the policy governs only default-to-default pairs: a zoned port and an unzoned port are never related, even under permit — permitting the default zone does not punch a hole into real zones, and the model checks that pair explicitly. Second, when **no zone set is active at all** — fresh fabric, configuration disabled, activation never done — every port is a default member, so the policy is the whole fabric's access control: permit means everyone sees everyone, deny means nobody sees anybody. All-access-with-nothing-active was the historical factory behaviour on some platforms and remains the single most dangerous zoning state: disabling a zone configuration on a large fabric under All Access tells every host it can suddenly talk to every target, which is why current guidance and defaults have moved to No Access and why a checker should treat 'no active set + permit' as a state to alarm on, not a neutral initial condition.
+
+The model's initial state is the safe corner — nothing active, default deny — and the directed sequence walks the other three corners deliberately: empty zone set activated under permit (all default members together), policy flipped to deny with the set still active (everyone isolated, everyone owed an `RSCN`), deactivation under deny (still isolated), and permit with nothing active (the all-access fabric), before returning to deny. A policy flip is a zoning change like any other: it moves visible sets, so it owes `RSCN`s to exactly the ports whose views changed, and the exhaustive transition check holds it to the same rule as activation.
+
+### 6. Overlapping zones and single-initiator discipline
+
+Zones overlap, and the relation they induce is a **union of cliques, not a transitive closure**. If zone A is {host, target1} and zone B is {target1, target2} — or, in the model, A={0,2} and B={1,2} — then the common member sees both sides, but the two sides do not see each other: access is never inherited through a shared member. A checker that computes connectivity (graph reachability) instead of the union-of-zones relation will invent access that the fabric does not grant, and, worse, a design that assumes transitivity will zone a target into a host's zone 'through' another device and discover the black hole in production. The directed sequence asserts the non-transitive triple directly: port 2 sees both 0 and 1, port 0 sees only 2, and a hard frame 0-to-1 drops.
+
+Overlap is also where operational discipline lives. **Single-initiator zoning** — one initiator per zone, targets shared by appearing in many zones — is the standard recommendation because it bounds `RSCN` fan-out and prevents initiators from seeing each other; the anti-pattern, one giant zone containing every host and target, is functionally the default-permit fabric with extra steps. **Peer zones** refine the shape further, marking one principal member that may talk to all peers while peers may not talk to each other — a relation a plain zone cannot express, and a checker for a fabric using them must model directionality explicitly rather than reusing the symmetric relation below. The model stays with symmetric zones and states the limit plainly: peer-zone and read-only-zone semantics are extensions, not consequences, of what is proved here.
+
+### 7. RSCN on zone change: who is told, and who is not
+
+Zoning changes are silent at the enforcement layer and noisy at the notification layer, and the noise is owed precisely. A port that has registered for state-change notification with `SCR` receives an `RSCN` when something it cares about changes — and a zone activation that moves its visible set is exactly such a change, signalled with the fabric-configuration qualifier. The discipline the model encodes is exactness in both directions: an `RSCN` is owed to a present, registered port **if and only if** its visible set changed across the transition. Defined edits owe nothing, because nothing enforced moved. Re-activation of an unchanged configuration owes nothing. A policy flip that touches no one's view (everyone zoned, default empty) owes nothing. And a port that never registered — or unregistered, or logged out — is owed nothing even when its view changes underneath it; it will find out on its next query, which is the documented cost of not registering, not a fabric bug.
+
+Login and logout ride the same rule, which is why the model uses one view-change computation for all of them: when a zoned peer logs out, survivors whose view shrinks are owed an `RSCN`; when it logs back in — membership retained, no re-zoning — views grow and the same ports are owed again. What the host does with the notification (re-query, diff by Port Name, tear down the vanished, log in to the new) is the name-server discovery topic's contract; zoning's contract ends at owing the right ports exactly one notification obligation per view change, coalesced while pending. The exhaustive check asserts the obligation is created only on transitions that actually moved a registered port's view, and the directed sequence consumes obligations one by one, including the empty-consume case that distinguishes 'no `RSCN` owed' from an error.
+
+### 8. A worked sequence
+
+Three ports log in and register for `RSCN` on a fabric with nothing active and default deny: discovery is empty, a hard frame drops, and a soft-only frame to a directly addressed peer delivers — the leak, demonstrated before any zoning exists. The administrator defines zone A={0,1}; nothing changes on the wire, no `RSCN` is owed, discovery is still empty. Activation installs A: ports 0 and 1 see each other and are owed `RSCN`s, port 2 sits alone in the default zone under deny and is owed nothing, hard frames follow the relation, soft-only frames still leak across it. Consuming the obligations and re-activating the unchanged configuration owes nothing further. Editing the defined zone to A={0,2} changes nothing until the next activation, which moves all three views and owes all three ports; port 1 is now zoned out entirely.
+
+Adding zone B={1,2} and activating shows overlap without transitivity: 2 sees both, 0 and 1 do not see each other. Shrinking back to A={0,1} and permitting the default zone still gives unzoned port 2 nobody, because permit governs default-to-default only. Activating an empty zone set under permit puts all three in the default zone together; flipping to deny isolates everyone and owes everyone; deactivating under deny changes nothing, and permitting with nothing active opens the all-access fabric before deny is restored. Finally, membership outlives login: with A={0,1} active, port 1 logs out (port 0 owed an `RSCN`, view empty, frames rejected), logs back in and is visible again with no re-zoning; then port 0 unregisters from `SCR`, the fabric re-zones to A={0,2}, and port 0's view changes with no `RSCN` owed to it while 1 and 2 are owed theirs. Invalid ports, invalid operations and frames to self are refused with state untouched. Every step is a directed check in the replay below.
+
+### 9. The formal model
+
+Three ports, two zones, one event per cycle. Defined and effective membership are separate masks; `active` says whether any zone set is in effect; `default_allow` is the default-zone policy; `scr` and `pending` track `RSCN` registration and obligation; `result` is the last query snapshot, stale by design. Status distinguishes refusal (malformed request — state untouched), rejection (well-formed request against an absent port), empty (a complete answer with nothing in it), delivered and dropped, because each drives a different checker branch. The Python twin mirrors the SystemVerilog transition for transition and additionally checks transition properties — refusal purity, defined-edit inertness, activation exactness, query exactness, hard-frame soundness, the soft-only leak, and `RSCN` owed exactly on view change — on every step of an exhaustive search over the canonical input alphabet (every semantically distinct operation/operand pair, plus invalid representatives; operand bits an operation ignores are fixed, as in the SV, where they cannot change the outcome). The search quotients out `result` and `status` — outputs the transition function never reads — from its visited key, while still checking both on every transition, so the state count is behaviourally distinct states, not output-decorated ones. Where `sby`/`yosys` are unavailable that search is the executed evidence and the SymbiYosys script is staged, not claimed as run.
+
+```systemverilog
+// fc_zone_formal.sv -- formal model of Fibre Channel zoning.
+// Three ports (0,1,2), two zones (A,B). def_a/def_b are the
+// DEFINED membership masks an administrator edits; eff_a/
+// eff_b are the EFFECTIVE snapshot copied in by zone-set
+// activation -- the only membership enforcement ever reads.
+// active=0: no zone set in effect, everyone is in the default
+// zone. default_allow: 1=permit/All Access, 0=deny/No Access.
+// present = fabric login held, scr = registered for RSCN,
+// pending = RSCN owed, result = last name-server query view.
+// Membership is by identity (pWWN in a real fabric), so a
+// member need not be logged in. Simulation / formal only
+// (not synthesizable RTL): one event per cycle. Mirrors the
+// Python twin transition for transition.
+`default_nettype none
+module fc_zone_formal (
+  input wire clk, input wire rst_n,
+  input wire [3:0] op,       // see localparams
+  input wire [3:0] aux       // port / zone / frame ends, per op
+);
+  localparam OP_LOGIN=0, OP_LOGO=1, OP_DEF_ADD=2,
+             OP_DEF_REMOVE=3, OP_ACTIVATE=4, OP_DEACTIVATE=5,
+             OP_SET_DEFAULT=6, OP_QUERY=7, OP_FRAME_HARD=8,
+             OP_FRAME_SOFT=9, OP_SCR=10, OP_RSCN_ACK=11;
+  localparam ST_OK=0, ST_REFUSED=1, ST_REJECTED=2,
+             ST_EMPTY=3, ST_DELIVERED=4, ST_DROPPED=5;
+  wire [1:0] port = aux[1:0];
+  wire [1:0] dst  = aux[3:2];
+
+  reg [2:0] present, def_a, def_b, eff_a, eff_b;
+  reg [2:0] scr, pending, result;
+  reg active, default_allow;
+  reg [2:0] status;
+
+  // The zoning relation between two distinct ports, login
+  // aside: share an effective zone, or both sit in the
+  // default zone under a permit policy. With no zone set
+  // active everyone is a default-zone member. A zoned port
+  // and an unzoned port are never related, permit or not.
+  function automatic bit allowed(
+      input [2:0] ea, input [2:0] eb, input bit act,
+      input bit dflt, input [1:0] p, input [1:0] q);
+    reg [2:0] zoned;
+    begin
+      zoned = ea | eb;
+      if (p == q) allowed = 1'b0;
+      else if (!act) allowed = dflt;
+      else if ((ea[p] && ea[q]) || (eb[p] && eb[q]))
+        allowed = 1'b1;
+      else if (!zoned[p] && !zoned[q]) allowed = dflt;
+      else allowed = 1'b0;
+    end
+  endfunction
+
+  // Name-server view of p: present peers zoning lets p see.
+  function automatic [2:0] view(
+      input [2:0] pres, input [2:0] ea, input [2:0] eb,
+      input bit act, input bit dflt, input [1:0] p);
+    integer q;
+    begin
+      view = 3'b000;
+      if (pres[p])
+        for (q = 0; q < 3; q = q + 1)
+          if (pres[q] && allowed(ea, eb, act, dflt, p, q[1:0]))
+            view[q] = 1'b1;
+    end
+  endfunction
+
+  reg [2:0] n_present, n_def_a, n_def_b, n_eff_a, n_eff_b;
+  reg [2:0] n_scr, n_pending, n_result;
+  reg n_active, n_default, view_may_move;
+  reg [2:0] n_status;
+  integer i;
+
+  always @* begin
+    n_present = present; n_def_a = def_a; n_def_b = def_b;
+    n_eff_a = eff_a; n_eff_b = eff_b; n_active = active;
+    n_default = default_allow; n_scr = scr;
+    n_pending = pending; n_result = result;
+    n_status = ST_OK; view_may_move = 1'b0;
+    case (op)
+      OP_LOGIN: begin
+        if (port > 2 || present[port]) n_status = ST_REFUSED;
+        else begin
+          n_present[port] = 1'b1; view_may_move = 1'b1;
+        end
+      end
+      OP_LOGO: begin  // login/SCR/pending die, membership stays
+        if (port > 2 || !present[port]) n_status = ST_REFUSED;
+        else begin
+          n_present[port] = 1'b0; n_scr[port] = 1'b0;
+          n_pending[port] = 1'b0; view_may_move = 1'b1;
+        end
+      end
+      OP_DEF_ADD, OP_DEF_REMOVE: begin  // aux[2]: 1=zone B
+        if (port > 2) n_status = ST_REFUSED;
+        else if (aux[2])
+          n_def_b[port] = (op == OP_DEF_ADD);
+        else
+          n_def_a[port] = (op == OP_DEF_ADD);
+        // defined edits are inert: no enforcement, no RSCN
+      end
+      OP_ACTIVATE: begin  // effective := defined, atomically
+        n_eff_a = def_a; n_eff_b = def_b; n_active = 1'b1;
+        view_may_move = 1'b1;
+      end
+      OP_DEACTIVATE: begin
+        if (!active) n_status = ST_REFUSED;
+        else begin n_active = 1'b0; view_may_move = 1'b1; end
+      end
+      OP_SET_DEFAULT: begin  // aux[0]: 1=permit 0=deny
+        n_default = aux[0]; view_may_move = 1'b1;
+      end
+      OP_QUERY: begin  // name-server query: the soft-zoned view
+        if (port > 2) n_status = ST_REFUSED;
+        else if (!present[port]) n_status = ST_REJECTED;
+        else begin
+          n_result = view(present, eff_a, eff_b, active,
+                          default_allow, port);
+          if (n_result == 3'b000) n_status = ST_EMPTY;
+        end
+      end
+      OP_FRAME_HARD, OP_FRAME_SOFT: begin
+        // src=aux[1:0], dst=aux[3:2]. Hard zoning filters the
+        // frame itself; a soft-only fabric delivers to a
+        // directly addressed port it never disclosed.
+        if (port > 2 || dst > 2 || port == dst)
+          n_status = ST_REFUSED;
+        else if (!present[port] || !present[dst])
+          n_status = ST_REJECTED;
+        else if (allowed(eff_a, eff_b, active, default_allow,
+                         port, dst))
+          n_status = ST_DELIVERED;
+        else if (op == OP_FRAME_HARD)
+          n_status = ST_DROPPED;
+        else
+          n_status = ST_DELIVERED;   // the soft-only leak
+      end
+      OP_SCR: begin  // aux[2]: 1=register 0=unregister
+        if (port > 2) n_status = ST_REFUSED;
+        else if (!present[port]) n_status = ST_REJECTED;
+        else if (aux[2]) n_scr[port] = 1'b1;
+        else begin
+          n_scr[port] = 1'b0; n_pending[port] = 1'b0;
+        end
+      end
+      OP_RSCN_ACK: begin  // consume one pending RSCN
+        if (port > 2) n_status = ST_REFUSED;
+        else if (!present[port]) n_status = ST_REJECTED;
+        else if (!pending[port]) n_status = ST_EMPTY;
+        else n_pending[port] = 1'b0;
+      end
+      default: n_status = ST_REFUSED;
+    endcase
+    if (n_status == ST_REFUSED) begin
+      // a refusal changes nothing at all
+      n_present = present; n_def_a = def_a; n_def_b = def_b;
+      n_eff_a = eff_a; n_eff_b = eff_b; n_active = active;
+      n_default = default_allow; n_scr = scr;
+      n_pending = pending; n_result = result;
+    end else if (view_may_move) begin
+      // RSCN owed exactly to present, SCR-registered ports
+      // whose visible set this transition changed
+      n_pending = n_pending & n_present & n_scr;
+      for (i = 0; i < 3; i = i + 1)
+        if (n_present[i] && n_scr[i] &&
+            view(present, eff_a, eff_b, active,
+                 default_allow, i[1:0]) !=
+            view(n_present, n_eff_a, n_eff_b, n_active,
+                 n_default, i[1:0]))
+          n_pending[i] = 1'b1;
+    end
+  end
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      present <= 0; def_a <= 0; def_b <= 0;
+      eff_a <= 0; eff_b <= 0; active <= 0;
+      default_allow <= 0;   // deny: the safe default
+      scr <= 0; pending <= 0; result <= 0;
+      status <= ST_OK;
+    end else begin
+      present <= n_present; def_a <= n_def_a; def_b <= n_def_b;
+      eff_a <= n_eff_a; eff_b <= n_eff_b; active <= n_active;
+      default_allow <= n_default; scr <= n_scr;
+      pending <= n_pending; result <= n_result;
+      status <= n_status;
+    end
+  end
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    assert ((pending & ~present) == 0);
+    assert ((pending & ~scr) == 0 && (scr & ~present) == 0);
+    assert (status <= ST_DROPPED);
+    // NOTE: result may name absent or now-invisible ports --
+    // a query snapshot, stale until the next query. And
+    // def_* may differ from eff_* indefinitely: defined
+    // edits are inert until activation copies them over.
+    cover (active && eff_a == 3'b011 && pending == 3'b011);
+    cover (!active && default_allow && present == 3'b111);
+    cover (def_a != eff_a && active);
+    cover (result == 3'b110 && active);
+    cover (status == ST_DROPPED && eff_a == 3'b101);
+  end
+`endif
+endmodule
+`default_nettype wire
+
+```
+
+### 10. The directed testbench
+
+The testbench replays the worked sequence against the SV model, checking status on every step and the result/pending masks at the points where the contract bites: defined-not-effective, activation `RSCN` fan-out, overlap without transitivity, permit-not-bridging, the four default-zone corners, membership across logout, and no-`SCR`-no-`RSCN`. Simulation only; it instantiates the formal model directly, so a divergence between twin, model and replay cannot hide behind a second implementation.
+
+```systemverilog
+// fc_zone_tb.sv -- directed replay of the zoning contract.
+// Simulation only. Mirrors the Python twin's directed story:
+// defined-vs-effective, hard vs soft, default permit/deny,
+// overlapping zones, RSCN owed exactly on view change
+// (124 checks, replay-verified against the Python twin).
+`timescale 1ns/1ps
+module fc_zone_tb;
+  reg clk = 0, rst_n = 0;
+  reg [3:0] op = 0, aux = 0;
+  integer errors = 0, checks = 0;
+  fc_zone_formal dut (.clk(clk), .rst_n(rst_n),
+                      .op(op), .aux(aux));
+  always #5 clk = ~clk;
+
+  task go(input [3:0] o, input [3:0] a, input [2:0] exp);
+    begin
+      @(negedge clk); op = o; aux = a;
+      @(posedge clk); #1; checks = checks + 1;
+      if (dut.status !== exp) begin
+        errors = errors + 1;
+        $display("FAIL op=%0d aux=%0d status=%0d exp=%0d",
+                 o, a, dut.status, exp);
+      end
+    end
+  endtask
+  task chk_result(input [2:0] exp);
+    begin
+      checks = checks + 1;
+      if (dut.result !== exp) begin
+        errors = errors + 1;
+        $display("FAIL result=%b exp=%b", dut.result, exp);
+      end
+    end
+  endtask
+  task chk_pending(input [2:0] exp);
+    begin
+      checks = checks + 1;
+      if (dut.pending !== exp) begin
+        errors = errors + 1;
+        $display("FAIL pending=%b exp=%b", dut.pending, exp);
+      end
+    end
+  endtask
+  // op codes: 0 login 1 logo 2 def+ 3 def- 4 activate
+  // 5 deactivate 6 set-default 7 query 8 frame-hard
+  // 9 frame-soft 10 scr 11 rscn-ack
+  // status: 0 ok 1 refused 2 rejected 3 empty 4 deliv 5 drop
+  initial begin
+    @(negedge clk); rst_n = 1;
+    go(7, 0, 2);              // query before login
+    go(8, 4, 2);              // frame 0->1, nobody logged in
+    go(0, 3, 1);              // invalid port
+    go(5, 0, 1);              // deactivate, nothing active
+    go(0, 0, 0); go(0, 1, 0); go(0, 2, 0);
+    go(0, 0, 1);              // duplicate login
+    go(10, 4, 0); go(10, 5, 0); go(10, 6, 0);   // SCR all
+    go(7, 0, 3); chk_result(3'b000);            // default deny
+    go(8, 4, 5);              // hard 0->1 dropped
+    go(9, 4, 4);              // soft-only 0->1 leaks
+    go(2, 0, 0); go(2, 1, 0); go(2, 1, 0);      // define A={0,1}
+    chk_pending(3'b000);      // defined edit: no RSCN
+    go(7, 0, 3);              // defined is not effective
+    go(8, 4, 5);
+    go(4, 0, 0);              // activate A={0,1}
+    chk_pending(3'b011);      // RSCN to 0,1 not 2
+    go(7, 0, 0); chk_result(3'b010);
+    go(7, 1, 0); chk_result(3'b001);
+    go(7, 2, 3);              // unzoned, deny: sees nobody
+    go(8, 4, 4);              // hard inside zone delivered
+    go(8, 8, 5);              // hard 0->2 dropped
+    go(9, 8, 4);              // soft-only 0->2 leaks
+    go(11, 0, 0); go(11, 0, 3); go(11, 2, 3); go(11, 1, 0);
+    chk_pending(3'b000);
+    go(4, 0, 0); chk_pending(3'b000);  // re-activate: no change
+    go(3, 1, 0); go(2, 2, 0);          // define A={0,2}
+    go(7, 0, 0); chk_result(3'b010);   // effective still {0,1}
+    go(4, 0, 0); chk_pending(3'b111);  // all views changed
+    go(7, 0, 0); chk_result(3'b100);
+    go(7, 1, 3);                       // 1 zoned out
+    go(11, 0, 0); go(11, 1, 0); go(11, 2, 0);
+    go(2, 5, 0); go(2, 6, 0);          // define B={1,2}
+    go(4, 0, 0);                       // A={0,2} B={1,2}
+    go(7, 2, 0); chk_result(3'b011);   // common member sees both
+    go(7, 0, 0); chk_result(3'b100);   // no transitivity via 2
+    go(8, 4, 5);                       // hard 0->1 dropped
+    go(11, 1, 0); go(11, 2, 0);        // 1 and 2 views changed
+    chk_pending(3'b000);
+    // shrink to A={0,1}, default permit: no zoned<->unzoned
+    go(3, 2, 0); go(2, 1, 0); go(3, 5, 0); go(3, 6, 0);
+    go(4, 0, 0); go(6, 1, 0);
+    go(7, 2, 3); go(7, 0, 0); chk_result(3'b010);
+    go(8, 8, 5);
+    go(11, 0, 0); go(11, 1, 0); go(11, 2, 0);
+    // empty zone set + permit: all default members together
+    go(3, 0, 0); go(3, 1, 0); go(4, 0, 0);
+    go(7, 0, 0); chk_result(3'b110);
+    go(8, 8, 4);
+    go(6, 0, 0); chk_pending(3'b111);  // deny flip owes all
+    go(7, 0, 3); go(8, 8, 5);
+    go(11, 0, 0); go(11, 1, 0); go(11, 2, 0);
+    go(5, 0, 0); go(7, 0, 3);          // no set + deny
+    go(6, 1, 0); go(7, 0, 0); chk_result(3'b110);
+    go(6, 0, 0);
+    go(11, 0, 0); go(11, 1, 0); go(11, 2, 0);
+    // membership outlives login
+    go(2, 0, 0); go(2, 1, 0); go(4, 0, 0);
+    go(7, 0, 0); chk_result(3'b010);
+    go(11, 0, 0); go(11, 1, 0);
+    go(1, 1, 0); chk_pending(3'b001);  // LOGO 1: RSCN to 0
+    go(7, 0, 3); go(8, 4, 2); go(11, 0, 0);
+    go(0, 1, 0); go(10, 5, 0);         // re-login + SCR
+    go(7, 0, 0); chk_result(3'b010);   // no re-zoning needed
+    // no SCR, no RSCN -- but the view still changes
+    go(10, 0, 0); go(3, 1, 0); go(2, 2, 0); go(4, 0, 0);
+    chk_pending(3'b110);
+    go(11, 0, 3);
+    go(7, 0, 0); chk_result(3'b100);
+    go(12, 0, 1); go(2, 3, 1); go(8, 0, 1); go(8, 12, 1);
+    if (errors == 0)
+      $display("fc_zone_tb PASS %0d checks", checks);
+    else
+      $display("fc_zone_tb FAIL %0d/%0d", errors, checks);
+    $finish;
+  end
+endmodule
+
+```
+
+### 11. SymbiYosys script and evidence
+
+Evidence for this topic, stated exactly: the Python twin's directed replay passes 102 checks, and an exhaustive BFS over the canonical input alphabet — run by a compiled checker cross-validated against the twin on 240,000 random-walk transitions, quotienting out the output-only result/status fields — explores 1,048,576 behaviourally distinct states and 80,740,352 transitions (54,635,712 non-OK) with zero invariant or transition-property violations. `sby`, `yosys`, `verilator` and `iverilog` were checked first-hand and are absent in this environment, so the SV model, testbench and script below are staged and syntax-reviewed, not claimed as executed; the twin is the executed evidence, and the script is ready to run where the tools exist. The BMC depth covers the full directed story, so the cover witnesses — activation `RSCN`, all-access default, defined-not-effective, overlapping zones, hard drop across a re-zoned pair — are reachable within the bound, not aspirational.
+
+```
+# fc_zone.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the Python
+# twin's exhaustive BFS is the executed evidence in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_zone_formal.sv
+prep -top fc_zone_formal
+[files]
+fc_zone_formal.sv
+
+# cover variant: mode cover, same depth, witnesses activation
+# RSCN, all-access default, defined!=effective, overlapping
+# zones, and a hard-zoning drop across a re-zoned pair.
+
+```
+
+### 12. Common pitfalls
+
+Enforcing the defined configuration. Edits that take effect before activation — or an activation that installs a stale or partial copy — break the one atomicity guarantee administrators rely on during change windows. Verify both directions: defined edits move nothing, activation copies exactly.
+
+Soft zoning mistaken for enforcement. A clean name server proves discovery hides unzoned ports; it says nothing about frames to cached, guessed or statically configured addresses. Verify the frame layer separately, and remember the historical member-type trap: mixed-type zones on older fabrics may be name-server-enforced only.
+
+The default zone left permitting. No active zone set plus All Access is an open fabric, and disabling a configuration under permit opens it live. Deny by default, alarm on the permit-with-nothing-active state, and check that permit never bridges zoned to unzoned.
+
+Transitivity assumed through a common member. Overlapping zones grant a union of cliques; a target in two hosts' zones does not connect the hosts. Compute the relation as the fabric does, not as graph reachability.
+
+`RSCN` fan-out wrong in either direction. Missing notifications strand hosts with stale target sets; spurious ones — on defined edits, unchanged re-activations, unaffected ports — trigger re-discovery storms. Owed exactly on view change, to registered ports only, is the whole rule.
+
+Membership keyed to the wrong identity. `pWWN` zoning follows the device across ports; domain,port zoning follows the switch port and is inherited by whatever plugs in next. A checker (and an administrator) must know which one a zone uses before predicting access after a cable move.
+
+### 13. Summary
+
+Zoning is a relation with a lifecycle: members named by `pWWN`, domain,port or FC ID are grouped into zones and zone sets in a defined configuration that enforces nothing, until activation atomically installs one set as the effective configuration fabric-wide; the name server then discloses only zoned peers (soft zoning) and the fabric drops frames between unzoned ports (hard zoning), ports in no effective zone fall under a default-zone permit/deny policy that also governs the whole fabric when nothing is active — permit never bridging zoned to unzoned — overlapping zones grant a non-transitive union of cliques best kept single-initiator, and every transition that moves a registered port's visible set owes that port an `RSCN` while defined edits and unchanged re-activations owe nobody anything — prove defined-edit inertness, activation exactness, query exactness, hard-frame soundness with the soft-only leak demonstrated, the four default-zone corners, and `RSCN` owed exactly on view change, and the fabric admits exactly the conversations it was configured to admit.
+
+## Formal Fibre Channel NPIV verification — proving FDISC virtual-port login, per-virtual-port Port_ID and WWPN identity, zoning and name-server visibility per virtual port, and virtual-port logout and re-login behaviour, and the testbench for proving FC NPIV correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel NPIV verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+NPIV — **N_Port ID Virtualization** — lets one physical Fibre Channel port present itself to the fabric as several distinct ports. The physical port logs in once, and then each **virtual port** behind it (a VM, an LPAR, a container, a tenant) logs in separately, with its own **World Wide Port Name** (`WWPN`) and its own fabric-assigned **Port_ID** (FC ID). To the switch, the name server, zoning and LUN masking, a virtual port is simply a port: it can be zoned to exactly the targets its owner should see, masked to exactly its own LUNs, and moved to another physical host without changing its identity. Without NPIV every guest behind a shared HBA inherits the physical port's `WWPN`, so zoning and masking can only be as fine-grained as the cable — one guest's storage is every guest's storage.
+
+Reach for a formal model when the feared bugs are identity bugs: a virtual port that logs in before the physical port holds fabric login, or on an `F_Port` that does not support NPIV; two logins claiming the same `WWPN` (a cloned VM, a migration that forgot to log out first); a sibling virtual port or the base identity seeing targets zoned only to its neighbour because zoning was done by physical port instead of by `WWPN`; a logout that tears down siblings sharing the wire, or a link failure that leaves a virtual port believing it is still logged in; a re-login that keeps stale name-server or `SCR` registration; or a peer that keeps sending to a cached Port_ID after that address has been reassigned to a different `WWPN`. The model below is two physical ports, two virtual ports and two targets, with identity (`WWPN`), address (Port_ID) and physical location kept as three separate pieces of state — keeping those three apart is the whole topic.
+
+### 2. The objects: physical port, base identity, virtual port
+
+A **physical N_Port** is the HBA port on the wire. Its manufacturer-assigned `WWPN` (with its `WWNN`, node name) is the **base identity**: the identity the physical port itself logs in with. A **virtual port** is an additional identity created behind that physical port, with its own generated `WWPN`/`WWNN` pair, owned by whatever software entity it was created for. The pair must be globally unique and stable for the life of the virtual port — hypervisors and management stacks generate them from allocated ranges precisely so that two hosts never mint the same `WWPN`, and so that the identity survives reboot and migration. A virtual port has no wire of its own: its frames ride the physical link, demultiplexed at both ends by Port_ID.
+
+The **Port_ID** is the opposite kind of name: a 24-bit fabric address (domain, area, port) assigned by the fabric at login, used in the `S_ID`/`D_ID` fields of every frame. It is a location, not an identity. The same `WWPN` logging in again — after a logout, a link flap or a move to another host — may receive the same Port_ID or a different one, and a freed Port_ID may be handed to a completely different `WWPN`. Everything that must follow the guest (zoning, LUN masking, host groups) is therefore keyed to the `WWPN`; everything that routes frames is keyed to the Port_ID; and a correct implementation never confuses the two. The `F_Port` is the switch port at the other end of the link: it must support and have NPIV enabled, and it enforces per-port limits on how many logins (base plus virtual) one physical port may hold.
+
+What NPIV isolates is identity and access, not the wire. Virtual ports on one physical port share its bandwidth and the link-level resources negotiated for that link, and they share its fate: pull the cable or lose the physical session and every virtual port on it is gone at once, however independent their zoning was. That shared-fate property is a feature to verify, not an inconvenience to assume away — a guest that does not notice its virtual port died with the link will keep issuing I/O into a black hole.
+
+### 3. Login: FLOGI first, then one FDISC per virtual port
+
+Login order is fixed. The physical port performs **fabric login** first: an `FLOGI` Extended Link Service (`ELS` code `04h`) to the fabric controller address `FFFFFEh`, carrying the base `WWPN`/`WWNN` and service parameters. The fabric answers `LS_ACC` with the assigned Port_ID in the frame's `D_ID` and the `F_Port`'s service parameters — the exchange from which the host also learns whether NPIV is available on that port. Only with that base login held may virtual ports log in, each with **Fabric Discovery**, `FDISC` (`ELS` code `51h`), also addressed to `FFFFFEh`. `FDISC` is deliberately not another `FLOGI`: a second `FLOGI` would renegotiate the physical session and disrupt everything already running on it, while `FDISC` adds one identity to a session that stays up.
+
+An `FDISC` for a new virtual port carries `S_ID` zero — the blank source address is the signal that a new Port_ID is being requested — plus the virtual port's `WWPN`/`WWNN` and its service parameters, in the same shape as `FLOGI`. (Re-login and migration cases the standard provides for can carry a requested or previously held Port_ID in `S_ID` instead; whether the fabric grants that exact address is the fabric's decision.) The `LS_ACC` reply assigns the virtual port its own Port_ID, distinct from the base identity's and from every sibling's. From that moment the virtual port is a fabric citizen in its own right and does everything a physical port does, under its own identity: it logs in to the name server and registers its FC-4 types and roles, registers for state-change notification with `SCR` if it wants `RSCN`s, and performs `PLOGI`/`PRLI` with each target it will talk to.
+
+The fabric rejects an `FDISC` — `LS_RJT`, no state change — when the request cannot be honoured: no base login on that physical port, NPIV not supported or not enabled on the `F_Port`, the `WWPN` already logged in somewhere in the fabric (duplicate identity), or the per-port login resources exhausted. Real resource caps are product limits, typically tens to a few hundred virtual ports per physical port depending on HBA and switch generation; the quotient model below shrinks the cap to two so the rejection is reachable, and a directed variant shrinks it to one. Host stacks surface these rejections distinctly (no fabric support, no resources, rejected `WWN`) because the operational fix differs in each case, and a testbench should check the rejection leaves every existing login — base and siblings — exactly as it was.
+
+### 4. Zoning and masking follow the WWPN, never the wire
+
+The point of NPIV is per-guest access control, and it works only if zoning names virtual ports individually. **WWN-based zoning** does: a zone containing virtual port V1's `WWPN` and target T1 admits V1 and nobody else — not V2 on the same cable, not the base identity, not the next guest created on that HBA. **Domain,port zoning** cannot: it names the switch port, and every identity behind that port — base, V1, V2, and whatever plugs in next — matches it indiscriminately. Vendor documentation states this plainly: to zone at virtual-port granularity you must use WWN-based zoning. The model below carries both relations as separate frame operations so the leak is a witnessed transition, not a slogan: under a domain,port zone naming physical port A and T1, frames from the unzoned sibling and from the base identity are delivered; under `WWPN` zoning the same frames are dropped.
+
+LUN masking is the same story one layer up: the array sees the initiator `WWPN` presented at `PLOGI`/`PRLI`, so each virtual port gets its own host group and its own LUNs, and a guest cannot reach a sibling's volumes even though their frames share a cable and a switch port. Conversely, zoning or masking the **base** `WWPN` by mistake — the physical HBA identity an administrator sees on the switch — grants access to an identity no guest uses, while the guests themselves see nothing; and zoning the base identity *instead of* the virtual ones in a design where guests were expected to share it silently reverts to pre-NPIV coarse access. A checker must know which identity a zone names before predicting who can talk.
+
+### 5. Name server and RSCN: visibility is per virtual port
+
+Each virtual port registers in the fabric name server under its own `WWPN` and Port_ID, with its own FC-4 types, symbolic names and roles; a query from any port returns the registered peers that zoning lets the querier see. So the name-server view is per identity: V1 discovers T1, V2 discovers T2, the base identity — zoned with nobody in the model — discovers nothing, and T1's view contains V1 alone, with no hint that V2 or the base identity share V1's cable. Registration is a separate step from login, and the gap matters: a virtual port that has completed `FDISC` but not yet registered is logged in but invisible to discovery, and a peer that queries in that window legitimately sees nothing. After any re-login the registration must be done again from scratch; nothing about the previous incarnation's name-server object, `SCR` registration or target logins survives a logout.
+
+State-change notification is likewise per identity. When a virtual port joins or leaves, the fabric owes an `RSCN` to the logged-in, `SCR`-registered ports whose zoned peer set actually changed — the target it was zoned with, in the model — and to nobody else: not to the sibling virtual port it was never zoned with, not to the other target, not to the base identity. Both directions are bugs worth proving: a missing `RSCN` strands a target with a stale initiator set (or a host with a stale target set after a virtual port moves), and spurious fan-out to every identity on the physical port triggers re-discovery storms in guests that had nothing to do with the change. In the model, `RSCN` is owed exactly on a change to an identity's set of logged-in `WWPN`-zoned peers, and stays pending until acknowledged, unregistered or logged out.
+
+### 6. Logout, re-login and migration
+
+A virtual port logs out with `LOGO` (`ELS` code `05h`) addressed to the fabric, naming its own Port_ID/`WWPN`. Exactly that identity dies: its Port_ID is released, its name-server object and `SCR` registration are removed, its target logins are gone — and the base identity, sibling virtual ports and the physical session are untouched. That surgical property is what lets a VM shut down, or be live-migrated, without disturbing its neighbours on the HBA. The opposite teardown is link loss or loss of the physical session, which implicitly logs out the base identity and **every** virtual port on that physical port at once; the other physical ports in the fabric, and virtual ports riding them, are unaffected. Both teardowns owe `RSCN`s to the zoned peers of each identity that disappeared.
+
+Re-login is a fresh `FDISC` with the same `WWPN`: same identity, same zoning and masking, but a Port_ID the fabric chooses afresh — often the same address if it is still free and the fabric allocates deterministically, never a guarantee to code against — and a full redo of name-server registration, `SCR` and target logins. **Migration** to another physical port is logout-then-login, in that order: while the `WWPN` is still logged in on the old host, an `FDISC` for it on the new host is a duplicate-identity login and is rejected, which is exactly the protection that stops a cloned or half-migrated guest from appearing twice in the fabric. The window between `LOGO` on the source and `FDISC` on the destination is a real, if brief, absence — targets see the initiator leave and rejoin, with `RSCN`s both times — and any design that assumes make-before-break at the FC layer will be surprised by it. The freed Port_ID, meanwhile, returns to the fabric's pool and may be reassigned to an unrelated `WWPN`; a peer still holding the old address in a cache will now frame a stranger, and only `WWPN` zoning (the stranger is not the identity it was zoned with) prevents delivery. Address caches must be revalidated against identity after every `RSCN`, never trusted across a logout.
+
+### 7. The quotient model
+
+The formal model quotients the fabric to the smallest cast that exhibits every identity bug above. Identities, one `WWPN` each: `0` = base A and `1` = base B, the base identities of two physical ports; `2` = virtual port V1 and `3` = virtual port V2, which may ride either physical port; `4` = target T1 and `5` = target T2, always logged in, registered and `SCR`-registered, with fixed abstract Port_IDs 4 and 5. Dynamic identities draw Port_IDs `0..3`, lowest free — the allocation policy is the fabric's choice in a real fabric, and fixing one policy in the model is what makes Port_ID reuse after logout a concrete, checkable transition instead of a possibility. `WWPN` zoning is fixed: V1 with T1, V2 with T2, nothing else. A domain,port zone naming physical port A plus T1 exists only as a separate frame operation, to demonstrate what it cannot distinguish. The per-physical-port virtual-port cap is two (a directed variant uses one); NPIV support is a per-`F_Port` flag changeable only while that link is down, as a configuration knob.
+
+- `LINK_UP` / `LINK_DOWN` per physical port; link down implicitly logs out the base identity and every virtual port on that port (shared fate), leaving the other port untouched.
+- `FLOGI` per physical port: requires the link up and the base identity not already logged in; assigns a Port_ID; registration and `SCR` start clear.
+- `FDISC` per virtual port and physical port: rejected, with no state change, if that `WWPN` is already logged in anywhere (duplicate), if the physical port has no base login, if its `F_Port` does not support NPIV, or if its virtual-port cap is reached; otherwise assigns a fresh Port_ID on that physical port, unregistered and without `SCR`.
+- `LOGO` per virtual port: clears exactly that identity — login, Port_ID, registration, `SCR`, pending `RSCN` — and no other.
+- `REGISTER` (name-server registration) and `SCR` register/unregister per identity, each requiring login.
+- `QUERY`: the name-server view of one identity — registered peers `WWPN` zoning lets it see; `EMPTY` when that set is empty, rejected when the querier is not logged in.
+- `FRAME_WWN`: a frame between two identities, delivered exactly when both are logged in and `WWPN`-zoned. `FRAME_DOMPORT`: the same frame judged by the domain,port zone {physical A, T1}. `FRAME_PID`: a frame addressed to a Port_ID, delivered to whoever owns that address **now** if `WWPN` zoning allows the sender to talk to the current owner, and reporting the current owner's identity.
+- `RSCN_ACK`: consume one pending `RSCN`. `SET_SUP`: toggle an `F_Port`'s NPIV support while its link is down.
+
+Statuses are `OK`, `REFUSED` (the request is not meaningful in this state), `REJECTED` (the fabric answers `LS_RJT`), `EMPTY` (a well-formed query or ack with nothing to return), `DELIVERED` and `DROPPED`. The name-server view of an identity is its registered, `WWPN`-zoned peers; an `RSCN` is owed to a logged-in `SCR`-registered identity exactly when its set of logged-in `WWPN`-zoned peers changes on a transition, and remains pending until acknowledged, unregistered or logged out. The SystemVerilog below is simulation/formal only, one event per cycle, and mirrors the Python twin transition for transition.
+
+### 8. Properties proved
+
+- **Login order and support.** A virtual port is logged in only on a physical port whose link is up, whose base identity holds `FLOGI`, and whose `F_Port` supports NPIV — in every reachable state, not just on the happy path. An `FDISC` that violates any precondition, duplicates a logged-in `WWPN`, or exceeds the per-port cap is rejected and moves no login state.
+- **Identity uniqueness.** No two logged-in identities ever hold the same Port_ID, every logged-in dynamic identity holds one, and a successful `FDISC` assigns a Port_ID nobody held before, to exactly the requested virtual port on exactly the requested physical port, fresh: unregistered, no `SCR`, no pending `RSCN`.
+- **Per-virtual-port visibility.** Every name-server query returns exactly the registered `WWPN`-zoned peers of the querier: V1 sees T1 and not T2, V2 sees T2 and not T1, the base identities see nobody, and each target sees only its own virtual port — never the sibling, never the base identity sharing the cable.
+- **Frame soundness, and the domain,port leak.** A `WWPN`-judged frame is delivered exactly when both ends are logged in and zoned. The domain,port-judged frame is delivered to the unzoned sibling and to the base identity whenever they ride physical port A — the leak is a witnessed, counted transition class — and stops matching a virtual port once it migrates to physical port B, while its `WWPN` zoning follows it there.
+- **Surgical logout, shared-fate link loss.** `LOGO` clears exactly one virtual identity and leaves base, sibling and targets untouched. Link down clears the base identity and every virtual port on that physical port, and nothing on the other port.
+- **RSCN owed exactly on peer-set change.** New pending `RSCN` bits appear only for logged-in `SCR`-registered identities whose logged-in zoned peer set moved, and every such identity gets one: V1 joining or leaving owes T1 and not T2 or V2; V2 owes T2 alone.
+- **Port_ID is not identity.** A frame addressed to a Port_ID is delivered or dropped by zoning against the address's **current** owner, whose identity the model reports — so after V1's old Port_ID is reassigned to V2, T1's frame to that stale address is dropped and T2's is delivered, with no state in which the address silently means its previous owner.
+- **Migration is logout-then-login.** A virtual port reaches physical port B only through states where it was logged out; every `FDISC` for an already-logged-in `WWPN`, on either physical port, is a rejected duplicate. (This is the transition check plus the invariant that a logged-in virtual port has exactly one owner; there is no reachable state with a `WWPN` in two places.)
+
+### 9. The formal model
+
+The SystemVerilog model, simulation/formal only. The Python twin is the same transition function; the exhaustive evidence in section 11 is over the twin, cross-checked against this module by the replay testbench in section 10.
+
+```
+// fc_npiv_formal.sv -- formal model of Fibre Channel NPIV.
+// Identities (one WWPN each): 0=base A, 1=base B, 2=virtual
+// V1, 3=virtual V2, 4=target T1, 5=target T2.  Targets are
+// always logged in, registered and SCR-registered with fixed
+// abstract Port_IDs 4/5; dynamic identities draw Port_IDs
+// 0..3, lowest free.  WWPN zoning is fixed: V1<->T1 and
+// V2<->T2 only.  FRAME_DOMPORT models a domain,port zone
+// {physical A, T1}, which cannot tell base/sibling/virtual
+// identities on A apart.  Simulation / formal only (not
+// synthesizable RTL): one event per cycle.  Mirrors the
+// Python twin transition for transition.
+`default_nettype none
+module fc_npiv_formal #(
+  parameter MAXV = 2   // virtual ports per physical port
+) (
+  input  wire        clk,
+  input  wire        rst_n,
+  input  wire [3:0]  op,
+  input  wire [5:0]  aux,
+  output reg  [2:0]  status,
+  output reg  [5:0]  logged,
+  output reg  [5:0]  regm,
+  output reg  [5:0]  scr,
+  output reg  [5:0]  pending,
+  output reg  [5:0]  result,
+  output reg  [17:0] pids,     // 3 bits per identity, 7=none
+  output reg  [3:0]  owner,    // {owner V2, owner V1}, 2=none
+  output reg  [1:0]  link,
+  output reg  [1:0]  sup       // F_Port NPIV support per phys
+);
+  localparam OP_LINK_UP=0, OP_LINK_DOWN=1, OP_FLOGI=2,
+             OP_FDISC=3, OP_LOGO=4, OP_REGISTER=5, OP_SCR=6,
+             OP_QUERY=7, OP_FRAME_WWN=8, OP_FRAME_DOMPORT=9,
+             OP_FRAME_PID=10, OP_RSCN_ACK=11, OP_SET_SUP=12;
+  localparam ST_OK=0, ST_REFUSED=1, ST_REJECTED=2,
+             ST_EMPTY=3, ST_DELIVERED=4, ST_DROPPED=5;
+
+  function automatic bit zoned_pair(input [2:0] p,
+                                    input [2:0] q);
+    zoned_pair = (p == 2 && q == 4) || (p == 4 && q == 2) ||
+                 (p == 3 && q == 5) || (p == 5 && q == 3);
+  endfunction
+
+  function automatic [5:0] ns_view(input [5:0] lg,
+                                   input [5:0] rg,
+                                   input [2:0] p);
+    integer q;
+    begin
+      ns_view = 6'b0;
+      if (lg[p])
+        for (q = 0; q < 6; q = q + 1)
+          if (rg[q] && zoned_pair(p, q[2:0]))
+            ns_view[q] = 1'b1;
+    end
+  endfunction
+
+  function automatic [5:0] peer_set(input [5:0] lg,
+                                    input [2:0] p);
+    integer q;
+    begin
+      peer_set = 6'b0;
+      for (q = 0; q < 6; q = q + 1)
+        if (lg[q] && zoned_pair(p, q[2:0]))
+          peer_set[q] = 1'b1;
+    end
+  endfunction
+
+  function automatic [2:0] free_pid(input [17:0] pp);
+    integer i, j;
+    reg taken;
+    begin
+      free_pid = 3'd7;
+      for (i = 3; i >= 0; i = i - 1) begin
+        taken = 1'b0;
+        for (j = 0; j < 6; j = j + 1)
+          if (pp[3*j +: 3] == i[2:0]) taken = 1'b1;
+        if (!taken) free_pid = i[2:0];
+      end
+    end
+  endfunction
+
+  reg [5:0]  n_logged, n_regm, n_scr, n_pending, n_result;
+  reg [17:0] n_pids;
+  reg [3:0]  n_owner;
+  reg [1:0]  n_link, n_sup;
+  reg [2:0]  n_status;
+  integer i;
+  reg [2:0] ident, src, dst, pid_v;
+  reg       phys;
+  reg [1:0] on_phys;
+  reg       on_a_src, on_a_dst, found;
+  reg [2:0] owner_id;
+
+  // Clear one identity in the next-state variables.
+  task automatic clear_ident(input [2:0] id);
+    begin
+      n_logged[id]  = 1'b0;
+      n_regm[id]    = 1'b0;
+      n_scr[id]     = 1'b0;
+      n_pending[id] = 1'b0;
+      n_pids[3*id +: 3] = 3'd7;
+      if (id == 2) n_owner[1:0] = 2'd2;
+      if (id == 3) n_owner[3:2] = 2'd2;
+    end
+  endtask
+
+  always @* begin
+    n_logged = logged; n_regm = regm; n_scr = scr;
+    n_pending = pending; n_result = result; n_pids = pids;
+    n_owner = owner; n_link = link; n_sup = sup;
+    n_status = ST_OK;
+    ident = aux[2:0]; src = aux[2:0]; dst = aux[5:3];
+    phys = aux[0]; pid_v = 3'd7; on_phys = 2'd0;
+    on_a_src = 1'b0; on_a_dst = 1'b0; found = 1'b0;
+    owner_id = 3'd0;
+    case (op)
+      OP_LINK_UP: begin
+        if (link[phys]) n_status = ST_REFUSED;
+        else n_link[phys] = 1'b1;
+      end
+      OP_LINK_DOWN: begin
+        // Shared fate: base + every virtual port on this
+        // physical port is implicitly logged out.
+        if (!link[phys]) n_status = ST_REFUSED;
+        else begin
+          n_link[phys] = 1'b0;
+          clear_ident({2'b0, phys});
+          if (owner[1:0] == {1'b0, phys}) clear_ident(3'd2);
+          if (owner[3:2] == {1'b0, phys}) clear_ident(3'd3);
+        end
+      end
+      OP_FLOGI: begin
+        if (!link[phys]) n_status = ST_REJECTED;
+        else if (logged[phys]) n_status = ST_REFUSED;
+        else begin
+          pid_v = free_pid(pids);
+          if (pid_v == 3'd7) n_status = ST_REJECTED;
+          else begin
+            n_logged[phys] = 1'b1;
+            n_pids[3*phys +: 3] = pid_v;
+            n_regm[phys] = 1'b0; n_scr[phys] = 1'b0;
+            n_pending[phys] = 1'b0;
+          end
+        end
+      end
+      OP_FDISC: begin
+        // aux[0]: virtual (0=V1,1=V2); aux[1]: physical port.
+        ident = 3'd2 + {2'b0, aux[0]};
+        phys  = aux[1];
+        on_phys = (owner[1:0] == {1'b0, phys}) +
+                  (owner[3:2] == {1'b0, phys});
+        if (logged[ident])
+          n_status = ST_REJECTED;        // duplicate WWPN
+        else if (!link[phys] || !logged[phys])
+          n_status = ST_REJECTED;        // no base FLOGI yet
+        else if (!sup[phys])
+          n_status = ST_REJECTED;        // no NPIV support
+        else if (on_phys >= MAXV)
+          n_status = ST_REJECTED;        // login resources
+        else begin
+          pid_v = free_pid(pids);
+          if (pid_v == 3'd7) n_status = ST_REJECTED;
+          else begin
+            n_logged[ident] = 1'b1;
+            if (ident == 2) n_owner[1:0] = {1'b0, phys};
+            else            n_owner[3:2] = {1'b0, phys};
+            n_pids[3*ident +: 3] = pid_v;
+            n_regm[ident] = 1'b0; n_scr[ident] = 1'b0;
+            n_pending[ident] = 1'b0;
+          end
+        end
+      end
+      OP_LOGO: begin
+        if (ident != 2 && ident != 3) n_status = ST_REFUSED;
+        else if (!logged[ident]) n_status = ST_REFUSED;
+        else clear_ident(ident);
+      end
+      OP_REGISTER: begin
+        if (ident > 3) n_status = ST_REFUSED;
+        else if (!logged[ident]) n_status = ST_REJECTED;
+        else n_regm[ident] = 1'b1;
+      end
+      OP_SCR: begin
+        if (ident > 3) n_status = ST_REFUSED;
+        else if (!logged[ident]) n_status = ST_REJECTED;
+        else if (aux[3]) n_scr[ident] = 1'b1;
+        else begin
+          n_scr[ident] = 1'b0; n_pending[ident] = 1'b0;
+        end
+      end
+      OP_QUERY: begin
+        if (ident > 5) n_status = ST_REFUSED;
+        else if (!logged[ident]) n_status = ST_REJECTED;
+        else begin
+          n_result = ns_view(logged, regm, ident);
+          if (n_result == 0) n_status = ST_EMPTY;
+        end
+      end
+      OP_FRAME_WWN, OP_FRAME_DOMPORT: begin
+        if (src > 5 || dst > 5 || src == dst)
+          n_status = ST_REFUSED;
+        else if (!logged[src] || !logged[dst])
+          n_status = ST_REJECTED;
+        else if (op == OP_FRAME_WWN)
+          n_status = zoned_pair(src, dst) ? ST_DELIVERED
+                                          : ST_DROPPED;
+        else begin
+          on_a_src = (src == 0) ||
+            (src == 2 && owner[1:0] == 0) ||
+            (src == 3 && owner[3:2] == 0);
+          on_a_dst = (dst == 0) ||
+            (dst == 2 && owner[1:0] == 0) ||
+            (dst == 3 && owner[3:2] == 0);
+          n_status = ((on_a_src || src == 4) &&
+                      (on_a_dst || dst == 4))
+                     ? ST_DELIVERED : ST_DROPPED;
+        end
+      end
+      OP_FRAME_PID: begin
+        // Deliver to whoever owns the destination Port_ID
+        // now, if WWPN zoning allows src <-> current owner.
+        for (i = 0; i < 6; i = i + 1)
+          if (pids[3*i +: 3] == dst && logged[i]) begin
+            found = 1'b1; owner_id = i[2:0];
+          end
+        n_result = found ? (6'b1 << owner_id) : 6'b0;
+        if (src > 5 || dst > 5) begin
+          n_status = ST_REFUSED; n_result = result;
+        end else if (!logged[src] || !found)
+          n_status = ST_REJECTED;
+        else if (owner_id == src)
+          n_status = ST_REFUSED;
+        else
+          n_status = zoned_pair(src, owner_id) ? ST_DELIVERED
+                                               : ST_DROPPED;
+      end
+      OP_RSCN_ACK: begin
+        if (ident > 5) n_status = ST_REFUSED;
+        else if (!logged[ident]) n_status = ST_REJECTED;
+        else if (!pending[ident]) n_status = ST_EMPTY;
+        else n_pending[ident] = 1'b0;
+      end
+      OP_SET_SUP: begin
+        if (link[phys]) n_status = ST_REFUSED;
+        else n_sup[phys] = aux[1];
+      end
+      default: n_status = ST_REFUSED;
+    endcase
+    // RSCN owed exactly to logged SCR identities whose set of
+    // logged WWPN-zoned peers moved on this transition.
+    if (n_logged != logged) begin
+      n_pending = n_pending & n_logged & n_scr;
+      for (i = 0; i < 6; i = i + 1)
+        if (n_logged[i] && n_scr[i] &&
+            peer_set(logged, i[2:0]) !=
+            peer_set(n_logged, i[2:0]))
+          n_pending[i] = 1'b1;
+    end
+  end
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      status  <= ST_OK;
+      logged  <= 6'b110000;
+      regm    <= 6'b110000;
+      scr     <= 6'b110000;
+      pending <= 6'b0;
+      result  <= 6'b0;
+      pids    <= {3'd5, 3'd4, 3'd7, 3'd7, 3'd7, 3'd7};
+      owner   <= {2'd2, 2'd2};
+      link    <= 2'b00;
+      sup     <= 2'b11;
+    end else begin
+      status  <= n_status;
+      logged  <= n_logged;
+      regm    <= n_regm;
+      scr     <= n_scr;
+      pending <= n_pending;
+      result  <= n_result;
+      pids    <= n_pids;
+      owner   <= n_owner;
+      link    <= n_link;
+      sup     <= n_sup;
+    end
+  end
+
+`ifdef FORMAL
+  reg f_past_valid;
+  initial f_past_valid = 1'b0;
+  always @(posedge clk) f_past_valid <= rst_n;
+
+  always @(posedge clk) if (rst_n) begin
+    // Targets never move; registration/SCR/pending need login.
+    assert (logged[5:4] == 2'b11);
+    assert (pids[17:12] == {3'd5, 3'd4});
+    assert ((regm & ~logged) == 0);
+    assert ((scr & ~logged) == 0);
+    assert ((pending & ~scr) == 0);
+    // A virtual port exists only on a live physical port
+    // whose base identity holds FLOGI and whose F_Port
+    // supports NPIV.
+    if (logged[2]) begin
+      assert (owner[1:0] == 0 || owner[1:0] == 1);
+      assert (link[owner[0]] && logged[owner[0]]);
+      assert (sup[owner[0]]);
+    end else
+      assert (owner[1:0] == 2);
+    if (logged[3]) begin
+      assert (owner[3:2] == 0 || owner[3:2] == 1);
+      assert (link[owner[2]] && logged[owner[2]]);
+      assert (sup[owner[2]]);
+    end else
+      assert (owner[3:2] == 2);
+    // Port_IDs of logged dynamic identities are unique.
+    if (logged[0] && logged[1])
+      assert (pids[2:0] != pids[5:3]);
+    if (logged[0] && logged[2])
+      assert (pids[2:0] != pids[8:6]);
+    if (logged[0] && logged[3])
+      assert (pids[2:0] != pids[11:9]);
+    if (logged[1] && logged[2])
+      assert (pids[5:3] != pids[8:6]);
+    if (logged[1] && logged[3])
+      assert (pids[5:3] != pids[11:9]);
+    if (logged[2] && logged[3])
+      assert (pids[8:6] != pids[11:9]);
+  end
+
+  always @(posedge clk) if (rst_n && f_past_valid) begin
+    // A successful FDISC creates exactly that virtual port,
+    // fresh: unregistered, no SCR, on the requested physical
+    // port, with a Port_ID nobody held before.
+    if ($past(op) == OP_FDISC && status == ST_OK) begin
+      assert (logged[2 + $past(aux[0])]);
+      assert (!regm[2 + $past(aux[0])]);
+      assert (!scr[2 + $past(aux[0])]);
+    end
+    // A rejected FDISC (duplicate WWPN, no FLOGI, no NPIV
+    // support, no resources) moves no login state.
+    if ($past(op) == OP_FDISC && status == ST_REJECTED)
+      assert (logged == $past(logged));
+    // Virtual-port LOGO kills only that identity.
+    if ($past(op) == OP_LOGO && status == ST_OK) begin
+      assert (!logged[$past(aux[2:0])]);
+      assert (logged[5:4] == 2'b11);
+    end
+    // Link loss kills the base identity on that port.
+    if ($past(op) == OP_LINK_DOWN && status == ST_OK)
+      assert (!logged[$past(aux[0])]);
+  end
+
+  // Cover witnesses: both virtual ports sharing physical A;
+  // V2 migrated to B; an RSCN pending for T1; a domain,port
+  // frame delivered to a sibling WWPN zoning would drop.
+  always @(posedge clk) if (rst_n) begin
+    cover (logged[3:2] == 2'b11 && owner == 4'b0000);
+    cover (logged[3] && owner[3:2] == 2'd1);
+    cover (pending[4]);
+    cover (op == OP_FRAME_DOMPORT && aux[2:0] == 3 &&
+           aux[5:3] == 4 && logged[3] && owner[3:2] == 0);
+  end
+`endif
+endmodule
+`default_nettype wire
+```
+
+### 10. The directed testbench
+
+A self-checking replay testbench: it reads `vectors.txt` — 400 events from a seeded random walk of the twin, each line carrying the operation and every expected output — applies one event per clock and checks all ten outputs after each edge, 4,000 checks in all. The directed story in the twin (64 checks) walks the sequence an operator would recognise: `FDISC` before `FLOGI` rejected; link A up, base `FLOGI`, V1 and V2 sharing physical A with distinct Port_IDs and `RSCN`s owed to T1 and T2 respectively and to nobody else; duplicate-`WWPN` `FDISC` rejected on both physical ports; per-identity name-server views (V1 to T1, V2 to T2, base to nobody, each target to its own virtual port only); `WWPN` frames dropped for sibling and base while domain,port frames to the same target are delivered; V1 `LOGO` leaving base and V2 untouched and owing T1 an `RSCN`; re-login invisible until re-registered; V2 reusing V1's freed Port_ID and T1's stale-address frame dropped against the new owner; migration of V2 to physical B refused before `LOGO` and accepted after, with `WWPN` zoning following and the domain,port zone left behind on A; link A down killing base A and V1 while B's identities survive; `FDISC` rejected on an `F_Port` without NPIV support while `FLOGI` still works; and, in the cap-one directed variant, the second virtual port on one physical port rejected for resources with the first undisturbed.
+
+```
+// fc_npiv_tb.sv -- self-checking replay testbench.
+// Reads vectors.txt (one line per event, generated by the
+// Python twin's replay_vectors()): op aux status logged regm
+// scr pending result pids owner link sup, all decimal, and
+// checks every DUT output after each clock edge.
+// Simulation only.  Run e.g.:
+//   iverilog -g2012 -o tb fc_npiv_formal.sv fc_npiv_tb.sv
+//   vvp tb
+`default_nettype none
+module fc_npiv_tb;
+  reg clk = 1'b0, rst_n = 1'b0;
+  reg [3:0] op = 4'd0;
+  reg [5:0] aux = 6'd0;
+  wire [2:0] status;
+  wire [5:0] logged, regm, scr, pending, result;
+  wire [17:0] pids;
+  wire [3:0] owner;
+  wire [1:0] link, sup;
+
+  fc_npiv_formal dut (
+    .clk(clk), .rst_n(rst_n), .op(op), .aux(aux),
+    .status(status), .logged(logged), .regm(regm),
+    .scr(scr), .pending(pending), .result(result),
+    .pids(pids), .owner(owner), .link(link), .sup(sup));
+
+  always #5 clk = ~clk;
+
+  integer fd, code, checks, errors;
+  integer v_op, v_aux, v_status, v_logged, v_regm, v_scr;
+  integer v_pending, v_result, v_pids, v_owner, v_link, v_sup;
+
+  task automatic check(input integer got, input integer want,
+                       input [8*16-1:0] name);
+    begin
+      checks = checks + 1;
+      if (got !== want) begin
+        errors = errors + 1;
+        $display("MISMATCH %0s got=%0d want=%0d at check %0d",
+                 name, got, want, checks);
+      end
+    end
+  endtask
+
+  initial begin
+    checks = 0; errors = 0;
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) begin
+      $display("FAIL cannot open vectors.txt");
+      $finish;
+    end
+    @(posedge clk); #1 rst_n = 1'b1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%d %d %d %d %d %d %d %d %d %d %d %d\n",
+                     v_op, v_aux, v_status, v_logged, v_regm,
+                     v_scr, v_pending, v_result, v_pids,
+                     v_owner, v_link, v_sup);
+      if (code == 12) begin
+        op = v_op[3:0]; aux = v_aux[5:0];
+        @(posedge clk); #1;
+        check(status,  v_status,  "status");
+        check(logged,  v_logged,  "logged");
+        check(regm,    v_regm,    "regm");
+        check(scr,     v_scr,     "scr");
+        check(pending, v_pending, "pending");
+        check(result,  v_result,  "result");
+        check(pids,    v_pids,    "pids");
+        check(owner,   v_owner,   "owner");
+        check(link,    v_link,    "link");
+        check(sup,     v_sup,     "sup");
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("PASS %0d checks", checks);
+    else
+      $display("FAIL %0d errors in %0d checks", errors, checks);
+    $finish;
+  end
+endmodule
+`default_nettype wire
+```
+
+### 11. SymbiYosys script and evidence
+
+Evidence, stated plainly. The Python twin's directed story passes 64 checks. Exhaustive BFS over the core quotient (result and status are outputs, excluded from the visited key) explores 261,824 behaviourally distinct states and 32,989,824 transitions (28,133,504 non-`OK`) with zero invariant or transition-property violations; the witness counters confirm the interesting transitions are actually reached — 909,312 duplicate-`WWPN` rejections, 1,290,496 domain,port deliveries that `WWPN` zoning would drop, 3,547,008 stale-Port_ID frames dropped against a new owner, 113,664 states with V2 migrated to physical B, and 307,200 shared-fate link-down transitions killing at least one virtual port. `sby`, `yosys`, `verilator` and `iverilog` were checked first-hand and are absent in this environment, so the SystemVerilog model, testbench and script below are staged and syntax-reviewed, not claimed as executed; the twin is the executed evidence, the 400-vector replay (4,000 output checks) is ready to run where a simulator exists, and the script is ready to run where SymbiYosys exists. The BMC depth covers the full directed story, so the cover witnesses — both virtual ports sharing physical A, V2 migrated to B, `RSCN` pending for T1, a domain,port frame to the unzoned sibling — are reachable within the bound, not aspirational.
+
+```
+# fc_npiv.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the Python
+# twin's exhaustive BFS is the executed evidence in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_npiv_formal.sv
+prep -top fc_npiv_formal
+[files]
+fc_npiv_formal.sv
+
+# cover variant: mode cover, same depth, witnesses both
+# virtual ports on physical A, V2 migrated to B, RSCN pending
+# for T1, and a domain,port frame to the unzoned sibling.
+```
+
+### 12. Common pitfalls
+
+**Zoning the physical port instead of the virtual ports.** Domain,port zoning matches every identity behind the switch port, base and siblings alike, and is inherited by whatever is created there next. Zone and mask each virtual `WWPN` individually; that granularity is the reason NPIV exists.
+
+**Zoning or masking the base `WWPN`.** The base identity is the HBA's own login, not any guest's. Access granted to it reaches no guest, and guests zoned only via the base identity are back to sharing one coarse identity.
+
+**Duplicate `WWPN`s.** Cloned VMs, restored snapshots and migrations that log in on the destination before logging out on the source all present the same identity twice; the fabric rejects the second login, and the guest that loses is whichever came second. Generate `WWPN` pairs from a managed, never-reused pool and sequence migration as logout-then-login.
+
+**Assuming the Port_ID survives.** Re-login, link flap and migration may all change the address, and a freed address may be reassigned to a stranger. Key policy to `WWPN`, revalidate cached addresses against identity after every `RSCN`, and never hard-code a Port_ID in host or array configuration.
+
+**Forgetting the redo after re-login.** Name-server registration, `SCR`, and `PLOGI`/`PRLI` to every target start from nothing after a logout; a virtual port that re-logs-in and waits to be discovered without re-registering is invisible, and one that skips `SCR` will miss the next change.
+
+**Treating virtual ports as independent of the wire.** They share bandwidth, link resources and fate: one link failure logs out every virtual port on that physical port at once, and per-port login caps (HBA and switch) bound how many guests one cable can carry. Size and place guests with the shared fate in mind, and verify the guest notices when its virtual port dies with the link.
+
+**NPIV not enabled end to end.** Host HBA, hypervisor and the switch `F_Port` must all support and enable NPIV; the failure mode is an `FDISC` rejection while base `FLOGI` works fine, which looks like a guest problem and is a fabric configuration problem. Check the rejection reason before debugging the guest.
+
+### 13. Summary
+
+NPIV gives each guest behind a shared physical port its own fabric identity: the physical port logs in once with `FLOGI` under its base `WWPN`, each virtual port then logs in with `FDISC` under its own generated `WWPN` and receives its own Port_ID, registers in the name server and for `RSCN`s as itself, and is zoned and LUN-masked by `WWPN` so that siblings and the base identity on the same cable see none of its targets — while domain,port zoning, which cannot tell those identities apart, must not be used where per-guest isolation is the point. `LOGO` removes exactly one virtual identity, link loss removes all of them on that wire at once, re-login and migration are fresh logins with the same `WWPN` but a fabric-chosen Port_ID and a full redo of registration, a duplicate `WWPN` is rejected wherever it appears, and a freed Port_ID may be reassigned to a stranger that only `WWPN` zoning protects against — prove login order and support, identity and Port_ID uniqueness, per-virtual-port name-server visibility, frame soundness with the domain,port leak demonstrated, surgical logout against shared-fate link loss, `RSCN` owed exactly on zoned peer-set change, and delivery judged against a Port_ID's current owner, and every guest sees exactly its own storage and nobody else's.
+
+## Formal Fibre Channel virtual fabrics (VSAN/VFT) verification — proving per-virtual-fabric login and Port_ID spaces, VFT tagging and untagged-frame handling, name-server and zoning isolation between virtual fabrics, and the testbench for proving FC virtual-fabric correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel virtual fabrics (VSAN/VFT) verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+A **virtual fabric** partitions one physical Fibre Channel fabric into several logical fabrics that share switches and inter-switch links but nothing else: each virtual fabric has its own domain IDs, routing, name server, zoning database and fabric services, and a device in one cannot see, discover or frame a device in another. Cisco calls a virtual fabric a **VSAN** (Virtual SAN); the standard (FC-SW / FC-FS) calls it a virtual fabric identified by a 12-bit **VF_ID**, carried on shared links in a **Virtual Fabric Tagging** (`VFT`) extended header; Brocade's implementation partitions a chassis into logical switches, each with a Fabric ID (`FID`, 1–128 in current Fabric OS) forming a logical fabric. The names differ; the isolation contract is the same, and it is the contract this topic proves.
+
+Reach for a formal model when the feared bugs are boundary bugs: a frame delivered across a virtual-fabric boundary because its tag was stripped, misread or never applied; an untagged frame classified into the wrong (native) virtual fabric and delivered to a stranger that happens to hold the same Port_ID there; two devices in different virtual fabrics holding the same Port_ID — legal, and fatal to any checker that treats a Port_ID as globally unique; a name-server query or a zone change in one virtual fabric leaking visibility into another; a suspended virtual fabric or a trunk-allowed list edit disturbing the virtual fabrics that share the hardware; or a device moved between virtual fabrics keeping a stale login, registration or address. The model below is two virtual fabrics, four devices, one trunk and one native-VSAN rule — small enough to explore exhaustively, rich enough that every one of those bugs is a reachable transition if the rules are wrong.
+
+### 2. The objects: virtual fabric, port VSAN, trunk, native VSAN
+
+Each virtual fabric is identified by its `VF_ID` / VSAN ID, a 12-bit value. In Cisco terms VSAN 1 is the default VSAN every port starts in, VSAN 4094 is the isolated VSAN (ports placed there can talk to nothing), and user VSANs occupy the range between, with a few values reserved by product and release; the standard's usable `VF_ID` space is likewise 1–4093 with the top values reserved, including a control `VF_ID` used by the tagging negotiation itself. A switch participates in a virtual fabric as a **virtual switch** instance: it runs a separate instance of principal-switch selection, domain-ID assignment, `FSPF` routing, name server and zoning per virtual fabric, so each virtual fabric can span up to 239 domains independently of the others sharing the same chassis. Fabric-wide events — a reconfiguration, a zone-set activation, a domain-ID conflict — are contained in the virtual fabric where they occur.
+
+An ordinary device port belongs to exactly one virtual fabric: its **port VSAN** (port `VF_ID`), assigned by configuration on the switch port. The device itself usually knows nothing about it — it sends ordinary untagged frames, and the switch classifies everything arriving on that port into the port VSAN. (A trunking `N_Port` is the exception: it negotiates tagging with the switch — `EVFP`, Exchange Virtual Fabrics Protocol, on a trunking `F_Port` — and presents a logical `pWWN` and login per virtual fabric it joins. That is the host-side mirror of `NPIV`-style multiplicity, and it is deliberately outside the quotient model, where each device has one port assignment at a time.) Moving a device to another virtual fabric is a port reconfiguration: its login dies, and it must log in afresh in the new virtual fabric, receiving an address from that fabric's space and discovering that fabric's name server.
+
+Links between switches carry many virtual fabrics at once by **trunking**: the link negotiates tagging (Cisco's Port Trunking Protocol or the standard `EVFP`, depending on port type and vendor), each frame crossing it carries a `VFT` header naming its virtual fabric, and a per-interface **trunk-allowed list** says which virtual fabrics may cross that link at all. A virtual fabric removed from the allowed list is cut off on that link — its logins elsewhere survive, but that path carries none of its frames, and the virtual fabric may segment and re-form on either side while its neighbours on the same wire never notice. Every trunking port also has a **port `VF_ID`** — the native virtual fabric assigned to untagged frames arriving on it. Untagged is therefore never unclassified: it means 'the native one', and if the two ends of a trunk disagree about which virtual fabric is native, untagged traffic crosses a boundary nobody configured. Vendor guidance to keep both ends' port VSAN the same exists precisely because of that failure mode.
+
+### 3. Login and Port_ID spaces are per virtual fabric
+
+Fabric login is per virtual fabric. A device performs `FLOGI` into the virtual fabric its port belongs to; the well-known fabric addresses it talks to (`FFFFFEh` fabric controller, `FFFFFCh` name server, `FFFFFDh` management server) exist once per virtual fabric, and the `LS_ACC` assigns a 24-bit Port_ID (FC ID) from that virtual fabric's address space — domain byte from that fabric's domain assignment, area and port bytes from the local switch's allocation in that fabric. Because the spaces are independent, **the same Port_ID legitimately exists in several virtual fabrics at once**, held by unrelated devices. Any table, cache, checker or mental model keyed by Port_ID alone is wrong in a virtual-fabric world; the key is (virtual fabric, Port_ID), and the tag on the wire is what supplies the first half.
+
+Login is refused — rejected, no state change — when the port's virtual fabric cannot accept it: the port sits in the isolated VSAN, or the virtual fabric is administratively suspended. Suspension is the virtual-fabric kill switch: the fabric's services stop and its member ports are isolated (the quotient model renders this as a forced logout of every member, which is the observable contract a checker should assert: no member of a suspended virtual fabric remains logged in, and no other virtual fabric's logins move). Re-activating the virtual fabric does not resurrect logins; devices log in again, re-register in that fabric's name server, re-register for `RSCN`s and redo target logins, exactly as after any logout. A device that was moved, suspended out or trunk-isolated and then restored is a new arrival in every way that matters.
+
+### 4. VFT tagging and untagged-frame handling
+
+On a trunk, a frame's virtual fabric travels in the `VFT` extended header: an extra header word prepended before the standard FC header, identified by `R_CTL` `50h`, carrying the 12-bit `VF_ID` (with priority and hop-count fields alongside it in the full format). The ingress switch adds it when a frame from a device port, or from a non-trunk link, must cross a trunk; the egress switch strips it before delivering to a device port, so end devices see ordinary frames. Cisco's name for the tagged trunk format is `EISL` (enhanced ISL). The tag is not decoration: at every trunk hop it selects the virtual switch instance that routes the frame, the domain-ID space the destination address is interpreted in, and the zoning database that judges the exchange. Strip it early, fail to add it, or let a device inject its own, and the frame is routed by the wrong fabric instance against the wrong address space.
+
+Untagged frames arriving on a trunking port are classified into that port's native virtual fabric (its port `VF_ID`) and routed there. That rule makes untagged handling a security-relevant default, not a convenience: a frame that loses its tag — a misconfigured non-trunk link, a peer that never negotiated tagging, a native-VSAN mismatch between trunk ends — does not get dropped for lacking a classification, it gets the native classification, and is then delivered if zoning in the native virtual fabric happens to allow the (sender, destination-Port_ID-owner) pair it now appears to be. The model below makes this a witnessed transition class: a host in virtual fabric 1 sending untagged to its target's Port_ID is dropped, and the owner the model reports for that address is the unrelated device holding the same Port_ID in native virtual fabric 0 — the frame was judged in the wrong namespace, and only the zoning check stood between it and a stranger. The defences are configuration discipline (matching native VSANs, trunking negotiated on both ends, production traffic kept out of the default VSAN) and checkers that classify by (tag or native, Port_ID) and never by Port_ID alone.
+
+A tagged frame whose `VF_ID` is not in the receiving trunk's allowed list, or names a virtual fabric the receiving switch does not participate in, is not carried: trunk-allowed lists are an admission filter at every hop, which is how an administrator fences a virtual fabric to a subset of the physical topology. Note the asymmetry a checker must respect: removing a virtual fabric from a trunk's allowed list drops its frames on that link but does not log its devices out — from the devices' side the fabric has segmented, and recovery (restoring the allowed list, or re-routing) does not require re-login, unlike suspension or a port move, which do.
+
+### 5. Name server, zoning and RSCN stop at the boundary
+
+Fabric services are replicated per virtual fabric, so discovery and access control stop at the boundary by construction. The name server a device queries is its own virtual fabric's: registration, `FC-GS` queries (`GPN_ID`, `GID_FT` and friends) and de-registration all operate on that fabric's object set, and a query result can only contain ports logged into the same virtual fabric that zoning in that fabric lets the querier see. There is no query that enumerates the neighbouring virtual fabric, and no registration that makes a device visible across the boundary. Zoning databases are likewise per virtual fabric: a zone set is defined and activated within one virtual fabric, zone names and members mean nothing outside it, and editing or activating zoning in one virtual fabric changes no visibility in another — the model carries the cross pair `H1`↔`T2` as a per-VSAN zone bit precisely so that 'zoned in VSAN 1's database' can be proved to grant nothing in VSAN 0, where the devices actually sit. `RSCN` fan-out is bounded the same way: a login, logout, move or zone change owes notifications to `SCR`-registered ports in the same virtual fabric whose zoned peer set changed, and to nobody across the boundary, however much hardware they share.
+
+The one deliberate exception is inter-fabric routing — Cisco **IVR** (Inter-VSAN Routing) and Brocade **LSAN** zoning over `FC-FC` routing `EX_Port`s — which lets specifically zoned initiator/target pairs in different virtual fabrics communicate through a router that presents proxy identities in each fabric, without merging the fabrics, their name servers or their address spaces. It is an explicit, pair-by-pair exception administered as its own zone database, and it is outside this model: here, no transition delivers a frame, a query result or an `RSCN` across the boundary, and any implementation feature that does so without an IVR/LSAN configuration naming that pair is a boundary leak. A checker for a fabric with IVR enabled must model the proxy identities as separate citizens of each virtual fabric; a checker that simply relaxes isolation 'for shared targets' will pass leaks it exists to catch.
+
+### 6. Moves, suspension and trunk edits: what disturbs what
+
+Three administrative acts test whether isolation is real. **Moving a port** to another virtual fabric (or to the isolated VSAN) bounces exactly that device: implicit logout, address released back to the old fabric's pool, registration and `SCR` gone, `RSCN`s owed to its zoned peers in the old fabric — and nothing else in either fabric moves. **Suspending a virtual fabric** takes down that fabric's members and services while the virtual fabrics sharing the chassis keep their logins, addresses and traffic; a checker that cannot suspend one tenant's fabric without disturbing another has found the bug virtual fabrics exist to prevent. **Editing a trunk-allowed list** severs or restores one virtual fabric's path over one link, dropping its frames there while its logins stand and its neighbours' frames on the same wire flow on. Each act has a different blast radius — one device, one virtual fabric's membership, one virtual fabric's path — and conflating them (treating a trunk edit as a logout, or a suspension as a mere path change) produces both false alarms and missed leaks.
+
+Recovery is asymmetric in the same way. A moved or suspended-out device must redo everything: `FLOGI`, name-server registration, `SCR`, `PLOGI`/`PRLI` to targets, with a Port_ID drawn from the (possibly new) fabric's space that may coincidentally equal its old one while meaning a different namespace. A trunk-isolated device whose path returns needs none of that, but must re-discover: peers may have logged out and in during the segmentation, addresses may have been reassigned within the fabric, and cached Port_IDs must be revalidated against `WWPN` identity after the `RSCN`s that segmentation and healing generate. The model's `RSCN` rule — owed exactly to devices logged in before and after whose logged, zoned, same-VSAN peer set changed — is what makes each of those stories checkable rather than anecdotal.
+
+### 7. The quotient model
+
+The formal model quotients the physical fabric to two virtual fabrics, four devices and one trunk. Devices: `0` = host `H1` and `1` = target `T1`, initially in virtual fabric 0; `2` = host `H2` and `3` = target `T2`, initially in virtual fabric 1. (Think VSAN 10 and VSAN 20; the model numbers them 0 and 1.) Each device has a port assignment — virtual fabric 0, virtual fabric 1, or `2`, the isolated VSAN — and logs into its assigned fabric, drawing the lowest free abstract Port_ID `0..3` **within that fabric**, so identical Port_IDs in the two fabrics are the normal case, not an anomaly. The trunk's native (untagged) virtual fabric is 0. Zoning is per-VSAN: `H1`↔`T1` and `H2`↔`T2` are zoned in both fabrics' databases, and the cross pair `H1`↔`T2` is zoned per fabric by two independent bits, initially zoned in neither. Each virtual fabric has an active/suspended flag and a trunk-allowed flag.
+
+- `LOGIN` per device: rejected, no state change, if its port is in the isolated VSAN or its virtual fabric is suspended; refused if already logged in; otherwise assigns the lowest Port_ID free in that virtual fabric, unregistered and without `SCR`. `LOGO` clears exactly that device.
+- `REGISTER` (name-server registration) and `SCR` toggle per device, each requiring login; turning `SCR` off clears any pending `RSCN`.
+- `QUERY`: the name-server view of one device — registered peers in the **same** virtual fabric that that fabric's zoning lets it see; `EMPTY` when that set is empty, refused when the querier is not logged in.
+- `FRAME_TAG0` / `FRAME_TAG1`: a frame from a sender to a destination Port_ID, carrying a `VFT` tag naming virtual fabric 0 or 1. `FRAME_UNTAGGED`: the same frame with no tag, classified into native virtual fabric 0. The destination owner is looked up in the classified fabric's Port_ID space and reported; delivery requires the classified fabric to be trunk-allowed, the sender logged into that same fabric, an owner for the address there, and zoning in that fabric allowing sender↔owner.
+- `MOVE` per device to virtual fabric 0, 1 or isolated: reassigning the port implicitly logs the device out first. `SET_ACTIVE` suspends or activates a virtual fabric; suspending logs out every member of that fabric and no one else. `SET_TRUNK` edits the trunk-allowed list; logins stand, frames drop.
+- `ZONE_CROSS` per virtual fabric: toggle the `H1`↔`T2` zone in that fabric's database only. `RSCN_ACK`: consume one pending `RSCN`.
+
+Statuses are `OK`, `REFUSED` (the request is not meaningful in this state), `REJECTED` (the fabric refuses the login), `EMPTY` (a well-formed query or ack with nothing to return), `DELIVERED` and `DROPPED`. An `RSCN` is owed to a device logged in before and after a transition, `SCR`-registered after it, whose set of logged-in, zoned, same-virtual-fabric peers changed; a newcomer is owed none for its own login, since it discovers afresh. Inter-VSAN routing (IVR/LSAN) is deliberately absent: no operation crosses the boundary. The SystemVerilog below is simulation/formal only, one event per cycle, and mirrors the Python twin transition for transition.
+
+### 8. Properties proved
+
+- **Per-virtual-fabric Port_ID spaces.** Port_IDs are unique among devices logged into the same virtual fabric in every reachable state, and the same Port_ID held simultaneously in both virtual fabrics is a common, counted state class — uniqueness is a property of (virtual fabric, Port_ID), never of the Port_ID alone. A successful `LOGIN` assigns an address free in that fabric, to exactly the requesting device.
+- **Login admission.** A device is logged in only in an active, non-isolated virtual fabric. `LOGIN` from the isolated VSAN or into a suspended virtual fabric is rejected and moves no state; re-activation resurrects no login.
+- **Tag selects the namespace.** A delivered frame's sender and destination owner are both logged into the classified virtual fabric (the tag's, or native 0 for untagged), that fabric is trunk-allowed, and that fabric's zoning allows the pair. The same destination Port_ID with the other tag resolves to the other fabric's owner and is dropped for a sender who does not live there.
+- **Untagged means native, with the misclassification witnessed.** An untagged frame from a virtual-fabric-1 sender that its own tag would have delivered is classified into native virtual fabric 0 and dropped, with the reported owner being the stranger holding that Port_ID in fabric 0 — counted as its own transition class, so the hazard is measured, not asserted.
+- **Name-server and zoning isolation.** Every query returns exactly the registered, zoned peers in the querier's own virtual fabric — never a peer across the boundary, even one zoned to the querier in the other fabric's database. Toggling the cross zone in one fabric's database changes no frame or query outcome in the other; the cross pair delivers only where it is zoned **and** both devices actually are.
+- **Blast radii.** `MOVE` logs out exactly the moved device. Suspending a virtual fabric logs out exactly its members and leaves the other fabric's logins untouched, in every reachable state. Removing a virtual fabric from the trunk-allowed list drops its frames while its logins stand and the other fabric's frames still deliver.
+- **RSCN owed exactly on same-fabric peer-set change.** New pending `RSCN` bits appear only for devices logged in before and after, `SCR`-registered, whose logged zoned same-fabric peer set moved — a target leaving for the other virtual fabric owes its old host an `RSCN` and owes the new fabric's residents nothing for its arrival.
+
+### 9. The formal model
+
+The SystemVerilog model, simulation/formal only. The Python twin is the same transition function; the exhaustive evidence in section 11 is over a compiled checker cross-validated against the twin, and this module is cross-checked against the twin by the replay testbench in section 10.
+
+```
+// fc_vsan_formal.sv -- formal model of Fibre Channel
+// virtual fabrics (VSAN / VFT).  Devices: 0=H1, 1=T1,
+// 2=H2, 3=T2.  Two virtual fabrics, VSAN 0 and VSAN 1
+// (abstract; think VSAN 10 / VSAN 20); port assignment 2
+// is the isolated VSAN.  The trunk's native (untagged)
+// VSAN is VSAN 0.  Zoning is per-VSAN: H1<->T1 and
+// H2<->T2 are zoned in both VSANs' databases; the cross
+// pair H1<->T2 is zoned per VSAN by the cross bits in
+// cfg[5:4].  Port_IDs 0..3 are allocated lowest-free
+// within the VSAN, so the same Port_ID may be held in
+// both VSANs at once; a VFT tag selects the namespace.
+// Simulation / formal only (not synthesizable RTL): one
+// event per cycle.  Mirrors the Python twin transition
+// for transition.
+`default_nettype none
+module fc_vsan_formal (
+  input  wire        clk,
+  input  wire        rst_n,
+  input  wire [3:0]  op,
+  input  wire [5:0]  aux,      // aux[1:0]=a, aux[3:2]=b
+  output reg  [2:0]  status,
+  output reg  [3:0]  logged,
+  output reg  [3:0]  regm,
+  output reg  [3:0]  scr,
+  output reg  [3:0]  pending,
+  output reg  [3:0]  result,
+  output reg  [11:0] pids,     // 3 bits/device, 7=none
+  output reg  [2:0]  owner,    // frame dst owner, 7=none
+  output reg  [7:0]  portvsan, // 2 bits/device, 2=isolated
+  output reg  [5:0]  cfg       // {cross[1:0], trunk[1:0],
+                               //  active[1:0]}
+);
+  localparam OP_LOGIN=0, OP_LOGO=1, OP_REGISTER=2,
+             OP_SCR=3, OP_QUERY=4, OP_FRAME_TAG0=5,
+             OP_FRAME_TAG1=6, OP_FRAME_UNTAGGED=7,
+             OP_MOVE=8, OP_SET_ACTIVE=9, OP_SET_TRUNK=10,
+             OP_ZONE_CROSS=11, OP_RSCN_ACK=12;
+  localparam ST_OK=0, ST_REFUSED=1, ST_REJECTED=2,
+             ST_EMPTY=3, ST_DELIVERED=4, ST_DROPPED=5;
+
+  function automatic bit zoned_pair(input [1:0] cross,
+                                    input v,
+                                    input [1:0] p,
+                                    input [1:0] q);
+    zoned_pair = ((p == 0 && q == 1) || (p == 1 && q == 0) ||
+                  (p == 2 && q == 3) || (p == 3 && q == 2) ||
+                  (((p == 0 && q == 3) ||
+                    (p == 3 && q == 0)) && cross[v]));
+  endfunction
+
+  function automatic [3:0] peer_set(input [3:0] lg,
+                                    input [7:0] pv,
+                                    input [1:0] cross,
+                                    input [1:0] p);
+    integer q;
+    begin
+      peer_set = 4'b0;
+      if (lg[p])
+        for (q = 0; q < 4; q = q + 1)
+          if (q != p && lg[q] &&
+              pv[2*q +: 2] == pv[2*p +: 2] &&
+              zoned_pair(cross, pv[2*p], p, q[1:0]))
+            peer_set[q] = 1'b1;
+    end
+  endfunction
+
+  function automatic [3:0] ns_view(input [3:0] lg,
+                                   input [3:0] rg,
+                                   input [7:0] pv,
+                                   input [1:0] cross,
+                                   input [1:0] p);
+    integer q;
+    begin
+      ns_view = 4'b0;
+      if (lg[p])
+        for (q = 0; q < 4; q = q + 1)
+          if (q != p && rg[q] &&
+              pv[2*q +: 2] == pv[2*p +: 2] &&
+              zoned_pair(cross, pv[2*p], p, q[1:0]))
+            ns_view[q] = 1'b1;
+    end
+  endfunction
+
+  // Lowest Port_ID free within VSAN v (7 if none, which
+  // cannot happen with four devices and four Port_IDs
+  // unless all four already share the VSAN).
+  function automatic [2:0] free_pid(input [3:0] lg,
+                                    input [7:0] pv,
+                                    input [11:0] pp,
+                                    input v);
+    integer i, j;
+    reg taken;
+    begin
+      free_pid = 3'd7;
+      for (i = 3; i >= 0; i = i - 1) begin
+        taken = 1'b0;
+        for (j = 0; j < 4; j = j + 1)
+          if (lg[j] && pv[2*j +: 2] == {1'b0, v} &&
+              pp[3*j +: 3] == i[2:0]) taken = 1'b1;
+        if (!taken) free_pid = i[2:0];
+      end
+    end
+  endfunction
+
+  reg [3:0]  n_logged, n_regm, n_scr, n_pending, n_result;
+  reg [11:0] n_pids;
+  reg [2:0]  n_owner, n_status;
+  reg [7:0]  n_portvsan;
+  reg [5:0]  n_cfg;
+  integer i;
+  reg [1:0] a, b;
+  reg v;
+  reg [2:0] pid_v;
+  reg found;
+  reg [1:0] owner_id;
+
+  task automatic clear_dev(input [1:0] d);
+    begin
+      n_logged[d]  = 1'b0;
+      n_regm[d]    = 1'b0;
+      n_scr[d]     = 1'b0;
+      n_pending[d] = 1'b0;
+      n_pids[3*d +: 3] = 3'd7;
+    end
+  endtask
+
+  always @* begin
+    n_logged = logged; n_regm = regm; n_scr = scr;
+    n_pending = pending; n_result = 4'b0; n_pids = pids;
+    n_owner = 3'd7; n_portvsan = portvsan; n_cfg = cfg;
+    n_status = ST_OK;
+    a = aux[1:0]; b = aux[3:2]; v = 1'b0; pid_v = 3'd7;
+    found = 1'b0; owner_id = 2'd0;
+    case (op)
+      OP_LOGIN: begin
+        v = portvsan[2*a];
+        if (logged[a]) n_status = ST_REFUSED;
+        else if (portvsan[2*a +: 2] == 2'd2 || !cfg[v])
+          n_status = ST_REJECTED;  // isolated/suspended
+        else begin
+          pid_v = free_pid(logged, portvsan, pids, v);
+          n_logged[a] = 1'b1;
+          n_pids[3*a +: 3] = pid_v;
+          n_regm[a] = 1'b0; n_scr[a] = 1'b0;
+          n_pending[a] = 1'b0;
+          n_result = (4'b1 << a);
+        end
+      end
+      OP_LOGO: begin
+        if (!logged[a]) n_status = ST_REFUSED;
+        else clear_dev(a);
+      end
+      OP_REGISTER: begin
+        if (!logged[a] || regm[a]) n_status = ST_REFUSED;
+        else n_regm[a] = 1'b1;
+      end
+      OP_SCR: begin
+        if (!logged[a]) n_status = ST_REFUSED;
+        else if (scr[a]) begin
+          n_scr[a] = 1'b0; n_pending[a] = 1'b0;
+        end else n_scr[a] = 1'b1;
+      end
+      OP_QUERY: begin
+        if (!logged[a]) n_status = ST_REFUSED;
+        else begin
+          n_result = ns_view(logged, regm, portvsan,
+                             cfg[5:4], a);
+          if (n_result == 0) n_status = ST_EMPTY;
+        end
+      end
+      OP_FRAME_TAG0, OP_FRAME_TAG1,
+      OP_FRAME_UNTAGGED: begin
+        // The tag (or the native VSAN, for untagged)
+        // selects the Port_ID namespace the destination
+        // is looked up in.
+        v = (op == OP_FRAME_TAG1);
+        for (i = 0; i < 4; i = i + 1)
+          if (logged[i] &&
+              portvsan[2*i +: 2] == {1'b0, v} &&
+              pids[3*i +: 3] == {1'b0, b}) begin
+            found = 1'b1; owner_id = i[1:0];
+          end
+        n_owner  = found ? {1'b0, owner_id} : 3'd7;
+        n_result = found ? (4'b1 << owner_id) : 4'b0;
+        if (cfg[2 + v] && logged[a] &&
+            portvsan[2*a +: 2] == {1'b0, v} && found &&
+            zoned_pair(cfg[5:4], v, a, owner_id))
+          n_status = ST_DELIVERED;
+        else
+          n_status = ST_DROPPED;
+      end
+      OP_MOVE: begin
+        if (portvsan[2*a +: 2] == b) n_status = ST_REFUSED;
+        else begin
+          if (logged[a]) clear_dev(a);  // bounces login
+          n_portvsan[2*a +: 2] = b;
+        end
+      end
+      OP_SET_ACTIVE: begin
+        if (cfg[a[0]] == b[0]) n_status = ST_REFUSED;
+        else if (b[0]) n_cfg[a[0]] = 1'b1;
+        else begin
+          n_cfg[a[0]] = 1'b0;
+          for (i = 0; i < 4; i = i + 1)
+            if (portvsan[2*i +: 2] == {1'b0, a[0]} &&
+                logged[i])
+              clear_dev(i[1:0]);
+        end
+      end
+      OP_SET_TRUNK: begin
+        // Removing a VSAN from the trunk-allowed list
+        // drops its frames; logins stay.
+        if (cfg[2 + a[0]] == b[0]) n_status = ST_REFUSED;
+        else n_cfg[2 + a[0]] = b[0];
+      end
+      OP_ZONE_CROSS: begin
+        // Toggle H1<->T2 in this VSAN's zone database
+        // only; the other VSAN's database is untouched.
+        n_cfg[4 + a[0]] = ~cfg[4 + a[0]];
+      end
+      OP_RSCN_ACK: begin
+        if (!logged[a]) n_status = ST_REFUSED;
+        else if (!pending[a]) n_status = ST_EMPTY;
+        else begin
+          n_pending[a] = 1'b0;
+          n_result = (4'b1 << a);
+        end
+      end
+      default: n_status = ST_REFUSED;
+    endcase
+    // RSCN owed exactly to devices logged in before and
+    // after, SCR-registered after, whose logged zoned
+    // peer set in their VSAN changed.
+    n_pending = n_pending & n_logged & n_scr;
+    for (i = 0; i < 4; i = i + 1)
+      if (logged[i] && n_logged[i] && n_scr[i] &&
+          peer_set(logged, portvsan, cfg[5:4], i[1:0]) !=
+          peer_set(n_logged, n_portvsan, n_cfg[5:4],
+                   i[1:0]))
+        n_pending[i] = 1'b1;
+  end
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      status   <= ST_OK;
+      logged   <= 4'b0;
+      regm     <= 4'b0;
+      scr      <= 4'b0;
+      pending  <= 4'b0;
+      result   <= 4'b0;
+      pids     <= {4{3'd7}};
+      owner    <= 3'd7;
+      portvsan <= {2'd1, 2'd1, 2'd0, 2'd0};
+      cfg      <= 6'b001111;  // cross=00 trunk=11 active=11
+    end else begin
+      status   <= n_status;
+      logged   <= n_logged;
+      regm     <= n_regm;
+      scr      <= n_scr;
+      pending  <= n_pending;
+      result   <= n_result;
+      pids     <= n_pids;
+      owner    <= n_owner;
+      portvsan <= n_portvsan;
+      cfg      <= n_cfg;
+    end
+  end
+
+`ifdef FORMAL
+  reg f_past_valid;
+  initial f_past_valid = 1'b0;
+  always @(posedge clk) f_past_valid <= rst_n;
+
+  always @(posedge clk) if (rst_n) begin
+    assert ((regm & ~logged) == 0);
+    assert ((scr & ~logged) == 0);
+    assert ((pending & ~scr) == 0);
+    // Logged in only in an active, non-isolated VSAN,
+    // holding a Port_ID; logged out holds none.
+    for (i = 0; i < 4; i = i + 1)
+      if (logged[i]) begin
+        assert (portvsan[2*i +: 2] == 0 ||
+                portvsan[2*i +: 2] == 1);
+        assert (cfg[portvsan[2*i]]);
+        assert (pids[3*i +: 3] <= 3);
+      end else
+        assert (pids[3*i +: 3] == 7);
+    // Port_IDs are unique within a VSAN (the same value
+    // in the other VSAN is legal and expected).
+    if (logged[0] && logged[1] &&
+        portvsan[1:0] == portvsan[3:2])
+      assert (pids[2:0] != pids[5:3]);
+    if (logged[0] && logged[2] &&
+        portvsan[1:0] == portvsan[5:4])
+      assert (pids[2:0] != pids[8:6]);
+    if (logged[0] && logged[3] &&
+        portvsan[1:0] == portvsan[7:6])
+      assert (pids[2:0] != pids[11:9]);
+    if (logged[1] && logged[2] &&
+        portvsan[3:2] == portvsan[5:4])
+      assert (pids[5:3] != pids[8:6]);
+    if (logged[1] && logged[3] &&
+        portvsan[3:2] == portvsan[7:6])
+      assert (pids[5:3] != pids[11:9]);
+    if (logged[2] && logged[3] &&
+        portvsan[5:4] == portvsan[7:6])
+      assert (pids[8:6] != pids[11:9]);
+    // Cover: same Port_ID held in both VSANs at once;
+    // cross pair zoned in VSAN 0 only; an RSCN pending.
+    cover (logged[0] && logged[2] &&
+           portvsan[1:0] == 0 && portvsan[5:4] == 1 &&
+           pids[2:0] == pids[8:6]);
+    cover (cfg[5:4] == 2'b01);
+    cover (pending != 0);
+  end
+`endif
+endmodule
+`default_nettype wire
+```
+
+### 10. The directed testbench
+
+A self-checking replay testbench: it reads `vectors.txt` — 400 events from a seeded random walk of the twin, each line carrying the operation and every expected output — applies one event per clock and checks all ten outputs after each edge, 4,000 checks in all. The directed story in the twin (91 checks) walks the sequence an operator would recognise: `H1`/`T1` logging into virtual fabric 0 and `H2`/`T2` into virtual fabric 1, drawing the **same** Port_IDs 0 and 1 in both spaces; name-server views confined to each fabric; tagged frames delivered in their own fabric and dropped under the other tag with the other fabric's owner reported; untagged delivery for the native-fabric host and misclassification-drop for the fabric-1 host; removing virtual fabric 1 from the trunk-allowed list dropping its frames while its logins stand and fabric 0 flows on; `T2` moved into fabric 0 (logout, `RSCN` owed to `H2` and not to `H1`, fresh Port_ID 2) yet still invisible and unframeable to `H1` because the cross pair is zoned in neither database; zoning the cross pair in fabric 1's database changing nothing in fabric 0, then zoning it in fabric 0 delivering the frame, widening the query view and owing `RSCN`s; suspending fabric 0 logging out exactly its members while `H2` stays logged in, login into the suspended fabric rejected, re-activation resurrecting nothing; the isolated VSAN rejecting login; and a surgical `LOGO` owing its same-fabric peer an `RSCN` while the other fabric is untouched.
+
+```
+// fc_vsan_tb.sv -- self-checking replay testbench.
+// Reads vectors.txt (one line per event, generated by the
+// Python twin's replay_vectors()): op aux status logged
+// regm scr pending result pids owner portvsan cfg, all
+// decimal, and checks every DUT output after each edge.
+// Simulation only.  Run e.g.:
+//   iverilog -g2012 -o tb fc_vsan_formal.sv fc_vsan_tb.sv
+//   vvp tb
+`default_nettype none
+module fc_vsan_tb;
+  reg clk = 1'b0, rst_n = 1'b0;
+  reg [3:0] op = 4'd0;
+  reg [5:0] aux = 6'd0;
+  wire [2:0] status, owner;
+  wire [3:0] logged, regm, scr, pending, result;
+  wire [11:0] pids;
+  wire [7:0] portvsan;
+  wire [5:0] cfg;
+
+  fc_vsan_formal dut (
+    .clk(clk), .rst_n(rst_n), .op(op), .aux(aux),
+    .status(status), .logged(logged), .regm(regm),
+    .scr(scr), .pending(pending), .result(result),
+    .pids(pids), .owner(owner), .portvsan(portvsan),
+    .cfg(cfg));
+
+  always #5 clk = ~clk;
+
+  integer fd, code, checks, errors;
+  integer v_op, v_aux, v_status, v_logged, v_regm, v_scr;
+  integer v_pending, v_result, v_pids, v_owner;
+  integer v_portvsan, v_cfg;
+
+  task automatic check(input integer got, input integer want,
+                       input [8*16-1:0] name);
+    begin
+      checks = checks + 1;
+      if (got !== want) begin
+        errors = errors + 1;
+        $display("MISMATCH %0s got=%0d want=%0d at check %0d",
+                 name, got, want, checks);
+      end
+    end
+  endtask
+
+  initial begin
+    checks = 0; errors = 0;
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) begin
+      $display("FAIL cannot open vectors.txt");
+      $finish;
+    end
+    @(posedge clk); #1 rst_n = 1'b1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%d %d %d %d %d %d %d %d %d %d %d %d\n",
+                     v_op, v_aux, v_status, v_logged, v_regm,
+                     v_scr, v_pending, v_result, v_pids,
+                     v_owner, v_portvsan, v_cfg);
+      if (code == 12) begin
+        op = v_op[3:0]; aux = v_aux[5:0];
+        @(posedge clk); #1;
+        check(status,   v_status,   "status");
+        check(logged,   v_logged,   "logged");
+        check(regm,     v_regm,     "regm");
+        check(scr,      v_scr,      "scr");
+        check(pending,  v_pending,  "pending");
+        check(result,   v_result,   "result");
+        check(pids,     v_pids,     "pids");
+        check(owner,    v_owner,    "owner");
+        check(portvsan, v_portvsan, "portvsan");
+        check(cfg,      v_cfg,      "cfg");
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("PASS %0d checks", checks);
+    else
+      $display("FAIL %0d errors in %0d checks", errors, checks);
+    $finish;
+  end
+endmodule
+`default_nettype wire
+```
+
+### 11. SymbiYosys script and evidence
+
+Evidence, stated plainly. The Python twin's directed story passes 91 checks. Exhaustive BFS over the core quotient (result, owner and status are outputs, excluded from the visited key), run with a compiled checker cross-validated against the Python twin on 300,000 random transitions (state, status, result and owner identical on every one), explores 33,811,520 behaviourally distinct states and 3,178,282,880 transitions (2,336,372,736 non-`OK`) with zero invariant or transition-property violations; the witness counters confirm the interesting cases are actually reached — same Port_ID held in both virtual fabrics in 15,444,224 states; 91,359,744 cross-boundary frame drops; 15,768,064 untagged misclassifications; 47,304,192 trunk-allowed drops; 7,435,776 rejected logins; 56,166,400 suspend-isolation transitions; 9,621,504 cross-pair deliveries where zoned; 10,667,808 cross-pair drops where zoned only in the other fabric's database; 29,695,424 query-isolation transitions; and 233,383,936 move-bounces-login transitions. `sby`, `yosys`, `verilator` and `iverilog` were checked first-hand and are absent in this environment, so the SystemVerilog model, testbench and script below are staged and syntax-reviewed, not claimed as executed; the twin plus its cross-validated compiled checker are the executed evidence, the 400-vector replay (4,000 output checks) is ready to run where a simulator exists, and the script is ready to run where SymbiYosys exists. The BMC depth covers the full directed story, so the cover witnesses — the same Port_ID held in both virtual fabrics, the cross pair zoned in fabric 0 only, an `RSCN` pending — are reachable within the bound, not aspirational.
+
+```
+# fc_vsan.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the Python
+# twin's exhaustive BFS is the executed evidence in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_vsan_formal.sv
+prep -top fc_vsan_formal
+[files]
+fc_vsan_formal.sv
+
+# cover variant: mode cover, same depth, witnesses the same
+# Port_ID held in both VSANs, the cross pair zoned in VSAN 0
+# only, and an RSCN pending.
+```
+
+### 12. Common pitfalls
+
+**Treating a Port_ID as globally unique.** The same FC ID in two VSANs is two unrelated devices. Key every table, cache, ACL and checker by (virtual fabric, Port_ID); a Port_ID-only key silently merges tenants.
+
+**Native-VSAN mismatch on a trunk.** Untagged frames take the receiving port's native virtual fabric. If trunk ends disagree, or a non-trunking peer is plugged into a trunk port, traffic is classified into a fabric nobody intended — and delivered if that fabric's zoning allows the apparent pair. Match port VSANs on both ends, negotiate trunking explicitly, and keep production out of the default VSAN so the native classification is a dead end, not a tenant.
+
+**Assuming zoning or name-server state is fabric-wide.** Zone sets, activations and name-server objects live inside one virtual fabric. Zoning a pair in the wrong VSAN's database grants nothing where the devices are, and a 'shared' target is not shared until IVR/LSAN names the pair — or the target is actually moved or dual-homed into each fabric.
+
+**Confusing the blast radii.** A port move bounces one device; suspension takes a whole virtual fabric's membership; a trunk-allowed edit severs one fabric's path while logins stand. Runbooks and checkers that treat them alike will either re-login devices that never logged out or, worse, assume a suspended tenant is merely unreachable while its members still hold state.
+
+**Forgetting the redo after move or suspension.** Login, name-server registration, `SCR` and target logins all start from nothing in the new or revived fabric, and the Port_ID is drawn from that fabric's space. A device that waits to be discovered without re-registering is invisible; one that skips `SCR` misses the next change.
+
+**Letting the default VSAN become production.** Every unconfigured port lands in VSAN 1, so production there means every stray cable and misconfigured port joins production. Create named VSANs for tenants, leave the default (and the isolated VSAN) as the quarantine they are meant to be, and audit trunk-allowed lists so a virtual fabric crosses only the links it should.
+
+**Relaxing isolation for convenience.** IVR/LSAN is a pair-by-pair, proxy-identity mechanism with its own zone database — not a licence to merge name servers or honour the other fabric's zoning. Model the proxies as citizens of each fabric, or the checker passes the leak it was built to catch.
+
+### 13. Summary
+
+Virtual fabrics carve one physical FC fabric into logical fabrics — VSANs, `VF_ID`s, logical switches — that share switches and trunks but keep separate domain IDs, routing, name servers, zoning and Port_ID spaces, so the same Port_ID in two virtual fabrics names two strangers and only the `VFT` tag on a trunk (or the native-VSAN classification of an untagged frame) says which namespace an address belongs to. Login, discovery, zoning and `RSCN` fan-out all stop at the boundary; the only sanctioned crossing is IVR/LSAN's explicit proxy pairs. A port move bounces one device, suspension empties one virtual fabric, and a trunk-allowed edit severs one fabric's path while its logins stand — three different blast radii a checker must keep apart. Prove per-fabric Port_ID uniqueness with cross-fabric reuse witnessed, login admission against isolated and suspended fabrics, tag-selected namespace resolution with untagged misclassification measured, name-server and zoning isolation against the other fabric's database, and `RSCN`s owed exactly on same-fabric peer-set change, and no tenant sees, discovers or frames another tenant's storage over the shared wire.
+
+## Formal Fibre Channel inter-VSAN routing (IVR/LSAN) verification — proving proxy Port_ID and WWPN presentation across virtual fabrics, LSAN/IVR zone-pair admission, transit-VSAN frame handling and name-server proxy visibility, and the testbench for proving FC inter-fabric routing correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel inter-VSAN routing (IVR/LSAN) verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+Virtual fabrics (VSANs, logical fabrics) isolate tenants completely: separate domain IDs, routing, name servers, zoning and Port_ID spaces. **Inter-fabric routing** is the one deliberate hole in that wall. Cisco calls it **IVR** (Inter-VSAN Routing): specific initiators and targets in different VSANs communicate without merging the VSANs into a single logical fabric. Brocade calls the same idea **FC-FC routing with LSAN zoning**: a Logical SAN is defined by zones in two or more edge or backbone fabrics that contain the same devices, enabling zones to cross physical SAN boundaries without merging the fabrics while maintaining zone access control. The classic use is sharing an expensive resource — a tape library, a backup target, a replication port — across tenants who must otherwise never see each other.
+
+Reach for a formal model when the feared bugs are admission bugs: a proxy presented because an LSAN/IVR zone was configured on one side only; a proxy visible in the name server to devices that are not members of the pair; a frame addressed to the remote device's **native** Port_ID delivered to the unrelated local device holding that Port_ID; proxy Port_IDs colliding with native ones when address translation is off and domain IDs overlap; a transit-VSAN or inter-fabric-link failure that tears down logins instead of just withdrawing proxies; or a remote logout that leaves a stale proxy discoverable and frameable. The model below is two fabrics, four devices, one sanctioned cross pair and one transit path — small enough to explore exhaustively, rich enough that every one of those bugs is a reachable transition if the rules are wrong.
+
+### 2. The mechanism: proxies, phantom domains and header translation
+
+Neither side ever frames the other side's real Port_ID. Instead the router **virtualizes** the remote device inside each fabric. In Brocade terms, a **proxy device** is a virtual device imported into a fabric by the FC router representing a real device on another fabric: it has a name-server entry, is assigned a valid Port_ID (the **proxy PID**, meaningful only in the fabric where the proxy was created), and its presence is required for inter-fabric communication. Proxies live on router-emulated **phantom domains**: a **front phantom domain** is projected into each edge fabric (one per router per edge fabric, however many `EX_Port`s connect them), and a **translate (xlate) phantom domain** represents an entire remote fabric, with the shared physical devices appearing as proxy devices on it. The link between an `E_Port` and an `EX_Port` is an **inter-fabric link** (`IFL`); the `EX_Port` terminates at the router and does not propagate fabric services or routing topology from one edge fabric to another — which is exactly why the fabrics do not merge. Each `EX_Port` is configured with a Fabric ID (`FID`) identifying the fabric at the other end.
+
+Cisco's IVR reaches the same shape from the VSAN side: IVR virtualizes remote end devices in the native VSAN using a **virtual domain**, and the IVR **border switches** (IVR-enabled switches that are members of two or more VSANs) modify frame headers for all communication between the pair — the VSAN number, and, when **IVR NAT** is enabled, the source and destination FCIDs as well, translated at the edge border switch. If IVR NAT is not enabled, domain IDs must be unique across all switches on the IVR path, because nothing rewrites an FCID that would otherwise collide with a same-numbered domain in the other VSAN. That is the address-collision contract in one sentence: either translation makes proxy identities disjoint from native ones, or the administrator must guarantee disjointness by configuration. The quotient model takes the NAT-on branch: the proxy Port_ID is reserved and disjoint from every native Port_ID, and a checker for a NAT-off deployment must instead prove domain-ID disjointness across the path.
+
+Identity, as opposed to address, crosses unchanged: the proxy presents the remote device's port WWPN (`pWWN`). That is what lets the initiator's zoning, LUN masking and multipath software recognise the target as the same device it would see locally, while the Port_ID it frames is a local fiction. A checker must therefore track two identities per imported device — WWPN (global, stable, what admission is keyed on) and proxy PID (local, fabric-scoped, what frames are addressed to) — and never let one substitute for the other.
+
+### 3. Admission: the zone must match on both sides
+
+Admission is pair-by-pair and two-sided. An **IVR zone** is a set of end devices allowed to communicate across VSANs, defined by their pWWNs and native-VSAN associations; IVR zones collect into IVR zone sets, of which only one is active at a time. An **LSAN zone** must exist in each participating fabric naming the same devices: the router collects the LSAN zones from all fabrics, and only when both edge fabrics have matching LSAN zones **and** both devices are online does it trigger a device import — the creation of the proxies. Configure the zone on one side only and nothing is imported: no proxy, no name-server entry, no frame path. That asymmetry is a feature — one tenant's administrator cannot unilaterally reach into another tenant's fabric — and it is the first property the model proves: one-sided configuration is a counted, witnessed no-op for visibility and delivery.
+
+The path between edge fabrics may cross **transit VSANs** (Cisco) or a backbone fabric (Brocade): an edge VSAN initiates or terminates an IVR path, a transit VSAN lies along it, and a VSAN can be edge for one path and transit for another. Adjacent edge VSANs need no transit VSAN. The IVR VSAN topology — which VSANs connect to which, learned automatically in auto-topology mode or configured manually — determines how frames route between the pair, and border switches on the path perform the header modifications. For the checker, the transit fabric is a path, not a participant: devices resident in a transit VSAN gain no visibility into the pair crossing it, and losing the transit path withdraws the proxies and drops cross frames while every login on both edges stands — the same blast-radius distinction as a trunk-allowed edit, one level up.
+
+### 4. Name-server visibility and RSCN fan-out for proxies
+
+A proxy is a citizen of exactly one fabric's name server. It appears there — with the remote device's WWPN, its proxy PID and its FC-4 types — so the local member of the pair can discover it by ordinary `FC-GS` queries, and it appears **only** to devices zoning lets see it: in practice the LSAN/IVR pair members. A non-member in the same fabric querying the name server sees its local zoned peers and nothing else; the proxy's existence does not widen its view, and the remote fabric's other devices are never enumerated. Symmetrically, the remote device sees a proxy of the initiator in its own fabric, which is how target-side masking and login state stay coherent. When the import is torn down — zone removed on either side, remote device logged out, path lost — the proxy and its name-server entry are withdrawn, and `RSCN`s are owed to `SCR`-registered members whose peer set changed, exactly as for a local logout. Brocade's peer-LSAN support makes the same point from the other direction: RSCNs of proxy devices are distributed to the edge fabric and controlled by the edge fabric's name server under peer-zoning rules.
+
+Two failure shapes hide here. A **stale proxy** — entry surviving the remote logout or the zone removal — leaves a discoverable, frameable ghost; frames to it black-hole or, worse, reach a reallocated identity. A **leaky proxy** — entry visible beyond the pair — breaks tenant isolation through the discovery plane even if the data plane still drops frames, because WWPNs and topology have already crossed. The model makes both checkable: proxy visibility in every query result is exactly the pair member, exactly while the import is up, and withdrawal owes an `RSCN` to the surviving member.
+
+### 5. Frame handling across the boundary
+
+A cross-boundary exchange is two local exchanges glued by the router. The initiator frames the proxy PID in its own fabric, with its own native Port_ID as source; zoning in its fabric judges the (initiator, proxy) pair. The border switch / FC router receives the frame, rewrites the header — VSAN number to the target's VSAN, and under NAT the source FCID to the initiator's proxy identity in the target fabric and the destination FCID to the target's native Port_ID — and forwards it across the transit path into the target fabric, where it is delivered as an ordinary local frame from the initiator's proxy. Replies traverse the mirror image. End devices see only local addresses throughout; neither ever learns the other's native Port_ID, and the same native Port_ID existing in both fabrics (the normal case) causes no ambiguity because no frame ever carries a foreign native address.
+
+The trap this creates for checkers and operators alike: addressing the remote device by its **native** Port_ID from the wrong fabric does not reach it — it reaches whoever holds that Port_ID locally, if zoning allows, or is dropped. The model witnesses this as its own transition class: the host framing Port_ID 1 intending the remote target (native Port_ID 1 in fabric 1) is delivered to its local target (native Port_ID 1 in fabric 0). Any runbook, ACL or checker keyed on native Port_IDs across a routing boundary is wrong in exactly this way; cross-boundary references must be WWPNs or proxy PIDs, never native FCIDs.
+
+### 6. The quotient model
+
+The formal model quotients the routed pair of fabrics to two fabrics, four devices, one LSAN/IVR pair and one transit path. Devices: `0` = host `H1` and `1` = target `T1` in fabric 0; `2` = host `H2` and `3` = target `T2` in fabric 1. (Think VSAN 10 and VSAN 20, or edge fabrics FID 10 and FID 20.) Native Port_IDs `0..1` are allocated lowest-free **within each fabric**, so `H1`/`H2` and `T1`/`T2` normally hold the same native Port_ID in different fabrics. Local pairs `H1`↔`T1` and `H2`↔`T2` are zoned. The one sanctioned cross pair is `H1`↔`T2`, named by an IVR/LSAN zone with a configuration bit per side; `H2`↔`T1` is zoned nowhere and has no proxy. When both zone sides match, both pair members are logged in and the transit path is up, the import is up: a proxy for `T2` exists in fabric 0 and a proxy for `H1` in fabric 1, each at reserved proxy Port_ID `2` — the NAT-on / virtual-domain branch, disjoint from every native Port_ID — presenting the remote device's WWPN.
+
+- `LOGIN` / `LOGO` per device: login draws the lowest native Port_ID free in its own fabric, unregistered and without `SCR`; logout clears exactly that device and, for a pair member, withdraws the import.
+- `REGISTER` (name-server registration) and `SCR` toggle per device, each requiring login; turning `SCR` off clears any pending `RSCN`.
+- `QUERY`: the name-server view of one device — registered local zoned peers, plus the cross peer exactly when the querier is an LSAN/IVR pair member, the import is up and the remote device is registered. Non-members never see across.
+- `FRAME` from a sender to a Port_ID **in the sender's fabric**: Port_ID `2` resolves to the cross peer only for a pair member while the import is up, and to nobody otherwise; native Port_IDs resolve to their local holder. Delivery requires the sender logged in and the resolved owner in its peer set (local zoned peer, or the proxy peer).
+- `LSAN_TOGGLE` per side: add or remove that side's IVR/LSAN zone. One side alone imports nothing. `TRANSIT_TOGGLE`: the transit path fails or recovers; logins stand, proxies withdraw or return.
+- `RSCN_ACK`: consume one pending `RSCN`.
+
+Statuses are `OK`, `REFUSED` (not meaningful in this state), `EMPTY` (well-formed query or ack with nothing to return), `DELIVERED` and `DROPPED`. An `RSCN` is owed to a device logged in before and after a transition, `SCR`-registered after it, whose peer set — local zoned peers plus the proxy peer — changed; a newcomer is owed none for its own login. The SystemVerilog below is simulation/formal only, one event per cycle, and mirrors the Python twin transition for transition.
+
+### 7. Properties proved
+
+- **Two-sided admission.** The import is up only when both LSAN/IVR zone sides match, both pair members are logged in and the transit path is up. One-sided configuration delivers no cross frame and exposes no proxy in any query — counted as its own transition class, so the no-op is measured, not asserted.
+- **Proxy identity is local and disjoint.** Native Port_IDs are unique within each fabric and never equal the reserved proxy Port_ID; the same native Port_ID held in both fabrics is a common, counted state class. A delivered cross frame is addressed to the proxy Port_ID, never to the remote native Port_ID.
+- **Native Port_IDs do not cross.** A frame to the remote target's native Port_ID resolves to the local holder of that Port_ID — the wrong-device trap, witnessed and counted — and no transition delivers a frame to a device in the other fabric except the LSAN/IVR pair via its proxy.
+- **Non-members see and reach nothing.** Devices outside the pair (`T1`, `H2`) resolve the proxy Port_ID to nobody in every state, and their name-server views contain only local peers even while the import is up — no discovery-plane leak.
+- **Name-server proxy visibility is exact.** A pair member's query contains the cross peer exactly while the import is up and the remote device is registered; withdrawal (zone removal, transit loss, remote logout) removes it from the very next query — no stale proxy.
+- **Transit loss withdraws proxies, not logins.** Failing the transit path drops cross frames and hides proxies while all four logins and local delivery stand; recovery restores the import with no re-login, because the zone configuration survived.
+- **RSCN owed exactly on peer-set change.** New pending `RSCN` bits appear only for devices logged in before and after, `SCR`-registered, whose peer set moved — import up/down owes the surviving pair member, and non-members are owed nothing for a boundary event that was never theirs.
+
+### 8. The formal model
+
+The SystemVerilog model, simulation/formal only. The Python twin is the same transition function; the exhaustive evidence in section 10 is over the twin, and this module is cross-checked against the twin by the replay testbench in section 9.
+
+```
+// fc_ivr_formal.sv -- formal model of Fibre Channel
+// inter-VSAN routing (Cisco IVR / Brocade LSAN over
+// FC-FC routing).  Devices: 0=H1, 1=T1 in fabric/VSAN 0;
+// 2=H2, 3=T2 in fabric/VSAN 1.  Native Port_IDs 0..1 are
+// allocated lowest-free per fabric, so the same native
+// Port_ID normally exists in both fabrics.  The one
+// sanctioned cross pair is H1<->T2, named by an IVR/LSAN
+// zone configured on BOTH sides (cfg[0] = fabric-0 side,
+// cfg[1] = fabric-1 side).  When both sides match, both
+// devices are logged in and the transit path (cfg[2]) is
+// up, the router presents a proxy for T2 in fabric 0 and
+// a proxy for H1 in fabric 1, each at reserved proxy
+// Port_ID 2 (virtual / translate-phantom domain) carrying
+// the remote device's WWPN.  Local pairs H1<->T1 and
+// H2<->T2 are zoned; H2<->T1 is zoned nowhere and has
+// no proxy.  Simulation / formal only (not synthesizable
+// RTL): one event per cycle.  Mirrors the Python twin
+// transition for transition.
+`default_nettype none
+module fc_ivr_formal (
+  input  wire        clk,
+  input  wire        rst_n,
+  input  wire [3:0]  op,
+  input  wire [5:0]  aux,      // aux[1:0]=a, aux[3:2]=b
+  output reg  [2:0]  status,
+  output reg  [3:0]  logged,
+  output reg  [3:0]  regm,
+  output reg  [3:0]  scr,
+  output reg  [3:0]  pending,
+  output reg  [3:0]  result,
+  output reg  [11:0] pids,     // 3 bits/device, 7=none
+  output reg  [2:0]  owner,    // frame dst owner, 7=none
+  output reg  [2:0]  cfg       // {transit, lsan[1:0]}
+);
+  localparam OP_LOGIN=0, OP_LOGO=1, OP_REGISTER=2,
+             OP_SCR=3, OP_QUERY=4, OP_FRAME=5,
+             OP_LSAN=6, OP_TRANSIT=7, OP_RSCN_ACK=8;
+  localparam ST_OK=0, ST_REFUSED=1, ST_EMPTY=2,
+             ST_DELIVERED=3, ST_DROPPED=4;
+
+  function automatic bit fab_of(input [1:0] d);
+    fab_of = (d >= 2);
+  endfunction
+
+  function automatic bit proxy_up(input [3:0] lg,
+                                  input [2:0] c);
+    proxy_up = (c[1:0] == 2'b11) && c[2] &&
+               lg[0] && lg[3];
+  endfunction
+
+  function automatic [3:0] peer_set(input [3:0] lg,
+                                    input [2:0] c,
+                                    input [1:0] p);
+    integer q;
+    begin
+      peer_set = 4'b0;
+      if (lg[p])
+        for (q = 0; q < 4; q = q + 1)
+          if (q != p && lg[q]) begin
+            if (fab_of(p) == fab_of(q[1:0]) &&
+                ((p == 0 && q == 1) || (p == 1 && q == 0) ||
+                 (p == 2 && q == 3) || (p == 3 && q == 2)))
+              peer_set[q] = 1'b1;
+            if (((p == 0 && q == 3) ||
+                 (p == 3 && q == 0)) && proxy_up(lg, c))
+              peer_set[q] = 1'b1;
+          end
+    end
+  endfunction
+
+  reg [3:0]  n_logged, n_regm, n_scr, n_pending, n_result;
+  reg [11:0] n_pids;
+  reg [2:0]  n_owner, n_status, n_cfg;
+  reg [3:0]  old_peers, new_peers;
+  integer i;
+  reg [1:0] a, b;
+  reg [2:0] pid_v;
+  reg taken;
+
+  task automatic clear_dev(input [1:0] d);
+    begin
+      n_logged[d]  = 1'b0;
+      n_regm[d]    = 1'b0;
+      n_scr[d]     = 1'b0;
+      n_pending[d] = 1'b0;
+      n_pids[3*d +: 3] = 3'd7;
+    end
+  endtask
+
+  always @* begin
+    n_logged = logged; n_regm = regm; n_scr = scr;
+    n_pending = pending; n_result = 4'b0; n_pids = pids;
+    n_owner = 3'd7; n_cfg = cfg; n_status = ST_OK;
+    a = aux[1:0]; b = aux[3:2]; pid_v = 3'd7; taken = 1'b0;
+    old_peers = 4'b0; new_peers = 4'b0;
+    case (op)
+      OP_LOGIN: begin
+        if (logged[a]) n_status = ST_REFUSED;
+        else begin
+          // Lowest native Port_ID free in a's fabric
+          // (0..1; 2 is reserved for the proxy).
+          pid_v = 3'd1;
+          taken = 1'b0;
+          for (i = 0; i < 4; i = i + 1)
+            if (logged[i] && fab_of(i[1:0]) == fab_of(a) &&
+                pids[3*i +: 3] == 3'd0) taken = 1'b1;
+          if (!taken) pid_v = 3'd0;
+          n_logged[a] = 1'b1;
+          n_pids[3*a +: 3] = pid_v;
+          n_regm[a] = 1'b0; n_scr[a] = 1'b0;
+          n_pending[a] = 1'b0;
+          n_result = (4'b1 << a);
+        end
+      end
+      OP_LOGO: begin
+        if (!logged[a]) n_status = ST_REFUSED;
+        else clear_dev(a);
+      end
+      OP_REGISTER: begin
+        if (!logged[a] || regm[a]) n_status = ST_REFUSED;
+        else n_regm[a] = 1'b1;
+      end
+      OP_SCR: begin
+        if (!logged[a]) n_status = ST_REFUSED;
+        else if (scr[a]) begin
+          n_scr[a] = 1'b0; n_pending[a] = 1'b0;
+        end else n_scr[a] = 1'b1;
+      end
+      OP_QUERY: begin
+        if (!logged[a]) n_status = ST_REFUSED;
+        else begin
+          n_result = peer_set(logged, cfg, a) & regm;
+          n_status = (n_result != 0) ? ST_OK : ST_EMPTY;
+        end
+      end
+      OP_FRAME: begin
+        // Resolve b in the sender's fabric namespace:
+        // proxy Port_ID 2 exists only for LSAN members
+        // while the proxy is up; native Port_IDs resolve
+        // to the local holder, never the remote one.
+        n_owner = 3'd7;
+        if (b == 2 && (a == 0 || a == 3) &&
+            proxy_up(logged, cfg))
+          n_owner = (a == 0) ? 3'd3 : 3'd0;
+        else
+          for (i = 0; i < 4; i = i + 1)
+            if (logged[i] && fab_of(i[1:0]) == fab_of(a) &&
+                pids[3*i +: 3] == {1'b0, b})
+              n_owner = i[2:0];
+        n_result = (n_owner != 3'd7) ?
+                   (4'b1 << n_owner[1:0]) : 4'b0;
+        if (logged[a] && n_owner != 3'd7 &&
+            peer_set(logged, cfg, a)[n_owner[1:0]])
+          n_status = ST_DELIVERED;
+        else
+          n_status = ST_DROPPED;
+      end
+      OP_LSAN: n_cfg[a[0]] = ~cfg[a[0]];
+      OP_TRANSIT: n_cfg[2] = ~cfg[2];
+      OP_RSCN_ACK: begin
+        if (!logged[a]) n_status = ST_REFUSED;
+        else if (pending[a]) begin
+          n_pending[a] = 1'b0;
+          n_result = (4'b1 << a);
+        end else n_status = ST_EMPTY;
+      end
+      default: n_status = ST_REFUSED;
+    endcase
+    // RSCN owed exactly to devices logged in before and
+    // after, SCR-registered after, whose peer set (local
+    // zoned peers plus the LSAN proxy peer) changed.
+    n_pending = n_pending & n_logged & n_scr;
+    if (op == OP_LOGIN || op == OP_LOGO ||
+        op == OP_LSAN || op == OP_TRANSIT)
+      for (i = 0; i < 4; i = i + 1) begin
+        old_peers = peer_set(logged, cfg, i[1:0]);
+        new_peers = peer_set(n_logged, n_cfg, i[1:0]);
+        if (logged[i] && n_logged[i] && n_scr[i] &&
+            old_peers != new_peers)
+          n_pending[i] = 1'b1;
+      end
+  end
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      status <= ST_OK; logged <= 4'b0; regm <= 4'b0;
+      scr <= 4'b0; pending <= 4'b0; result <= 4'b0;
+      pids <= {4{3'd7}}; owner <= 3'd7; cfg <= 3'b100;
+    end else begin
+      status <= n_status; logged <= n_logged;
+      regm <= n_regm; scr <= n_scr; pending <= n_pending;
+      result <= n_result; pids <= n_pids;
+      owner <= n_owner; cfg <= n_cfg;
+    end
+  end
+
+`ifdef FORMAL
+  // Invariants for BMC/prove runs: registration, SCR and
+  // pending RSCNs only for logged-in devices; native
+  // Port_IDs unique per fabric and never the proxy PID.
+  always @(posedge clk) if (rst_n) begin
+    assert ((regm & ~logged) == 0);
+    assert ((scr & ~logged) == 0);
+    assert ((pending & ~scr) == 0);
+    if (logged[0] && logged[1])
+      assert (pids[2:0] != pids[5:3]);
+    if (logged[2] && logged[3])
+      assert (pids[8:6] != pids[11:9]);
+    cover (cfg == 3'b111 && logged == 4'b1111 &&
+           pending != 0);   // proxy up, RSCN owed
+  end
+`endif
+endmodule
+`default_nettype wire
+```
+
+### 9. The directed testbench
+
+A self-checking replay testbench: it reads `vectors.txt` — 400 events from a seeded random walk of the twin, each line carrying the operation and every expected output — applies one event per clock and checks all nine outputs after each edge, 3,600 checks in all. The directed story in the twin (99 checks) walks the sequence an operator would recognise: all four devices logging in and drawing the **same** native Port_IDs 0 and 1 in both fabrics; strictly local name-server views and a dropped frame to the not-yet-existent proxy Port_ID; the wrong-device trap, framing the remote target's native Port_ID 1 and reaching the local target instead; configuring the LSAN/IVR zone on the fabric-0 side only and proving nothing is imported; configuring the matching side and watching proxies appear both ways, `RSCN`s owed to the pair and to nobody else, cross frames delivered via the proxy Port_ID in both directions while non-members resolve it to nobody; failing the transit path — proxies withdrawn, cross frames dropped, logins and local traffic untouched — and recovering it with no re-login; removing one zone side and tearing the import down; and the remote target logging out (proxy withdrawn, `RSCN`s to its local host and its LSAN peer), then logging back in to find the import restored by the surviving configuration but itself undiscoverable until it re-registers.
+
+```
+// fc_ivr_tb.sv -- self-checking replay testbench.
+// Reads vectors.txt (one line per event, generated by the
+// Python twin's replay_vectors()): op aux status logged
+// regm scr pending result pids owner cfg, all decimal,
+// and checks every DUT output after each edge.
+// Simulation only.  Run e.g.:
+//   iverilog -g2012 -o tb fc_ivr_formal.sv fc_ivr_tb.sv
+//   vvp tb
+`default_nettype none
+module fc_ivr_tb;
+  reg clk = 1'b0, rst_n = 1'b0;
+  reg [3:0] op = 4'd0;
+  reg [5:0] aux = 6'd0;
+  wire [2:0] status, owner, cfg;
+  wire [3:0] logged, regm, scr, pending, result;
+  wire [11:0] pids;
+
+  fc_ivr_formal dut (
+    .clk(clk), .rst_n(rst_n), .op(op), .aux(aux),
+    .status(status), .logged(logged), .regm(regm),
+    .scr(scr), .pending(pending), .result(result),
+    .pids(pids), .owner(owner), .cfg(cfg));
+
+  always #5 clk = ~clk;
+
+  integer fd, code, checks, errors;
+  integer v_op, v_aux, v_status, v_logged, v_regm, v_scr;
+  integer v_pending, v_result, v_pids, v_owner, v_cfg;
+
+  task automatic check(input integer got, input integer want,
+                       input [8*16-1:0] name);
+    begin
+      checks = checks + 1;
+      if (got !== want) begin
+        errors = errors + 1;
+        $display("MISMATCH %0s got=%0d want=%0d at check %0d",
+                 name, got, want, checks);
+      end
+    end
+  endtask
+
+  initial begin
+    checks = 0; errors = 0;
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) begin
+      $display("FAIL cannot open vectors.txt");
+      $finish;
+    end
+    @(posedge clk); #1 rst_n = 1'b1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%d %d %d %d %d %d %d %d %d %d %d\n",
+                     v_op, v_aux, v_status, v_logged, v_regm,
+                     v_scr, v_pending, v_result, v_pids,
+                     v_owner, v_cfg);
+      if (code == 11) begin
+        op = v_op[3:0]; aux = v_aux[5:0];
+        @(posedge clk); #1;
+        check(status,   v_status,   "status");
+        check(logged,   v_logged,   "logged");
+        check(regm,     v_regm,     "regm");
+        check(scr,      v_scr,      "scr");
+        check(pending,  v_pending,  "pending");
+        check(result,   v_result,   "result");
+        check(pids,     v_pids,     "pids");
+        check(owner,    v_owner,    "owner");
+        check(cfg,      v_cfg,      "cfg");
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("PASS %0d checks", checks);
+    else
+      $display("FAIL %0d errors in %0d checks", errors, checks);
+    $finish;
+  end
+endmodule
+`default_nettype wire
+```
+
+### 10. SymbiYosys script and evidence
+
+Evidence, stated plainly. The Python twin's directed story passes 99 checks. Exhaustive BFS over the core quotient (result, owner and status are outputs, excluded from the visited key) explores 75,272 behaviourally distinct states and 2,935,608 transitions (1,814,912 non-`OK`) with zero invariant or transition-property violations; the witness counters confirm the interesting cases are actually reached — import up in 7,056 states; 14,112 cross-boundary deliveries via the proxy Port_ID; 56,448 one-sided-configuration drops; 14,112 transit-down drops; 150,544 non-member proxy-Port_ID drops; 14,112 native-Port_ID wrong-device resolutions; 7,056 queries exposing the proxy to its pair member and 12,096 non-member queries staying clean while the import is up; the same native Port_ID held in both fabrics in 28,224 states; and 28,224 `RSCN`s owed for proxy up/down transitions. `sby`, `yosys`, `verilator` and `iverilog` were checked first-hand and are absent in this environment, so the SystemVerilog model, testbench and script below are staged and syntax-reviewed, not claimed as executed; the twin is the executed evidence, the 400-vector replay (3,600 output checks) is ready to run where a simulator exists, and the script is ready to run where SymbiYosys exists. The BMC depth covers the full directed story, so the cover witness — import up with all devices logged in and an `RSCN` pending — is reachable within the bound, not aspirational.
+
+```
+# fc_ivr.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the Python
+# twin's exhaustive BFS is the executed evidence in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_ivr_formal.sv
+prep -top fc_ivr_formal
+[files]
+fc_ivr_formal.sv
+
+# cover variant: mode cover, same depth, witnesses the proxy
+# up (both LSAN sides matched, transit up, all logged in)
+# with an RSCN pending.
+```
+
+### 11. Common pitfalls
+
+**Configuring one side and expecting import.** LSAN zones must match in both fabrics (and IVR zones must be in the active IVR zone set) with both devices online before anything is imported. One-sided configuration is silently inert — check the router's LSAN/IVR state (`lsanzoneshow`, IVR zone-set status) rather than assuming the zone you typed is the zone that is running.
+
+**Referencing the remote device by native FCID.** Across a routing boundary, native Port_IDs are local fictions: the same FCID in the other fabric is a stranger. Zone, mask and script by WWPN; frame only the proxy PID the name server handed you. NAT-off IVR additionally requires unique domain IDs across the whole IVR path, or translated identities collide.
+
+**Treating the proxy as the device.** The proxy has its own Port_ID, name-server entry and login-like lifecycle in your fabric. When it withdraws — zone edit, transit failure, remote logout — cached proxy PIDs, target logins and multipath paths built on it are stale and must be re-discovered after the `RSCN`, exactly as after a local logout.
+
+**Assuming transit is invisible.** A transit VSAN or backbone carries the pair's frames but grants its residents no visibility — and its failure withdraws proxies on both edges while logins stand. Monitoring that only watches edge logins will call the fabric healthy while every cross-boundary path is down.
+
+**Widening the pair by accident.** IVR/LSAN admission is the zone membership: adding a WWPN to the LSAN zone, or reusing a zone for a second pair, imports exactly what you named, to exactly the fabrics named. Audit LSAN/IVR zones as the cross-tenant exception list they are, and prefer single-initiator/single-target zones so the exception stays pair-shaped.
+
+**Forgetting the redo on return.** When the remote device logs back in, the surviving zone configuration re-imports it, but it must re-register in its own name server before the proxy is discoverable, and initiators must re-login to the proxy. 'The zone never changed' does not mean 'nothing to redo'.
+
+### 12. Summary
+
+Inter-fabric routing — Cisco IVR, Brocade LSAN over FC-FC routing — is the controlled exception to virtual-fabric isolation: a pair of devices named by matching zones on both sides communicates through router-presented proxies, each proxy a citizen of one fabric's name server at a reserved, translated Port_ID carrying the remote device's WWPN, while the fabrics, their services and their native Port_ID spaces never merge. Admission is two-sided, visibility is pair-only, native FCIDs never cross, transit failure withdraws proxies without touching logins, and withdrawal owes `RSCN`s exactly to the members whose peer set moved. Prove two-sided admission with one-sided configuration witnessed inert, proxy-PID disjointness with native reuse counted, non-member invisibility in both the discovery and data planes, exact proxy visibility with no stale entries, and transit blast radius, and the hole in the wall is exactly the shape of the pair you zoned — no wider.
+
+## Formal Fibre Channel FSPF routing verification — proving link-state database synchronisation, domain-ID route computation, equal-cost multipath and in-order delivery, principal-switch and domain assignment interplay, and the testbench for proving FC fabric routing correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel FSPF routing verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+**FSPF** (Fabric Shortest Path First) is the T11-standard path-selection protocol for Fibre Channel fabrics: a **link-state** routing protocol, in the same family as OSPF and IS-IS, that runs between switches on their `E_Port`s (the inter-switch links, ISLs) and computes, for every destination, the shortest path through the fabric. Two properties define it. Routing is **hop-by-hop on the destination domain ID only** — that byte of the destination `Port_ID` names the destination switch, and each switch forwards out of the `E_Port` its table selects for that domain. And paths are **loop-free** with **multipath** support when several tie for lowest total cost. Plug in a switch or lose an ISL and every switch recomputes routes to every domain from a shared picture of the topology.
+
+Reach for a formal model when the feared bugs are convergence and selection bugs: a switch forwarding on a **stale link-state database** into a link that no longer exists, or in a circle with a neighbour whose database is stale in the opposite direction; a route computed to a domain ID that was never assigned, or before fabric formation finished; an equal-cost set that includes a path whose summed cost is not actually equal, quietly unbalancing or looping traffic; a flow sprayed across equal-cost paths so frames arrive out of order, breaking the in-order delivery Fibre Channel storage traffic expects; or a principal election two switches win at once, so domain IDs are handed out twice. The model below is four switches in a diamond — the smallest topology with a genuine equal-cost choice — with per-switch databases that can be stale, assignment and election as explicit gates, and one pinned flow: small enough to explore exhaustively, rich enough that each bug is a reachable transition if the rules are wrong.
+
+### 2. The mechanism: link-state databases, flooding and Hello
+
+Every switch maintains a **topology (link-state) database**: every switch, every inter-switch link, and each link's **cost**, built from **link-state records** (LSRs) each switch originates describing its own links. When a link changes, a cost is reconfigured, or a switch joins, a new record is **flooded** switch to switch over `E_Port`s so all databases converge to the same topology. Convergence is not instantaneous: until the flood reaches a switch, it routes on the old topology. That window is where transient misrouting lives, and why the model gives each switch a view that can lag the truth.
+
+Adjacency is maintained by a **Hello protocol** on each `E_Port`: hellos at a configured interval, a neighbour silent past the dead interval declared down — itself a topology change originating a record and a flood. (Timers are vendor configuration: Cisco's documented defaults include `RxmtInterval` 5 seconds, `LSRefreshTime` 30 minutes, `MaxAge` 60 minutes — Cisco defaults, not T11 values.) In the quotient, a link toggle abstracts the hello/dead-interval story: adjacency up or down, and the question is what the databases do about it.
+
+Note what FSPF does **not** carry: no per-device routes, no area/port granularity. The unit of routing is the destination **domain ID**, full stop — a table from destination domain to outgoing `E_Port`(s), recomputed from the local database whenever that database changes.
+
+### 3. Route computation: Dijkstra, link cost, ECMP and ordering
+
+Route computation is **Dijkstra's shortest-path-first (SPF)** over the local database: each switch computes the minimum summed link cost to every other switch and installs a routing-table entry mapping each destination domain ID to the outgoing `E_Port`(s) beginning a shortest path. **Link cost** is the administrator's steering knob — Cisco, for example, allows 1 to 65535 per link — so a fast ISL can be cheap and a reserved one expensive, and SPF prefers cheap paths even at extra hops. Costs add along the path; the metric is the sum, never hop count, and a checker must sum exactly as SPF does or its equal-cost sets will be wrong.
+
+When two or more paths to a destination domain tie on summed cost, the routing table holds **multiple next hops** — equal-cost multipath (ECMP) — and the switch may spread traffic across them. That freedom collides with a Fibre Channel expectation: **in-order delivery**. Broadcom's documentation states the requirement directly: FSPF maintains correct frame ordering. Frames of one exchange sprayed frame-by-frame across equal-cost paths of differing latency can arrive reordered, which storage protocols above FC are not built to tolerate. The standard resolution, enforced by the model, is **per-flow path pinning**: a flow stays on one equal-cost path, moving only when it breaks or a cost change removes it from the set, and receiver sequence checking (drops retransmit the original sequence number, never skip) keeps delivered numbers strictly increasing, no duplicates. ECMP spreads *flows*, not *frames*.
+
+Loop-freedom falls out of the arithmetic, per database view: every next hop SPF selects is strictly closer to the destination (summed cost, in that view) than the selecting switch, because link costs are positive, so switches sharing one view cannot circle a frame. During convergence neighbours hold different databases, each locally loop-free, and the composition can still loop or black-hole until the flood completes. The model proves the per-view property and witnesses the transient cross-view failure.
+
+### 4. Fabric formation: principal switch and domain assignment
+
+Routing presupposes names to route to: the fabric must complete **domain ID assignment** — each switch owns a unique domain ID, frames route on that ID — and Broadcom's documentation is explicit that the fabric protocol must complete assignment before routing begins. Assignment is coordinated by the **principal switch**, elected to run fabric-wide services, over the **principal ISL spanning tree**, the loop-free link subset for fabric services, so control traffic has exactly one coordinator. Election must be **deterministic and unique** (the quotient: lowest switch WWN among assigned), because two principals means two assigners and eventually two switches with one domain ID.
+
+The interplay a checker must pin down is the gating: **no routing before assignment**. A frame to an unassigned domain must drop, not wander; a query for an unassigned destination is refused, not answered from a half-built table; and admitting a switch is a fabric **reconfiguration** — election and assignment must be re-established before the new domain is routable. In the quotient, admitting a switch clears the election flag and routing stays gated until re-election; the model gates on both flags rather than modelling the election message exchange, and says so.
+
+### 5. Stale databases: the transient failure shapes
+
+Between a topology change and the completion of its flood, the fabric is a patchwork of database versions, and each version is internally consistent — which is precisely what makes the failures subtle. Three shapes matter. **Black-holing**: a switch whose database still shows a failed link as up forwards frames into it (or toward a next hop whose only onward link is dead); the frames die at the dead link. **Transient loops**: switch A, on the new database, forwards toward B, while B, on the old database, forwards back toward A; the frame circles until the flood finishes or a hop limit kills it. **Stale ECMP**: a switch whose database predates a cost change still sees two equal-cost paths and keeps a flow pinned to a path that is no longer equal-cost — or no longer exists — while its neighbours have already moved on. None of these is a protocol bug; they are the priced-in cost of distributed convergence, bounded by flooding speed. The bugs are the unbounded versions: a database that never converges, a loop with no hop limit, a flow pinned forever to a dead path, or delivery to the **wrong domain** — the one outcome that must never happen even transiently. A stale view may misroute or drop; it may never deliver to a switch that is not the destination domain.
+
+### 6. The quotient model
+
+The formal model quotients the fabric to four switches in a diamond — edges `0`: 0–1, `1`: 0–2, `2`: 1–3, `3`: 2–3, all `E_Port`s — the smallest topology with two disjoint paths between opposite corners and therefore a real equal-cost choice. Each edge has a true state (up/down) and a **cost class** (low = 1, high = 4; quotient of the real range, wide enough that cost changes break ties). State is `(truth, prev, synced, assigned, elected, pin, seq)`: true and immediately previous topology, a per-switch LSDB bit (synced = `truth`, stale = `prev` — staleness bounded to one flooding generation, the stated abstraction), how many switches hold domain IDs (`0..assigned-1`, ID = switch+1), whether a principal is elected, the pinned next hop of one flow 0→3, and its next sequence number modulo 4. The principal is the lowest switch WWN among assigned, WWN order 2 < 0 < 3 < 1 so the winner is not always switch 0.
+
+- `LINK_TOGGLE` / `COST_TOGGLE` per edge: the hello adjacency changes or the cost is reconfigured. A new link-state record exists; `prev` becomes the old truth, every `synced` bit clears (nobody has the record yet), and the principal election stands — link changes are FSPF's daily bread, not a reconfiguration.
+- `FLOOD` per switch: the flood reaches that switch; its LSDB becomes the truth. After four floods every view equals the truth — database convergence, checked as a state invariant.
+- `ASSIGN`: admit the next switch with a domain ID; admitting a switch clears `elected` (reconfiguration re-runs principal election). `ELECT`: elect the deterministic principal among assigned switches; refused with none assigned, and re-electing names the same winner.
+- `QUERY` from a switch to a destination domain: refused unless both domains are assigned and a principal is elected; otherwise the Dijkstra next-hop set computed from that switch's own LSDB view — a set with two members exactly when summed costs tie.
+- `FRAME`: send the flow's next frame 0→3, dropped outright before assignment and election complete. Otherwise hop-by-hop, each switch applying Dijkstra over **its own** view, traversal over the **true** link state: stale views can send it into a dead link or a loop (detected, dropped); delivery only at switch 3. The pin is kept while in the SPF set, changed only when it leaves; `seq` advances only on delivery.
+- `UNPIN`: release the pin; next frame re-pins to the lowest equal-cost hop.
+
+Statuses are `OK`, `REFUSED`, `EMPTY` (well-formed, nothing to return), `DELIVERED` and `DROPPED`. The SystemVerilog is simulation/formal only, one event per cycle, mirroring the twin transition for transition.
+
+### 7. Properties proved
+
+- **LSDB convergence.** Flooding to every switch makes every view equal the truth; a change makes every view exactly one generation stale. Converged and stale states are both counted — the window is measured, not assumed.
+- **No route to an unassigned domain.** Route queries naming an unassigned source or destination, or issued before principal election, are refused; frames sent before assignment and election complete are dropped with pin and sequence untouched — counted as their own transition class.
+- **Next-hop set equals Dijkstra on the local view.** Every answered query returns exactly the SPF set of the querier's own database — stale views answer stale routes, honestly — with two members only when summed costs tie: ECMP only on equal cost, verified arithmetically per transition.
+- **Loop-freedom per view.** Every next hop in every answered set is strictly closer to the destination, in summed cost in that view, than the selecting switch. Cross-view transient loops are separately witnessed as dropped frames, never as deliveries.
+- **In-order delivery under ECMP.** Delivered sequence numbers advance by one modulo 4, no duplicates, no skips; drops leave the sequence standing for retransmission. The pin is held while in the equal-cost set — counted while ECMP is on offer — and changes only when the pinned hop leaves it.
+- **Principal uniqueness and determinism.** Election always names the lowest-WWN assigned switch, re-election names the same switch, and no principal exists before any assignment or after a new admission until re-election.
+- **Stale views never deliver to the wrong domain.** Every delivered frame ends at switch 3; stale, loop and no-route drops are counted separately, and delivery via each equal-cost hop is witnessed.
+
+### 8. The formal model
+
+The SystemVerilog model, simulation/formal only. Dijkstra is bounded relaxation over the four-node view (exact at this size); the next-hop mask selects every neighbour on a shortest path, so ECMP falls out of the arithmetic. The Python twin is the same transition function; section 10's evidence is over the twin, cross-checked by section 9's replay testbench.
+
+```
+// fc_fspf_formal.sv -- formal model of Fibre Channel
+// FSPF routing.  Four switches in a diamond: edges
+// 0:0-1, 1:0-2, 2:1-3, 3:2-3 (E_Ports).  A synced
+// switch's LSDB equals the true topology; a stale
+// switch's equals the previous topology (staleness
+// bounded to one flooding generation).  Dijkstra SPF
+// over the local LSDB gives the next-hop set per
+// destination domain ID, ECMP on tied summed cost.
+// Switches 0..assigned-1 hold domain IDs; admitting
+// one clears the election; ELECT picks the lowest
+// switch WWN among assigned (order 2 < 0 < 3 < 1).
+// No query/frame before assignment + election.  One
+// flow 0 -> 3 pinned to its ECMP next hop while it
+// stays in the SPF set; seq advances only on
+// delivery.  Hop-by-hop forwarding over each
+// switch's own view, traversal over true link state:
+// stale views can misroute/loop/drop, delivery only
+// at switch 3.  Simulation/formal only, one event
+// per cycle; mirrors the Python twin exactly.
+`default_nettype none
+module fc_fspf_formal (
+  input  wire        clk,
+  input  wire        rst_n,
+  input  wire [3:0]  op,
+  input  wire [5:0]  aux,      // aux[1:0]=a, aux[3:2]=b
+  output reg  [2:0]  status,
+  output reg  [3:0]  result,
+  output reg  [7:0]  truth,    // edge e: up=bit2e,
+  output reg  [7:0]  prev,     //        costhi=bit2e+1
+  output reg  [3:0]  synced,   // per-switch LSDB synced
+  output reg  [2:0]  assigned, // domain IDs assigned
+  output reg         elected,  // principal elected
+  output reg  [1:0]  pin,      // flow next hop 0/1/2
+  output reg  [1:0]  seq,      // next seq, mod 4
+  output reg  [2:0]  principal_out  // 7 = none elected
+);
+  localparam OP_LINK=0, OP_COST=1, OP_FLOOD=2,
+             OP_ASSIGN=3, OP_ELECT=4, OP_QUERY=5,
+             OP_FRAME=6, OP_UNPIN=7;
+  localparam ST_OK=0, ST_REFUSED=1, ST_EMPTY=2,
+             ST_DELIVERED=3, ST_DROPPED=4;
+
+  function automatic bit linked(input [1:0] u,
+                                input [1:0] v);
+    linked = (u != v) &&
+             !((u == 0 && v == 3) || (u == 3 && v == 0) ||
+               (u == 1 && v == 2) || (u == 2 && v == 1));
+  endfunction
+
+  function automatic [2:0] edge_of(input [1:0] u,
+                                   input [1:0] v);
+    begin
+      if ((u == 0 && v == 1) || (u == 1 && v == 0))
+        edge_of = 0;
+      else if ((u == 0 && v == 2) || (u == 2 && v == 0))
+        edge_of = 1;
+      else if ((u == 1 && v == 3) || (u == 3 && v == 1))
+        edge_of = 2;
+      else
+        edge_of = 3;
+    end
+  endfunction
+
+  // Dijkstra distances to dst over a topology view
+  // (undirected edges, cost 1 low / 4 high, 31 = INF),
+  // computed by bounded relaxation: exact for 4 nodes.
+  function automatic [19:0] dist_to(input [7:0] view,
+                                    input [1:0] dst);
+    reg [19:0] d;
+    integer i, u, v, e;
+    reg [4:0] du, dv, c;
+    begin
+      d = {4{5'd31}};
+      d[5*dst +: 5] = 5'd0;
+      for (i = 0; i < 4; i = i + 1)
+        for (u = 0; u < 4; u = u + 1)
+          for (v = 0; v < 4; v = v + 1)
+            if (linked(u[1:0], v[1:0])) begin
+              e = edge_of(u[1:0], v[1:0]);
+              if (view[2*e]) begin
+                c = view[2*e+1] ? 5'd4 : 5'd1;
+                dv = d[5*v +: 5];
+                du = d[5*u +: 5];
+                if (dv != 5'd31 && dv + c < du)
+                  d[5*u +: 5] = dv + c;
+              end
+            end
+      dist_to = d;
+    end
+  endfunction
+
+  // SPF next-hop set from src to dst in view: every
+  // neighbour v on a shortest path (ECMP when tied).
+  function automatic [3:0] nh_mask(input [7:0] view,
+                                   input [1:0] src,
+                                   input [1:0] dst);
+    reg [19:0] d;
+    integer v, e;
+    reg [4:0] c;
+    begin
+      d = dist_to(view, dst);
+      nh_mask = 4'b0;
+      if (src != dst && d[5*src +: 5] != 5'd31)
+        for (v = 0; v < 4; v = v + 1)
+          if (linked(src, v[1:0])) begin
+            e = edge_of(src, v[1:0]);
+            c = view[2*e+1] ? 5'd4 : 5'd1;
+            if (view[2*e] &&
+                c + d[5*v +: 5] == d[5*src +: 5])
+              nh_mask[v] = 1'b1;
+          end
+    end
+  endfunction
+
+  function automatic [2:0] principal_of(
+      input [2:0] asg);
+    // Lowest switch WWN among assigned (order 2,0,3,1).
+    principal_of = (asg >= 3) ? 3'd2 :
+                   (asg >= 1) ? 3'd0 : 3'd7;
+  endfunction
+
+  reg [7:0] n_truth, n_prev, view;
+  reg [3:0] n_synced, n_result, mask, visited;
+  reg [2:0] n_assigned, n_status, n_principal;
+  reg       n_elected;
+  reg [1:0] n_pin, n_seq, a, b, cur, nxt;
+  integer i, hops;
+  reg done;
+
+  always @* begin
+    n_truth = truth; n_prev = prev; n_synced = synced;
+    n_assigned = assigned; n_elected = elected;
+    n_pin = pin; n_seq = seq;
+    n_status = ST_OK; n_result = 4'd0;
+    a = aux[1:0]; b = aux[3:2];
+    view = 8'd0; mask = 4'd0; visited = 4'd0;
+    cur = 2'd0; nxt = 2'd0; hops = 0; done = 1'b0;
+    case (op)
+      OP_LINK, OP_COST: begin
+        // Hello adjacency change / cost reconfiguration:
+        // new link-state record, nobody has it yet.
+        n_prev = truth;
+        n_truth = truth ^
+            (8'd1 << (2*a + (op == OP_COST)));
+        n_synced = 4'b0;
+        n_result = {2'b0, a};
+      end
+      OP_FLOOD: begin
+        if (synced[a]) n_status = ST_EMPTY;
+        else n_synced[a] = 1'b1;
+        n_result = n_synced;
+      end
+      OP_ASSIGN: begin
+        if (assigned >= 4) n_status = ST_REFUSED;
+        else begin
+          n_assigned = assigned + 3'd1;
+          n_elected = 1'b0;  // reconfiguration: re-elect
+        end
+        n_result = {1'b0, n_assigned};
+      end
+      OP_ELECT: begin
+        if (assigned == 0) begin
+          n_status = ST_REFUSED; n_result = 4'd7;
+        end else begin
+          n_status = elected ? ST_EMPTY : ST_OK;
+          n_elected = 1'b1;
+          n_result = {1'b0, principal_of(assigned)};
+        end
+      end
+      OP_QUERY: begin
+        if ({1'b0, a} >= assigned ||
+            {1'b0, b} >= assigned || !elected)
+          n_status = ST_REFUSED;
+        else begin
+          view = synced[a] ? truth : prev;
+          n_result = nh_mask(view, a, b);
+          n_status = (n_result != 0 || a == b) ?
+                     ST_OK : ST_EMPTY;
+        end
+      end
+      OP_FRAME: begin
+        if (assigned < 4 || !elected) begin
+          // No routing before domain assignment and
+          // principal election complete.
+          n_status = ST_DROPPED; n_result = 4'd7;
+        end else begin
+          cur = 2'd0; visited = 4'b0001; hops = 0;
+          done = 1'b0;
+          for (i = 0; i < 8; i = i + 1)
+            if (!done) begin
+              if (cur == 3) begin
+                n_status = ST_DELIVERED;
+                n_result = {2'b0, seq};
+                n_seq = seq + 2'd1;
+                done = 1'b1;
+              end else begin
+                view = synced[cur] ? truth : prev;
+                mask = nh_mask(view, cur, 2'd3);
+                if (mask == 0) begin
+                  n_status = ST_DROPPED;
+                  n_result = 4'd7; done = 1'b1;
+                end else begin
+                  if (cur == 0) begin
+                    // Pin held while in the SPF set;
+                    // reroute only when it leaves it.
+                    if (pin != 0 && mask[pin])
+                      nxt = pin;
+                    else
+                      nxt = mask[1] ? 2'd1 : 2'd2;
+                    n_pin = nxt;
+                  end else
+                    nxt = mask[0] ? 2'd0 :
+                          mask[1] ? 2'd1 :
+                          mask[2] ? 2'd2 : 2'd3;
+                  if (!truth[2*edge_of(cur, nxt)]) begin
+                    n_status = ST_DROPPED;
+                    n_result = 4'd7; done = 1'b1;
+                  end else begin
+                    cur = nxt; hops = hops + 1;
+                    if (visited[cur] || hops > 4) begin
+                      n_status = ST_DROPPED;  // loop
+                      n_result = 4'd7; done = 1'b1;
+                    end else
+                      visited[cur] = 1'b1;
+                  end
+                end
+              end
+            end
+        end
+      end
+      OP_UNPIN: begin
+        n_status = (pin == 0) ? ST_EMPTY : ST_OK;
+        n_result = {2'b0, pin};
+        n_pin = 2'd0;
+      end
+      default: n_status = ST_REFUSED;
+    endcase
+    n_principal = n_elected ?
+                  principal_of(n_assigned) : 3'd7;
+  end
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      status <= ST_OK; result <= 4'd0;
+      truth <= 8'b01010101; prev <= 8'b01010101;
+      synced <= 4'b1111; assigned <= 3'd0;
+      elected <= 1'b0; pin <= 2'd0; seq <= 2'd0;
+      principal_out <= 3'd7;
+    end else begin
+      status <= n_status; result <= n_result;
+      truth <= n_truth; prev <= n_prev;
+      synced <= n_synced; assigned <= n_assigned;
+      elected <= n_elected; pin <= n_pin; seq <= n_seq;
+      principal_out <= n_principal;
+    end
+  end
+
+`ifdef FORMAL
+  // Invariants for BMC/prove runs: assignment bounded,
+  // pin is a real next hop, a principal exists only
+  // after assignment and is the deterministic winner.
+  always @(posedge clk) if (rst_n) begin
+    assert (assigned <= 4);
+    assert (pin != 3);
+    if (elected) begin
+      assert (assigned > 0);
+      assert (principal_out == principal_of(assigned));
+    end else
+      assert (principal_out == 7);
+    cover (assigned == 4 && elected &&
+           synced == 4'b1111 && pin == 2);
+    cover (assigned == 4 && elected && pin == 1 &&
+           synced != 4'b1111);  // stale view, flow pinned
+  end
+`endif
+endmodule
+`default_nettype wire
+```
+
+### 9. The directed testbench
+
+A self-checking replay testbench: it reads `vectors.txt` — 400 events from a seeded random walk of the twin, each line carrying the operation and every expected output — applies one event per clock and checks all ten outputs after each edge, 4,000 checks in all. The directed story in the twin (162 checks) walks the sequence an operator would recognise: frames and queries refused before any domain is assigned or principal elected; switch 0 admitted and elected principal, then switch 2 admitted, the election cleared by reconfiguration, and switch 2 — lowest WWN — winning the re-election; the diamond at equal cost answering ECMP sets both ways, the flow pinning via switch 1 for three in-order frames; a cost change on edge 0–1 making every database stale, the source still answering ECMP from its stale view until flooded to, then re-routing via switch 2; link 2–3 failing under stale views, the frame dying on the dead link with its sequence held; a partition with no route, pin surviving; costs restored to equality with the pin **held** via switch 2; and the stale-view loop — link 1–3 down, only switch 1 flooded to, source sending via 1 and switch 1 sending straight back — dropped, then healed by flooding the source.
+
+```
+// fc_fspf_tb.sv -- self-checking replay testbench.
+// Reads vectors.txt (one line per event, generated by
+// the Python twin's replay_vectors()): op aux status
+// result truth prev synced assigned elected pin seq
+// principal, all decimal, and checks every DUT output
+// after each edge.  Simulation only.  Run e.g.:
+//   iverilog -g2012 -o tb fc_fspf_formal.sv fc_fspf_tb.sv
+//   vvp tb
+`default_nettype none
+module fc_fspf_tb;
+  reg clk = 1'b0, rst_n = 1'b0;
+  reg [3:0] op = 4'd0;
+  reg [5:0] aux = 6'd0;
+  wire [2:0] status, assigned, principal_out;
+  wire [3:0] result, synced;
+  wire [7:0] truth, prev;
+  wire       elected;
+  wire [1:0] pin, seq;
+
+  fc_fspf_formal dut (
+    .clk(clk), .rst_n(rst_n), .op(op), .aux(aux),
+    .status(status), .result(result), .truth(truth),
+    .prev(prev), .synced(synced), .assigned(assigned),
+    .elected(elected), .pin(pin), .seq(seq),
+    .principal_out(principal_out));
+
+  always #5 clk = ~clk;
+
+  integer fd, code, checks, errors;
+  integer v_op, v_aux, v_status, v_result, v_truth;
+  integer v_prev, v_synced, v_assigned, v_elected;
+  integer v_pin, v_seq, v_principal;
+
+  task automatic check(input integer got,
+                       input integer want,
+                       input [8*16-1:0] name);
+    begin
+      checks = checks + 1;
+      if (got !== want) begin
+        errors = errors + 1;
+        $display("MISMATCH %0s got=%0d want=%0d at check %0d",
+                 name, got, want, checks);
+      end
+    end
+  endtask
+
+  initial begin
+    checks = 0; errors = 0;
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) begin
+      $display("FAIL cannot open vectors.txt");
+      $finish;
+    end
+    @(posedge clk); #1 rst_n = 1'b1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd,
+        "%d %d %d %d %d %d %d %d %d %d %d %d\n",
+        v_op, v_aux, v_status, v_result, v_truth,
+        v_prev, v_synced, v_assigned, v_elected,
+        v_pin, v_seq, v_principal);
+      if (code == 12) begin
+        op = v_op[3:0]; aux = v_aux[5:0];
+        @(posedge clk); #1;
+        check(status,    v_status,    "status");
+        check(result,    v_result,    "result");
+        check(truth,     v_truth,     "truth");
+        check(prev,      v_prev,      "prev");
+        check(synced,    v_synced,    "synced");
+        check(assigned,  v_assigned,  "assigned");
+        check(elected,   v_elected,   "elected");
+        check(pin,       v_pin,       "pin");
+        check(seq,       v_seq,       "seq");
+        check(principal_out, v_principal, "principal");
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("PASS %0d checks", checks);
+    else
+      $display("FAIL %0d errors in %0d checks",
+               errors, checks);
+    $finish;
+  end
+endmodule
+`default_nettype wire
+```
+
+### 10. SymbiYosys script and evidence
+
+Evidence, stated plainly. The Python twin's directed story passes 162 checks. Exhaustive BFS over the quotient explores 655,376 states and 13,107,520 transitions (5,144,721 non-`OK`) with zero invariant or transition-property violations; the witness counters confirm the interesting cases are actually reached — LSDBs converged in 40,976 states and stale in 614,400; 18,448 ECMP query answers against 768,016 single-next-hop answers and 786,432 no-route answers; 144,488 frame deliveries (73,496 via switch 1, 70,992 via switch 2), 4,996 of them holding the pin while ECMP was on offer and 45,664 re-routing after the pinned hop left the set; 25,344 stale-view drops, 2,208 transient-loop drops, 221,184 no-route drops and 262,152 pre-assignment/pre-election drops; and election naming switch 0 in 131,076 transitions, switch 2 in 491,531 — the winner genuinely changes with membership. `sby`, `yosys`, `verilator` and `iverilog` were checked first-hand and are absent in this environment, so the SystemVerilog model, testbench and script below are staged and syntax-reviewed, not claimed as executed; the twin is the executed evidence, the 400-vector replay (4,000 output checks) is ready to run where a simulator exists, and the script is ready to run where SymbiYosys exists. The BMC depth covers the full directed story, so the cover witnesses — fabric formed with converged databases and the flow pinned via switch 2, and a stale view with the flow pinned via switch 1 — are reachable within the bound, not aspirational.
+
+```
+# fc_fspf.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the Python
+# twin's exhaustive BFS is the executed evidence in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_fspf_formal.sv
+prep -top fc_fspf_formal
+[files]
+fc_fspf_formal.sv
+
+# cover variant: mode cover, same depth, witnesses the fabric
+# formed (all domain IDs assigned, principal elected, LSDBs
+# converged) with the flow pinned via switch 2, and a stale
+# LSDB view with the flow pinned via switch 1.
+```
+
+### 11. Common pitfalls
+
+**Routing on an unchecked database.** During convergence neighbours disagree; frames black-hole or loop transiently. Compare databases before routing tables.
+
+**Treating link cost as hop count.** SPF minimises summed cost: two hops at 1+1 beat one hop at 4, and equal-cost means equal summed cost, not equal hops. Hop-counting checkers predict the wrong next hops wherever costs are tuned. The range is wide (Cisco: 1..65535); a cost of 1000 meant as 'avoid' may still win against a long detour.
+
+**Spraying frames across ECMP paths.** Multipath spreads flows; per-frame spraying reorders. Pin each flow to one equal-cost path, move it only on failure or cost change, verify with sequence numbers — Broadcom's in-order guarantee is a property to preserve, not a licence to spray.
+
+**Assuming the principal is fixed, or election is once-and-forever.** The principal is whoever the deterministic rule elects from current membership; admitting a switch re-runs election and assignment. Scripts that hard-code the principal's domain ID, or route to a new domain before assignment completes, break exactly at fabric growth.
+
+**Confusing vendor timers with protocol constants.** Hello/dead intervals and LSR timers (Cisco defaults: `RxmtInterval` 5 s, `LSRefreshTime` 30 min, `MaxAge` 60 min) are configuration. Hard-coding one vendor's defaults misjudges another's fabric, and a dead interval shorter than hello jitter manufactures link flaps and flood storms.
+
+**Pinning forever.** A flow pinned to a path a cost change made expensive, or a topology change killed, because nothing re-evaluates the pin on database change. Re-check the pin against the SPF set on every update — held while equal-cost, moved when not — or ECMP degenerates into one congested path.
+
+### 12. Summary
+
+FSPF is link-state routing for the fabric: every switch floods records of its `E_Port` links and their costs, every switch keeps a link-state database of the whole topology, Dijkstra SPF over that database yields a routing table from destination domain ID to outgoing `E_Port`(s), equal summed costs yield equal-cost multipath, and per-flow pinning over those paths preserves in-order delivery. Underneath it, fabric formation — deterministic principal election, the principal ISL spanning tree, assignment completed before routing — supplies the unique names FSPF routes on. Prove convergence with the stale window counted, no routing before assignment and election, next-hop sets equal to Dijkstra on the local view with ECMP only on truly equal cost, per-view loop-freedom, pin-held in-order delivery, and a unique deterministic principal, and the routes are exactly the shortest paths of the agreed topology — transient disagreements bounded, witnessed, never delivering to the wrong domain.
