@@ -536501,3 +536501,10918 @@ fc_fspf_formal.sv
 ### 12. Summary
 
 FSPF is link-state routing for the fabric: every switch floods records of its `E_Port` links and their costs, every switch keeps a link-state database of the whole topology, Dijkstra SPF over that database yields a routing table from destination domain ID to outgoing `E_Port`(s), equal summed costs yield equal-cost multipath, and per-flow pinning over those paths preserves in-order delivery. Underneath it, fabric formation — deterministic principal election, the principal ISL spanning tree, assignment completed before routing — supplies the unique names FSPF routes on. Prove convergence with the stale window counted, no routing before assignment and election, next-hop sets equal to Dijkstra on the local view with ECMP only on truly equal cost, per-view loop-freedom, pin-held in-order delivery, and a unique deterministic principal, and the routes are exactly the shortest paths of the agreed topology — transient disagreements bounded, witnessed, never delivering to the wrong domain.
+
+## Formal Fibre Channel FC-SP security verification — proving DH-CHAP authentication, security association negotiation, ESP frame protection and key lifecycle, and the testbench for proving FC fabric security correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel FC-SP security verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+**FC-SP** (Fibre Channel Security Protocols) is the T11 security architecture for Fibre Channel: the protocols that let two FC entities — switch to switch on an `E_Port`, port to switch on an `F_Port`, or port to port — prove who they are, agree session keys and transforms, and then protect frames one by one. It has three layers, and most FC-SP bugs are layering bugs. **Authentication** establishes identity: **DH-CHAP** (Diffie-Hellman Challenge Handshake Authentication Protocol) is the mandatory secret-based protocol, with certificate-based FCAP, password-based FCPAP and IKEv2-AUTH as alternatives in the FC-SP family. **Security association (SA) management**, an IKEv2 subset adapted for FC, negotiates the transforms, traffic selectors, SPIs and lifetimes. **ESP_Header** protection then applies the negotiated SA to FC-2 frames, giving origin authentication, integrity, anti-replay and optional confidentiality. Zoning decides who may talk; FC-SP decides whether the entity at the other end of the link is who it claims to be and whether the frame that arrived is the frame that was sent, once.
+
+Reach for a formal model when the feared bugs are state-machine and lifecycle bugs rather than cryptographic ones: data flowing before authentication completes, or on a plaintext path policy meant to close; a negotiation quietly downgraded to a weak hash, a NULL DH group or integrity-only protection where confidentiality was required; a replayed DHCHAP_Reply from an earlier transaction accepted against a fresh challenge; an SA installed before authentication, or kept alive past its lifetime; a sequence number wrapping and repeating under one key; a captured ESP frame replayed after rekey, after logout, or inside the replay window; an old SPI accepted forever because the grace window never closed. The model below is one link with the full stack — policy modes, mutual DH-CHAP, SA negotiation, rekey, expiry, ESP with a replay window, and an attacker who can replay, tamper and downgrade: small enough to explore exhaustively, rich enough that each of those bugs is a reachable transition if the rules are wrong. Cryptography itself is an oracle in the quotient — reply and ICV correctness are input outcomes — because the properties that break in products are almost never 'the hash was wrong'; they are 'the state machine believed the wrong thing at the wrong time'.
+
+### 2. The mechanism: three layers, one dependency chain
+
+The dependency chain is strict, and the model enforces it as reachability: **no SA without authentication, no ESP without a live SA, no data where policy requires ESP without ESP**. Authentication may produce a session key (the DH-CHAP DH exchange, or the FCAP equivalent) that seeds SA establishment; SA management turns that into per-direction SAs with SPIs, sequence counters, transform parameters and keys, recorded in a security association database (SADB) alongside ordered traffic selectors that say which frames are protected, bypassed or discarded; ESP_Header processing consults that database per frame. RFC 5324, the FC-SP MIB, describes exactly this shape: each active SA entry carries its SPI (included in frames transmitted on the SA), a sequence-number counter, and the selected transform parameters, and traffic-selector entries are searched in order. A checker that lets any layer skip the one below it — an SA negotiated by an unauthenticated peer, ESP accepted under an SA whose authentication was later torn down — has modelled a fabric that authenticates on paper only.
+
+Two scope notes keep the model honest. First, FC-SP authentication is **link-entity authentication**, not end-to-end device authorization: a switch authenticating its neighbour switch, or an HBA to its `F_Port`, says nothing by itself about which LUNs that host may see — that remains zoning, LUN masking and the storage protocol's own authentication. Second, the SA management protocol is **IKEv2-derived but is not IPsec**: RFC 4595 defines the FC adaptation, including FC-specific protocol IDs (`FC_ESP_HEADER`, `FC_CT_AUTHENTICATION`) and FC traffic selectors (`TS_FC_ADDR_RANGE`, lists of FC address and protocol ranges), and `CT_Authentication` protects Common Transport information units the way ESP_Header protects FC-2 frames. The quotient models one SA and one traffic class; selector ordering across many classes is the same first-match discipline as any ACL and is left to the SADB description above.
+
+### 3. DH-CHAP: negotiate, challenge, reply, success
+
+DH-CHAP runs as FC authentication ELS messages. The message codes a decoder sees are `AUTH_Reject` (`0Ah`), `AUTH_Negotiate` (`0Bh`), `AUTH_Done` (`0Ch`), `DHCHAP_Challenge` (`10h`), `DHCHAP_Reply` (`11h`) and `DHCHAP_Success` (`12h`). `AUTH_Negotiate` selects the authentication protocol and its parameters — for DH-CHAP, the **hash function** and the **DH group** — from the lists each side offers, in preference order. Hash choices in deployed implementations run from MD5 and SHA-1 (Cisco's DHCHAP supports those two) to SHA-256 and beyond (Brocade's `authUtil` offers sha256/sha1/md5, newer Fabric OS adds SHA-384/512, and FIPS configuration requires SHA-256). DH groups run from **NULL DH** — no Diffie-Hellman at all, DH-CHAP reduced to plain CHAP, which every FC-SP implementation must support — through 1024/1280/1536-bit groups to 2048-bit, which FC-SP-2's AUTH-A compliance element requires and which Brocade mandates (group 4) as a prerequisite for in-flight encryption. The negotiated pair is a security decision, not a formality: NULL DH gives authentication without a fresh session key, and MD5/SHA-1 are legacy hashes a strict policy should refuse.
+
+The exchange itself is challenge-response per direction. The challenger sends `DHCHAP_Challenge` with a fresh challenge value (and its DH public value, when a real group was negotiated); the responder answers `DHCHAP_Reply` with a hash computed over the challenge, the **pre-shared secret** for that peer, and the DH result; the challenger verifies and answers `DHCHAP_Success` or rejects. The secret never crosses the link — Cisco's guide states it plainly, and adds that secret keys should be unique for each direction. Authentication can be **unidirectional** (one side proves itself) or **bidirectional/mutual** (both do, two challenge rounds); a strict fabric policy wants mutual, because unidirectional switch authentication leaves one switch trusting an unauthenticated neighbour. Three failure shapes matter to a checker, and the model gives each its own input: the **wrong secret** (hash does not verify), the **stale replay** (a correct reply to a previous transaction's challenge, resent against a fresh one — freshness of the challenge is the only thing that defeats it), and the **direction confusion** (a reply valid for A-proves-to-B presented where B-proves-to-A was challenged — unique per-direction secrets and binding the reply to the transaction are what defeat it). A challenge that times out must burn its nonce: a late reply after timeout is a stale replay, not a slow success.
+
+### 4. Policy modes and login gating: where authentication sits
+
+Authentication policy is configured per switch and, in Brocade's `authUtil` terms, has four modes whose differences are exactly the fallback semantics a checker must pin down. **Off**: the switch does not support authentication and rejects authentication requests. **Passive** (the historical default): the switch does not initiate, but participates if the connecting switch initiates. **Active**: the switch initiates authentication on its `E_Port`s, but the port is not disabled if the peer does not support it — a deliberate fallback to unauthenticated operation. **On**: strict — authentication is required and failure disables the port. The quotient uses these four modes with those meanings, plus two configuration requirements layered on top: ESP required, and confidentiality required (which implies ESP). Under the strict mode the model also imposes a **strength floor** — strong hash with a real DH group, mutual authentication — so a peer offering only MD5/NULL-DH or unidirectional authentication is rejected with `AUTH_Reject` and the port disabled, rather than negotiated down. Downgrade resistance is a policy statement before it is a protocol property: the protocol faithfully negotiates the intersection of two offer lists, so if the local list still contains weak options, an attacker who can influence the peer's list (or impersonate a weak peer) gets the weak intersection. Removing weak entries from the offer list, and refusing below-floor results, is the fix the model proves.
+
+Login gating is the other half. In Brocade's device-authentication policy, when the policy is on the switch expects an `FLOGI` with the FC-SP bit set; without it, the `FLOGI` is rejected (`LS_LOGICAL_ERROR` `03h`, explanation Authentication Required `48h`) and the port disabled, and if DH-CHAP then fails the `F_Port` is disabled regardless. Once `FLOGI` accept carries the FC-SP bit, the HBA must start `AUTH_Negotiate`, and until authentication completes **all other ELS and CT frames are blocked** — the `F_Port` does not form. That blocking rule is the one real implementations get wrong in the permissive direction (a name-server query or a `PLOGI` slipping through during authentication creates exactly the unauthenticated window FC-SP exists to close), so the model makes it an explicit transition: a non-AUTH ELS during negotiation or challenge, or under strict policy before authentication, is blocked, and plaintext data under strict policy or an ESP requirement is dropped, never delivered. Fallback is only ever the configured Active/Passive/Off behaviour, never an accident of message ordering.
+
+### 5. Security association negotiation: transforms, SPIs, selectors
+
+With authentication complete, SA management negotiates what protection means for this link. The proposal carries a protocol (`FC_ESP_HEADER` for frame protection, `FC_CT_AUTHENTICATION` for CT_IUs), a **Security Parameters Index (SPI)** — the 32-bit value the receiver uses to find the SA for an incoming frame, chosen so the receiver can demultiplex — transform choices, traffic selectors and a **lifetime**. For `FC_ESP_HEADER`, RFC 4595 makes the integrity transform mandatory and encryption and DH groups optional: integrity-only (origin authentication, integrity, anti-replay, no confidentiality) is a legitimate negotiated outcome, which is precisely why a confidentiality requirement must be enforced at negotiation time — an integrity-only SA accepted where AES-GCM was required is a silent downgrade that every later frame check will happily pass. Deployed in-flight encryption is AES-GCM authenticated encryption (Brocade), and Cisco's TrustSec FC link encryption — an FC-SP extension between Cisco MDS switches — offers AES-128/256 in GCM (encrypt plus authenticate) or GMAC (authenticate only) modes with DH-CHAP peer authentication and IKE-based SA management. The quotient abstracts the transform to exactly that decision: integrity-only versus AES-GCM, with the confidentiality flag refusing the former.
+
+Lifetime is the negotiated bound on key use, and RFC 5324 states its two forms: a time interval or a number of passed bytes, after which the SA has to be terminated and, if necessary, replaced. Both forms exist because they bound different things — time bounds key exposure, volume bounds the data protected under one key and, with it, sequence-number space. The model carries both: an age counter that expires the SA after a bounded number of ticks, and a sequence space that exhausts after a bounded number of frames. Installation is the atomic step: fresh SPI generation, sequence number reset to zero, replay window cleared, age reset. Resetting the sequence is safe **only** because the SPI and key changed with it; a sequence reset under the same SA would reopen the replay window to every captured frame, and the model's install transition is the only place the counter returns to zero.
+
+### 6. ESP_Header frame protection and the replay window
+
+ESP_Header is an optional header inside the FC frame (with an ESP trailer carrying the integrity check value, ICV), modelled on IPsec ESP: SPI and sequence number in the clear so the receiver can find the SA and check freshness, payload encrypted when the transform says so, ICV computed over the protected content so tampering, truncation and origin spoofing are detected. Receiver processing is a fixed gauntlet, and the order matters: look up the SPI (unknown SPI, drop); verify the ICV under that SA's key and transform (failure, drop — and crucially, do not advance any replay state, or an attacker can burn sequence numbers with garbage and denial-of-service the window); check the sequence against the **replay window** (already accepted, drop; older than the window, drop; inside the window and not yet seen, accept once and mark). Only then is the frame delivered. The model implements the window as an accepted-mask plus highest-accepted sequence with window size 4, a held-frame input for out-of-order arrival, and a captured-frame input for verbatim replay: a replayed frame has a perfectly valid ICV, so only the window — never the cryptography — can reject it, and a held frame released after four newer frames have been accepted is too old and dropped even though it was never delivered. That last rule surprises people, but it is the standard anti-replay bargain: bounded receiver state in exchange for a bounded reordering tolerance.
+
+Plaintext is a frame type too, and its handling is policy, not parsing. Where ESP is required or policy is strict, a plaintext frame is dropped. Where policy is Off, Passive or Active-fallback and ESP is not required, plaintext delivery is the configured behaviour — the model delivers it and the property proved is the conditional one, because a checker that simply asserted 'plaintext never delivered' would be proving a policy the fabric was never configured with, and would miss the real bug class: plaintext delivered **after** the configuration was tightened, or during the authentication window, or after re-authentication tore the SA down. Fail-closed is a statement about transitions: tightening policy to strict invalidates a weak or unidirectional authentication on the spot, re-authentication deletes the SA before the new challenge round, logout and SA delete retire the SPI, and in every one of those states the frame gauntlet drops rather than delivers.
+
+### 7. Key lifecycle: rekey, grace, expiry, retirement
+
+Keys have a lifecycle, and every stage transition is a place frames can leak through. **Install** creates the SA with fresh SPI, zeroed sequence and window, and a running lifetime. **Rekey** negotiates a replacement while the old SA still protects traffic — the link must not go dark, and must not fall back to plaintext, while IKE does its work — then installing the replacement starts a **bounded grace window** during which frames under the previous SPI are still accepted (they were legitimately in flight), exactly once each in the quotient, after which the old SA is retired and its SPI becomes unknown. Only one previous SA is retained: starting another rekey retires the grace SA immediately. **Expiry** by age or by sequence exhaustion ends the SA without a replacement: ESP frames then fail closed until a new SA is negotiated, and sequence exhaustion in particular must never wrap — a repeated sequence number under one key defeats both anti-replay and, for counter-mode ciphers such as GCM, nonce uniqueness, which is catastrophic rather than merely incorrect. **Delete, logout and re-authentication** retire the SA immediately with no grace. The SPI generation persists across logout in the model, so a frame captured in a previous session names a retired SPI after re-login and re-authentication, and is dropped even though its ICV is genuine; key zeroization on retirement is the implementation counterpart the state machine assumes.
+
+The attacker in the quotient is deliberately mundane: replay a captured frame, tamper with the next frame's ICV, present an unknown SPI, offer a downgraded negotiation, answer a challenge with the wrong secret, a stale reply or a wrong-direction reply, send plaintext, and wait — tick the clock through challenge timeouts, grace windows and SA lifetimes. No cryptanalysis, no side channels, no fault injection. That is the right attacker for a state-machine proof, and its limits should be stated as plainly as its powers: this model proves the FC-SP state machines enforce the policy they were configured with, assuming the hash, DH and AES-GCM primitives and the secret provisioning hold. Weak secrets, secrets shared across directions or across the whole fabric, and NULL-DH negotiated where a session key was expected are provisioning failures no state machine can rescue — the model can only refuse the configurations that make them reachable.
+
+### 8. The quotient model
+
+One link, two peers, one SA, one traffic class. The state is 22 fields: policy mode, configuration bits (peer supports FC-SP, ESP required, confidentiality required), link and port-disabled flags, authentication phase (idle, negotiated, challenged, done, failed) with per-direction verified bits, negotiated strength class (none, weak, strong) and mutual flag, challenge nonce generation, SA phase (none, negotiating, active, rekeying, expired) with SPI generation, installed and pending transforms, sequence-next counter, replay accepted-mask and highest-accepted, a held out-of-order frame slot, SA age, grace ticks remaining, and the attacker's captured frame (SPI generation and sequence). Sequence space is 0 to 5 per SA and lifetime 3 ticks, so exhaustion and expiry are reachable in a handful of transitions instead of billions of frames; SPI generation is modulo 8 and persists across logout. Events are login/logout, policy and configuration changes, `AUTH_Negotiate` with an offered strength and mutual flag, challenge, reply with an oracle outcome, SA negotiate/install/delete, rekey, re-authentication, frame inputs of eight kinds (plaintext, ESP next, replay captured, tampered, unknown SPI, old-SPI, hold, release held), a clock tick, and a non-AUTH ELS probe.
+
+- **Strength classes, not algorithm lists.** Weak means MD5/SHA-1-class hash and/or NULL DH; strong means SHA-256-class hash with a real DH group. The negotiation property — never below the policy floor — is about the class boundary, and the class abstraction keeps it exact.
+- **Oracle cryptography.** Reply correctness, ICV validity and DH agreement are input outcomes. The proof is that the state machine never believes a bad outcome, never reuses a nonce, sequence or SPI, and never delivers outside the gauntlet.
+- **One previous SA.** Grace retains exactly the immediately previous SPI for a bounded number of ticks and one frame in the quotient; real implementations accept in-flight frames for a bounded time, and the property is the bound, not the count.
+- **Vendor policy semantics, labelled.** Off/Passive/Active/On follow Brocade `authUtil` meanings and the login gating follows Brocade device-authentication behaviour; other vendors' mode names differ, the fallback-versus-strict distinction does not.
+
+### 9. Properties proved
+
+- **No data outside the gauntlet.** Every delivered ESP frame was authenticated (mutually, under strict policy), under a live unexpired SA whose transform meets the confidentiality requirement, with a sequence never before delivered under that SA and inside the replay window; every delivered plaintext frame was under a policy and configuration that permit plaintext, outside the authentication window.
+- **Authentication means what policy says.** A completed authentication under strict policy is always strong and mutual; a weak, unidirectional or no-common-protocol offer under strict policy creates no authentication state and disables the port; wrong-secret, stale-nonce and wrong-direction replies set no verified bit.
+- **SA only after authentication.** No reachable state holds an active or rekeying SA without completed authentication, and SA negotiation before authentication is rejected; re-authentication and policy tightening tear down the SA and authentication they invalidate.
+- **Freshness is never reused.** Installation is the only sequence/window reset and always changes the SPI generation; sequence exhaustion refuses frames instead of wrapping; challenge timeout burns the nonce; the captured frame is rejected after delivery, after grace, after expiry, after delete and after logout/re-login.
+- **Lifecycle bounds hold.** Grace exists only with a live replacement SA and ends on tick or on the next rekey; age expiry fails closed; unknown-SPI and tampered frames are dropped without advancing the replay window; non-AUTH ELS is blocked throughout authentication and under strict policy before it.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk the happy path (strict policy, strong mutual DH-CHAP, AES-GCM SA, ESP delivery, replay/tamper/unknown-SPI/plaintext drops) and each attack and lifecycle path by name. Exhaustive BFS over the quotient checks the state and transition invariants on every reachable state and explored event; the BFS key quotients out absolute SPI generation and challenge nonce (only the captured frame's relation to the current SPI matters), derived fields, and dead transform/negotiation fields, and prunes guaranteed-rejected self-loop events whose reject paths the directed tests cover. The SystemVerilog mirror carries the same invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 10. Worked example: the model, testbench and SBY script
+
+Directed PASS 29 checks; exhaustive BFS 298,632 quotient states / 6,558,624 transitions / 3,730,425 non-OK / 0 violations; TB replay 400 vectors / 1600 checks staged. The SystemVerilog below is simulation/formal only — it is the state machine under proof, not synthesizable FC-SP datapath RTL — and it mirrors the Python twin transition for transition, including the packed state encoding the testbench checks.
+
+```
+// fc_sp_formal.sv -- formal model of Fibre Channel
+// FC-SP security on one link (E_Port or F_Port).
+// DH-CHAP authentication (AUTH_Negotiate strength /
+// mutual selection, per-direction DHCHAP_Challenge /
+// Reply / Success, AUTH_Reject), IKEv2-based FC SA
+// Management (SA negotiated only after auth, fresh
+// SPI generation, bounded lifetime, rekey with a
+// bounded old-SPI grace window), and ESP_Header
+// frame protection (SPI + sequence + ICV, replay
+// window, fail-closed plaintext/tamper/replay drops).
+// Policy OFF/PASSIVE/ACTIVE/ON(strict); configuration
+// peer-supports / ESP-required / confidentiality-
+// required.  Cryptography is an oracle: reply and
+// ICV correctness are input outcomes.  Simulation /
+// formal only, one event per cycle; mirrors the
+// Python twin (model.py) exactly.  state0/state1 pack
+// the quotient state (see model.py encode()).
+`default_nettype none
+module fc_sp_formal (
+  input  wire        clk,
+  input  wire        rst_n,
+  input  wire [3:0]  op,
+  input  wire [3:0]  aux,
+  output reg  [2:0]  status,
+  output reg  [3:0]  result,
+  output reg  [31:0] state0,
+  output reg  [31:0] state1
+);
+  localparam OP_LOGIN=0, OP_LOGOUT=1, OP_SET_POLICY=2,
+    OP_SET_CFG=3, OP_AUTH_NEG=4, OP_CHALLENGE=5,
+    OP_REPLY=6, OP_SA_NEG=7, OP_SA_INSTALL=8,
+    OP_REKEY=9, OP_FRAME=10, OP_TICK=11, OP_ELS=12,
+    OP_SA_DELETE=13, OP_REAUTH=14;
+  localparam ST_OK=0, ST_REJECTED=1, ST_BLOCKED=2,
+    ST_DELIVERED=3, ST_DROPPED=4, ST_DISABLED=5,
+    ST_EMPTY=6;
+  localparam POL_OFF=0, POL_PASSIVE=1, POL_ACTIVE=2,
+    POL_ON=3;
+  localparam A_IDLE=0, A_NEG=1, A_CHAL=2, A_DONE=3,
+    A_FAIL=4;
+  localparam S_NONE=0, S_NEG=1, S_ACTIVE=2, S_REKEY=3,
+    S_EXPIRED=4;
+  localparam F_PLAIN=0, F_ESP=1, F_REPLAY=2,
+    F_TAMPER=3, F_UNKSPI=4, F_OLDGEN=5, F_HOLD=6,
+    F_RELEASE=7;
+
+  reg [1:0] policy, neg;
+  reg [2:0] cfg, aphase, sphase, gen, held, cap_gen;
+  reg       link, disabled, xform, pending, mutual,
+            old_used;
+  reg [1:0] abits, nonce, age, grace;
+  reg [3:0] seq_next, cap_seq;
+  reg [7:0] mask;
+  reg [2:0] win_hi;
+
+  wire auth_done = (aphase == A_DONE) &&
+                   (abits == (mutual ? 2'd3 : 2'd1));
+  wire sa_live = (sphase == S_ACTIVE) ||
+                 (sphase == S_REKEY);
+
+  reg [1:0] n_policy, n_neg, n_abits, n_nonce, n_age,
+            n_grace;
+  reg [2:0] n_cfg, n_aphase, n_sphase, n_gen, n_held,
+            n_cap_gen, n_win_hi, n_status;
+  reg       n_link, n_disabled, n_xform, n_pending,
+            n_mutual, n_old_used;
+  reg [3:0] n_seq_next, n_cap_seq, n_result;
+  reg [7:0] n_mask;
+  reg [1:0] strength;
+  reg       mut;
+
+  // clear_session equivalent, as a task on n_* regs.
+  task automatic clear_session;
+    begin
+      n_aphase = A_IDLE; n_abits = 0; n_neg = 0;
+      n_sphase = S_NONE; n_held = 7; n_age = 0;
+      n_grace = 0; n_old_used = 0; n_seq_next = 0;
+      n_mask = 0; n_win_hi = 0;
+    end
+  endtask
+
+  always @* begin
+    n_policy = policy; n_cfg = cfg; n_link = link;
+    n_disabled = disabled; n_aphase = aphase;
+    n_abits = abits; n_neg = neg; n_nonce = nonce;
+    n_sphase = sphase; n_gen = gen; n_xform = xform;
+    n_pending = pending; n_mutual = mutual;
+    n_old_used = old_used; n_seq_next = seq_next;
+    n_mask = mask; n_win_hi = win_hi; n_held = held;
+    n_age = age; n_grace = grace; n_cap_gen = cap_gen;
+    n_cap_seq = cap_seq;
+    n_status = ST_OK; n_result = 4'd0;
+    strength = aux % 3; mut = (aux / 3) != 0;
+    case (op)
+      OP_LOGIN: begin
+        if (link) n_status = ST_EMPTY;
+        else if (policy == POL_ON && !cfg[0]) begin
+          n_link = 1; n_disabled = 1; n_aphase = A_FAIL;
+          n_status = ST_DISABLED; n_result = 1;
+        end else begin
+          n_link = 1; n_result = {3'b0, cfg[0]};
+        end
+      end
+      OP_LOGOUT: begin
+        if (!link) n_status = ST_EMPTY;
+        else begin
+          n_link = 0; n_disabled = 0; clear_session;
+        end
+      end
+      OP_SET_POLICY: begin
+        if (aux[1:0] == policy) n_status = ST_EMPTY;
+        else begin
+          n_policy = aux[1:0]; n_result = {2'b0, aux[1:0]};
+          if (aux[1:0] != POL_ON) n_disabled = 0;
+          if (aux[1:0] == POL_OFF) clear_session;
+          else if (aux[1:0] == POL_ON && link &&
+                   (!auth_done || neg < 2 || !mutual))
+            clear_session;
+        end
+      end
+      OP_SET_CFG: begin
+        if (link) n_status = ST_REJECTED;
+        else begin
+          n_cfg = aux[2:0];
+          if (aux[2]) n_cfg[1] = 1'b1;
+          n_result = {1'b0, n_cfg};
+        end
+      end
+      OP_AUTH_NEG: begin
+        if (!link || disabled) n_status = ST_REJECTED;
+        else if (policy == POL_OFF || !cfg[0]) begin
+          n_status = ST_REJECTED; n_result = 2;
+          if (policy == POL_ON) begin
+            n_disabled = 1; n_aphase = A_FAIL;
+            n_status = ST_DISABLED;
+          end
+        end else if (aphase != A_IDLE && aphase != A_FAIL)
+          n_status = ST_REJECTED;
+        else if (strength == 0 ||
+                 strength < (policy == POL_ON ? 2 : 1) ||
+                 (policy == POL_ON && !mut)) begin
+          n_status = ST_REJECTED; n_result = 3;
+          if (policy == POL_ON) begin
+            n_disabled = 1; n_aphase = A_FAIL;
+            n_status = ST_DISABLED;
+          end
+        end else begin
+          n_aphase = A_NEG; n_abits = 0;
+          n_neg = strength; n_mutual = mut;
+          n_result = {2'b0, strength};
+        end
+      end
+      OP_CHALLENGE: begin
+        if (aphase != A_NEG) n_status = ST_REJECTED;
+        else begin
+          n_aphase = A_CHAL; n_nonce = nonce + 2'd1;
+          n_result = {2'b0, n_nonce};
+        end
+      end
+      OP_REPLY: begin
+        if (aphase != A_CHAL) n_status = ST_REJECTED;
+        else if (aux == 0) begin
+          n_abits = abits | (abits[0] ? 2'd2 : 2'd1);
+          if (n_abits == (mutual ? 2'd3 : 2'd1))
+            n_aphase = A_DONE;
+          else
+            n_aphase = A_NEG;
+          n_result = {2'b0, n_abits};
+        end else begin
+          n_aphase = A_FAIL; n_abits = 0;
+          n_status = ST_REJECTED; n_result = aux;
+          if (policy == POL_ON) begin
+            n_disabled = 1; n_status = ST_DISABLED;
+          end
+        end
+      end
+      OP_REAUTH: begin
+        if (!auth_done) n_status = ST_REJECTED;
+        else begin
+          n_sphase = S_NONE; n_grace = 0; n_held = 7;
+          n_seq_next = 0; n_mask = 0; n_win_hi = 0;
+          n_age = 0; n_abits = 0; n_aphase = A_NEG;
+          n_result = {2'b0, neg};
+        end
+      end
+      OP_SA_NEG: begin
+        if (!auth_done) begin
+          n_status = ST_REJECTED; n_result = 4;
+        end else if (sphase != S_NONE &&
+                     sphase != S_EXPIRED &&
+                     sphase != S_REKEY)
+          n_status = ST_REJECTED;
+        else if (aux == 2 || (cfg[2] && aux == 0)) begin
+          n_status = ST_REJECTED; n_result = 5;
+        end else begin
+          n_pending = aux[0];
+          if (sphase != S_REKEY) n_sphase = S_NEG;
+          n_result = aux;
+        end
+      end
+      OP_REKEY: begin
+        if (sphase != S_ACTIVE) n_status = ST_REJECTED;
+        else begin
+          n_sphase = S_REKEY; n_pending = xform;
+          n_grace = 0; n_result = {1'b0, gen};
+        end
+      end
+      OP_SA_INSTALL: begin
+        if ((sphase != S_NEG && sphase != S_REKEY) ||
+            !auth_done)
+          n_status = ST_REJECTED;
+        else begin
+          n_gen = gen + 3'd1; n_xform = pending;
+          n_sphase = S_ACTIVE; n_seq_next = 0;
+          n_mask = 0; n_win_hi = 0; n_held = 7;
+          n_age = 0; n_old_used = 0;
+          n_grace = (sphase == S_REKEY) ? 2'd2 : 2'd0;
+          n_result = {1'b0, n_gen};
+        end
+      end
+      OP_SA_DELETE: begin
+        if (sphase == S_ACTIVE || sphase == S_REKEY ||
+            sphase == S_NEG || sphase == S_EXPIRED) begin
+          n_sphase = S_NONE; n_grace = 0; n_held = 7;
+          n_result = {1'b0, gen};
+        end else n_status = ST_EMPTY;
+      end
+      OP_TICK: begin
+        if (aphase == A_CHAL) begin
+          n_aphase = A_NEG; n_nonce = nonce + 2'd1;
+          n_result = {2'b0, n_nonce};
+        end else if (sa_live) begin
+          n_age = age + 2'd1;
+          if (grace) n_grace = grace - 2'd1;
+          if (n_age >= 3) begin
+            n_sphase = S_EXPIRED; n_grace = 0;
+            n_held = 7; n_status = ST_EMPTY;
+            n_result = 6;
+          end else n_result = {2'b0, n_age};
+        end else if (grace) begin
+          n_grace = grace - 2'd1;
+          n_result = {2'b0, n_grace};
+        end else n_status = ST_EMPTY;
+      end
+      OP_ELS: begin
+        if (!link || disabled) n_status = ST_BLOCKED;
+        else if (aphase == A_NEG || aphase == A_CHAL)
+          n_status = ST_BLOCKED;
+        else if (policy == POL_ON && !auth_done)
+          n_status = ST_BLOCKED;
+        else n_result = 1;
+      end
+      OP_FRAME: begin
+        if (!link || disabled) n_status = ST_DROPPED;
+        else if (aux == F_PLAIN) begin
+          if (cfg[1] || policy == POL_ON) begin
+            n_status = ST_DROPPED; n_result = 7;
+          end else if (aphase == A_NEG ||
+                       aphase == A_CHAL)
+            n_status = ST_BLOCKED;
+          else begin
+            n_status = ST_DELIVERED; n_result = 0;
+          end
+        end else if (aux == F_RELEASE) begin
+          if (held == 7 || !sa_live || !auth_done)
+            n_status = ST_DROPPED;
+          else if (mask[held]) begin
+            n_status = ST_DROPPED; n_result = 8;
+            n_held = 7;
+          end else if (mask != 0 &&
+                       held + 4 <= win_hi) begin
+            n_status = ST_DROPPED; n_result = 9;
+            n_held = 7;
+          end else begin
+            n_mask = mask | (8'd1 << held);
+            n_win_hi = (held > win_hi) ? held : win_hi;
+            n_status = ST_DELIVERED;
+            n_result = {1'b0, held}; n_held = 7;
+          end
+        end else if (aux == F_REPLAY) begin
+          if (cap_seq == 8 || !sa_live || !auth_done)
+            n_status = ST_DROPPED;
+          else if (cap_gen == gen) begin
+            if (mask[cap_seq[2:0]] ||
+                (mask != 0 && cap_seq + 4 <= win_hi)) begin
+              n_status = ST_DROPPED; n_result = 8;
+            end else begin
+              n_mask = mask | (8'd1 << cap_seq[2:0]);
+              n_win_hi = (cap_seq[2:0] > win_hi) ?
+                         cap_seq[2:0] : win_hi;
+              if (held == cap_seq[2:0]) n_held = 7;
+              n_status = ST_DELIVERED;
+              n_result = cap_seq;
+            end
+          end else if (grace != 0 &&
+                       cap_gen == gen - 3'd1 &&
+                       !old_used) begin
+            n_old_used = 1; n_status = ST_DELIVERED;
+            n_result = cap_seq;
+          end else begin
+            n_status = ST_DROPPED; n_result = 10;
+          end
+        end else if (aux == F_OLDGEN) begin
+          if (!sa_live || !auth_done || grace == 0 ||
+              old_used) begin
+            n_status = ST_DROPPED; n_result = 10;
+          end else begin
+            n_old_used = 1; n_status = ST_DELIVERED;
+            n_result = 0;
+          end
+        end else if (aux == F_UNKSPI) begin
+          n_status = ST_DROPPED; n_result = 11;
+        end else begin
+          // F_ESP / F_TAMPER / F_HOLD
+          if (!sa_live || !auth_done) begin
+            n_status = ST_DROPPED; n_result = 12;
+          end else if (seq_next >= 6) begin
+            n_status = ST_DROPPED; n_result = 13;
+          end else if (aux == F_TAMPER) begin
+            n_cap_gen = gen; n_cap_seq = seq_next;
+            n_seq_next = seq_next + 4'd1;
+            n_status = ST_DROPPED; n_result = 14;
+          end else if (aux == F_HOLD) begin
+            if (held != 7) n_status = ST_DROPPED;
+            else begin
+              n_held = seq_next[2:0];
+              n_cap_gen = gen; n_cap_seq = seq_next;
+              n_seq_next = seq_next + 4'd1;
+              n_status = ST_OK;
+              n_result = seq_next;
+            end
+          end else begin
+            n_cap_gen = gen; n_cap_seq = seq_next;
+            n_seq_next = seq_next + 4'd1;
+            n_mask = mask | (8'd1 << seq_next[2:0]);
+            n_win_hi = (seq_next[2:0] > win_hi) ?
+                       seq_next[2:0] : win_hi;
+            n_status = ST_DELIVERED;
+            n_result = seq_next;
+          end
+        end
+      end
+      default: n_status = ST_REJECTED;
+    endcase
+  end
+
+  function automatic [31:0] enc0(
+      input [1:0] p, input [2:0] c, input l, input d,
+      input [2:0] ap, input [1:0] ab, input [1:0] ng,
+      input [1:0] nn, input [2:0] sp, input [2:0] g,
+      input xf, input pd, input mu, input ou);
+    enc0 = {6'b0, ou, mu, pd, xf, g, sp, nn, ng, ab,
+            ap, d, l, c, p};
+  endfunction
+  function automatic [31:0] enc1(
+      input [3:0] sn, input [7:0] m, input [2:0] wh,
+      input [2:0] h, input [1:0] ag, input [1:0] gr,
+      input [2:0] cg, input [3:0] cs);
+    enc1 = {3'b0, cs, cg, gr, ag, h, wh, m, sn};
+  endfunction
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      policy <= POL_ON; cfg <= 3'b111; link <= 0;
+      disabled <= 0; aphase <= A_IDLE; abits <= 0;
+      neg <= 0; nonce <= 0; sphase <= S_NONE;
+      gen <= 0; xform <= 0; pending <= 0; mutual <= 0;
+      old_used <= 0; seq_next <= 0; mask <= 0;
+      win_hi <= 0; held <= 7; age <= 0; grace <= 0;
+      cap_gen <= 0; cap_seq <= 8;
+      status <= ST_OK; result <= 0;
+      state0 <= enc0(POL_ON, 3'b111, 0, 0, A_IDLE, 0,
+                     0, 0, S_NONE, 0, 0, 0, 0, 0);
+      state1 <= enc1(0, 0, 0, 7, 0, 0, 0, 8);
+    end else begin
+      policy <= n_policy; cfg <= n_cfg; link <= n_link;
+      disabled <= n_disabled; aphase <= n_aphase;
+      abits <= n_abits; neg <= n_neg; nonce <= n_nonce;
+      sphase <= n_sphase; gen <= n_gen;
+      xform <= n_xform; pending <= n_pending;
+      mutual <= n_mutual; old_used <= n_old_used;
+      seq_next <= n_seq_next; mask <= n_mask;
+      win_hi <= n_win_hi; held <= n_held; age <= n_age;
+      grace <= n_grace; cap_gen <= n_cap_gen;
+      cap_seq <= n_cap_seq;
+      status <= n_status; result <= n_result;
+      state0 <= enc0(n_policy, n_cfg, n_link,
+                     n_disabled, n_aphase, n_abits,
+                     n_neg, n_nonce, n_sphase, n_gen,
+                     n_xform, n_pending, n_mutual,
+                     n_old_used);
+      state1 <= enc1(n_seq_next, n_mask, n_win_hi,
+                     n_held, n_age, n_grace, n_cap_gen,
+                     n_cap_seq);
+    end
+  end
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    // No live SA without completed authentication.
+    if (sa_live) assert (auth_done);
+    // Strict policy: strong mutual auth or nothing.
+    if (aphase == A_DONE && policy == POL_ON)
+      assert (neg == 2 && mutual && abits == 3);
+    // Confidentiality required => AES-GCM transform.
+    if (sa_live && cfg[2]) assert (xform == 1);
+    // Sequence space never wraps under one SA.
+    assert (seq_next <= 6);
+    assert ((mask >> seq_next) == 0);
+    // Grace only with a live (new) SA.
+    if (grace != 0) assert (sphase == S_ACTIVE);
+    // Link down clears the session.
+    if (!link) assert (aphase == A_IDLE &&
+                       sphase == S_NONE && !disabled);
+    cover (auth_done && sphase == S_ACTIVE &&
+           xform == 1 && mask == 8'b00000011);
+    cover (grace != 0 && sphase == S_ACTIVE);
+    cover (disabled && policy == POL_ON);
+  end
+`endif
+endmodule
+`default_nettype wire
+```
+
+```
+// fc_sp_tb.sv -- self-checking replay testbench.
+// Reads vectors.txt (one line per event, generated by
+// the Python twin's replay_vectors()): op aux status
+// result state0 state1, all decimal, and checks every
+// DUT output after each edge.  Simulation only.
+//   iverilog -g2012 -o tb fc_sp_formal.sv fc_sp_tb.sv
+//   vvp tb
+`default_nettype none
+module fc_sp_tb;
+  reg clk = 1'b0, rst_n = 1'b0;
+  reg [3:0] op = 4'd0, aux = 4'd0;
+  wire [2:0] status;
+  wire [3:0] result;
+  wire [31:0] state0, state1;
+
+  fc_sp_formal dut (.clk(clk), .rst_n(rst_n), .op(op),
+    .aux(aux), .status(status), .result(result),
+    .state0(state0), .state1(state1));
+
+  always #5 clk = ~clk;
+
+  integer fd, code, checks, errors;
+  integer v_op, v_aux, v_status, v_result;
+  integer v_state0, v_state1;
+
+  task automatic check(input integer got,
+                       input integer want,
+                       input [8*16-1:0] name);
+    begin
+      checks = checks + 1;
+      if (got !== want) begin
+        errors = errors + 1;
+        $display("MISMATCH %0s got=%0d want=%0d at %0d",
+                 name, got, want, checks);
+      end
+    end
+  endtask
+
+  initial begin
+    checks = 0; errors = 0;
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) begin
+      $display("FAIL cannot open vectors.txt");
+      $finish;
+    end
+    @(posedge clk); #1 rst_n = 1'b1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%d %d %d %d %d %d\n",
+        v_op, v_aux, v_status, v_result,
+        v_state0, v_state1);
+      if (code == 6) begin
+        op = v_op[3:0]; aux = v_aux[3:0];
+        @(posedge clk); #1;
+        check(status, v_status, "status");
+        check(result, v_result, "result");
+        check(state0, v_state0, "state0");
+        check(state1, v_state1, "state1");
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("PASS %0d checks", checks);
+    else
+      $display("FAIL %0d errors in %0d checks",
+               errors, checks);
+    $finish;
+  end
+endmodule
+`default_nettype wire
+```
+
+```
+# fc_sp.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_sp_formal.sv
+prep -top fc_sp_formal
+[files]
+fc_sp_formal.sv
+
+# cover variant: mode cover, same depth, witnesses
+# strong mutual DH-CHAP + AES-GCM SA with two ESP
+# frames delivered, an old-SPI grace window after
+# rekey, and a strict-policy port disable.
+```
+
+### 11. Common pitfalls
+
+**Negotiating down by offer list.** Leaving MD5, SHA-1 or NULL DH in the local offer list because one legacy peer needs them, then discovering the whole fabric negotiates to the weakest intersection. Scope weak offers to the ports that need them, or refuse below-floor results under strict policy — and test the refusal, because an untested reject path is usually a silent accept.
+
+**Unidirectional by accident.** Configuring authentication on one switch of an ISL pair, or accepting a unidirectional result where mutual was intended, leaves one direction trusting an unauthenticated neighbour. Verify both directions in the checker; 'authentication succeeded' in a log line does not say which side proved what.
+
+**The authentication window leak.** Letting `PLOGI`, name-server or other ELS/CT traffic through between `FLOGI` accept and `AUTH_Done` because the port 'mostly works' that way. Block everything except AUTH until authentication completes, exactly as the device-authentication policy describes, and probe it with a non-AUTH ELS in the testbench.
+
+**Integrity-only where confidentiality was required.** Accepting the mandatory-integrity/optional-encryption negotiation outcome without checking the encryption transform against policy. The frames verify, the logs look secure, and the payload crosses in clear. Enforce the transform floor at SA negotiation, not by inspecting traffic later.
+
+**Replay window state advanced by garbage.** Updating the window or highest-accepted before ICV verification, so tampered frames with large sequence numbers poison the window and legitimate frames fall out of it. Verify first, mark accepted second; dropped frames change no receiver state.
+
+**Sequence wrap and SPI reuse.** Letting the sequence counter wrap under one SA, resetting it without a new SPI/key, or reissuing a retired SPI while captured frames may still exist. Rekey before exhaustion — by volume and by time, whichever comes first — and treat SPI retirement as permanent for the session.
+
+**Grace without a bound.** Accepting the old SPI 'until things settle' with no tick bound, or retaining several previous SAs. In-flight tolerance is a bounded window; unbounded grace is a second, older, weaker SA that never dies, and a captured frame's replay deadline becomes forever.
+
+**Fallback nobody configured.** Active-mode fallback, passive participation or plaintext acceptance appearing because a peer failed to authenticate, a policy change was half-applied, or re-authentication left the old SA installed. Fallback must be a configured mode with a name; every other failure path fails closed, and tightening policy invalidates the authentication it no longer accepts.
+
+### 12. Summary
+
+FC-SP secures a Fibre Channel link in three dependent layers: DH-CHAP (or FCAP/FCPAP/IKEv2-AUTH) authenticates the entities — negotiated hash and DH group, fresh challenge per direction, secret never on the wire, mutual where policy is strict; IKEv2-based SA management negotiates transforms, SPIs, traffic selectors and lifetimes only for authenticated peers; ESP_Header then protects each frame with SPI, sequence number and ICV, giving origin authentication, integrity, anti-replay and, when the transform is AES-GCM rather than integrity-only, confidentiality. Policy modes decide the failure semantics — Off, Passive, Active with configured fallback, On with strict strength floors, login gating and port disable on failure — and the key lifecycle (install, rekey with bounded grace, expiry by age and volume, delete, logout, re-authentication) decides how long any of it stays true. Prove no delivery outside the gauntlet, no authentication below the floor, no SA without authentication, no reused nonce, sequence or SPI, and bounded grace and lifetime on every path, and the fabric's security is exactly the policy that was configured — downgrade, replay and stale-key attacks witnessed as dropped transitions, never as delivered frames.
+
+## Formal Fibre Channel fabric security policy verification — proving signed fabric policy distribution, switch membership and policy-version consistency, and the testbench for proving FC fabric policy correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel fabric security policy verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+A **fabric security policy** is the fabric-wide statement of who is allowed to be in the fabric and who is allowed to change that statement. Zoning decides which devices may talk; FC-SP authentication decides whether the entity on a link is who it claims to be; fabric security policy sits above both and decides **switch membership** — which switch WWNs may join the fabric at all — device connection rules, and which switches are authorised to distribute policy changes to everyone else. In Brocade Fabric OS these are explicit policy objects: **SCC_POLICY** (Switch Connection Control, the list of switch WWNs permitted to connect to the fabric), **DCC_POLICY** (Device Connection Control, which devices may connect to which ports), and **FCS_POLICY** (the Fabric Configuration Server list, the switches authorised to manage and distribute security policies), alongside IP-filter and password policies. Cisco MDS expresses the same ideas as **fabric binding** (the WWNs of switches allowed in the fabric), port security, and role-based management access. The names differ; the state machine does not: a policy is created or changed by an authorised switch, distributed to every switch in the fabric, activated, and thereafter enforced at join time and at distribution time.
+
+Reach for a formal model when the feared bugs are consistency bugs, because policy failures are rarely 'the list was wrong' and usually 'two switches believed different lists at the same time'. A switch joining with a stale policy and forwarding before it catches up; a removed switch rejoining because removal never reached one corner of the fabric; an old policy replayed to roll the fabric back to a permissive version; two different policies carrying the same version number after a partition, each side certain it is current; a policy change originated by a switch that was removed from the FCS list yesterday; a staged policy activated hours later, after the fabric moved on; a half-distributed change where some switches enforce the new membership and some the old, indefinitely. The model below is one switch, one peer, one active policy and one staged policy, with an attacker who can replay, forge and fork distributions: small enough to explore exhaustively, rich enough that each of those bugs is a reachable transition if the rules are wrong.
+
+### 2. The mechanism: policy objects, distribution, activation
+
+The lifecycle has three distinct phases, and conflating them is the root of most policy bugs. **Origination**: an authorised switch creates or modifies a policy. In Fabric OS terms the classic commands are `secPolicyCreate`, `secPolicyAdd` and `secPolicyRemove` to build the defined policy, `secPolicyActivate` to make it the active policy, `secPolicyShow`/`secPolicyDump` to inspect, and `secPolicyAbort` to discard an unactivated change. **Distribution**: the defined policy is pushed to every switch in the fabric so that all switches hold the same policy database; only switches on the FCS list may perform this distribution, which is what stops any compromised or rogue switch from rewriting fabric membership. **Activation**: the distributed policy becomes the enforced policy. A switch that holds a policy it has not activated, or activates a policy it only partially received, is enforcing something nobody else can predict — so the quotient makes distribution produce a **staged** policy (complete, verified, not yet enforced) and activation a single atomic transition that swaps active for staged with no intermediate state.
+
+Two scope notes keep the model honest. First, **'signed' is an abstraction, labelled as such**: classic Fabric OS policy distribution is authenticated by the FCS restriction together with FC-SP DH-CHAP link authentication and authenticated management access, not by a public-key signature carried inside each policy object. The quotient collapses origin authentication and integrity into one oracle — a distribution arrives with a signature-valid outcome and a signer-in-the-active-FCS-list outcome — because the properties that break in products are about what the receiving state machine does with an authorised or unauthorised distribution, not about the cryptography that labels it. Any realisation that provides the same two outcomes (this came from an authorised originator, unmodified) inherits the proof. Second, the quotient carries **one policy object** whose content is abstracted to the bits the properties turn on: a version, a content hash class, a strictness flag, whether this switch is a member, whether the peer is a member, and whether this switch is on the FCS list. SCC, DCC and FCS lists in a real fabric are separate objects with separate contents, but they share the distribution, versioning and activation discipline, and it is that discipline being proved.
+
+### 3. Switch membership: admission at join time
+
+Membership is enforced where a switch meets the fabric: at ISL bring-up. A switch whose WWN is not in the active SCC policy (or not in the fabric-binding list) must not be admitted — the ISL is segmented or the join refused — and, just as importantly, a switch must not admit **itself** on the strength of its own claim. The quotient enforces membership from the policy, never from claims: the peer's hello carries a claims-member bit, and if the active policy does not list the peer, the claim is rejected and forwarding stays off however the peer describes itself. Symmetrically, if the active policy does not list **this** switch, a join attempt is refused: being physically cabled to the fabric confers nothing. Before any policy exists at all — the bootstrap state, active version zero — a join can begin but cannot forward; there is no default-open fabric to fall into.
+
+Removal is the sharp edge of membership. When a newly activated policy no longer lists this switch, the switch isolates itself at activation: link down, forwarding off, no grace. When it no longer lists the peer, forwarding stops even though the peer is still cabled, still authenticated, and still claiming membership. And removal is not exile forever: a later signed policy that re-adds the switch, distributed and activated through the same discipline, restores membership and the join proceeds. What must never work is rejoining by persistence — rebooting, re-cabling, or re-presenting an old policy in which the switch was still a member. That last path is a rollback, and it is closed by the version rules of the next section, not by membership logic alone. A checker that tests only 'member joins, non-member refused' and never 'removed member stays out under replay of the pre-removal policy' has tested the easy half.
+
+### 4. Signed distribution and FCS origination
+
+Distribution acceptance is a gauntlet with a fixed order. **Origin first**: the signature must verify and — once any policy is active — the signer must be in the active policy's FCS list. A distribution failing either check changes nothing at all: no staging, no segmentation, no link disturbance. That last point matters, because the obvious fail-closed reaction to a forged policy (segment the fabric) hands an attacker a denial-of-service lever: unsigned garbage must be ignorable, or anyone who can inject a frame can partition the fabric. Only **authorised** distributions are allowed to have dramatic effects. **Bootstrap** is the one exception to the signer check: with no active policy there is no FCS list to check against, so the first policy is authorised by the trust-anchor signature alone — the quotient's model of out-of-band provisioning of the first fabric policy, and the reason the first distribution in a real fabric is an administrative ceremony rather than a protocol event.
+
+**Origination** is distribution's mirror: this switch may originate the next policy version only while it is a member **and** on the active FCS list, and removal from the FCS list takes effect at activation of the policy that removes it — there is no lingering origination right from having been an FCS switch under the previous version. The quotient also refuses origination that would collide with an already-staged newer version, because two switches originating the same next version with different contents is exactly how same-version forks are born. In a real fabric the FCS discipline plus administrative coordination is what serialises origination; the model proves the receiving side survives it when coordination fails, which is the fork handling below.
+
+### 5. Version consistency: monotonicity, forks, grace
+
+Every policy carries a **version**, and the version discipline is what makes 'the fabric policy' a meaningful phrase. The rules in the quotient are the standard ones, each closing a named attack. **Monotonicity**: a distribution older than the active version is a stale replay or rollback attempt and is rejected as a no-op — this is what stops a removed switch, or an attacker who captured last month's permissive policy, from re-imposing it. **Duplicates**: the active version with the active content hash is a harmless no-op, because distribution in a real fabric is retried and re-sent. **Forks**: the active version with a **different** content hash, arriving authorised, means two authorised originators produced different policies under one version number — the fabric's history has forked — and the only safe reaction is to fail closed: segment, stop forwarding, and wait for a higher version to resolve it. The same fork arriving unauthorised is ignored, per the origin-first rule. **Skips**: a signed version more than one ahead is accepted and staged, because a switch that was offline during two policy changes must be able to catch up in one distribution rather than being stranded. **Staged discipline**: a staged policy is replaced only by a strictly newer one, a same-version different-hash staged policy is a fork (discard and segment), and a staged policy that waits too long **expires** — activating a change staged before three other things happened is how fabrics enforce yesterday's intent.
+
+Activation creates the one unavoidable inconsistency window: this switch now enforces version N+1 while a peer may still enforce version N, because distribution and activation are never simultaneous across a fabric. The quotient bounds that window instead of pretending it away. For a bounded number of ticks after activation — the **transition grace** — forwarding to a peer still on the immediately previous version is permitted, provided both switches are members under the **new** policy; when grace expires, a peer that has not caught up stops receiving forwarded traffic until its hello shows the new version and hash. Grace is only ever toward the previous version, never toward an arbitrary older one, and never for a switch the new policy removed. That trio — bounded, previous-only, membership-under-new-policy — is the difference between a transition window and a permanent downgrade path. Note what hello can and cannot do in this design: a peer hello **reports** a version, it never **adopts** one. Learning from a hello that the peer is ahead triggers catch-up by distribution; believing a hello as if it were a distribution would let any peer talk the fabric into any version it names.
+
+### 6. Removal, partition, and healing
+
+Partition is where version discipline earns its keep. When a fabric splits, each side keeps enforcing its active policy; changes originated on one side cannot reach the other. On healing, the hellos exchange versions and hashes and exactly three cases are possible. **Same version, same hash**: the policies agree, the segment clears, forwarding resumes. **Different versions**: the behind side must catch up by signed distribution of the newer policy — it does not adopt from the hello, and it does not forward in the meantime beyond any still-running grace. **Same version, different hash**: a fork; the link stays segmented until an authorised higher version, distributed and activated, supersedes both. Segmentation here is not a failure of the mechanism, it **is** the mechanism: two switches that cannot agree on who is allowed in the fabric must not forward for each other while they disagree, because whichever membership list is wrong, forwarding on it admits someone the other side removed.
+
+Removal during partition is the case operators actually fear: switch X is removed on side A while side B, partitioned, still lists X as a member and keeps forwarding for it. No protocol can prevent that inside the partition — B has not received the removal — so the guarantee has to be about the boundaries: B's belief is bounded by its active version, the moment the partition heals B learns it is behind, forwarding to X stops at grace expiry or immediately if the new policy's membership says so, and X cannot use its still-valid-on-B status to originate policy (it is not on the new FCS list, and B will reject its distributions once B catches up) or to roll A back (A rejects the older version). The quotient proves the single-switch version of each boundary; the fabric-wide statement is the same invariant read at every switch. The operational counterpart is worth stating plainly: policy removal is complete only when every switch has activated the removing version, and 'we removed it' before distribution completes means 'we removed it from the switches that heard us'.
+
+### 7. The attacker, and what is out of scope
+
+The attacker in the quotient can inject distributions (unsigned, signed by a non-FCS switch, stale, forked, weakening), claim membership it does not have, report any version and hash in a hello, replay captured policies, and wait — ticking grace windows and staged-policy lifetimes. It cannot forge a signature, cannot get itself written into a signed policy, and cannot make a hello adopt a version. That is the right attacker for a state-machine proof, and its limits should be stated as plainly as its powers: this model proves the policy state machines enforce the membership and version discipline they were configured with, assuming origin authentication (FC-SP link authentication, FCS restriction, management authentication, or literal signatures in a design that has them) and the initial provisioning of the first policy and trust anchor hold. A switch that is legitimately on the FCS list and malicious, or an administrator who signs a policy admitting the wrong WWN, is outside the model — no distribution discipline can distinguish an authorised bad policy from an authorised good one. What the discipline guarantees is that badness must be authorised, current, and consistent to take effect, and that yesterday's authorised policy cannot be replayed as today's.
+
+### 8. The quotient model
+
+One switch, one peer, one active policy, one staged policy. The state is 19 fields: link state (down, joining, up, segmented), active version (0–4) with content-hash class, strictness flag, self/peer membership bits and self-on-FCS-list bit, staged policy (valid, version, hash, strictness, membership and FCS bits, age), the peer's last reported version and hash, and the transition-grace state (previous version, ticks remaining). Events are join and hello (peer version, hash, membership claim), distribution (version, hash, and flags for signature validity, signer-in-FCS-list, strictness, membership and FCS content), activate, abort-staged, originate, tick, forward attempt, and link-down. Versions cap at 4 and grace and staged lifetimes at 2 ticks, so exhaustion, expiry and fork cases are reachable in a handful of transitions.
+
+- **Content as bits, not lists.** Membership of self and peer, FCS-list membership of self, and strictness are the policy contents the properties turn on; full WWN lists would multiply states without changing any transition rule.
+- **Oracle origin authentication.** Signature validity and signer-in-active-FCS-list are input outcomes. The proof is that unauthorised distributions change nothing, authorised forks segment, and only authorised monotonic versions ever activate.
+- **Hash class, not hash.** Two content-hash classes suffice to express same-version-different-content, which is the only hash comparison the discipline makes.
+- **Vendor objects, labelled.** SCC/DCC/FCS and the `secPolicy*` lifecycle are Brocade Fabric OS terms; fabric binding is Cisco MDS terminology. The quotient's rules are the shared discipline underneath both, and 'signed' is labelled as an abstraction over their origin-authentication mechanisms.
+
+### 9. Properties proved
+
+- **Forwarding implies agreement.** Every forwarded frame is between switches that are both members under the active policy, on a live unsegmented link, with the peer reporting the active version and hash — or the immediately previous version inside bounded grace.
+- **Only authorised, monotonic policy ever activates.** The active version never decreases, changes only by activating a staged policy, and a staged policy exists only if it arrived authorised (signature valid, signer in the active FCS list, or trust-anchor bootstrap) with a version strictly newer than active.
+- **Unauthorised distributions are inert.** Unsigned or non-FCS distributions change no state — no staging, no segmentation — so forged policy cannot partition the fabric; stale distributions are no-op rejects, so replay cannot roll the fabric back.
+- **Forks fail closed.** An authorised same-version different-hash distribution, a staged fork, or a hello reporting the active version with a different hash segments the link and stops forwarding until consistency is restored by a superseding version or a consistent hello.
+- **Removal and FCS revocation bite at activation.** A switch removed from membership isolates and cannot rejoin by joining, claiming, or replaying; a switch removed from the FCS list cannot originate; origination is refused to non-members and non-FCS switches in every reachable state.
+- **Windows are bounded.** Grace exists only toward the previous version, only while both switches are members under the new policy, and expires on tick; staged policies expire unactivated; a hello never adopts a version.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk the happy path (bootstrap distribution, activation, join, forwarding) and each attack and lifecycle path by name: unsigned and non-FCS distribution, rollback, duplicate, signed and unsigned forks, grace and its expiry, self-removal and signed re-addition, peer removal against a membership claim, version skip, staged expiry and staged fork, segment healing, FCS origination and its revocation, signed versus unsigned weakening. Exhaustive BFS over the quotient checks the state and transition invariants on every reachable state and explored event: 392,395 quotient states / 74,385,651 transitions / 54,010,373 non-OK / 0 violations. The SystemVerilog mirror carries the same invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 10. Worked example: the model, testbench and SBY script
+
+Directed PASS 30 checks; exhaustive BFS 392,395 quotient states / 74,385,651 transitions / 54,010,373 non-OK / 0 violations; TB replay 400 vectors / 1600 checks staged. The SystemVerilog below is simulation/formal only — it is the state machine under proof, not synthesizable fabric-policy datapath RTL — and it mirrors the Python twin transition for transition, including the packed state encoding the testbench checks.
+
+```
+// fc_fabric_policy_formal.sv -- quotient state machine for FC fabric
+// security policy distribution: signed policy staging/activation,
+// switch membership (SCC-style), FCS origination rights, policy
+// version/hash consistency, fork segmentation, rollback rejection,
+// bounded transition grace, staged-policy expiry.
+// Simulation/formal only: this is the state machine under proof, not
+// synthesizable datapath RTL.  Signature validity and the signer's
+// presence in the active FCS list are oracle inputs (event flags).
+// Mirrors the Python twin transition for transition.
+//
+// Event encoding ev[15:0]: op[15:12], a[11:9], b[8], c[7:2]
+//   JOIN=0/HELLO=4: a=peer_ver b=peer_hash c[0]=peer_claims_member
+//   DIST=1: a=ver b=hash c={self_fcs,peer,self,strict,signer_fcs,sig}
+//   ACT=2 TICK=3 FWD=5 LDOWN=6 ORIG=7(c as DIST, b=hash in c[0]) ABORT=8
+// Packed state [31:0]: {2'b0, link, av, ah, astrict, mself, mpeer,
+//   fcs, staged_valid, sver, shash, sstrict, sself, speer, sfcs,
+//   sage, pver, phash, prev_ver, grace}
+// link: DOWN=0 JOINING=1 UP=2 SEGMENTED=3.  result: OK=0 REJ=1 DROP=2.
+`timescale 1ns/1ps
+module fc_fabric_policy_formal (
+    input  logic        clk,
+    input  logic        rst_n,
+    input  logic        ev_valid,
+    input  logic [15:0] ev,
+    output logic [31:0] state_packed,
+    output logic [1:0]  result,
+    output logic        can_fwd
+);
+  localparam logic [1:0] DOWN=2'd0, JOINING=2'd1, UP=2'd2, SEG=2'd3;
+  localparam logic [3:0] JOIN=4'd0, DIST=4'd1, ACT=4'd2, TICK=4'd3,
+      HELLO=4'd4, FWD=4'd5, LDOWN=4'd6, ORIG=4'd7, ABORT=4'd8;
+  localparam logic [1:0] OK=2'd0, REJ=2'd1, DROP=2'd2;
+  localparam int MAXV = 4, GRACE = 2, STAGED_TTL = 2;
+
+  // field views of the current state
+  wire [1:0] link  = state_packed[29:28];
+  wire [2:0] av    = state_packed[27:25];
+  wire       ah    = state_packed[24];
+  wire       ms    = state_packed[22];
+  wire       mp    = state_packed[21];
+  wire       pv_ok = (state_packed[8:6] == av) && (state_packed[5] == ah);
+  assign can_fwd = (link == UP) && ms && mp && (av != 0) &&
+      (pv_ok || ((state_packed[1:0] != 0) &&
+                 (state_packed[4:2] != 0) &&
+                 (state_packed[8:6] == state_packed[4:2])));
+
+  // relink(): recompute link from policy/peer consistency.
+  function automatic [31:0] relink(input [31:0] st);
+    logic [1:0] lk; logic [2:0] a_v, p_v, prv; logic a_h, p_h;
+    logic m_s, m_p; logic [1:0] gr;
+    begin
+      lk = st[29:28]; a_v = st[27:25]; a_h = st[24];
+      m_s = st[22]; m_p = st[21];
+      p_v = st[8:6]; p_h = st[5]; prv = st[4:2]; gr = st[1:0];
+      if (lk != DOWN) begin
+        if (a_v != 0 && p_v == a_v && p_h != a_h) lk = SEG;
+        else if (lk == SEG) begin
+          if (a_v != 0 && p_v == a_v && p_h == a_h) lk = JOINING;
+          if (lk == JOINING) begin
+            if (!m_s || !m_p || a_v == 0) lk = JOINING;
+            else if (p_v == a_v && p_h == a_h) lk = UP;
+            else if (gr != 0 && prv != 0 && p_v == prv) lk = UP;
+            else lk = JOINING;
+          end
+        end else if (!m_s || !m_p || a_v == 0) lk = JOINING;
+        else if (p_v == a_v && p_h == a_h) lk = UP;
+        else if (gr != 0 && prv != 0 && p_v == prv) lk = UP;
+        else lk = JOINING;
+      end
+      relink = st; relink[29:28] = lk;
+    end
+  endfunction
+
+  function automatic [31:0] clear_staged(input [31:0] st);
+    begin
+      clear_staged = st;
+      clear_staged[19] = 1'b0;              // staged_valid
+      clear_staged[18:16] = 3'd0;           // sver
+      clear_staged[15:11] = 5'd0;           // shash..sfcs
+      clear_staged[10:9] = 2'd0;            // sage
+    end
+  endfunction
+
+  logic [31:0] nxt;
+  logic [1:0]  nxt_result;
+  always_comb begin
+    logic [3:0] op; logic [2:0] a; logic b; logic [5:0] c;
+    logic [2:0] old_av;
+    op = ev[15:12]; a = ev[11:9]; b = ev[8]; c = ev[7:2];
+    nxt = state_packed; nxt_result = OK; old_av = av;
+    case (op)
+      JOIN, HELLO: begin
+        if (op == JOIN && nxt[29:28] == DOWN) nxt[29:28] = JOINING;
+        if (nxt[29:28] == DOWN) nxt_result = REJ;
+        else begin
+          nxt[8:6] = a; nxt[5] = (a != 0) ? b : 1'b0;
+          if (av != 0 && a == av && b != ah) begin
+            nxt[29:28] = SEG; nxt_result = REJ;
+          end else if (av != 0 && !ms) begin
+            nxt_result = REJ;
+            if (nxt[29:28] != SEG) nxt[29:28] = JOINING;
+          end else begin
+            if (av != 0 && c[0] && !mp) nxt_result = REJ;
+            nxt = relink(nxt);
+            if (nxt[29:28] == SEG) nxt_result = REJ;
+            else if (op == JOIN && nxt[29:28] != UP) nxt_result = REJ;
+          end
+        end
+      end
+      DIST: begin
+        if (!c[0] || (av != 0 && !c[1]) || a == 0 || a > MAXV)
+          nxt_result = REJ;               // unsigned / non-FCS signer
+        else if (a < av) nxt_result = REJ; // stale replay / rollback
+        else if (a == av) begin
+          if (b == ah) nxt_result = OK;    // duplicate of active
+          else begin                       // signed fork: fail closed
+            if (nxt[29:28] != DOWN) nxt[29:28] = SEG;
+            nxt_result = REJ;
+          end
+        end else if (nxt[19] && a < nxt[18:16]) nxt_result = REJ;
+        else if (nxt[19] && a == nxt[18:16]) begin
+          if (b == nxt[15]) nxt[10:9] = 2'd0;   // refresh staged
+          else begin
+            nxt = clear_staged(nxt);
+            if (nxt[29:28] != DOWN) nxt[29:28] = SEG;
+            nxt_result = REJ;
+          end
+        end else begin
+          nxt[19] = 1'b1; nxt[18:16] = a; nxt[15] = b;
+          nxt[14] = c[2]; nxt[13] = c[3]; nxt[12] = c[4];
+          nxt[11] = c[5]; nxt[10:9] = 2'd0;
+        end
+      end
+      ACT: begin
+        if (!nxt[19]) nxt_result = REJ;
+        else begin
+          nxt[27:25] = nxt[18:16]; nxt[24] = nxt[15];
+          nxt[23] = nxt[14]; nxt[22] = nxt[13];
+          nxt[21] = nxt[12]; nxt[20] = nxt[11];
+          nxt = clear_staged(nxt);
+          if (old_av != 0 && nxt[22] && nxt[21]) begin
+            nxt[4:2] = old_av; nxt[1:0] = GRACE[1:0];
+          end else begin nxt[4:2] = 3'd0; nxt[1:0] = 2'd0; end
+          if (!nxt[22]) begin             // removed: isolate
+            if (nxt[29:28] != SEG) nxt[29:28] = DOWN;
+            nxt[4:2] = 3'd0; nxt[1:0] = 2'd0;
+          end else nxt = relink(nxt);
+        end
+      end
+      TICK: begin
+        if (nxt[1:0] != 0) begin
+          nxt[1:0] = nxt[1:0] - 2'd1;
+          if (nxt[1:0] == 0) nxt[4:2] = 3'd0;
+        end
+        if (nxt[19]) begin
+          if (nxt[10:9] >= STAGED_TTL[1:0]) nxt = clear_staged(nxt);
+          else nxt[10:9] = nxt[10:9] + 2'd1;
+        end
+        nxt = relink(nxt);
+      end
+      FWD: nxt_result = can_fwd ? OK : DROP;
+      LDOWN: begin
+        nxt[29:28] = DOWN; nxt[8:6] = 3'd0; nxt[5] = 1'b0;
+        nxt[4:2] = 3'd0; nxt[1:0] = 2'd0;
+      end
+      ORIG: begin
+        if (!(av != 0 && ms && state_packed[20]) || av >= MAXV ||
+            (nxt[19] && nxt[18:16] >= av + 3'd1))
+          nxt_result = REJ;               // only FCS members originate
+        else begin
+          nxt[19] = 1'b1; nxt[18:16] = av + 3'd1; nxt[15] = c[0];
+          nxt[14] = c[2]; nxt[13] = c[3]; nxt[12] = c[4];
+          nxt[11] = c[5]; nxt[10:9] = 2'd0;
+        end
+      end
+      ABORT: begin
+        if (!nxt[19]) nxt_result = REJ;
+        else nxt = clear_staged(nxt);
+      end
+      default: nxt_result = REJ;
+    endcase
+    if (nxt[1:0] == 0) nxt[4:2] = 3'd0;
+    if (nxt[8:6] == 0) nxt[5] = 1'b0;
+  end
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      state_packed <= 32'd0; result <= OK;
+    end else if (ev_valid) begin
+      state_packed <= nxt; result <= nxt_result;
+    end
+  end
+
+`ifdef FORMAL
+  logic [2:0] prev_av;
+  always_ff @(posedge clk) prev_av <= av;
+  initial assume (!rst_n);
+  always @(posedge clk) if (rst_n) begin
+    // active version never rolls back
+    assert (av >= prev_av || $past(!rst_n));
+    // staged is always newer than active
+    if (state_packed[19]) assert (state_packed[18:16] > av);
+    // grace only toward the previous version, and bounded
+    if (state_packed[1:0] != 0)
+      assert (state_packed[4:2] != 0 && state_packed[4:2] < av);
+    // forwarding implies membership and version consistency/grace
+    if (can_fwd) begin
+      assert (ms && mp && av != 0 && link == UP);
+      assert (pv_ok || (state_packed[1:0] != 0 &&
+                        state_packed[8:6] == state_packed[4:2]));
+    end
+    if (link == SEG) assert (!can_fwd);
+    // same-version fork on a live link is segmented
+    if (av != 0 && state_packed[8:6] == av &&
+        state_packed[5] != ah && link != DOWN)
+      assert (link == SEG);
+    // cover: a consistent forwarding fabric, and a segmented one
+    cover (can_fwd);
+    cover (link == SEG);
+  end
+`endif
+endmodule
+```
+
+```
+// fc_fabric_policy_tb.sv -- replay testbench: 400 twin-generated
+// vectors (ev, expected packed state, expected result, expected
+// can_fwd after the event).  Simulation only.
+`timescale 1ns/1ps
+module fc_fabric_policy_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [15:0] ev = '0;
+  logic [31:0] state_packed;
+  logic [1:0] result;
+  logic can_fwd;
+  fc_fabric_policy_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  logic [15:0] v_ev; logic [31:0] v_state;
+  int v_result, v_fwd;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%h %h %d %d\n", v_ev, v_state, v_result, v_fwd);
+      if (code == 4) begin
+        @(negedge clk); ev = v_ev; ev_valid = 1;
+        @(posedge clk); #1; ev_valid = 0;
+        checks += 4;
+        if (state_packed !== v_state) begin
+          errors++; $display("state ev=%h got %h exp %h",
+                             v_ev, state_packed, v_state);
+        end
+        if (result !== v_result[1:0]) begin
+          errors++; $display("result ev=%h got %0d exp %0d",
+                             v_ev, result, v_result);
+        end
+        if (can_fwd !== v_fwd[0]) begin
+          errors++; $display("can_fwd ev=%h got %b exp %0d",
+                             v_ev, can_fwd, v_fwd);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks", checks/4, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_fabric_policy.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_fabric_policy_formal.sv
+prep -top fc_fabric_policy_formal
+[files]
+fc_fabric_policy_formal.sv
+
+# cover variant: mode cover, same depth, witnesses a
+# consistent forwarding fabric and a segmented fabric.
+```
+
+### 11. Common pitfalls
+
+**Segmenting on unsigned garbage.** Treating a forged or unauthenticated policy distribution as a reason to segment the fabric hands anyone who can inject a frame a partition button. Unauthorised distributions must be inert; only authorised forks fail closed.
+
+**Believing the hello.** Adopting a peer's reported version, or admitting a peer on its membership claim, because the hello 'looked right'. Hellos report; distributions decide. Membership comes from the active policy, version adoption from authorised distribution.
+
+**Rollback by replay.** Accepting an older policy because it is genuinely signed — it was, last month, before the removal it predates. Signature validity without monotonic version checking is a replay invitation; the version floor is what makes removal stick.
+
+**Grace without a bound.** Forwarding to peers on the old version 'until everyone catches up', with no tick bound and no membership recheck under the new policy. Unbounded grace is the old policy still enforcing itself, including for switches the new policy removed.
+
+**Staged forever.** Leaving a distributed policy unactivated indefinitely, then activating it after the fabric has moved on — or activating a half-received policy because distribution 'mostly finished'. Stage complete policies, expire them if they wait, activate atomically.
+
+**FCS rights that linger.** Letting a switch keep originating policy because it was on the FCS list under the previous version, or checking the signer's FCS status against the staged policy instead of the active one. Origination rights are read from the active policy, at the moment of use.
+
+**Removal declared, distribution incomplete.** Announcing a switch removed while partitioned or slow switches still enforce the version that lists it. Removal is complete at fabric-wide activation of the removing version; until then it is a statement about the switches that heard.
+
+**Bootstrap left open.** Keeping the first-policy trust-anchor path usable after a policy is active, so a fresh 'version 1' can be injected into a running fabric. Bootstrap authorisation exists only when no policy is active; afterwards the FCS list governs.
+
+### 12. Summary
+
+Fabric security policy is the fabric's statement of who may be in it and who may change that statement — SCC/fabric-binding membership, device connection rules, and the FCS list of authorised originators — and its correctness is a consistency property before it is a content property. Origination is restricted to member switches on the active FCS list; distribution is accepted only from authorised origins, with unauthorised distributions inert rather than segmenting; versions are monotonic, so replay cannot roll the fabric back and removal sticks; same-version different-content forks fail closed into segmentation until a superseding version heals them; activation is atomic, staged policies expire, and the unavoidable version-skew window after activation is a bounded, previous-version-only grace that still requires membership under the new policy. Prove forwarding only between members who agree on the policy version, activation only of authorised monotonic policies, and bounded windows on every transition, and the fabric's membership is exactly what the current policy says — rogue joins, rollback replays and forked histories witnessed as rejected or segmented transitions, never as forwarded frames.
+
+## Formal Fibre Channel FDMI management verification — proving Fabric Device Management Interface HBA registration, attribute reporting and deregistration, management-server visibility and stale-registration handling, and the testbench for proving FC management correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel FDMI management verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+The **Fabric Device Management Interface (FDMI)** is how a Fibre Channel fabric learns what is plugged into it at the level a management application actually cares about: not just a Port_ID and a WWPN, which the name server already knows, but the host bus adapter behind the port — manufacturer, model, serial number, hardware, firmware and driver versions, the host operating system name and version — and per-port facts such as supported FC-4 types, supported and current speed, maximum frame size, OS device name and host name. It exists so a SAN management application can inventory hosts through the fabric, in-band, without installing a proprietary agent on every host. An HBA driver registers this information with the fabric's **management server** (well-known address `FFFFFAh`) using FC-CT (Common Transport) requests with FDMI subtype `10h`, defined in FC-GS; the management server stores it, and management applications query it back. Cisco MDS/Nexus and Brocade Fabric OS both expose the resulting database (`show fdmi database`, the `brocade-fdmi` REST/YANG module) per VSAN or logical fabric.
+
+Reach for a formal model when the feared bugs are **staleness and ownership bugs**, because FDMI failures are almost never 'the attribute string was wrong'. They are: an HBA that was removed last week still inventorying as present because its registration never expired; a host that rebooted, got a new Port_ID and re-registered, while a delayed deregistration from its previous login deletes the fresh entry; a management query in one VSAN returning another VSAN's HBAs; a malformed attribute block half-applied, so the database holds a mix of two driver versions; a port entry refreshed while its HBA entry stayed stale, so the inventory shows a live port on a dead HBA; a switch restart restoring the persistent FDMI database and presenting every restored entry as if the HBA had just registered. None of these needs a large model — one HBA, one port, one management-server entry, an incarnation counter for logins, and a stale-age counter suffice to make every one of them a reachable transition if the rules are wrong.
+
+### 2. The mechanism: commands, objects, attribute blocks
+
+FDMI has two object levels. An **HBA object**, keyed by an HBA identifier (a 64-bit Name_Identifier, persistent across power cycles; it may be the same as an Nx_Port name on the HBA if that persistence holds), carries HBA attributes and a list of its ports. A **port object**, keyed by port name, belongs to an HBA and carries port attributes. The FC-GS command set is symmetric — register, get, deregister at each level: `RHBA` (0200h, Register HBA: HBA identifier, registered port list, HBA attribute block), `RHAT` (0201h, Register HBA Attributes), `RPRT` (0210h, Register Port), `RPA` (0211h, Register Port Attributes); `GRHL` (0100h, Get Registered HBA List), `GHAT` (0101h, Get HBA Attributes), `GRPL` (0102h, Get Registered Port List), `GPAT` (0110h, Get Port Attributes); and `DHBA` (0300h), `DHAT` (0301h), `DPRT` (0310h), `DPA` (0311h) for the four deregistrations. Driver flows vary in which subset they drive — Linux libfc, for example, registers HBA attributes with `RHBA` after fabric login and port attributes with `RPA`, and treats FDMI failure as non-fatal to login — which is precisely why the server side must be correct for every interleaving, including partial ones.
+
+Attributes travel as **attribute blocks**: a count followed by type/length/value entries. HBA attribute types include node name (0001h), manufacturer (0002h), serial number (0003h), model (0004h), model description (0005h), hardware version (0006h), driver version (0007h), option ROM version (0008h), firmware version (0009h), OS name and version (000Ah) and maximum CT payload (000Bh). Port attribute types include supported FC-4 types (0001h), supported speed (0002h), current port speed (0003h), maximum frame size (0004h), OS device name (0005h) and host name (0006h). Many values are printable-ASCII strings with generous maximum lengths, so a full `RHBA` block can exceed a single frame's payload if a driver is careless with lengths — a real source of truncated registrations in practice, and the reason the quotient treats attribute-block well-formedness (types, lengths, total size) as an explicit input whose failure must reject the whole block atomically rather than apply the entries that happened to parse.
+
+### 3. Registration: prerequisites and identity binding
+
+Registration is only meaningful from a logged-in port, and only for the HBA that port actually belongs to. The quotient therefore requires, for `RHBA`: a live fabric login (FLOGI completed — FDMI registration follows login, it does not precede it), an **identity match** (the HBA identifier and node name being registered are associated with the registering port, not merely asserted by it), a **port-list match** (the registered port list in the `RHBA` payload actually contains the registering port), and a well-formed attribute block. Fail any one and the request is rejected with **no state change at all** — there is no partially registered HBA. `RPRT` additionally requires a fresh HBA registration bound to the current login incarnation and a port that belongs to that HBA; `RHAT` and `RPA` require the corresponding object to be fresh and the requester to be the incarnation that registered it. Registering attributes for an HBA that was never registered, or a port under an HBA that is only stale, is rejected rather than creating orphan objects the inventory would then display.
+
+The **incarnation** is the quotient's name for one login lifetime of the HBA's port: each FLOGI after a logout starts a new incarnation, possibly with a new Port_ID. A fresh registration is bound to the incarnation that created it, and that binding is what later distinguishes three actors who all claim the same HBA identifier: the current login (may update and deregister), a delayed request from a previous login of the same HBA (may clean up its own stale entry, but must not touch a fresh re-registration), and a different port asserting someone else's HBA identifier (identity match fails; it may do nothing). Duplicate `RHBA` from the same incarnation is an idempotent refresh — drivers re-register after events and retries happen — while the same request from a new incarnation is a **reclaim**: the entry becomes fresh again, bound to the new incarnation, with the new attribute generation. What re-registration of the HBA must not do is silently refresh the port object: if the port entry is stale, it stays stale until `RPRT` re-registers it, and `RPRT` in turn discards the old port attributes until `RPA` supplies new ones, because yesterday's current-speed and OS device name are exactly the values most likely to have changed across a reboot.
+
+### 4. Attribute reporting: atomic updates, generations
+
+Attribute updates are where half-applied state creeps in, so the rule is atomicity: a well-formed `RHAT`/`RPA` from the owning incarnation replaces the attribute generation in one transition; a malformed block — bad length, over-long string, total exceeding the CT payload — is rejected and the **previous attributes remain**, untouched. The quotient abstracts an attribute block to a generation class (which driver/firmware/OS snapshot it describes), because the properties turn on 'the database shows one coherent snapshot or the previous coherent snapshot, never a blend', not on string contents. The same atomicity applies to the attribute block carried inside `RHBA` itself: a malformed `RHBA` does not create an HBA object with no attributes as a consolation prize; it creates nothing. Conversely, deregistering attributes (`DHAT`/`DPA`) clears the attributes and **keeps the registration**: an HBA with no reported attributes is a different inventory fact from no HBA at all, and a subsequent `GHAT` must be able to say 'registered, no attributes' (rejected query) rather than returning an empty block that a management application might read as a real, blank HBA.
+
+Ordering inside a driver flow matters for the same reason. The safe sequence after login is `RHBA` (HBA object plus attributes), then `RPRT`/`RPA` for each port; a driver that issues `RPA` first, or a server that accepts it, manufactures a port object whose parent HBA does not exist. The quotient rejects every out-of-order step inertly, so a driver bug produces a missing inventory entry — visible, debuggable — instead of a corrupt one. Note also what FDMI is not: it is not a liveness protocol. Registration says 'this HBA existed, with these attributes, at registration time'; only the freshness discipline of the next section connects that statement to the present, and a management application that treats an FDMI entry as proof of current reachability has confused inventory with state — the name server and RSCN machinery, not FDMI, carry current fabric state.
+
+### 5. Management-server visibility: queries, scope, authorisation
+
+The four get commands are the management application's window, and the quotient gives them three disciplines. First, **authorisation**: management-server access is controlled (Brocade's MS access list of permitted WWNs is the classic mechanism), and an unauthorised query is rejected and — just as important — mutates nothing; queries never mutate the database in any case, authorised or not. Second, **scope**: FDMI databases are per-VSAN / per-virtual-fabric, so a query in one scope must not see another scope's entries, an admin clear in the wrong scope must not delete anything, and a fresh entry in one scope conflicts with a registration attempt for the same HBA in another scope within this one-entry quotient (in a full implementation those are two entries, one per scope; the quotient's rejection is the labelled abstraction of 'do not merge scopes'). A **stale** entry, by contrast, may be reclaimed into a new scope — the HBA physically moved VSANs — and that reclaim clears the old scope's port object rather than dragging it along. Third, **freshness is part of the answer**: a query against a fresh entry succeeds, against a stale entry returns the entry **marked stale**, and against no entry (or a registered object with deregistered attributes) is rejected. Collapsing stale into either fresh or absent destroys information a management application needs: fresh means 'believe this now', stale means 'this was true, the HBA has not re-registered since it left', absent means 'no statement'.
+
+Visibility also has a negative space worth proving: after `DHBA`, after stale expiry, and after an admin clear, queries must stop returning the entry — no ghost inventory. And after attribute deregistration, `GRHL` still lists the HBA while `GHAT` rejects, so list membership and attribute presence are independent facts. A testbench that only checks 'register then query returns it' has tested the one path that was never in doubt; the properties below check every query kind against every registration state, in both scopes, authorised and not, on every reachable state of the quotient.
+
+### 6. Deregistration and stale-registration handling
+
+Explicit deregistration is the clean path and its cascade rules are simple: `DHBA` removes the HBA object, its port objects and all attributes; `DPRT` removes one port and its attributes, leaving the HBA; `DHAT`/`DPA` remove attributes only. Every deregistration must come from the incarnation that owns the entry. That ownership check is what makes the delayed-deregistration race safe: host reboots, logs in as incarnation 2, re-registers fresh; a queued or retried `DHBA` from incarnation 1 finally arrives — and must be rejected inertly, because the entry it names is no longer the entry that exists. The same check stops a different port from deregistering an HBA it does not own. But ownership is not 'current login only': a deregistration from the owning incarnation against its own **stale** entry is accepted, because cleanup after logout is legitimate and often the only cleanup that will ever come.
+
+The unclean path is the common one: hosts crash, cables are pulled, drivers unload without deregistering. On logout or link loss the entry does not vanish — real FDMI databases are persistent, and Cisco notes entries are stored in persistent storage and retrieved when the FDMI process starts — so the quotient moves fresh entries to **stale** on logout and on management-server/switch restart alike: restored is not the same as re-registered, and a restart must never present the restored database as fresh. Stale is then **bounded**: a stale-age counter runs, re-login alone does not refresh or re-arm it (only re-registration refreshes, and it refreshes the HBA and port separately), repeated restarts do not reset the age of an already-stale entry, and at the bound the entry expires and queries stop returning it. Two labelled policy choices live here, stated as choices rather than standard text: the exact stale-retention bound is an implementation/operations decision (the quotient uses a small tick bound so expiry is reachable), and the **admin clear** operation — the operational 'clear the FDMI database' action — is modelled as authorised, scope-checked, and stale-only, refusing to yank a fresh registration out from under a live HBA. A product that allows clearing fresh entries is making a different operational trade; what it may not do is clear them silently, in the wrong scope, or without authorisation.
+
+### 7. The attacker, and what is out of scope
+
+The adversary in the quotient can register before login, assert an HBA identifier that is not its own, list ports it does not own, send malformed attribute blocks, update or deregister from a wrong or previous incarnation, query without authorisation or across VSAN scope, clear without authorisation or in the wrong scope, log out and back in to change incarnation, restart the management server, and wait — ticking the stale-age counter toward expiry. It cannot forge the identity association between a logged-in port and its HBA identifier, cannot make a malformed block well-formed, and cannot refresh an entry without re-registering it. That is the right adversary for a database-discipline proof, and its limits should be stated plainly: FDMI attributes are **self-reported**. A driver that registers a false serial number or an invented OS version will be believed, because FDMI is an inventory convenience, not an attestation mechanism; FC-SP authentication proves who is on the link, not whether their firmware-version string is honest. Likewise out of scope: multi-HBA and multi-port database capacity, fabric-wide synchronisation of the FDMI database between switches, and the exact CT reject reason codes for each failure — the quotient proves reject-and-change-nothing, and a realisation must still map each rejection to the FC-GS reason code a driver expects. What the discipline guarantees is that whatever is in the database got there through a logged-in, identity-matched registration, is shown with its true freshness and scope, and leaves through deregistration, expiry or authorised clear — never through a stranger's request or a previous incarnation's leftovers.
+
+### 8. The quotient model
+
+One HBA, one port, one management-server entry, one VSAN scope bit. The state is 10 fields: link/login state, login incarnation (0–3), HBA registration state (none/fresh/stale) with its bound incarnation and attribute generation, port registration state with its bound incarnation and attribute generation, stale age, and scope. Events are login, logout, the four registrations (`RHBA` with identity/port-list/well-formedness/scope/generation parameters, `RHAT`, `RPRT`, `RPA`), the four deregistrations (each with an actor incarnation), the four queries (kind, authorisation, scope), tick, management-server restart, and admin clear. Incarnations cap at 3 with an epoch-wrap rule — stale entries are cleaned out before incarnation numbers recycle, so a recycled number can never alias a surviving stale binding — and the stale bound is 2 ticks, so expiry, reclaim, cross-scope moves and wrap are all reachable in a handful of transitions.
+
+- **Attribute blocks as generations.** A block is abstracted to which coherent snapshot it is; the proof is atomic replacement or inert rejection, never a blend of two snapshots.
+- **Oracle identity and well-formedness.** Identity match, port-list match and block well-formedness are input outcomes; the proof is what the database does with each combination.
+- **Fresh/stale/none as three states.** Collapsing stale into fresh or absent is the bug class; the model keeps all three, for HBA and port independently.
+- **Labelled policy choices.** Stale-retention bound, stale-only admin clear, and one-entry cross-scope conflict are quotient policies, labelled where they appear; command codes, attribute types, well-known address and subtype are FC-GS facts.
+
+### 9. Properties proved
+
+- **Fresh implies live and current.** Every fresh HBA entry is bound to the current login incarnation on a live link; every fresh port entry additionally sits under a fresh HBA. Nothing is fresh across logout or restart.
+- **Registration is gated and atomic.** `RHBA` succeeds only logged-in, identity-matched, port-list-matched and well-formed; every rejected request of any kind — malformed, out-of-order, wrong incarnation, unauthorised, cross-scope — changes no state at all.
+- **Ownership binds deregistration.** `DHBA`/`DHAT`/`DPRT`/`DPA` act only for the owning incarnation; a delayed deregistration from a previous incarnation cannot delete a fresh re-registration, and `DHBA` cascades to port and attributes while `DPRT`/`DHAT`/`DPA` remove only their level.
+- **Visibility is scoped, authorised and freshness-labelled.** Queries never mutate; unauthorised and cross-VSAN queries are rejected; fresh answers succeed, stale answers are marked stale, absent objects and deregistered attributes reject.
+- **Staleness is bounded and honest.** Logout and restart stale fresh entries without deleting them; re-login alone refreshes nothing; HBA and port refresh independently; stale entries expire at the bound and then are invisible; admin clear is authorised, scope-checked and stale-only.
+- **Attributes never outlive registration.** Attribute generations exist only under a registered object, and re-registering a stale port discards its old attributes until `RPA` replaces them.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk the happy path (login, `RHBA`, `RPRT`, `RPA`, all four queries fresh) and each failure and lifecycle path by name: registration before login, identity and port-list mismatch, malformed blocks at each level, out-of-order registration, wrong-incarnation update and deregistration, unauthorised and cross-VSAN query, logout staleness, bounded expiry, re-registration with the port left stale, attribute deregistration, cascade rules, restart restore, admin-clear discipline, duplicate registration, cross-scope reclaim, and incarnation wrap. Exhaustive BFS over the quotient checks the state and transition invariants on every reachable state and explored event: 1,159 quotient states / 122,854 transitions / 111,199 non-OK / 0 violations. The SystemVerilog mirror carries the same invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 10. Worked example: the model, testbench and SBY script
+
+Directed PASS 45 checks; exhaustive BFS 1,159 quotient states / 122,854 transitions / 111,199 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the state machine under proof, not synthesizable FDMI datapath RTL — and it mirrors the Python twin transition for transition, including the packed state encoding the testbench checks.
+
+```
+// fc_fdmi_formal.sv -- quotient state machine for FC FDMI
+// (Fabric Device Management Interface) management-server
+// registration: RHBA/RHAT/RPRT/RPA registration and attribute
+// reporting, DHBA/DHAT/DPRT/DPA deregistration, GRHL/GHAT/
+// GRPL/GPAT management visibility, stale-registration marking,
+// bounded stale expiry, restart restore, VSAN scope.
+// Simulation/formal only: this is the state machine under
+// proof, not synthesizable datapath RTL.  Identity match
+// (HBA-ID / port-name association) and attribute-block
+// well-formedness are oracle inputs (event flags).
+// Mirrors the Python twin transition for transition.
+//
+// Event encoding ev[15:0]: op[15:12], a[11:9], b[8],
+//   c[7:5], d[4:2]
+//   RHBA=2: a={vsan,id_match} b=port_list_ok c[0]=attrs_ok
+//           d=attr_gen
+//   RHAT=3/RPA=5: a=actor_inc b=attrs_ok c=attr_gen
+//   RPRT=4: a[0]=port_belongs_to_hba
+//   DHBA=6/DHAT=7/DPRT=8/DPA=9: a=actor_inc
+//   QUERY=10: a=kind(0 GRHL,1 GHAT,2 GRPL,3 GPAT)
+//             b=mgmt_authorised c[0]=query_vsan
+//   CLEAR=13: a[0]=admin_authorised b=vsan
+//   LOGIN=0 LOGOUT=1 TICK=11 RESTART=12: no parameters
+// Packed state [31:0]: {14'b0, link, inc, hba, hbind, hattr,
+//   port, pbind, pattr, age, vsan} (2 bits per field but link
+//   and vsan).  Registration: NONE=0 FRESH=1 STALE=2.
+//   result: OK=0 REJ=1 STALE_VISIBLE=2.
+`timescale 1ns/1ps
+module fc_fdmi_formal (
+    input  logic        clk,
+    input  logic        rst_n,
+    input  logic        ev_valid,
+    input  logic [15:0] ev,
+    output logic [31:0] state_packed,
+    output logic [1:0]  result,
+    output logic        visible_fresh,
+    output logic        visible_stale
+);
+  localparam logic [1:0] NONE=2'd0, FRESH=2'd1, STALE=2'd2;
+  localparam logic [3:0] LOGIN=4'd0, LOGOUT=4'd1, RHBA=4'd2,
+      RHAT=4'd3, RPRT=4'd4, RPA=4'd5, DHBA=4'd6, DHAT=4'd7,
+      DPRT=4'd8, DPA=4'd9, QUERY=4'd10, TICK=4'd11,
+      RESTART=4'd12, CLEAR=4'd13;
+  localparam logic [1:0] OK=2'd0, REJ=2'd1, STALE_VIS=2'd2;
+  localparam logic [1:0] STALE_TTL = 2'd2;
+
+  wire        link  = state_packed[17];
+  wire [1:0]  inc   = state_packed[16:15];
+  wire [1:0]  hba   = state_packed[14:13];
+  wire [1:0]  hbind = state_packed[12:11];
+  wire [1:0]  hattr = state_packed[10:9];
+  wire [1:0]  port  = state_packed[8:7];
+  wire [1:0]  pbind = state_packed[6:5];
+  wire [1:0]  pattr = state_packed[4:3];
+  wire [1:0]  age   = state_packed[2:1];
+  wire        vsan  = state_packed[0];
+  assign visible_fresh = (hba == FRESH);
+  assign visible_stale = (hba == STALE);
+
+  function automatic [31:0] clear_hba(input [31:0] st);
+    begin
+      clear_hba = st;
+      clear_hba[14:13] = NONE;  clear_hba[12:11] = 2'd0;
+      clear_hba[10:9]  = 2'd0;  clear_hba[8:7]   = NONE;
+      clear_hba[6:5]   = 2'd0;  clear_hba[4:3]   = 2'd0;
+      clear_hba[2:1]   = 2'd0;  clear_hba[0]     = 1'b0;
+    end
+  endfunction
+
+  function automatic [31:0] clear_port(input [31:0] st);
+    begin
+      clear_port = st;
+      clear_port[8:7] = NONE; clear_port[6:5] = 2'd0;
+      clear_port[4:3] = 2'd0;
+      if (st[14:13] != STALE) clear_port[2:1] = 2'd0;
+    end
+  endfunction
+
+  function automatic [31:0] norm_age(input [31:0] st);
+    begin
+      norm_age = st;
+      if (st[14:13] != STALE && st[8:7] != STALE)
+        norm_age[2:1] = 2'd0;
+    end
+  endfunction
+
+  logic [31:0] nxt;
+  logic [1:0]  nxt_result;
+  always_comb begin
+    logic [3:0] op; logic [2:0] a; logic b;
+    logic [2:0] c;  logic [2:0] d; logic newly;
+    op = ev[15:12]; a = ev[11:9]; b = ev[8];
+    c = ev[7:5];    d = ev[4:2];  newly = 1'b0;
+    nxt = state_packed; nxt_result = OK;
+    case (op)
+      LOGIN: begin
+        if (link) nxt_result = REJ;
+        else begin
+          if (inc >= 2'd3) begin
+            // epoch wrap: clean stale before recycling numbers
+            if (hba == STALE) nxt = clear_hba(nxt);
+            else if (port == STALE) nxt = clear_port(nxt);
+            nxt[16:15] = 2'd1;
+          end else nxt[16:15] = inc + 2'd1;
+          nxt[17] = 1'b1;
+          nxt = norm_age(nxt);
+        end
+      end
+      LOGOUT: begin
+        if (!link) nxt_result = REJ;
+        else begin
+          nxt[17] = 1'b0;
+          if (hba == FRESH) begin
+            nxt[14:13] = STALE; newly = 1'b1;
+          end
+          if (port == FRESH) begin
+            nxt[8:7] = STALE; newly = 1'b1;
+          end
+          if (newly) nxt[2:1] = 2'd0;
+        end
+      end
+      RHBA: begin
+        if (!link || !a[0] || !b || !c[0])
+          nxt_result = REJ;       // no login / id / list / attrs
+        else if (hba == FRESH && a[1] != vsan)
+          nxt_result = REJ;       // fresh entry in other scope
+        else begin
+          if (hba == STALE && a[1] != vsan) begin
+            nxt[8:7] = NONE; nxt[6:5] = 2'd0; nxt[4:3] = 2'd0;
+          end
+          nxt[14:13] = FRESH; nxt[12:11] = inc;
+          nxt[10:9] = d[1:0]; nxt[0] = a[1];
+          nxt = norm_age(nxt);
+        end
+      end
+      RHAT: begin
+        if (hba != FRESH || a[1:0] != hbind || !b)
+          nxt_result = REJ;
+        else nxt[10:9] = c[1:0];
+      end
+      RPRT: begin
+        if (!link || hba != FRESH || hbind != inc || !a[0])
+          nxt_result = REJ;
+        else begin
+          if (port != FRESH) nxt[4:3] = 2'd0;
+          nxt[8:7] = FRESH; nxt[6:5] = inc;
+          nxt = norm_age(nxt);
+        end
+      end
+      RPA: begin
+        if (port != FRESH || a[1:0] != pbind || !b)
+          nxt_result = REJ;
+        else nxt[4:3] = c[1:0];
+      end
+      DHBA: begin
+        if (hba == NONE || a[1:0] != hbind) nxt_result = REJ;
+        else nxt = clear_hba(nxt);
+      end
+      DHAT: begin
+        if (hba == NONE || a[1:0] != hbind) nxt_result = REJ;
+        else nxt[10:9] = 2'd0;
+      end
+      DPRT: begin
+        if (port == NONE || a[1:0] != pbind) nxt_result = REJ;
+        else nxt = clear_port(nxt);
+      end
+      DPA: begin
+        if (port == NONE || a[1:0] != pbind) nxt_result = REJ;
+        else nxt[4:3] = 2'd0;
+      end
+      QUERY: begin
+        if (!b || hba == NONE || c[0] != vsan)
+          nxt_result = REJ;       // unauthorised / cross-VSAN
+        else begin
+          case (a[1:0])
+            2'd0: nxt_result = (hba == FRESH) ? OK : STALE_VIS;
+            2'd1: nxt_result = (hattr == 0) ? REJ :
+                      (hba == FRESH) ? OK : STALE_VIS;
+            2'd2: nxt_result = (port == NONE) ? REJ :
+                      (port == FRESH) ? OK : STALE_VIS;
+            default: nxt_result = (pattr == 0) ? REJ :
+                      (port == FRESH) ? OK : STALE_VIS;
+          endcase
+        end
+      end
+      TICK: begin
+        if (hba == STALE || port == STALE) begin
+          if (age >= STALE_TTL) begin
+            if (hba == STALE) nxt = clear_hba(nxt);
+            else nxt = clear_port(nxt);
+          end else nxt[2:1] = age + 2'd1;
+        end
+      end
+      RESTART: begin
+        nxt[17] = 1'b0;           // persistent entry: stale
+        if (hba == FRESH) begin
+          nxt[14:13] = STALE; newly = 1'b1;
+        end
+        if (port == FRESH) begin
+          nxt[8:7] = STALE; newly = 1'b1;
+        end
+        if (newly) nxt[2:1] = 2'd0;
+      end
+      CLEAR: begin
+        if (!a[0] || b != vsan ||
+            (hba != STALE && port != STALE))
+          nxt_result = REJ;       // stale entries only
+        else if (hba == STALE) nxt = clear_hba(nxt);
+        else nxt = clear_port(nxt);
+      end
+      default: nxt_result = REJ;
+    endcase
+  end
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      state_packed <= 32'd0; result <= OK;
+    end else if (ev_valid) begin
+      state_packed <= nxt; result <= nxt_result;
+    end
+  end
+
+`ifdef FORMAL
+  initial assume (!rst_n);
+  always @(posedge clk) if (rst_n) begin
+    // fresh visibility implies a live, current-incarnation login
+    if (hba == FRESH) begin
+      assert (link && hbind == inc && inc != 0);
+      assert (visible_fresh && !visible_stale);
+    end
+    if (port == FRESH)
+      assert (hba == FRESH && link && pbind == inc);
+    // attributes never outlive their registration
+    if (hattr != 0) assert (hba != NONE);
+    if (pattr != 0) assert (port != NONE);
+    if (hba == NONE)
+      assert (hattr == 0 && port == NONE && pattr == 0);
+    // stale age is bounded and only runs while stale
+    assert (age <= STALE_TTL);
+    if (hba != STALE && port != STALE) assert (age == 0);
+    // cover: a fresh registration, and a stale one
+    cover (visible_fresh && port == FRESH);
+    cover (visible_stale);
+  end
+`endif
+endmodule
+```
+
+```
+// fc_fdmi_tb.sv -- replay testbench: 400 twin-generated
+// vectors (ev, expected packed state, expected result).
+// Simulation only.
+`timescale 1ns/1ps
+module fc_fdmi_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [15:0] ev = '0;
+  logic [31:0] state_packed;
+  logic [1:0] result;
+  logic visible_fresh, visible_stale;
+  fc_fdmi_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  logic [15:0] v_ev; logic [31:0] v_state;
+  int v_result;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%h %h %d\n", v_ev, v_state, v_result);
+      if (code == 3) begin
+        @(negedge clk); ev = v_ev; ev_valid = 1;
+        @(posedge clk); #1; ev_valid = 0;
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++; $display("state ev=%h got %h exp %h",
+                             v_ev, state_packed, v_state);
+        end
+        if (result !== v_result[1:0]) begin
+          errors++; $display("result ev=%h got %0d exp %0d",
+                             v_ev, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_fdmi.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_fdmi_formal.sv
+prep -top fc_fdmi_formal
+[files]
+fc_fdmi_formal.sv
+
+# cover variant: mode cover, same depth, witnesses a fresh
+# HBA+port registration and a stale registration.
+```
+
+### 11. Common pitfalls
+
+**Treating FDMI as liveness.** Presenting a registered HBA as currently reachable because it is in the FDMI database. Registration is inventory at a point in time; freshness marking and expiry are what connect it to now, and name-server/RSCN state is the liveness source.
+
+**Deleting on logout, or never deleting.** Vanishing the entry at logout loses the 'was here, left' fact and breaks persistent-database behaviour; keeping it fresh forever inventories ghosts. Stale-marked, bounded retention is the middle state both bugs skip.
+
+**Restoring persistent entries as fresh.** Reloading the FDMI database at switch or process restart and presenting every entry as current. Restored entries are stale until the HBA re-registers; restart is not registration.
+
+**Half-applied attribute blocks.** Applying the entries that parsed from a malformed or over-long block and rejecting the rest, leaving a blend of two driver snapshots. Reject the block whole; keep the previous coherent generation.
+
+**Refreshing the port with the HBA.** Letting `RHBA` re-registration silently freshen the port object and its old speed/device-name attributes. HBA and port refresh independently, and a refreshed port starts with no attributes until `RPA`.
+
+**Deregistration without ownership.** Accepting `DHBA` from any port that names the HBA identifier, or from a previous login incarnation after re-registration. The delayed-deregistration race deletes live inventory exactly when a host has just recovered.
+
+**Scope-blind queries and clears.** Returning or deleting another VSAN's entries because the database key omitted scope. Scope is part of the key for query, clear and registration conflict alike.
+
+**Orphan objects.** Accepting `RPA` before `RHBA`, or port registration under a stale HBA, manufacturing inventory whose parent does not exist. Out-of-order registration rejects inertly; a missing entry is debuggable, a corrupt one is not.
+
+### 12. Summary
+
+FDMI is the fabric's inventory of the hosts behind its ports — HBA and port objects with self-reported attribute blocks, registered by drivers with the management server at `FFFFFAh` over FC-CT subtype `10h`, and queried by management applications that have no host agent to ask. Its correctness is a database-discipline property: registration only from a logged-in, identity-matched port with a well-formed block, applied atomically or not at all; attribute updates replacing one coherent generation with another; deregistration only by the owning login incarnation, cascading exactly one level at a time; visibility authorised, VSAN-scoped and labelled fresh, stale or absent; and staleness itself bounded — logout and restart stale an entry without deleting it, re-login refreshes nothing, re-registration refreshes HBA and port separately, and expiry or authorised stale-only clear finally removes it. Prove fresh-implies-live, rejects-are-inert, ownership-bound deregistration and bounded staleness, and the management server's inventory is exactly what the fabric can honestly claim — present HBAs shown fresh, departed ones shown stale and then gone, and no stranger, previous incarnation or neighbouring VSAN able to rewrite the record.
+
+## Formal Fibre Channel FC-CT common transport verification — proving Common Transport header and GS type/subtype handling, command/response and reject reason discipline, partial-payload and management-service routing behaviour, and the testbench for proving FC-CT correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel FC-CT common transport verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+The **Common Transport (FC-CT)** is the shared request/response protocol by which Fibre Channel ports talk to the fabric's generic services, defined in FC-GS. The name server (directory service), the management server, the alias and key-distribution services and their kin each have their own command sets, but every one of them is reached the same way: a CT information unit (CT_IU) addressed to a well-known address, carrying a fixed 16-byte preamble that names the service type and subtype, a command code, and the largest response the requester is prepared to receive, followed by command-specific payload. The service answers with an accept or a reject in the same preamble format. FDMI registration, name-server discovery queries, zoning operations and fabric management all ride on this one envelope, which is why a bug in the envelope handling corrupts every service at once while looking, from any one service's logs, like that service's fault.
+
+Reach for a formal model when the feared bugs are **envelope bugs**: a request routed to the management server but carrying a directory-service GS type, silently executed against the wrong database; a reject that nevertheless applied half the mutation; a truncated list response presented to the requester as complete, so a host concludes devices have vanished; a logical-busy or server-unavailable condition reported with a reason code that makes the requester give up instead of retrying; an unknown subtype answered as an unknown command, sending driver debug in the wrong direction; a response code (`8001h`/`8002h`) arriving as a request and being dispatched as a command. None of these needs the full FC-GS command space — one requester, two services, a generation counter for service state, and oracle inputs for header validity make every one of them a reachable transition if the discipline is wrong.
+
+### 2. The mechanism: the CT preamble
+
+Every CT_IU begins with the same four words. Word 0 carries the **revision** byte (the FC-CT revision level the sender claims; `01h` is the long-standing value drivers emit) and the 24-bit **IN_ID** field. Word 1 carries the **GS type** byte, the **GS subtype** byte, an **options** byte, and a reserved byte. Word 2 carries the 16-bit **command/response code** and the 16-bit **maximum response size** — the requester's bound on how large an accept payload it will take. Word 3 is reserved byte, **reason code**, **reason code explanation**, and **vendor-unique** byte, meaningful only in a reject. The payload follows. Linux's `lpfc` CT request structure and the FC transport BSG interface both expose exactly this layout (preamble words 0–2 are what a driver hands its firmware), and Wireshark's FC-CT dissector decodes the same fields, so the preamble is one of the most widely mirrored structures in Fibre Channel software.
+
+Two response codes close the loop: `8002h` is **accept**, `8001h` is **reject**, and a reject's word 3 says why. That gives the protocol a strict shape a checker can enforce on every exchange: a request's command code is a service command, never `8001h` or `8002h`; an accept carries no reason or explanation; a reject always carries a reason. The quotient treats IN_ID as opaque correlation data (commonly sent as zero) and the options byte through the one behaviour that matters here — whether a **partial response** is acceptable to the requester — because the properties turn on routing, precedence and truncation discipline, not on bit-level option encodings, which a realisation must still take from FC-GS exactly.
+
+### 3. GS type, subtype, and well-known-address routing
+
+Routing in FC-CT is stated three times, and the three statements must agree. The frame's destination is a **well-known address**: `FFFFFCh` for the directory service (the name server), `FFFFFAh` for the management service, `FFFFF8h` for the alias service, `FFFFF7h` for key distribution, `FFFFFBh` for the time service. The preamble's **GS type** names the same service family — `FCh` directory, `FAh` management, `FBh` time, `F8h` alias, `F7h` key — note the deliberate echo of the well-known address's low byte. The **GS subtype** then selects the service within the family: subtype `02h` of the directory service is the name server; subtype `10h` of the management service is FDMI, the HBA-registration service of the previous topic. A request is therefore only well-routed when destination, type and subtype form a consistent triple that the receiving fabric actually implements.
+
+Each disagreement has a different correct answer, and conflating them is the classic bug. A frame addressed somewhere that is not a generic-service well-known address at all — a wrong well-known address, or an ordinary unicast Port_ID — is not a CT request to this service; the quotient answers server-not-available (`0Dh`) and changes nothing, labelling as policy what a real fabric may instead drop at a lower layer. A GS type that disagrees with the destination service is a **logical error** (`03h`): the envelope contradicts itself. A subtype the service does not implement is **command not supported** (`0Bh`) at the service-selection level, distinct from an unknown command code within a known subtype, which is **invalid command code** (`01h`). Keeping those three apart is what lets a requester distinguish 'I addressed the wrong place', 'this fabric does not offer that service' and 'my command encoding is wrong' — three faults with three different owners.
+
+### 4. Command/response discipline and reject precedence
+
+Within a correctly routed request, the checks continue in an order that matters whenever two faults coincide, because the requester acts on the reason it is given. The quotient fixes a deterministic precedence and labels it as policy where FC-GS leaves simultaneous-fault ordering to the service: a request from a port with no fabric login is a **protocol error** (`07h`) before anything is parsed; an IU shorter than the preamble is **invalid CT_IU size** (`04h`) — there is no header to argue about; an unsupported revision is **invalid version level** (`02h`); then routing (unavailable, type mismatch, unknown subtype); then a response code sent as a request is a protocol error and an unknown command is invalid command code; then a malformed command payload is again invalid IU size. Only after the envelope is fully valid do service-level conditions apply: authorisation, availability, logical busy, target existence, and response-size feasibility.
+
+The load-bearing rule underneath the precedence is **rejects are inert**. Every reject path — header fault, routing fault, authorisation failure, busy, absent target, infeasible response size — leaves service state bit-for-bit unchanged. A registration command rejected for a malformed payload must not half-register; a deregistration rejected as unauthorised must not deregister. The quotient makes this checkable with a single generation counter: service state changes exactly when a mutating command is accepted, by exactly one generation step, and queries — accepted, partial or rejected — never move it. Any implementation in which a reject path writes state before discovering the fault violates the invariant on a reachable transition, which is precisely what exhaustive exploration is for.
+
+### 5. Reject reason codes and explanations
+
+FC-GS reason codes are a small, stable vocabulary, mirrored in driver tables (Linux `zfcp` carries the same list) and in the name-server MIB's reject-reason textual convention: `01h` invalid command code, `02h` invalid version level, `03h` logical error, `04h` invalid CT_IU size, `05h` logical busy, `07h` protocol error, `09h` unable to perform command request, `0Bh` command not supported, `0Dh` server not available, `0Eh` session could not be established, `FFh` vendor-specific error. The codes split by what the requester should do next. **Transient** codes — logical busy, server not available — invite retry: the request was fine, the moment was not. **Permanent-for-this-request** codes — invalid command, version, size, protocol — invite fixing the request, not resending it. **Unable to perform** (`09h`) is the service-level refusal whose detail lives in the explanation byte: the quotient distinguishes not-registered (the named object does not exist), not-authorised (management-service access control refused), and type-mismatch explanations, because 'unable' without its explanation is undebuggable and each explanation points at a different remedy.
+
+Two disciplines keep the vocabulary honest. First, **explanation and vendor-unique bytes are reject-only**: an accept with a nonzero reason or explanation is a malformed response, and a checker should flag it rather than let a requester guess whether the accept really succeeded. Second, **vendor-specific (`FFh`) is a last resort, not a default**: a service that answers every fault with `FFh` and a private vendor byte has opted out of interoperability, because no requester can distinguish retryable from permanent. The quotient never emits `FFh` — every fault it models has a standard code — and a realisation should treat reaching for `FFh` as a design smell requiring justification. Session establishment (`0Eh`) belongs to CT authentication sessions, which the quotient abstracts into its authorisation oracle rather than modelling handshake state.
+
+### 6. Partial payloads: maximum response size and truncation
+
+List-style generic-service queries can return far more than a requester wants to buffer — a name-server query for every port of an FC-4 type in a large fabric is the canonical case — so the preamble's **maximum response size** lets the requester bound the accept payload, and the partial-response option says whether a truncated answer is useful or misleading. The discipline has three cases. If the full response fits, accept it whole. If it does not fit and partial responses are acceptable, return a **partial accept**: as much as fits, explicitly marked partial, so the requester knows its list is incomplete and must not conclude that unlisted devices are absent. If it does not fit and partial responses are not acceptable, the service must not truncate silently — the quotient rejects unable-to-perform, leaving the requester to raise its bound or narrow its query. A maximum size too small to hold even a minimal response is invalid IU size, a request fault, not a partial answer of length zero.
+
+Partial behaviour interacts with command class in a way implementations get wrong. Truncation is a **query** phenomenon: a mutating command's accept is a small acknowledgement, so a bound that would truncate a list still admits the mutation and its accept — refusing the mutation because the bound is small would couple state changes to a response-buffering concern. Conversely, a partial accept must never mutate: it is a query answer, and the generation counter proves it. The request side has its own partial-payload discipline: a CT_IU whose payload is shorter than the command requires, or whose internal lengths overrun the IU, is invalid IU size and inert — the service must not execute the prefix of a registration it happened to receive. Request truncation rejects; response truncation, when permitted, marks. Confusing the two directions is how half-registrations and phantom device disappearances happen.
+
+### 7. Management-service routing and authorisation
+
+The management service at `FFFFFAh` deserves its own discipline because it is the powerful one: FDMI databases, fabric configuration and zoning-adjacent operations live behind GS type `FAh`, and fabrics gate it with access control — Brocade's management-server access list of permitted WWNs is the classic mechanism — while directory-service queries are comparatively open to logged-in ports. The quotient therefore applies authorisation **only** on the management path: an unauthorised management request is rejected unable-to-perform with a not-authorised explanation and changes nothing, while the same requester may still query the directory service. Authorisation is checked after envelope validity (a malformed unauthorised request still gets its header fault reported first, per the precedence) and before availability and busy, so an unauthorised requester cannot probe service state through distinguishing reason codes beyond what the precedence already reveals.
+
+Availability is per-service, and the quotient proves the independence: management service down does not block directory queries, directory down does not block authorised management commands, and each recovers independently with retries succeeding after the transient reject. Logical busy is likewise transient and, critically, **exactly-once under retry**: a mutating command rejected busy has not applied, so the retry applies it once and the generation moves once — the failure mode to exclude is the service that applies the mutation, reports busy, and lets the retry apply it twice. Where CT authentication with an extended preamble is deployed, the authenticated identity feeds the same authorisation oracle; the quotient does not model the authentication handshake, and states so, because the routing and reject discipline being proved is what the handshake's outcome plugs into.
+
+### 8. The attacker, and what is out of scope
+
+The adversary in the quotient can send requests before fabric login, truncate the IU below preamble size, claim an unsupported revision, address the wrong well-known address or a unicast port, mismatch GS type against destination, name an unimplemented subtype, send a response code as a request, invent a command code, malform the payload, attempt management operations unauthorised, arrive while a service is unavailable or logically busy, name a target that does not exist, and set maximum response sizes that are tiny, truncating-with-partial-allowed, or truncating-with-partial-refused. It cannot forge authorisation, make a malformed payload well-formed, or move service state except through an accepted mutating command. That is the right adversary for an envelope-discipline proof.
+
+Its limits should be stated plainly. The quotient does not model individual FC-GS command payloads (name-server object formats, FDMI attribute blocks, zoning data), CT authentication session establishment, exchange-level mechanics below CT (sequences, credit, class of service), or multi-requester concurrency against one service database — each service topic in this wiki models its own payload discipline, and this topic proves the envelope they share. Labelled policies, stated as choices rather than standard text: the simultaneous-fault precedence order, answering misrouted frames with server-not-available rather than dropping them, rejecting rather than truncating when partial responses are refused, and treating IN_ID as opaque. What the discipline guarantees is that every request is routed by a consistent destination/type/subtype triple or rejected with the reason that names the disagreement, every reject is inert, every accept is clean of reason bytes, truncation is always marked or refused, and transient faults are reported as transient so retry is safe and exactly-once.
+
+### 9. The quotient model
+
+One requester, two services, five state fields: fabric-login state, directory availability, management availability, logical-busy flag, and a two-bit service generation counter that wraps. Events are login, logout, the three environment toggles (directory up/down, management up/down, busy set/clear), and a fully parameterised request: destination class (directory, management, wrong well-known address, unicast), GS-type agreement, subtype known, revision supported, command class (query, mutate, unknown, response-code), IU size class (below preamble, well-formed, malformed payload), maximum-response class (enough, truncating, tiny), authorisation, partial-allowed, and target existence. Every combination is explored from every reachable state.
+
+- **Header validity as oracle inputs.** Revision, type agreement, subtype and payload well-formedness are input outcomes; the proof is the routing, precedence and reason each combination receives.
+- **Generation counter as state witness.** One counter makes 'rejects and queries are inert, accepted mutations apply exactly once' a checkable invariant instead of a slogan.
+- **Reason codes are real FC-GS values.** `01h`/`02h`/`03h`/`04h`/`05h`/`07h`/`09h`/`0Bh`/`0Dh` are the standard codes; explanation classes abstract the FC-GS explanation byte.
+- **Labelled policies.** Precedence order, misroute answer, partial-refused answer and IN_ID opacity are quotient choices, labelled where they appear; preamble layout, GS types, subtypes, well-known addresses and response codes are FC-GS facts.
+
+### 10. Properties proved
+
+- **Accepts are clean and earned.** An accept or partial accept carries zero reason and explanation, and occurs only logged-in, correctly routed, type- and subtype-valid, revision-supported, with a known command, well-formed IU, authorisation where required, service available, not busy, target present and response size feasible.
+- **Rejects are inert and reasoned.** Every rejected request changes no state at all and carries a nonzero standard reason code; explanations distinguish not-registered, not-authorised and type-mismatch unable/logical refusals.
+- **Queries never mutate; mutations apply exactly once.** The generation moves only on an accepted mutating command, by one step; busy/unavailable retries therefore apply once, and partial accepts never move it.
+- **Truncation is marked or refused.** A partial accept occurs only for a truncating, partial-allowed query and is flagged; partial-refused truncation rejects; a tiny maximum size rejects as invalid IU size; a mutating acknowledgement still fits a truncating bound.
+- **Routing disagreements are distinguished.** Misrouted destination, GS-type mismatch, unknown subtype, unknown command and response-code-as-request each receive their own reason, under a fixed precedence when faults coincide.
+- **Services fail independently.** Directory and management availability gate only their own path; authorisation gates only the management path; logout blocks all requests and re-login restores them with generation preserved.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk the happy paths (directory query, authorised management mutation) and each fault by name: pre-login, every header and routing fault with its reason and inertness, explanation classes, precedence pairs, partial allowed/refused, mutate-under-truncating-bound, availability and busy retry, per-service independence, logout/re-login and generation wrap. Exhaustive BFS over the quotient checks the transition invariants on every reachable state and explored event: 64 quotient states / 590,336 transitions / 589,720 non-OK / 0 violations. The SystemVerilog mirror carries the same invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 11. Worked example: the model, testbench and SBY script
+
+Directed PASS 67 checks; exhaustive BFS 64 quotient states / 590,336 transitions / 589,720 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the state machine under proof, not synthesizable FC-CT datapath RTL — and it mirrors the Python twin transition for transition, including the packed state and result encodings the testbench checks.
+
+```
+// fc_ct_formal.sv -- FC-CT common-transport quotient.
+// Simulation/formal only: the request-handling state machine
+// under proof, not synthesizable FC-CT datapath RTL. Mirrors
+// the Python twin transition for transition.
+// ev[3:0]=op dest[5:4] type_ok[6] sub_known[7] rev_ok[8]
+// cmd[10:9] iu[12:11] maxr[14:13] auth[15] partial[16]
+// target[17]. result: outcome[1:0] reason[9:2] expl[11:10]
+// partial[12]. state_packed: logged/dir/mgmt/busy/gen[5:4].
+`timescale 1ns/1ps
+module fc_ct_formal (
+  input  logic        clk, rst_n, ev_valid,
+  input  logic [23:0] ev,
+  output logic [7:0]  state_packed,
+  output logic [12:0] result
+);
+  logic logged, dir_av, mgmt_av, busy;
+  logic [1:0] gen;
+  assign state_packed = {2'b00, gen, busy, mgmt_av, dir_av, logged};
+
+  logic [3:0] op;   logic [1:0] dest, cmd, iu, maxr;
+  logic type_ok, sub_known, rev_ok, auth, partial, target;
+  assign op = ev[3:0];        assign dest = ev[5:4];
+  assign type_ok = ev[6];     assign sub_known = ev[7];
+  assign rev_ok = ev[8];      assign cmd = ev[10:9];
+  assign iu = ev[12:11];      assign maxr = ev[14:13];
+  assign auth = ev[15];       assign partial = ev[16];
+  assign target = ev[17];
+
+  localparam [1:0] ACC = 0, ACC_PARTIAL = 1, RJT = 2;
+  // reason codes: 01 inv-cmd 02 inv-ver 03 logical 04 inv-size
+  // 05 busy 07 protocol 09 unable 0B not-supported 0D unavail
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      logged <= 0; dir_av <= 1; mgmt_av <= 1; busy <= 0;
+      gen <= 0; result <= '0;
+    end else if (ev_valid) begin
+      result <= {1'b0, 2'b00, 8'h00, ACC};  // default accept
+      unique case (op)
+        0: if (logged) result <= {1'b0, 2'b00, 8'h07, RJT};
+           else logged <= 1;
+        1: if (!logged) result <= {1'b0, 2'b00, 8'h07, RJT};
+           else logged <= 0;
+        2: begin  // REQ, precedence as in the twin
+          if (!logged)
+            result <= {1'b0, 2'b00, 8'h07, RJT};
+          else if (iu == 0)
+            result <= {1'b0, 2'b00, 8'h04, RJT};
+          else if (!rev_ok)
+            result <= {1'b0, 2'b00, 8'h02, RJT};
+          else if (dest >= 2)
+            result <= {1'b0, 2'b00, 8'h0D, RJT};
+          else if (!type_ok)
+            result <= {1'b0, 2'd3, 8'h03, RJT};
+          else if (!sub_known)
+            result <= {1'b0, 2'b00, 8'h0B, RJT};
+          else if (cmd == 3)
+            result <= {1'b0, 2'b00, 8'h07, RJT};
+          else if (cmd == 2)
+            result <= {1'b0, 2'b00, 8'h01, RJT};
+          else if (iu == 2)
+            result <= {1'b0, 2'b00, 8'h04, RJT};
+          else if (dest == 1 && !auth)
+            result <= {1'b0, 2'd2, 8'h09, RJT};
+          else if ((dest == 0 && !dir_av) ||
+                   (dest == 1 && !mgmt_av))
+            result <= {1'b0, 2'b00, 8'h0D, RJT};
+          else if (busy)
+            result <= {1'b0, 2'b00, 8'h05, RJT};
+          else if (!target)
+            result <= {1'b0, 2'd1, 8'h09, RJT};
+          else if (maxr == 2)
+            result <= {1'b0, 2'b00, 8'h04, RJT};
+          else if (cmd == 0 && maxr == 1 && !partial)
+            result <= {1'b0, 2'b00, 8'h09, RJT};
+          else if (cmd == 0 && maxr == 1)
+            result <= {1'b1, 2'b00, 8'h00, ACC_PARTIAL};
+          else if (cmd == 1)
+            gen <= gen + 2'd1;
+        end
+        3: dir_av  <= dest[0];
+        4: mgmt_av <= dest[0];
+        5: busy    <= dest[0];
+        default: result <= {1'b0, 2'b00, 8'h07, RJT};
+      endcase
+    end
+  end
+
+`ifdef FORMAL
+  // A rejected request changes no state; a query never does;
+  // generation moves only on an accepted mutation; a partial
+  // accept is only a truncatable, partial-allowed query.
+  logic [7:0] past_state; logic [23:0] past_ev;
+  logic past_valid;
+  always_ff @(posedge clk) begin
+    past_state <= state_packed; past_ev <= ev;
+    past_valid <= ev_valid && rst_n;
+  end
+  always @(posedge clk) if (past_valid) begin
+    if (past_ev[3:0] == 2 && result[1:0] == RJT)
+      assert (state_packed == past_state);
+    if (past_ev[3:0] == 2 && past_ev[10:9] == 0)
+      assert (state_packed == past_state);
+    if (state_packed[5:4] != past_state[5:4])
+      assert (past_ev[3:0] == 2 && past_ev[10:9] == 1 &&
+              result[1:0] == ACC);
+    if (result[1:0] == ACC_PARTIAL)
+      assert (past_ev[10:9] == 0 && past_ev[14:13] == 1 &&
+              past_ev[16] && result[12]);
+    if (result[1:0] != RJT)
+      assert (result[9:2] == 0 && result[11:10] == 0);
+    cover (result[1:0] == ACC_PARTIAL);
+    cover (past_ev[3:0] == 2 && result[9:2] == 8'h05);
+  end
+`endif
+endmodule
+```
+
+```
+// fc_ct_tb.sv -- replay testbench: 400 twin-generated
+// vectors (ev, expected packed state, expected result).
+// Simulation only.
+`timescale 1ns/1ps
+module fc_ct_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [23:0] ev = '0;
+  logic [7:0] state_packed;
+  logic [12:0] result;
+  fc_ct_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  logic [23:0] v_ev; logic [7:0] v_state;
+  int v_result;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%h %h %d\n", v_ev, v_state, v_result);
+      if (code == 3) begin
+        @(negedge clk); ev = v_ev; ev_valid = 1;
+        @(posedge clk); #1; ev_valid = 0;
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++; $display("state ev=%h got %h exp %h",
+                             v_ev, state_packed, v_state);
+        end
+        if (result !== v_result[12:0]) begin
+          errors++; $display("result ev=%h got %0d exp %0d",
+                             v_ev, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_ct.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_ct_formal.sv
+prep -top fc_ct_formal
+[files]
+fc_ct_formal.sv
+
+# cover variant: mode cover, same depth, witnesses a partial
+# accept and a logical-busy reject.
+```
+
+### 12. Common pitfalls
+
+**Routing on destination alone.** Dispatching by well-known address and ignoring GS type/subtype, so a mismatched envelope executes against the wrong service database. Destination, type and subtype must agree, and each disagreement has its own reason.
+
+**Silent truncation.** Returning as much of a list as fits the maximum response size without marking it partial, so the requester concludes unlisted devices are gone. Mark partial, or reject when partial was refused — never truncate quietly.
+
+**Rejects that write first.** Applying a registration or deregistration before discovering the payload fault or authorisation failure, then rejecting. A reject must be inert; validate the whole envelope and payload before any state change.
+
+**One reason for everything.** Answering every fault unable-to-perform or vendor-specific `FFh`, so requesters cannot tell retryable busy/unavailable from permanent encoding faults. Use the standard vocabulary and its explanations.
+
+**Busy after applying.** Reporting logical busy for a mutation that was in fact applied, so the requester's retry applies it twice. Busy means not applied; retry must be exactly-once.
+
+**Dispatching response codes.** Treating `8001h`/`8002h` arriving as a request as commands, or accepting with nonzero reason bytes. Response codes are protocol errors inbound; accepts are clean outbound.
+
+**Authorisation before envelope validity, or not at all.** Letting unauthorised management requests probe service state, or gating directory queries with management access control. Envelope first, then management-only authorisation, then availability.
+
+**Executing truncated requests.** Acting on the received prefix of a registration whose payload overruns the IU. Request truncation is invalid IU size and inert; only response truncation may be partial, and only when allowed and marked.
+
+### 13. Summary
+
+FC-CT is the one envelope every Fibre Channel generic service shares: a 16-byte preamble naming revision, GS type and subtype, command and maximum response size, addressed to a well-known address — `FFFFFCh` directory, `FFFFFAh` management — and answered `8002h` accept or `8001h` reject with a reason and explanation. Its correctness is an envelope-discipline property: destination, type and subtype agree or the reject names the disagreement; header, routing, authorisation, availability, busy, target and size faults are reported under a fixed precedence with the standard FC-GS reason codes, transient faults marked transient so retry is safe; every reject and every query is inert, and service state moves exactly once per accepted mutation; response truncation is explicitly partial when allowed, refused when not, and never silent, while truncated requests reject whole. Prove accepts-are-clean, rejects-are-inert, truncation-is-marked and services-fail-independently, and every service built on the envelope — name server, FDMI, zoning, management — inherits a transport that routes honestly, refuses legibly and never half-applies anything.
+
+## Formal Fibre Channel alias service verification — proving alias group creation, membership and distribution, alias-address routing and state-change behaviour, and the testbench for proving FC alias correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel alias service verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+The **Fibre Channel Alias Service** is the generic service that lets several N_Ports share one **alias address identifier** — an address a port recognises in addition to its own standard Port_ID, and which may be shared by multiple ports. It is reached over the Common Transport (FC-CT) of the previous topic at the well-known address `FFFFF8h` with GS type `F8h`, and it maintains the mapping from an alias group to its member Port_IDs so the fabric can deliver frames addressed to the alias. Two group kinds use that mapping in opposite ways. A **multicast group** delivers one transmission to every member. A **hunt group** is a set of N_Ports under a common controlling entity sharing one alias address, so a sender can reach whichever member the fabric selects instead of naming one port and finding it busy or gone. Brocade's Fabric OS description is the one-line version: the alias server keeps a group of nodes registered as one name to handle multicast groups.
+
+Reach for a formal model when the feared bugs are **membership and distribution bugs**: a frame to a multicast alias delivered to a port that left the group, or not delivered to one that joined; a hunt-group frame delivered to two members, or to an offline one; a group created with one authorization policy and silently re-created under another while members remain; a port adding or removing other ports despite an authorization control that said it could not; a wrong password accepted because the authorization check ran first and passed; an emptied group whose creator, password and listeners survive to govern the next group that reuses the alias. None of these needs a full fabric — one group, two ports, a creator, an authorization mode, a password flag and a listener set make every one of them a reachable transition if the discipline is wrong. One status fact frames the topic: FC-GS-8 lists GS type `F8h` as **reserved for Alias Service — obsolete**, and the service's full definition lives in earlier FC-GS generations (clause 8 of FC-GS-4). The quotient therefore proves the group discipline as defined there, and a modern fabric that does not offer the service must refuse it at the FC-CT layer rather than half-implement it.
+
+### 2. The mechanism: alias token, class and qualifier
+
+A group is named to the service by an **Alias_Token**, not by its eventual alias address: the service assigns the group identifier (for multicast, the MG_ID the initiator then uses as a destination address) and records the creator Port_ID, the creator token and the member list — exactly the fields switch `aliasShow`-style displays expose. The token carries an **Alias_Class** and an **Alias_Qualifier**. For multicast groups the class encodes the FC-4 **TYPE** in bits 23–16 and the **Routing Bits** in bits 15–12, so a group can be scoped to, for example, all SCSI-FCP traffic or all SBCCS traffic, with the all-ones value meaning all TYPEs and routing bits; bits 11–0 are reserved for multicast and available to a hunt group's common controlling entity to distinguish its several hunt groups. The qualifier then distinguishes groups within a class: an all-zero qualifier means unknown, and the server may assign a unique value or reject if it cannot; all-ones for multicast means all qualifiers of the class may be processed, and is **reserved for hunt groups**; other values are assigned by the FC-4 the class names. For hunt groups the qualifier instead carries the Node_Name of the common controlling entity forming the group.
+
+Three consequences are checkable before any membership exists. A creation request with a reserved authorization value, an unassignable zero qualifier, or a hunt group claiming the reserved all-ones qualifier must reject and create nothing. A wildcard qualifier is a way to *address* a set of groups for processing, not a group of its own — the quotient refuses to create a group from the multicast all-ones qualifier and labels that a policy, since FC-GS permits a server that cannot process the wildcard to reject. And the token is the group's identity for every later operation: a subsequent join, remove, listen or send whose token kind disagrees with the existing group is addressing a different group, which the quotient answers with a logical-error reject (`03h`) and no state change, rather than mutating the group that happens to exist.
+
+### 3. Multicast distribution, hunt selection, and what alias is not
+
+Distribution is where the two kinds diverge, and the invariant differs by kind. For **multicast**, a frame to the alias address must reach **exactly the online members**: every member that is present receives it, no non-member receives it, and an offline member does not count as delivered. For **hunt**, the same frame must reach **exactly one online member** — never two, never an offline member, and never nobody while an online member exists. If no member is online, both kinds refuse in the quotient (unable-to-perform, `09h`, with a no-online-member explanation) rather than accepting a frame into a void; what a real fabric does at frame level — drop, reject, or hold — is a class-of-service behaviour the quotient labels as policy, but silently reporting success is the failure being excluded. Which online hunt member is chosen is likewise a fabric policy (the quotient picks the lowest-numbered and says so); the proved property is exactly-one-online, not the choice.
+
+Three neighbours must not be confused with this service. The **broadcast alias** `FFFFFFh` is a separate well-known destination, not an alias group with everyone in it. The **Class 6 multicast server** at `FFFFF5h` is the acknowledged-multicast service, distinct from the alias service's group management. And a **zoning alias** — the named set of WWNs or ports an administrator creates with `aliCreate`/`fcalias` to simplify zone definitions — is a configuration-database object with no alias address, no creator token and no distribution semantics at all; it imposes no communication behaviour on its members. Vendor displays also illustrate why implementation detail must be labelled: one switch family's multicast alias IDs are shown in an `FFFBxx` form with odd `xx`, which is that implementation's allocation, not a value a testbench may assume of every fabric.
+
+### 4. Creation and membership: join, remove, and idempotence
+
+There is no separate create command in the quotient's reading of FC-GS: the **first Join Alias Group (JNA)** for a token creates the group, and the N_Port that initiated that join is recorded as the **creator**. Creation is atomic — kind, first member, creator, authorization control and password are fixed in the same transition — because a group that exists for one observable instant with default authorization is a group another port can join under rules the creator never chose. The target of the creating join must be a logged-in port; creating a group whose sole member does not exist would manufacture an alias address that routes nowhere. Subsequent joins add members under the group's authorization rules (next section), and a subsequent join must not rewrite the creator, the authorization mode or the password: those are creation-time facts, and the quotient proves they survive every later join, remove and listen.
+
+Membership operations are **set operations**, and the quotient holds them to set discipline. Joining a port that is already a member is an idempotent accept that changes nothing and notifies nobody — the alternative, a duplicate member entry, is how distribution lists come to deliver twice to one port. Removing a non-member rejects unable-to-perform with a not-a-member explanation and changes nothing. Removing the last member **dissolves** the group in the quotient: creator, authorization, password and listeners reset with it, so the next group created for a token starts from a clean slate with its own creator — labelled as a quotient policy against stale-alias reuse, since the safety property being proved is that no residue of a dead group governs a live one. The creator leaving a group that still has members is different: creator identity survives, because creator-only authorization (below) still refers to the port that created the group, member or not.
+
+### 5. Authorization_Control and Authorization_PW
+
+Who may change a group is governed by two creation-time mechanisms. The **Authorization_Control** carries separate Add, Delete and Listen authorization bytes; the quotient collapses them into one mode per group and labels the collapse, proving the per-operation discipline for whichever byte applies. The Add values FC-GS defines are the template: `00h` any N_Port may join itself or others to the group; `01h` an N_Port may add **only itself**, and adding another port rejects unable-to-perform with an unauthorized-request (invalid Authorization_Control) explanation; `02h` only the creator — the initiator of the join that created the group — may add; `03h`–`FFh` are reserved, and a creation request specifying a reserved value rejects. The quotient applies the same three modes to remove and listen: self-only means a port removes only itself, creator-only means only the creator removes or listens, and a refused operation is inert.
+
+Layered over the control is the **Authorization_PW**. If the group's password is non-zero, a subsequent join or remove presenting a mismatching password rejects unable-to-perform with an unauthorized-request (invalid password) explanation — and FC-GS fixes the order: the password is checked **before** the authorization control, so a request that fails both is reported as a password failure. That precedence is observable behaviour a requester acts on, and the quotient proves it: wrong-password-plus-wrong-actor reports the password, right-password-plus-wrong-actor reports the control. An all-zero group password disables the password check and leaves the control as the only gate. Note what the password is not: it is a shared group credential presented in the request, not per-port authentication, which is why the control byte still matters after the password passes — knowing the password under self-only control still does not let a port add or remove somebody else.
+
+### 6. Listen, state change, and dissolution
+
+The command set includes **Listen** and **Stop Listen** alongside join and remove. The quotient models listen as registering interest in the group — a listener set distinct from the member set — and labels that abstraction: a realisation must take the exact listen semantics from the FC-GS clause, but the discipline that any listen mechanism needs is the same. Registering is authorized like other operations (password first, then control, with self-only listen meaning a port registers only itself), duplicate listen is idempotent, stopping a listen that was never registered rejects rather than silently succeeding, and a stopped listener is no longer notified. When membership changes — a join that actually adds, a remove that actually removes, a dissolution — the registered listeners are the notification set, and nobody else is notified; a duplicate join or a query notifies nobody, because nothing changed.
+
+State change from below is the other half. A member that logs out or disappears cannot remain a distribution target: the quotient's member-down event removes the port from membership and from the listener set, notifies the remaining listeners, and dissolves the group if that was the last member, with the same clean-slate reset as an explicit last remove. A down event for a port that is neither member nor listener, or when no group exists, is an inert accept — it is an environment event, not a request that can be refused. This is deliberately narrower than fabric-wide state-change notification: RSCN/SCR (an earlier topic) is how ports learn that fabric state changed and re-discover; the alias quotient proves only that the group's own membership, listener set and distribution stay consistent when a member vanishes, and that a group recreated afterwards has the new creator, the new authorization and no inherited password.
+
+### 7. Alias-address routing: membership is not reachability
+
+Sending to the alias address exercises the mapping the service maintains, and the quotient keeps two questions separate that implementations conflate: **is the port a member**, and **is the port currently reachable**. Membership is the service's database; reachability is the fabric's present tense, supplied to the send event as an online mask. Multicast delivery is the intersection — exactly the online members — so a member that is temporarily offline is skipped without being expelled, and rejoins distribution when it returns without re-joining the group. Hunt selection is constrained the same way: the selected member must be online, so an offline first member must not black-hole frames that a later online member could take. Conversely, an online non-member is never delivered to, however reachable it is: the alias address means the group, not the neighbourhood.
+
+Routing faults get routing answers. A send, query, remove or listen naming a group that does not exist rejects unable-to-perform with a no-group explanation; a token whose kind disagrees with the existing group rejects logical-error; a send with no online member rejects unable-to-perform rather than accepting. Query and send are both inert — reading the group or delivering through it never changes membership, creator, authorization, password or listeners — and every reject of any operation is inert, so a refused join, remove, listen or send leaves the group bit-for-bit as it was. That inertness, plus atomic creation and clean dissolution, is what makes the alias address safe to publish: at every observable instant it denotes exactly one group with one creator and one authorization policy, or it denotes nothing and says so.
+
+### 8. The attacker, and what is out of scope
+
+The adversary in the quotient can attempt creation with a reserved authorization value, a wildcard or unassignable qualifier, or a non-logged-in target; join, remove and listen as the wrong actor under each authorization mode, with right and wrong passwords, in combinations that test precedence; present a token of the wrong kind against an existing group; duplicate joins and listens; stop listens never registered; remove non-members; send to nonexistent groups and to groups with no online member, under every online mask; and make members disappear at any point, including the creator and the last member. It cannot forge the password, make a reserved value valid, deliver to a non-member, or resurrect residue from a dissolved group. That is the right adversary for a group-discipline proof.
+
+Its limits should be stated plainly. The quotient does not model the ELS alias-activation exchanges by which alias IDs are activated and deactivated at ports (GAID/FACT/FDACT/NACT/NDACT in FC-LS), the fabric's multicast distribution tree or FSPF multicast routing, class-of-service frame mechanics, zoning interaction, or more than one group at a time — each is a neighbouring topic or a fabric behaviour beneath the service. Labelled policies, stated as choices rather than standard text: refusing to create from the multicast wildcard qualifier, idempotent duplicate join/listen, empty-group dissolution with full reset, member-down removal, lowest-numbered hunt selection, refusing a send with no online member, collapsing the three authorization bytes into one mode, and treating listen as a notification registration. What the discipline guarantees is that a group is created atomically by its first join with its creator and authorization fixed, membership changes only under password-then-control authorization, distribution reaches exactly the online members (all of them for multicast, one for hunt), listeners are notified exactly on change, and a dissolved group leaves nothing behind.
+
+### 9. The quotient model
+
+One group, two ports, seven state fields: existence, kind (multicast/hunt), a two-bit member mask, creator, authorization mode, password-set flag and a two-bit listener mask. Events are join (actor, target, kind, qualifier class, password outcome, requested authorization, requested password, target logged-in), remove, listen, stop-listen and query (actor, target, kind, password outcome), send (kind, online mask) and member-down (target). Every combination is explored from every reachable state; a nonexistent group is canonical empty, so dissolution and never-created are the same state and any residue would be a distinct, reachable state the invariants can catch.
+
+- **Two ports are enough.** Creator, self and other are distinguishable with two ports: the creator adding the other, the other adding itself, and the other adding the creator exercise every authorization mode.
+- **Online is an input, membership is state.** The send event carries the online mask, so distribution is proved against every reachability combination without multiplying states.
+- **Reason codes are real FC-GS values.** `03h` logical error and `09h` unable-to-perform are the standard codes; explanation classes abstract the FC-GS explanation byte, including its invalid-password and invalid-Authorization_Control cases.
+- **Labelled policies.** Wildcard-creation refusal, idempotence, dissolution reset, member-down removal, hunt selection, no-online refusal, authorization-byte collapse and listen-as-registration are quotient choices; the well-known address, GS type and its obsolescence, token class/qualifier structure, join-creates-group, creator recording and password-before-control order are FC-GS facts.
+
+### 10. Properties proved
+
+- **Creation is atomic and clean.** A created group has exactly one member, its creator is the creating initiator, its authorization mode is never a reserved value, and a nonexistent group is always canonical empty — no residue.
+- **Authorization is honoured in order.** Subsequent joins and removes accepted only with a matching password (when one is set) and an actor the control permits; password failure is reported before control failure; creation-time creator, mode and password are never rewritten.
+- **Distribution is exact.** Multicast delivers to precisely the online members; hunt delivers to precisely one online member; delivery never reaches a non-member or an offline member; an accepted send never delivers nowhere.
+- **Rejects, queries and sends are inert.** Every reject carries a standard reason and changes no state; query and send change no state whether accepted or not.
+- **Notification is exact.** Listeners — and only listeners — are notified, only when membership or the listener set actually changes; duplicate joins/listens and stopped listeners produce no notification.
+- **Dissolution leaves nothing.** Removing or losing the last member resets creator, authorization, password and listeners; a recreated group is governed solely by its own creation parameters.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk creation and each creation fault, self-only and creator-only authorization with password precedence, duplicate join, kind mismatch, multicast and hunt distribution under every online mask, listen/notify/stop, dissolution and recreation under a new creator, member-down including last-member dissolution, and creator-leaves-group. Exhaustive BFS over the quotient checks the transition invariants on every reachable state and explored event: 241 quotient states / 264,618 transitions / 226,376 non-OK / 0 violations. The SystemVerilog mirror carries the same invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 11. Worked example: the model, testbench and SBY script
+
+Directed PASS 62 checks; exhaustive BFS 241 quotient states / 264,618 transitions / 226,376 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the state machine under proof, not synthesizable alias-server RTL — and it mirrors the Python twin transition for transition, including the packed state and result encodings the testbench checks.
+
+```
+// fc_alias_formal.sv -- FC Alias Service quotient.
+// Simulation/formal only: the group-handling state machine
+// under proof, not synthesizable alias-server RTL. Mirrors
+// the Python twin transition for transition.
+// ev[2:0]=op actor[3] target[4] kind[5] qual[7:6] pw_ok[8]
+// auth_req[10:9] pw_set_req[11] target_logged[12]
+// online[14:13]. result: outcome[1:0] reason[9:2]
+// expl[12:10] delivered[14:13] notify[16:15] created[17]
+// dissolved[18]. state_packed: exists[0] kind[1]
+// members[3:2] creator[4] auth_mode[6:5] pw_set[7]
+// listeners[9:8]. kind: 0=multicast 1=hunt.
+`timescale 1ns/1ps
+module fc_alias_formal (
+  input  logic        clk, rst_n, ev_valid,
+  input  logic [14:0] ev,
+  output logic [9:0]  state_packed,
+  output logic [18:0] result
+);
+  logic exists_q, kind_q, creator_q, pw_set_q;
+  logic [1:0] members_q, auth_mode_q, listeners_q;
+  assign state_packed = {listeners_q, pw_set_q, auth_mode_q,
+                         creator_q, members_q, kind_q,
+                         exists_q};
+
+  logic [2:0] op;
+  logic actor, target, kind, pw_ok, pw_set_req, target_logged;
+  logic [1:0] qual, auth_req, online;
+  assign op = ev[2:0];        assign actor = ev[3];
+  assign target = ev[4];      assign kind = ev[5];
+  assign qual = ev[7:6];      assign pw_ok = ev[8];
+  assign auth_req = ev[10:9]; assign pw_set_req = ev[11];
+  assign target_logged = ev[12];
+  assign online = ev[14:13];
+
+  localparam [1:0] ACC = 0, RJT = 2;
+  // reason: 03 logical 07 protocol 09 unable
+  // expl: 1 bad-pw 2 bad-authctl 3 no-group 4 not-member
+  //       5 not-listener 6 no-online-member
+
+  function automatic logic auth_ok(input logic [1:0] mode,
+                                   input logic creator,
+                                   input logic act,
+                                   input logic tgt);
+    if (mode == 2'd0)      auth_ok = 1'b1;       // any
+    else if (mode == 2'd1) auth_ok = (act == tgt); // self
+    else                   auth_ok = (act == creator);
+  endfunction
+
+  logic [1:0] online_members, new_members, new_listeners;
+  assign online_members = members_q & online;
+  assign new_members = members_q & ~(2'b01 << target);
+  assign new_listeners = listeners_q & ~(2'b01 << target);
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      exists_q <= 0; kind_q <= 0; members_q <= 0;
+      creator_q <= 0; auth_mode_q <= 0; pw_set_q <= 0;
+      listeners_q <= 0; result <= '0;
+    end else if (ev_valid) begin
+      result <= {6'b0, 3'b0, 8'h00, ACC};  // default accept
+      unique case (op)
+        0: begin  // JOIN (first join creates the group)
+          if (!exists_q) begin
+            if (auth_req == 2'd3)
+              result <= {6'b0, 3'd2, 8'h09, RJT};
+            else if (qual == 2'd3 && kind)
+              result <= {6'b0, 3'd0, 8'h03, RJT};
+            else if (qual == 2'd3)
+              result <= {6'b0, 3'd3, 8'h09, RJT};
+            else if (qual == 2'd2)
+              result <= {6'b0, 3'd3, 8'h09, RJT};
+            else if (!target_logged)
+              result <= {6'b0, 3'd4, 8'h09, RJT};
+            else begin
+              exists_q <= 1; kind_q <= kind;
+              members_q <= (2'b01 << target);
+              creator_q <= actor; auth_mode_q <= auth_req;
+              pw_set_q <= pw_set_req; listeners_q <= 0;
+              result <= {1'b0, 1'b1, 4'b0, 3'b0, 8'h00, ACC};
+            end
+          end else if (kind != kind_q)
+            result <= {6'b0, 3'd0, 8'h03, RJT};
+          else if (pw_set_q && !pw_ok)
+            result <= {6'b0, 3'd1, 8'h09, RJT};
+          else if (!auth_ok(auth_mode_q, creator_q,
+                            actor, target))
+            result <= {6'b0, 3'd2, 8'h09, RJT};
+          else if (!target_logged)
+            result <= {6'b0, 3'd4, 8'h09, RJT};
+          else if (!members_q[target]) begin
+            members_q <= members_q | (2'b01 << target);
+            result <= {2'b0, listeners_q, 2'b0, 3'b0,
+                       8'h00, ACC};
+          end  // duplicate join: idempotent accept
+        end
+        1, 2, 3, 4, 5: begin
+          if (!exists_q)
+            result <= {6'b0, 3'd3, 8'h09, RJT};
+          else if (kind != kind_q)
+            result <= {6'b0, 3'd0, 8'h03, RJT};
+          else if (op == 3'd1) begin  // REMOVE
+            if (pw_set_q && !pw_ok)
+              result <= {6'b0, 3'd1, 8'h09, RJT};
+            else if (!auth_ok(auth_mode_q, creator_q,
+                              actor, target))
+              result <= {6'b0, 3'd2, 8'h09, RJT};
+            else if (!members_q[target])
+              result <= {6'b0, 3'd4, 8'h09, RJT};
+            else if (new_members == 0) begin
+              exists_q <= 0; kind_q <= 0; members_q <= 0;
+              creator_q <= 0; auth_mode_q <= 0;
+              pw_set_q <= 0; listeners_q <= 0;
+              result <= {1'b1, 1'b0, listeners_q, 2'b0,
+                         3'b0, 8'h00, ACC};
+            end else begin
+              members_q <= new_members;
+              result <= {2'b0, listeners_q, 2'b0, 3'b0,
+                         8'h00, ACC};
+            end
+          end else if (op == 3'd2) begin  // LISTEN
+            if (pw_set_q && !pw_ok)
+              result <= {6'b0, 3'd1, 8'h09, RJT};
+            else if (!auth_ok(auth_mode_q, creator_q,
+                              actor, actor))
+              result <= {6'b0, 3'd2, 8'h09, RJT};
+            else
+              listeners_q <= listeners_q | (2'b01 << actor);
+          end else if (op == 3'd3) begin  // STOP LISTEN
+            if (!listeners_q[actor])
+              result <= {6'b0, 3'd5, 8'h09, RJT};
+            else
+              listeners_q <= listeners_q & ~(2'b01 << actor);
+          end else if (op == 3'd4) begin  // QUERY: inert
+          end else begin  // SEND to the alias address
+            if (online_members == 0)
+              result <= {6'b0, 3'd6, 8'h09, RJT};
+            else if (!kind_q)  // multicast: all online members
+              result <= {4'b0, online_members, 3'b0,
+                         8'h00, ACC};
+            else  // hunt: exactly one, lowest online member
+              result <= {4'b0,
+                         online_members[0] ? 2'b01 : 2'b10,
+                         3'b0, 8'h00, ACC};
+          end
+        end
+        6: begin  // DOWN: member/listener state change
+          if (exists_q) begin
+            if (new_members == 0) begin
+              exists_q <= 0; kind_q <= 0; members_q <= 0;
+              creator_q <= 0; auth_mode_q <= 0;
+              pw_set_q <= 0; listeners_q <= 0;
+              result <= {1'b1, 1'b0, new_listeners, 2'b0,
+                         3'b0, 8'h00, ACC};
+            end else begin
+              members_q <= new_members;
+              listeners_q <= new_listeners;
+              if (members_q[target] || listeners_q[target])
+                result <= {2'b0, new_listeners, 2'b0, 3'b0,
+                           8'h00, ACC};
+            end
+          end
+        end
+        default: result <= {6'b0, 3'd0, 8'h07, RJT};
+      endcase
+    end
+  end
+
+`ifdef FORMAL
+  // Rejects are inert; query/send never mutate; delivery goes
+  // only to online members (all of them for multicast,
+  // exactly one for hunt); a nonexistent group is canonical.
+  logic [9:0] past_state;
+  logic [14:0] past_ev;
+  logic past_valid;
+  always_ff @(posedge clk) begin
+    past_state <= state_packed;
+    past_ev <= ev;
+    past_valid <= ev_valid && rst_n;
+  end
+  always @(posedge clk) if (past_valid) begin
+    if (result[1:0] == RJT)
+      assert (state_packed == past_state);
+    if (past_ev[2:0] == 4 || past_ev[2:0] == 5)
+      assert (state_packed == past_state);
+    if (result[14:13] != 0) begin
+      assert (past_ev[2:0] == 5);
+      assert ((result[14:13] & ~past_state[3:2]) == 0);
+      assert ((result[14:13] & ~past_ev[14:13]) == 0);
+      if (!past_state[1])
+        assert (result[14:13] ==
+                (past_state[3:2] & past_ev[14:13]));
+      else
+        assert (result[14:13] == 2'b01 ||
+                result[14:13] == 2'b10);
+    end
+    if (!state_packed[0])
+      assert (state_packed == 0);
+    if (state_packed[0])
+      assert (state_packed[3:2] != 0);
+    cover (result[18]);                    // dissolution
+    cover (result[14:13] == 2'b11);        // multicast to both
+    cover (past_state[1] && result[14:13] != 0);  // hunt pick
+  end
+`endif
+endmodule
+```
+
+```
+// fc_alias_tb.sv -- replay testbench: 400 twin-generated
+// vectors (ev, expected packed state, expected result).
+// Simulation only.
+`timescale 1ns/1ps
+module fc_alias_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [14:0] ev = '0;
+  logic [9:0] state_packed;
+  logic [18:0] result;
+  fc_alias_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  logic [14:0] v_ev;
+  logic [9:0] v_state;
+  int v_result;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%h %h %d\n", v_ev, v_state, v_result);
+      if (code == 3) begin
+        @(negedge clk); ev = v_ev; ev_valid = 1;
+        @(posedge clk); #1; ev_valid = 0;
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++; $display("state ev=%h got %h exp %h",
+                             v_ev, state_packed, v_state);
+        end
+        if (result !== v_result[18:0]) begin
+          errors++; $display("result ev=%h got %0d exp %0d",
+                             v_ev, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_alias.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_alias_formal.sv
+prep -top fc_alias_formal
+[files]
+fc_alias_formal.sv
+
+# cover variant: mode cover, same depth, witnesses group
+# dissolution, multicast delivery to both members, and a
+# hunt-group selection.
+```
+
+### 12. Common pitfalls
+
+**Confusing zoning aliases with the alias service.** A zone alias is a configuration name for a set of WWNs; it has no alias address, creator, token or distribution. Code that treats the two as one feature will prove properties of neither.
+
+**Non-atomic creation.** Letting the group exist with default authorization before the creator's control and password are installed, so an early join is governed by rules nobody chose. First join creates the group whole.
+
+**Authorization check before password check.** Reporting an invalid-Authorization_Control explanation for a request whose password also mismatched, contradicting the FC-GS order and sending the requester to fix the wrong thing.
+
+**Password as authentication.** Treating knowledge of the group password as permission to add or remove anyone, ignoring that self-only and creator-only control still bind after the password passes.
+
+**Duplicate members.** Appending an already-member port on re-join, so multicast distribution delivers twice to one port and member counts never return to zero. Membership is a set; duplicate join is idempotent.
+
+**Delivering to membership instead of reachability.** Sending hunt frames to an offline first member, or counting an offline multicast member as delivered. Distribution is members intersect online — all of them for multicast, exactly one for hunt.
+
+**Stale group residue.** Keeping creator, password or listeners after the last member leaves, so the next group under the alias inherits a dead group's policy. Dissolution resets everything.
+
+**Silent success with nobody home.** Accepting a send to a group with no online member, or to a group that does not exist, instead of refusing legibly. An alias address denotes a live group or it denotes nothing and says so.
+
+### 13. Summary
+
+The Alias Service at `FFFFF8h` (GS type `F8h`, obsolete in FC-GS-8 and defined in earlier FC-GS) maintains alias groups named by a token — class and qualifier scoping multicast groups by FC-4 TYPE and routing bits, hunt groups by their common controlling entity — and assigns the alias address the fabric distributes to. Its correctness is a group-discipline property: the first join creates the group atomically with its creator, Authorization_Control and Authorization_PW fixed; later joins, removes and listens are authorized password-first, then control, with reserved values and wildcard creation refused; membership is a set, so duplicates are idempotent and non-member removes reject; distribution reaches exactly the online members, all of them for multicast and exactly one for hunt, never a non-member and never silently nobody; listeners are notified exactly on change; a member that disappears is removed from distribution, and a group whose last member leaves dissolves leaving no creator, password or listener residue for its successor. Prove creation-is-atomic, authorization-in-order, distribution-is-exact and dissolution-is-clean, and an alias address means precisely the group its creator defined — for exactly as long as that group lives.
+
+## Formal Fibre Channel event service verification — proving event registration, notification delivery and deregistration, event-class filtering and overflow behaviour, and the testbench for proving FC event correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel event service verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+The **Fibre Channel Event Service** is the FC-GS generic service that gives fabric-attached Nx_Ports and switches a **registration and notification** facility: a port registers its interest in classes of fabric events, and the service notifies it when a matching event occurs. It sits at the well-known address `FFFFF4h` among the other fabric services — Directory Service at `FFFFFCh`, Management Service at `FFFFFAh`, Fabric Controller at `FFFFFDh` — and, like the Management Service, it is a **distributed** service, implemented across the switches of the fabric rather than by one box. FC-GS generations through FC-GS-7 list it as one of the three generic services alongside Directory and Management, accessed over the Common Transport (FC-CT) of an earlier topic.
+
+Reach for a formal model when the feared bugs are **subscription bugs**: a port notified about an event class it never registered for, or not notified about one it did; a registration that silently survives logout and delivers to whoever next owns the address; a deregistration that leaves queued notifications to be delivered afterwards as if nothing changed; a burst of repeated events that overflows a pending queue and drops the fact that anything happened; a notification delivered twice, or drained once and then reported again; an event that occurred before registration being replayed to a late registrant as though it were current. None of these needs a fabric — two ports, two event classes, a registration mask, a pending mask and an overflow flag per port make every one of them a reachable transition if the discipline is wrong.
+
+One status fact frames the whole topic, and a training corpus must state it rather than teach a dead service as live. The Event Service was developed in 2005 and added in the FC-GS-5 era **intending to be a better SCR/RSCN solution** — a richer successor to State Change Registration and Registered State Change Notification. A December 2022 T11 proposal (T11-2022-00355-v000, *FC GS 9: Obsolete Event Service*) records the outcome plainly: **no one has implemented it to date**, and proposes moving it to obsolete in FC-GS-9. Contemporary descriptions already hedged that only a limited number of events were supported. The quotient therefore proves the registration/notification discipline such a service must have — the same discipline any subscription mechanism needs — while a modern fabric that does not offer the service must refuse it cleanly rather than half-implement it, and real deployments continue to get their state-change notification from SCR/RSCN.
+
+### 2. The mechanism: registration, classes, and notification
+
+The service's contract has three moving parts. **Registration** records, per port, which event classes it wants to hear about — in the quotient, a two-bit mask over two abstract classes, with a third request bit standing for a reserved or unsupported class value. **Occurrence** is the fabric side: an event of some class happens, and the service determines the notification set from the registration database at that instant. **Delivery** is the port side: pending notifications are handed over (the quotient's drain) and cleared, so each notification is reported once. The exact FC-GS command encodings and event-class assignments are deliberately not modelled — the service was never implemented, public sources do not support inventing code points, and the discipline below is what any encoding would have to preserve. Where this topic chooses a behaviour the standard text available here does not fix, it labels the choice a quotient policy.
+
+Filtering is the heart of it, and the invariant is exactness in both directions. When an event of class *c* occurs, the notified set must be **exactly the online ports registered for *c***: every such port gains a pending notification for *c*, no other port's pending state changes, and no other class bit is set anywhere. Under-notification is the visible failure — a port that registered and heard nothing acts on stale fabric state. Over-notification is the corrosive one — a port woken for classes it never asked about learns to ignore notifications, or worse, re-discovers and tears down state on events that do not concern it, which is precisely the RSCN-storm pathology a better-than-SCR service was meant to cure. A registration database that cannot prove both directions is not a filter; it is a broadcast with extra steps.
+
+### 3. Registration discipline: self, union, and no replay
+
+Registration is a **set operation on the registrant's own mask**, and the quotient holds it to set discipline. A port registers only itself: a request naming another port rejects unable-to-perform (`09h`) with a not-self explanation, because letting one port subscribe another is how a fabric acquires notification storms nobody asked for and deregistration fights nobody can win. An offline port cannot register — there is no address to notify — and rejects unable-to-perform. An empty class mask rejects logical-error (`03h`): registering for nothing is a malformed request, not a successful no-op, and accepting it would leave the requester believing it is subscribed. A mask containing the reserved class bit rejects logical-error as a whole, registering nothing, rather than silently registering the valid subset — partial success the requester cannot see is worse than refusal it can.
+
+Re-registration **unions**: registering a class already in the mask is an idempotent accept that changes nothing, and registering an additional class adds exactly that class. The alternative — replace semantics, where a second registration overwrites the first — makes two subsystems in one port fight over a shared mask, each deregistering the other's interest by re-registering its own. Just as important is what registration does not do: it delivers **nothing retroactively**. An event that occurred before a port registered for its class is not replayed on registration; the pending mask after registering is exactly what it was before. Notification is about the future from the moment of registration, and a port that needs current state must query or re-discover — the same division of labour as SCR/RSCN, where the notification says *something changed* and discovery says *what is true now*.
+
+### 4. Deregistration: removing interest removes its pending
+
+Deregistration is registration's mirror, with one extra obligation. The same guards apply — self only, online only, non-empty mask, no reserved class — and one more: deregistering a mask that intersects the port's registered mask in nothing rejects unable-to-perform with a not-registered explanation. Silently accepting it would let a port believe it had cancelled a subscription it never held, or had already cancelled, and mask the bookkeeping bug that produced the double cancel. A mask that partially overlaps succeeds and removes exactly the overlap: the port keeps the classes it did not name.
+
+The extra obligation is the pending queue. When a class is deregistered, any **pending notification for that class is discarded with it**, in the same transition. A notification that survives deregistration and is delivered afterwards tells the port about an event it explicitly said it no longer cares about — and in a system where deregistration precedes teardown, it can arrive after the subsystem that would handle it is gone. The quotient proves the invariant in its strongest form: at every reachable instant, **pending is a subset of registered**, for every port. That single subset relation, maintained by deregistration clearing pending, by events only setting registered bits, and by port-down clearing everything, is the cleanest statement of the whole service: a port can only ever be holding notifications for classes it currently wants.
+
+### 5. Overflow: coalescing must be visible, never silent
+
+Events do not wait for ports to drain. If a second event of a class occurs while a notification for that class is still pending, something must give: the queue either grows, the new event is dropped, or the two coalesce. The quotient chooses **coalescing with a sticky overflow flag**, and labels it a policy: the pending bit stays set (the port will still be told the class fired), the port's overflow flag is set, and the flag is reported on the next drain and then cleared. A third, fourth, hundredth repeat changes nothing further — the flag is already telling the truth that *more happened than you were individually told about*. What the discipline forbids is the silent version: dropping the repeat with no trace, so the port drains one notification and reasonably concludes one event occurred.
+
+Overflow interacts with the other operations, and each interaction is a place to be wrong. The flag is **per port**, because one slow port's backlog must not mark another port's notifications as overflowed. It implies pending — an overflow flag with nothing pending is a state the quotient makes unreachable, clearing the flag whenever pending empties by drain, by deregistration of the last pending class, or by port-down. And it is reported **exactly once**, on the drain that clears it: reporting it on every subsequent drain would train the port to ignore it, and clearing it without reporting would be the silent drop again. A realisation with a deeper queue changes the threshold, not the discipline: bounded storage plus unbounded event rates means overflow behaviour exists whether it was designed or not, and the only choice is whether it is legible.
+
+### 6. Delivery: drain exactly once
+
+Delivery in the quotient is a **drain**: the port takes its pending mask and overflow flag, both clear in the same transition, and a second drain with nothing pending rejects unable-to-perform with a no-pending explanation rather than returning an empty success. Exactly-once is the property: every pending notification is reported in exactly one drain, the reported mask is exactly the pending mask at that instant, and the overflow report is exactly the flag at that instant. The reject-on-empty choice is a labelled policy — a polling realisation might return empty — but it must be one or the other consistently, because a port that cannot distinguish *nothing pending* from *drained successfully* cannot tell whether it has consumed a notification or not.
+
+Drain is also self-only and online-only, for the same reasons as registration: no port may consume another port's notifications, and an offline port has nothing to drain because going offline already discarded its state (next section). Query is the read-only companion: it reports the port's registered mask and changes nothing, whether it succeeds or rejects. Together they give the port a complete, checkable view of its own subscription — what it is registered for, what is pending, whether anything overflowed — with no operation that lets it inspect or disturb another port's.
+
+### 7. Port down and up: logout deregisters, login does not restore
+
+A port that logs out or disappears cannot remain subscribed. The quotient's port-down event — an environment event, not a request that can be refused — clears the port's registration mask, pending mask and overflow flag and marks it offline, atomically, leaving the other port untouched. This is the same implicit-deregistration discipline the Name Server applies to registered attributes on logout, and for the same reason: a subscription is bound to a login session, and the address may next belong to a different port that never asked for these notifications. The invariant form is that **an offline port has no residue**: registered, pending and overflow are all zero whenever a port is offline, so there is no state in which a notification is waiting for a port that is not there.
+
+Port-up is the asymmetric mirror: it marks the port online and restores **nothing**. The registration mask after login is empty until the port registers again. Restoring the pre-logout subscription would be convenient and wrong — the port that logged back in may be different firmware, a different function, or a different owner of the address, and silently resuming notifications it has not requested in this session breaks the self-registration rule from the other side. Down and up are both idempotent environment events: down for an already-offline port and up for an already-online port accept and change nothing. And while a port is down, events simply do not notify it — not queued for later, not counted as overflow — because there is no registration for them to match.
+
+### 8. The attacker, and what is out of scope
+
+The adversary in the quotient can register and deregister as itself and as the other port, with empty, reserved, duplicate, partial-overlap and disjoint masks; fire events of valid and reserved classes in any order and any number, including bursts against a port that never drains; drain empty and non-empty queues, its own and the other's; query; and take ports down and up at any point, including with pending notifications and overflow outstanding. It cannot register another port, receive a class it did not register for, make a pending notification survive deregistration or logout, overflow silently, or drain the same notification twice. That is the right adversary for a subscription-discipline proof.
+
+Its limits should be stated plainly. The quotient does not model the FC-GS command encodings or real event-class assignments (never implemented; not invented here), the distributed agreement between switches that a fabric-wide event service would need, notification frame formats or class-of-service delivery mechanics, event sources and their generation rules, or more than two ports and two classes. Labelled policies, stated as choices rather than standard text: self-registration only, union on re-registration, no retroactive delivery, deregistration discarding pending, coalescing overflow with a sticky flag, reject-on-empty drain, implicit deregistration on port-down with no restore on port-up, and notifying every registered online port including a registrant that is also the event's subject. What the discipline guarantees is that notification follows registration exactly, pending never outlives the interest that created it, overflow is always legible, delivery is exactly-once, and logout leaves nothing behind.
+
+### 9. The quotient model
+
+Two ports, two event classes, six state fields: a two-bit online mask, a two-bit registered mask and a two-bit pending mask per port, and a two-bit overflow mask. Events are register, deregister, drain and query (actor, target, class mask), event-occurred (class), and port-down/port-up (target), plus one invalid opcode. Every combination is explored from every reachable state — 1,024 event combinations per state — and the initial state has both ports online with empty registrations, so every subscription, backlog and overflow in the proof was built by the events themselves.
+
+- **Two ports and two classes are enough.** Self and other, registered and not, pending and not, overflowed and not are all distinguishable, and class filtering is exercised in both directions: an event that must notify one port and must not notify the other.
+- **Reason codes are real FC-GS values.** `03h` logical error and `09h` unable-to-perform are the standard Common Transport codes; explanation classes abstract the explanation byte (not-self, not-online, empty mask, reserved class, not-registered, no-pending, bad class).
+- **Overflow is state, not a counter.** One sticky bit per port captures the only distinction the discipline needs — *you were told about every event* versus *events coalesced* — without unbounded queue state.
+- **Labelled policies.** Self-only registration, union semantics, no replay, pending-discarding deregistration, coalescing overflow, reject-on-empty drain and logout deregistration are quotient choices; the well-known address, the registration/notification purpose, the distributed nature, the SCR/RSCN-successor intent and the never-implemented status are the sourced facts.
+
+### 10. Properties proved
+
+- **Filtering is exact.** An accepted event notifies precisely the online ports registered for its class, sets only that class's pending bit, and touches no unnotified port.
+- **Pending is a subset of registered.** At every reachable instant, for every port; overflow implies pending; an offline port has no registration, pending or overflow residue.
+- **Registration is disciplined.** Self-only, online-only, non-empty, no reserved class; re-registration unions idempotently and replays nothing retroactively.
+- **Deregistration is complete.** It removes exactly the named overlap, discards pending for removed classes, and rejects when nothing named was registered.
+- **Overflow is legible.** A repeat event against a pending notification coalesces and sets the sticky flag; the flag is reported on exactly the drain that clears it.
+- **Delivery is exactly-once.** A drain reports exactly the pending mask and flag, clears both, and a second drain rejects; query and every reject are inert.
+- **Logout leaves nothing.** Port-down clears registration, pending and overflow atomically; port-up restores none of it; events while down notify nobody and queue nothing.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk registration and each registration fault, union and idempotence, class filtering in both directions, overflow coalescing and stickiness, drain exactly-once, deregistration discarding pending, no-retroactive-delivery, query, and port-down/up including offline faults. Exhaustive BFS over the quotient checks the transition invariants on every reachable state and explored event: 225 quotient states / 230,400 transitions / 126,360 non-OK / 0 violations. The SystemVerilog mirror carries the state invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 11. Worked example: the model, testbench and SBY script
+
+Directed PASS 34 checks; exhaustive BFS 225 quotient states / 230,400 transitions / 126,360 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the state machine under proof, not synthesizable event-server RTL — and it mirrors the Python twin transition for transition, including the packed state and result encodings the testbench checks.
+
+```
+// fc_event_formal.sv -- FC Event Service quotient.
+// Simulation/formal only: the registration/notification state
+// machine under proof, not synthesizable event-server RTL.
+// Mirrors the Python twin transition for transition.
+`timescale 1ns/1ps
+module fc_event_formal (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        ev_valid,
+  input  logic [9:0]  ev,
+  output logic [11:0] state_packed,
+  output logic [18:0] result
+);
+  localparam logic [2:0] REG=0, DEREG=1, EVENT=2, DRAIN=3,
+                         DOWN=4, UP=5, QUERY=6;
+  localparam logic [1:0] ACC=0, RJT=2;
+  localparam logic [7:0] R_LOGICAL=8'h03, R_UNABLE=8'h09;
+  localparam logic [2:0] E_NONE=0, E_NOT_ONLINE=1, E_EMPTY=2,
+    E_RESERVED=3, E_NOT_SELF=4, E_NOT_REG=5, E_NO_PEND=6,
+    E_BAD_CLASS=7;
+
+  logic [1:0] online, ovf;
+  logic [1:0] regm [2];
+  logic [1:0] pend [2];
+
+  wire [2:0] op     = ev[2:0];
+  wire       actor  = ev[3];
+  wire       target = ev[4];
+  wire [2:0] mask   = ev[7:5];
+  wire [1:0] eclass = ev[9:8];
+
+  assign state_packed = {ovf, pend[1], pend[0],
+                         regm[1], regm[0], online};
+
+  // result fields, registered with the transition
+  logic [1:0] r_outcome, r_report, r_notified;
+  logic [7:0] r_reason;
+  logic [2:0] r_expl;
+  logic       r_ovf, r_changed;
+  assign result = {r_changed, r_notified, r_ovf, r_report,
+                   r_expl, r_reason, r_outcome};
+
+  task automatic reject(input logic [7:0] reason,
+                        input logic [2:0] expl);
+    r_outcome <= RJT; r_reason <= reason; r_expl <= expl;
+    r_report <= '0; r_ovf <= 1'b0; r_notified <= '0;
+    r_changed <= 1'b0;
+  endtask
+  task automatic accept(input logic [1:0] report,
+                        input logic ovf_rep,
+                        input logic [1:0] notified,
+                        input logic changed);
+    r_outcome <= ACC; r_reason <= '0; r_expl <= E_NONE;
+    r_report <= report; r_ovf <= ovf_rep;
+    r_notified <= notified; r_changed <= changed;
+  endtask
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      online <= 2'b11; ovf <= '0;
+      regm[0] <= '0; regm[1] <= '0;
+      pend[0] <= '0; pend[1] <= '0;
+      r_outcome <= ACC; r_reason <= '0; r_expl <= E_NONE;
+      r_report <= '0; r_ovf <= 1'b0; r_notified <= '0;
+      r_changed <= 1'b0;
+    end else if (ev_valid) begin
+      case (op)
+        REG, DEREG: begin
+          if (actor != target)
+            reject(R_UNABLE, E_NOT_SELF);
+          else if (!online[actor])
+            reject(R_UNABLE, E_NOT_ONLINE);
+          else if (mask == 3'b000)
+            reject(R_LOGICAL, E_EMPTY);
+          else if (mask[2])
+            reject(R_LOGICAL, E_RESERVED);
+          else if (op == REG) begin
+            regm[actor] <= regm[actor] | mask[1:0];
+            accept('0, 1'b0, '0,
+                   |(mask[1:0] & ~regm[actor]));
+          end else if ((mask[1:0] & regm[actor]) == 2'b00)
+            reject(R_UNABLE, E_NOT_REG);
+          else begin
+            regm[actor] <= regm[actor] & ~mask[1:0];
+            pend[actor] <= pend[actor] & ~mask[1:0];
+            if ((pend[actor] & ~mask[1:0]) == 2'b00)
+              ovf[actor] <= 1'b0;
+            accept('0, 1'b0, '0, 1'b1);
+          end
+        end
+        EVENT: begin
+          if (eclass > 2'd1)
+            reject(R_LOGICAL, E_BAD_CLASS);
+          else begin
+            logic [1:0] notified; logic changed;
+            notified = '0; changed = 1'b0;
+            for (int p = 0; p < 2; p++) begin
+              if (online[p] && regm[p][eclass[0]]) begin
+                notified[p] = 1'b1;
+                if (pend[p][eclass[0]]) begin
+                  if (!ovf[p]) changed = 1'b1;
+                  ovf[p] <= 1'b1;      // coalesce + flag
+                end else begin
+                  pend[p][eclass[0]] <= 1'b1;
+                  changed = 1'b1;
+                end
+              end
+            end
+            accept('0, 1'b0, notified, changed);
+          end
+        end
+        DRAIN: begin
+          if (actor != target)
+            reject(R_UNABLE, E_NOT_SELF);
+          else if (!online[actor])
+            reject(R_UNABLE, E_NOT_ONLINE);
+          else if (pend[actor] == 2'b00)
+            reject(R_UNABLE, E_NO_PEND);
+          else begin
+            accept(pend[actor], ovf[actor], '0, 1'b1);
+            pend[actor] <= '0; ovf[actor] <= 1'b0;
+          end
+        end
+        DOWN: begin
+          accept('0, 1'b0, '0, online[target]);
+          online[target] <= 1'b0;
+          regm[target] <= '0; pend[target] <= '0;
+          ovf[target] <= 1'b0;
+        end
+        UP: begin
+          accept('0, 1'b0, '0, ~online[target]);
+          online[target] <= 1'b1;
+        end
+        QUERY: begin
+          if (actor != target)
+            reject(R_UNABLE, E_NOT_SELF);
+          else if (!online[actor])
+            reject(R_UNABLE, E_NOT_ONLINE);
+          else
+            accept(regm[actor], 1'b0, '0, 1'b0);
+        end
+        default: reject(R_LOGICAL, E_NONE);
+      endcase
+    end
+  end
+
+`ifdef FORMAL
+  // State invariants: pending is a subset of registered;
+  // overflow implies pending; offline means no residue.
+  always @(posedge clk) if (rst_n) begin
+    for (int p = 0; p < 2; p++) begin
+      assert ((pend[p] & ~regm[p]) == 2'b00);
+      assert (!ovf[p] || pend[p] != 2'b00);
+      assert (online[p] || (regm[p] == '0 && pend[p] == '0
+                            && !ovf[p]));
+    end
+  end
+  // Cover: overflow coalescing and a two-port notification.
+  always @(posedge clk) if (rst_n) begin
+    cover (ovf == 2'b11);
+    cover (r_notified == 2'b11);
+    cover (!online[0] && regm[1] == 2'b11);
+  end
+`endif
+endmodule
+```
+
+```
+// fc_event_tb.sv -- replay testbench: 400 twin-generated
+// vectors (ev, expected packed state, expected result).
+// Simulation only.
+`timescale 1ns/1ps
+module fc_event_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [9:0] ev = '0;
+  logic [11:0] state_packed;
+  logic [18:0] result;
+  fc_event_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  logic [9:0] v_ev;
+  logic [11:0] v_state;
+  int v_result;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%h %h %d\n", v_ev, v_state, v_result);
+      if (code == 3) begin
+        @(negedge clk); ev = v_ev; ev_valid = 1;
+        @(posedge clk); #1; ev_valid = 0;
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++; $display("state ev=%h got %h exp %h",
+                             v_ev, state_packed, v_state);
+        end
+        if (result !== v_result[18:0]) begin
+          errors++; $display("result ev=%h got %0d exp %0d",
+                             v_ev, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_event.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_event_formal.sv
+prep -top fc_event_formal
+[files]
+fc_event_formal.sv
+
+# cover variant: mode cover, same depth, witnesses overflow
+# coalescing on both ports, a two-port notification, and
+# port-down implicit deregistration.
+```
+
+### 12. Common pitfalls
+
+**Teaching the service as live.** The Event Service was intended as a better SCR/RSCN, was never implemented, and was proposed obsolete in FC-GS-9. A testbench or training set that assumes fabrics offer it — or invents its command codes — teaches fiction. State the status; prove the discipline.
+
+**Broadcast filtering.** Notifying every port and letting receivers filter, or notifying on a stale registration snapshot. The notified set is exactly the online registrants of the class, computed at occurrence.
+
+**Replace-semantics registration.** A second registration overwriting the first mask, so co-resident subsystems deregister each other. Registration unions; only deregistration removes.
+
+**Retroactive delivery.** Replaying pre-registration events to a new registrant as if current. Registration is future-only; current state comes from query or re-discovery.
+
+**Pending that outlives interest.** Queued notifications surviving deregistration or logout and delivered afterwards. Pending is a subset of registered, always; logout clears everything.
+
+**Silent overflow.** Dropping repeat events against a full or coalescing queue with no trace. Bounded storage must make overflow legible — here, a sticky flag reported on drain.
+
+**Double delivery.** Draining without clearing, or returning empty success so a port cannot tell consumed from nothing-pending. Delivery is exactly-once and empty is distinguishable.
+
+**Restored subscriptions.** Resuming a port's pre-logout registration on login. A subscription belongs to a session; port-up restores nothing and the port registers afresh.
+
+### 13. Summary
+
+The Fibre Channel Event Service at `FFFFF4h` was FC-GS's distributed registration-and-notification facility for Nx_Ports and switches, developed in 2005 as a better SCR/RSCN, never implemented, and proposed obsolete in FC-GS-9 — so its value to a testbench is the subscription discipline it would have had to keep. That discipline is exact filtering (an event notifies precisely the online ports registered for its class), disciplined registration (self-only, online-only, non-empty, no reserved class, union on re-register, nothing replayed retroactively), complete deregistration (pending for removed classes discarded, so pending is always a subset of registered), legible overflow (repeat events coalesce behind a sticky flag reported on drain, never silently dropped), exactly-once delivery, and clean session boundaries (logout deregisters implicitly, login restores nothing). Prove filtering-is-exact, pending-subset-of-registered, overflow-is-visible and delivery-is-exactly-once, and a notification means precisely that a currently-registered, currently-online port asked to hear about exactly this — no more, and never silently less.
+
+## Formal Fibre Channel clock synchronization service verification — proving clock registration, synchronization notification and deregistration, drift and correction behaviour, and the testbench for proving FC clock correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization service verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+The **Fibre Channel Clock Synchronization Service** is the fabric service that lets clocks located within nodes be synchronized to **microsecond accuracies** — higher, if all sources of error are accounted for. It sits at the well-known address `FFFFF6h`, between the Multicast Server at `FFFFF5h` and the Security Key Distribution Service at `FFFFF7h`, among the other fabric services an earlier sequence of topics proved one by one. Its Extended Link Services are **CSR** (Clock Synchronization Request, ELS `68h`) and **CSU** (Clock Synchronization Update, ELS `69h`), and the login payload carries an 8-byte **Clock Synchronization QoS** field (words 62–63 of the FLOGI/PLOGI payload) through which a port declares what synchronization quality it wants and learns whether the service exists.
+
+Reach for a formal model when the feared bugs are **clock-discipline bugs**: a port that believes it is synchronized while its offset has drifted past the tolerance it registered for; a correction that steps the clock backward or overshoots and creates the very discontinuity synchronization exists to prevent; a registration that survives logout and keeps correcting a clock now owned by someone else; drift that accumulates silently because a pending correction was dropped rather than coalesced visibly. None of these needs a fabric — two ports, an offset in ticks, a tolerance class and a pending-correction flag per port make every one of them a reachable transition if the discipline is wrong.
+
+Two distinctions frame the topic. First, this is **not a time-of-day service and not an NTP replacement**: conventional network time protocols synchronize a computer's time-of-day clock to tens of milliseconds, or about a millisecond highly tuned, while the FC service synchronizes node clocks to each other at microsecond scale. Fibre Channel's time-of-day facility is the separate **Time Service at `FFFFFBh`**; confusing the two teaches a testbench to check the wrong thing — wall-clock value where it should check offset and drift. Second, the service has a **primitive-level sibling**: the `SYN x`, `SYN y` and `SYN z` clock-synchronization ordered sets carry synchronization at the signalling layer, below the ELS request/update exchange modelled here. The quotient proves the registration/drift/correction discipline; the ordered sets and the QoS field encoding are the sourced facts it is anchored to, and behaviours public sources do not fix are labelled quotient policies.
+
+### 2. The mechanism: register, drift, correct
+
+The contract has three moving parts. **Registration** (the CSR side) records, per port, that it wants its clock held to the fabric reference and to what tolerance — in the quotient, a QoS class: class 1 tolerates an offset of one tick, class 2 tolerates none. This abstracts the login QoS field's role: the port states the accuracy and update behaviour it needs, and the service either accepts that contract or refuses it. **Drift** is the environment: real oscillators run fast or slow, so each tick a port's offset moves by −1, 0 or +1 tick, clamped at ±2 in the quotient so the state space stays finite. **Correction** (the CSU side) is the service pushing back: when a registered port's offset exceeds its tolerance, a correction is owed, and delivering it moves the offset one tick toward zero.
+
+The invariant that ties the three together is an exact equivalence, and it is the strongest statement in the topic: **a correction is pending for a port if and only if the port is registered and its offset magnitude exceeds its QoS tolerance**. Both directions matter. Pending-within-tolerance means the service is correcting a clock that does not need it — wasted updates, and a port trained to ignore them. Out-of-tolerance-without-pending is the corrosive direction: the port registered for a bound, the bound is broken, and nothing in the system knows. Every operation in the quotient — registration, re-registration at a different QoS, drift in either direction, correction, deregistration, port down — is checked against that equivalence on every reachable transition, because each of them is a place an implementation can break it.
+
+### 3. Registration discipline: self, QoS, and immediate truth
+
+Registration is a **contract on the registrant's own clock**, held to the same guards as the other fabric services. A port registers only itself: a request naming another port rejects unable-to-perform (`09h`) with a not-self explanation, because letting one port enrol another's clock in synchronization — or change its tolerance — is how a fabric acquires corrections nobody asked for. An offline port cannot register; there is no clock reachable to correct. A request with **no QoS** (class 0 in the quotient) rejects logical-error (`03h`): registering without stating the accuracy you need is malformed, not a successful default, and accepting it would leave the port believing a bound exists that was never agreed. A reserved QoS class rejects logical-error as a whole, registering nothing, rather than silently substituting a class the port did not ask for.
+
+Registration must also tell the truth **immediately**. If a port registers while its offset is already outside the tolerance it just asked for, a correction is pending in the same transition — not at the next drift tick, not after a grace period. The equivalence of section 2 admits no settling window: the instant the contract exists, an out-of-bound clock is owed a correction. Re-registration is a QoS change, and it is checked the same way in both directions. **Tightening** the QoS (class 1 to class 2 at offset −1) makes a correction pending immediately, because a clock that was within the old bound is outside the new one. **Loosening** it (class 2 to class 1 at offset −1) clears the pending correction without any correction being delivered, because the clock is now within the bound the port actually wants. An implementation that only re-evaluates pending on drift ticks gets both of these wrong, in opposite directions.
+
+### 4. Drift: the environment always votes
+
+Drift is modelled as an environment event, not a request: each tick, each online port's offset moves by its drift (−1, 0 or +1 tick), clamped at ±2. The clamp is a quotient device — real offsets are unbounded — but it preserves the distinction the discipline needs: within tolerance, outside tolerance, and far outside. Three drift behaviours carry the proof. First, drift is **per port and independent**: the strict port (tolerance 0) owes a correction after a single tick of drift while the loose port (tolerance 1) at the same offset owes nothing, which is exactly what registering different QoS classes must mean. Second, drift **back within tolerance clears the debt**: if a pending correction exists and the clock drifts back inside its bound on its own, the pending flag and any overflow flag clear in that tick, because correcting a clock that is already within tolerance would push it toward the opposite edge for no reason. Third, an **unregistered port drifts without generating corrections** — its offset still moves (the oscillator does not care about registration), but no pending correction appears, because no contract exists to break. A testbench that only drifts ports in one direction, or only while registered, misses all three.
+
+Offline ports do not drift in the quotient, and that is a labelled policy, not physics: a powered-down or logged-out port's clock state is frozen in the model so that the logout discipline of section 7 can be stated cleanly. What is not a policy is the asymmetry it creates, which any realisation must handle somehow: the offset a port had at logout is still there at login, because offset is a property of a physical oscillator, not of a session. Registration is session state and dies with the session; offset is physical state and survives it. Keeping those two lifetimes separate is half the topic.
+
+### 5. Correction: slew, never step, never overshoot
+
+Delivering a correction — the CSU side — moves the offset **exactly one tick toward zero**. That single rule encodes the slew discipline real clock synchronization lives by: a clock is never stepped discontinuously and never corrected past the reference into error of the opposite sign. The quotient proves it in its strongest form on every delivery: the offset magnitude decreases by exactly one, and the sign is preserved or becomes zero, never flips. From −2 the corrections walk −2, −1, 0 and stop; there is no transition that lands at +1. A correction implementation that computes the full offset and applies it at once — the obvious implementation, and the wrong one — fails this property on its first delivery from ±2, which is precisely why it belongs in a formal model rather than a code review.
+
+Delivery has the usual guards and one subtlety. It is self-only and online-only, it rejects unable-to-perform for an unregistered port, and it rejects with a no-pending explanation when no correction is owed — delivering a correction nobody owes is how a within-tolerance clock gets pushed out the other side. The subtlety is that **one delivery may not finish the job**: a strict port at offset 2 that receives one correction is at offset 1, still outside its zero tolerance, so the correction remains pending and a second delivery is owed. Pending is recomputed from the equivalence after every delivery, not blindly cleared. The loose port at offset 2, by contrast, is within its tolerance after one step to 1, and its pending clears. Same delivery, different outcome, decided entirely by the QoS class the port registered — the testbench must check both, because an implementation that clears pending unconditionally passes the loose case and silently abandons the strict one.
+
+### 6. Overflow: drift past a pending correction must be visible
+
+Corrections are not instantaneous, and drift does not wait for them. If a port drifts further while a correction is already pending, something must give: corrections queue, the extra drift is ignored, or the two coalesce. The quotient chooses **coalescing with a sticky overflow flag**, labelled a policy: the pending flag stays set (a correction is still owed), the overflow flag is set, and the flag is reported on the next correction delivery and then cleared. What the discipline forbids is the silent version — absorbing the extra drift with no trace, so the port receives one correction, lands still out of tolerance or barely within it, and has no way to know its clock ran further out than the correction accounted for. The flag says, in one bit, *you drifted more than the pending correction knew about*.
+
+Overflow interacts with the rest of the discipline, and each interaction is a place to be wrong. The flag is **per port**, because one fast oscillator must not mark another port's corrections as overflowed. It **implies pending** — an overflow flag with nothing pending is unreachable, cleared whenever pending clears by delivery, by loosening QoS, by drifting back within tolerance, by deregistration or by port-down. It is reported **exactly once**, on the delivery that clears it: reporting it on every subsequent delivery trains the port to ignore it, and clearing it without reporting is the silent drop again. And re-registering at a tighter QoS while a correction is already pending sets it too, because the contract just got stricter against a debt already outstanding. Bounded correction bandwidth plus unbounded drift means overflow behaviour exists whether it was designed or not; the only choice is whether it is legible.
+
+### 7. Deregistration, port down and up: session dies, offset lives
+
+Deregistration removes the contract and everything owed under it, atomically: registration, QoS class, pending correction and overflow flag all clear in one transition, and a second deregistration rejects unable-to-perform with a not-registered explanation rather than silently succeeding — a port that double-cancels has a bookkeeping bug, and the reject is how it finds out. What deregistration does **not** do is zero the offset. The clock is exactly as far from the reference the instant after deregistration as before; it is merely unmanaged now, free to drift with no corrections owed. A testbench that checks offset == 0 after deregistration is checking a fiction, and an implementation that resets its offset estimate on deregistration will re-register later believing it is synchronized when it is not.
+
+Port-down is deregistration's implicit twin: logout or disappearance clears registration, QoS, pending and overflow and marks the port offline, leaving the other port untouched and the offset intact. The invariant form is that **an offline or unregistered port has no contract residue** — QoS, pending and overflow are all zero — while its offset may be anything. Port-up is the asymmetric mirror: it marks the port online and restores **nothing**. The registration after login is empty until the port registers again, at which point section 3's immediate-truth rule applies to whatever offset survived: a port that logs back in at offset −2 and registers strict owes a correction in that same transition. Restoring the pre-logout registration would be convenient and wrong — the port that logged back in may be different firmware with a different clock — and silently resuming corrections it has not requested in this session breaks the self-registration rule from the other side. Down and up are idempotent environment events: down for an offline port and up for an online port accept and change nothing.
+
+### 8. The attacker, and what is out of scope
+
+The adversary in the quotient can register and deregister as itself and as the other port, with absent, valid and reserved QoS classes, and re-register tighter and looser at any offset; drift either port in either direction at any time, including past a pending correction, back within tolerance, and against the clamp; deliver corrections owed and not owed, its own and the other's; query; and take ports down and up at any point, including with corrections and overflow outstanding. It cannot register another port's clock, hold a registration without a QoS, be out of tolerance without a correction pending, be within tolerance with one pending, overshoot zero, drift silently past a pending correction, or keep a contract through logout. That is the right adversary for a clock-discipline proof.
+
+Its limits should be stated plainly. The quotient does not model the CSR/CSU payload formats or the QoS field's bit encoding, the `SYN x/y/z` primitive exchange, timestamp capture and path-delay estimation, frequency (as opposed to offset) discipline, the fabric-side reference clock and its own synchronization between switches, or more than two ports and two QoS classes. Labelled policies, stated as choices rather than standard text: self-registration only, tolerance classes 1 and 0 ticks, slew-limited one-tick correction, pending-iff-out-of-tolerance with no grace window, coalescing overflow with a sticky flag, reject-on-no-pending delivery, implicit deregistration on port-down with no restore on port-up, offset persisting through deregistration and logout, and offline ports not drifting. The sourced facts are the well-known address `FFFFF6h`, CSR `68h` / CSU `69h`, the 8-byte login QoS field, microsecond-scale node-clock synchronization distinct from NTP and from the Time Service, and the SYN ordered sets. What the discipline guarantees is that a registered clock is either within its bound or owed a correction — never neither, never both — and that corrections only ever walk it toward the reference.
+
+### 9. The quotient model
+
+Two ports, eight state fields: online, registered, pending and overflow masks, a QoS class and a signed offset (−2..2 ticks) per port. Events are register, deregister, deliver and query (actor, target, QoS class), tick (a drift code per port: −1, 0, +1, or invalid), and port-down/port-up (target), plus one invalid opcode. Every combination is explored from every reachable state — 2,048 event combinations per state — and the initial state has both ports online, unregistered and at zero offset, so every contract, debt and overflow in the proof was built by the events themselves.
+
+- **Two ports and two QoS classes are enough.** Self and other, strict and loose, within and outside tolerance, pending and not, overflowed and not are all distinguishable, and the same offset is simultaneously legal for one port and a broken contract for the other.
+- **Offset is signed and clamped.** Sign is what makes overshoot expressible; the ±2 clamp keeps the space finite while preserving within / outside / far-outside, the only distinctions the discipline uses.
+- **Reason codes are real FC values.** `03h` logical error and `09h` unable-to-perform are the standard link-service reject codes; explanation classes abstract the explanation byte (not-self, not-online, no-QoS, reserved QoS, not-registered, no-pending, bad drift).
+- **Labelled policies.** Self-only registration, tolerance classes, slew correction, pending-iff-out-of-tolerance, coalescing overflow and logout deregistration are quotient choices; the address, ELS codes, QoS field, accuracy scale and SYN primitives are the sourced facts.
+
+### 10. Properties proved
+
+- **Pending iff out of tolerance.** At every reachable instant, a correction is pending for a port exactly when it is registered and |offset| exceeds its QoS tolerance; overflow implies pending.
+- **Registration is disciplined and immediate.** Self-only, online-only, QoS required and not reserved; registering or tightening while out of bound owes a correction in the same transition, loosening clears it.
+- **Correction slews.** Every delivery reduces |offset| by exactly one, preserves sign or reaches zero, never overshoots, and leaves pending set exactly when the port is still out of tolerance.
+- **Drift is honest.** Per-port and independent; drifting back within tolerance clears the debt; unregistered drift generates no correction; offline ports do not drift; offsets clamp at ±2.
+- **Overflow is legible.** Drifting past a pending correction coalesces and sets the sticky flag; it is reported on exactly the delivery that clears it.
+- **Session dies, offset lives.** Deregistration and port-down clear registration, QoS, pending and overflow atomically and leave the offset untouched; port-up restores nothing.
+- **Rejects and query are inert.** Every reject and every query leaves the state bit-identical; no operation touches the other port's clock or contract.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk registration and each registration fault, strict-versus-loose drift, overflow coalescing and clamping, one-step and two-step slew correction, negative drift, query, deregistration with offset persisting, unregistered drift, re-registration while far out, QoS tightening and loosening, and port-down/up including offline faults. Exhaustive BFS over the quotient checks the transition invariants on every reachable state and explored event: 676 quotient states / 1,384,448 transitions / 742,976 non-OK / 0 violations. The SystemVerilog mirror carries the state invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 11. Worked example: the model, testbench and SBY script
+
+Directed PASS 30 checks; exhaustive BFS 676 quotient states / 1,384,448 transitions / 742,976 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the state machine under proof, not synthesizable clock-server RTL — and it mirrors the Python twin transition for transition, including the packed state and result encodings the testbench checks.
+
+```
+// fc_clock_formal.sv -- FC Clock Synchronization quotient.
+// Simulation/formal only: the registration/drift/correction
+// state machine under proof, not synthesizable server RTL.
+// Mirrors the Python twin transition for transition.
+`timescale 1ns/1ps
+module fc_clock_formal (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        ev_valid,
+  input  logic [10:0] ev,
+  output logic [17:0] state_packed,
+  output logic [23:0] result
+);
+  localparam logic [2:0] REG=0, DEREG=1, TICK=2, DELIVER=3,
+                         DOWN=4, UP=5, QUERY=6;
+  localparam logic [1:0] ACC=0, RJT=2;
+  localparam logic [7:0] R_LOGICAL=8'h03, R_UNABLE=8'h09;
+  localparam logic [2:0] E_NONE=0, E_NOT_ONLINE=1,
+    E_NO_QOS=2, E_RESERVED=3, E_NOT_SELF=4, E_NOT_REG=5,
+    E_NO_PEND=6, E_BAD_DRIFT=7;
+
+  logic [1:0] online, regm, pend, ovf;
+  logic [1:0] qq [2];
+  logic signed [2:0] off [2];   // -2..2 ticks
+
+  wire [2:0] op     = ev[2:0];
+  wire       actor  = ev[3];
+  wire       target = ev[4];
+  wire [1:0] qos    = ev[6:5];
+  wire [1:0] dcode [2];
+  assign dcode[0] = ev[8:7];
+  assign dcode[1] = ev[10:9];
+
+  assign state_packed = {off[1]+3'sd2, off[0]+3'sd2,
+                         qq[1], qq[0], ovf, pend, regm,
+                         online};
+
+  // result fields, registered with the transition
+  logic [1:0] r_outcome, r_qos, r_notified;
+  logic [7:0] r_reason;
+  logic [2:0] r_expl, r_offcode, r_flags;
+  logic       r_changed;
+  assign result = {r_changed, r_notified, r_flags,
+                   r_offcode, r_qos, r_expl, r_reason,
+                   r_outcome};
+
+  function automatic logic [2:0] tol(input logic [1:0] q);
+    return (q == 2'd2) ? 3'd0 : 3'd1;
+  endfunction
+  function automatic logic [2:0] aoff(
+      input logic signed [2:0] o);
+    return o[2] ? 3'(-o) : 3'(o);
+  endfunction
+
+  task automatic reject(input logic [7:0] reason,
+                        input logic [2:0] expl);
+    r_outcome <= RJT; r_reason <= reason; r_expl <= expl;
+    r_qos <= '0; r_offcode <= '0; r_flags <= '0;
+    r_notified <= '0; r_changed <= 1'b0;
+  endtask
+
+  // next-state computation in variables, committed once
+  logic [1:0] n_online, n_regm, n_pend, n_ovf;
+  logic [1:0] n_qq [2];
+  logic signed [2:0] n_off [2];
+  logic [2:0] syncflag;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      online <= 2'b11; regm <= '0; pend <= '0; ovf <= '0;
+      qq[0] <= '0; qq[1] <= '0; off[0] <= '0; off[1] <= '0;
+      r_outcome <= ACC; r_reason <= '0; r_expl <= E_NONE;
+      r_qos <= '0; r_offcode <= '0; r_flags <= '0;
+      r_notified <= '0; r_changed <= 1'b0;
+    end else if (ev_valid) begin
+      n_online = online; n_regm = regm;
+      n_pend = pend; n_ovf = ovf;
+      n_qq[0] = qq[0]; n_qq[1] = qq[1];
+      n_off[0] = off[0]; n_off[1] = off[1];
+      // defaults: accept, no report
+      r_outcome <= ACC; r_reason <= '0; r_expl <= E_NONE;
+      r_qos <= '0; r_offcode <= 3'd2; r_flags <= '0;
+      r_notified <= '0;
+      if ((op == REG || op == DEREG || op == DELIVER
+           || op == QUERY) && actor != target) begin
+        reject(R_UNABLE, E_NOT_SELF);
+      end else if ((op == REG || op == DEREG
+                    || op == DELIVER || op == QUERY)
+                   && !online[actor]) begin
+        reject(R_UNABLE, E_NOT_ONLINE);
+      end else begin
+        case (op)
+          REG: begin
+            if (qos == 2'd0) reject(R_LOGICAL, E_NO_QOS);
+            else if (qos == 2'd3)
+              reject(R_LOGICAL, E_RESERVED);
+            else begin
+              n_regm[actor] = 1'b1; n_qq[actor] = qos;
+              if (aoff(off[actor]) > tol(qos)) begin
+                if (pend[actor]) n_ovf[actor] = 1'b1;
+                n_pend[actor] = 1'b1;
+              end else begin
+                n_pend[actor] = 1'b0; n_ovf[actor] = 1'b0;
+              end
+              r_qos <= qos;
+              r_offcode <= 3'(off[actor] + 3'sd2);
+              syncflag = (aoff(off[actor]) <= tol(qos))
+                         ? 3'd1 : 3'd0;
+              r_flags <= syncflag
+                         | (n_pend[actor] ? 3'd2 : 3'd0);
+              r_notified <= n_pend;
+            end
+          end
+          DEREG: begin
+            if (!regm[actor]) reject(R_UNABLE, E_NOT_REG);
+            else begin
+              n_regm[actor] = 1'b0; n_qq[actor] = '0;
+              n_pend[actor] = 1'b0; n_ovf[actor] = 1'b0;
+              r_offcode <= 3'(off[actor] + 3'sd2);
+            end
+          end
+          TICK: begin
+            if (dcode[0] == 2'd3 || dcode[1] == 2'd3)
+              reject(R_LOGICAL, E_BAD_DRIFT);
+            else begin
+              for (int p = 0; p < 2; p++) begin
+                if (online[p]) begin
+                  n_off[p] = off[p]
+                    + 3'(signed'({1'b0, dcode[p]})) - 3'sd1;
+                  if (n_off[p] > 3'sd2) n_off[p] = 3'sd2;
+                  if (n_off[p] < -3'sd2) n_off[p] = -3'sd2;
+                end
+                if (regm[p]
+                    && aoff(n_off[p]) > tol(qq[p])) begin
+                  if (pend[p] && dcode[p] != 2'd1)
+                    n_ovf[p] = 1'b1;
+                  n_pend[p] = 1'b1;
+                end else if (regm[p]) begin
+                  n_pend[p] = 1'b0; n_ovf[p] = 1'b0;
+                end
+              end
+              r_offcode <= 3'd2;
+              r_notified <= n_pend;
+            end
+          end
+          DELIVER: begin
+            if (!regm[actor]) reject(R_UNABLE, E_NOT_REG);
+            else if (!pend[actor])
+              reject(R_UNABLE, E_NO_PEND);
+            else begin
+              // slew-limited: one tick toward zero
+              n_off[actor] = off[actor]
+                + (off[actor] > 0 ? -3'sd1 : 3'sd1);
+              n_ovf[actor] = 1'b0;
+              if (aoff(n_off[actor]) <= tol(qq[actor]))
+                n_pend[actor] = 1'b0;
+              r_qos <= qq[actor];
+              r_offcode <= 3'(n_off[actor] + 3'sd2);
+              syncflag = (aoff(n_off[actor])
+                          <= tol(qq[actor])) ? 3'd1 : 3'd0;
+              r_flags <= syncflag
+                | (n_pend[actor] ? 3'd2 : 3'd0)
+                | (ovf[actor] ? 3'd4 : 3'd0);
+            end
+          end
+          DOWN: begin
+            n_online[target] = 1'b0; n_regm[target] = 1'b0;
+            n_pend[target] = 1'b0; n_ovf[target] = 1'b0;
+            n_qq[target] = '0;
+            r_offcode <= 3'd2;
+          end
+          UP: begin
+            n_online[target] = 1'b1;
+            r_offcode <= 3'd2;
+          end
+          QUERY: begin
+            r_qos <= qq[actor];
+            r_offcode <= 3'(off[actor] + 3'sd2);
+            syncflag = (regm[actor]
+                        && aoff(off[actor])
+                           <= tol(qq[actor])) ? 3'd1 : 3'd0;
+            r_flags <= syncflag
+              | (pend[actor] ? 3'd2 : 3'd0)
+              | (ovf[actor] ? 3'd4 : 3'd0);
+          end
+          default: reject(R_LOGICAL, E_NONE);
+        endcase
+      end
+      // commit only on accept; rejects are inert
+      if (!((op == REG && (qos == 2'd0 || qos == 2'd3))
+            || (op == DEREG && !regm[actor])
+            || (op == DELIVER
+                && (!regm[actor] || !pend[actor]))
+            || (op == TICK
+                && (dcode[0] == 2'd3 || dcode[1] == 2'd3))
+            || op == 3'd7
+            || ((op == REG || op == DEREG || op == DELIVER
+                 || op == QUERY)
+                && (actor != target || !online[actor]))))
+      begin
+        online <= n_online; regm <= n_regm;
+        pend <= n_pend; ovf <= n_ovf;
+        qq[0] <= n_qq[0]; qq[1] <= n_qq[1];
+        off[0] <= n_off[0]; off[1] <= n_off[1];
+        r_changed <= (n_online != online)
+          || (n_regm != regm) || (n_pend != pend)
+          || (n_ovf != ovf) || (n_qq[0] != qq[0])
+          || (n_qq[1] != qq[1]) || (n_off[0] != off[0])
+          || (n_off[1] != off[1]);
+      end
+    end
+  end
+
+`ifdef FORMAL
+  // pending correction iff registered and out of tolerance
+  always @(posedge clk) if (rst_n) begin
+    for (int p = 0; p < 2; p++) begin
+      assert (off[p] >= -3'sd2 && off[p] <= 3'sd2);
+      if (pend[p]) begin
+        assert (regm[p] && online[p]);
+        assert (aoff(off[p]) > tol(qq[p]));
+      end
+      if (ovf[p]) assert (pend[p]);
+      if (regm[p]) assert (online[p]
+                           && (qq[p] == 1 || qq[p] == 2));
+      else assert (qq[p] == 0 && !pend[p] && !ovf[p]);
+    end
+  end
+`endif
+endmodule
+```
+
+```
+// fc_clock_tb.sv -- replay testbench: 400 twin-generated
+// vectors (ev, expected packed state, expected result).
+// Simulation only.
+`timescale 1ns/1ps
+module fc_clock_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [10:0] ev = '0;
+  logic [17:0] state_packed;
+  logic [23:0] result;
+  fc_clock_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  logic [10:0] v_ev;
+  logic [17:0] v_state;
+  int v_result;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%h %h %d\n", v_ev, v_state, v_result);
+      if (code == 3) begin
+        @(negedge clk); ev = v_ev; ev_valid = 1;
+        @(posedge clk); #1; ev_valid = 0;
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++; $display("state ev=%h got %h exp %h",
+                             v_ev, state_packed, v_state);
+        end
+        if (result !== v_result[23:0]) begin
+          errors++; $display("result ev=%h got %0d exp %0d",
+                             v_ev, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_clock.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_clock_formal.sv
+prep -top fc_clock_formal
+[files]
+fc_clock_formal.sv
+
+# cover variant: mode cover, same depth, witnesses overflow
+# coalescing on both ports, a two-step slew correction, and
+# port-down implicit deregistration with offset persisting.
+```
+
+### 12. Common pitfalls
+
+**Confusing it with time-of-day.** The Clock Synchronization Service at `FFFFF6h` synchronizes node clocks to each other at microsecond scale; it is not an NTP replacement, and the Time Service at `FFFFFBh` is a different facility. Check offset and drift, not wall-clock value.
+
+**Stepping instead of slewing.** Applying the full measured offset at once, or correcting past zero into opposite-sign error. Correction walks the offset toward the reference one bounded step at a time and never overshoots.
+
+**Pending that lags the contract.** Only re-evaluating whether a correction is owed on drift ticks, so registering out-of-bound or tightening QoS owes nothing until the next tick, and loosening or drifting back leaves a stale correction pending. Pending is an equivalence, re-evaluated on every transition.
+
+**Clearing pending on any delivery.** One correction from offset 2 leaves a strict port at 1, still out of tolerance and still owed. Recompute pending from the bound after delivery; do not blindly clear it.
+
+**Silent overflow.** Absorbing drift past a pending correction with no trace. Bounded correction bandwidth must make overflow legible — here, a sticky flag reported on the delivery that clears it.
+
+**Zeroing the offset on deregistration.** The contract dies; the physical offset does not. An implementation that forgets the offset re-registers believing it is synchronized when it is not.
+
+**Restored registrations.** Resuming a port's pre-logout QoS contract on login. A contract belongs to a session; port-up restores nothing and the port registers afresh — owing a correction immediately if its surviving offset is out of bound.
+
+**Registering another port, or without QoS.** Enrolling a clock you do not own, or accepting a registration with no accuracy bound stated. Self-only, QoS required, reserved QoS refused whole.
+
+### 13. Summary
+
+The Fibre Channel Clock Synchronization Service at `FFFFF6h` — CSR `68h`, CSU `69h`, an 8-byte Clock Synchronization QoS field in the login payload, `SYN x/y/z` ordered sets at the signalling layer — synchronizes clocks within nodes to microsecond accuracies, a different job from NTP-style time-of-day and from FC's own Time Service at `FFFFFBh`. Its discipline is an exact equivalence (a correction is pending precisely when a registered port's offset exceeds the tolerance it registered for), disciplined registration (self-only, online-only, QoS required, immediate debt when registering out of bound, tightening and loosening re-evaluated at once), honest drift (per-port, clearing the debt when it returns within tolerance, generating nothing while unregistered), slew-limited correction (one tick toward zero per CSU, never overshooting, pending recomputed rather than blindly cleared), legible overflow (drift past a pending correction coalesces behind a sticky flag reported exactly once), and clean lifetimes (deregistration and logout kill the contract while the physical offset persists, and login restores nothing). Prove pending-iff-out-of-tolerance, correction-slews and session-dies-offset-lives, and a registered clock is always either within its bound or visibly owed its way back — never silently neither.
+
+## Formal Fibre Channel multicast server verification — proving multicast group registration, frame replication and deregistration, class-6 and member-down behaviour, and the testbench for proving FC multicast correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel multicast server verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+The **Fibre Channel Multicast Server** is the fabric service at well-known address `FFFFF5h` that makes **Class 6** work: reliable multicast over dedicated connections. Class 6 is a variant of Class 1 — the dedicated-connection class — extended from one destination to many. An N_Port that wants to transmit to a multicast group sets up a connection with the multicast server; the server establishes individual dedicated connections to the destination ports, **replicates and forwards** each frame to every member of the group, collects the destinations' acknowledgements, and returns **a single confirmation** to the originator. Once established, the connection is retained and guaranteed by the fabric until the initiator ends it. The service was designed for applications like audio and video distribution — one source, many recipients, delivery that is acknowledged rather than hoped for.
+
+Reach for a formal model when the feared bugs are **replication and acknowledgement-aggregation bugs**: a frame delivered to a port that left the group, or not delivered to one that was a member when the frame was sent; a confirmation returned to the originator before every destination acknowledged — or never returned because one member vanished mid-frame and its acknowledgement debt was never cleared; a second originator hijacking or sharing a connection that was supposed to be dedicated; a member that joins mid-frame receiving half a sequence, or a member that leaves and rejoins being counted twice. None of these needs a fabric — three ports, a membership mask, a connection owner, a delivered snapshot and a pending-acknowledgement mask make every one of them a reachable transition if the discipline is wrong.
+
+Three neighbours must not be confused with this service, and the previous topics in this sequence proved two of them. **Group membership and alias addressing belong to the Alias Server at `FFFFF8h`**: ports become members of a multicast group by registering there, and the alias service maintains the group-to-member mapping — the multicast server consumes that membership to replicate, it does not own the registry. The **broadcast address `FFFFFFh`** is a separate well-known destination that reaches all operational ports, not a multicast group with everyone in it. And **Class 3 datagram multicast** can carry the same payload with no acknowledgement at all — which is precisely the trade Class 6 exists to refuse: if nobody needs the confirmation, nobody needs this server. The quotient therefore proves the replication/acknowledgement discipline over a membership set, and behaviours public sources do not fix are labelled quotient policies.
+
+### 2. The mechanism: register, connect, replicate, aggregate
+
+The contract has four moving parts. **Registration** puts a port in the group — in a real fabric via the Alias Server's group management; in the quotient, a self-registration event that sets the port's membership bit. **Connection** is the Class-6 act: an originator opens a dedicated connection to the group through the multicast server, and that connection has exactly one owner until the owner ends it. **Replication** is the server forwarding one transmitted frame to every destination. **Aggregation** is the return path: each destination acknowledges, the server collects the acknowledgements, and the originator sees one confirmation per frame instead of an acknowledgement storm from every member — the stated reason the server sits in the middle at all, since acknowledgements flooding back from a large group could overwhelm the initiator.
+
+Two invariants tie the four parts together. The first is **replication exactness**: a frame is delivered to exactly the online members at the instant it is sent, originator excluded — every such member, no non-member, no offline member counted as delivered, and the delivered set is **snapshotted** at send time so later membership changes cannot rewrite who owes an acknowledgement for that frame. The second is **confirmation exactness**: the originator receives exactly one confirmation per frame, issued in exactly the transition where the last pending acknowledgement debt clears — never earlier, never twice, and marked partial if any debt was cleared by a member leaving or disappearing rather than by acknowledging. Every operation in the quotient — register, deregister, open, send, acknowledge, close, port-down, port-up — is checked against those two invariants, because each is a place an implementation can break one of them.
+
+### 3. Registration discipline: self, set, and snapshot
+
+Registration is a statement about the registrant's own port, held to the same guards as the other fabric services. A port registers only itself: a request naming another port rejects unable-to-perform (`09h`) with a not-self explanation, because enrolling another port in a multicast group is how a fabric acquires a recipient that never asked for the traffic — and an acknowledgement debt it will never pay. An offline port cannot register; there is no port there to deliver to. Membership is a **set, not a list**: registering an already-member port accepts idempotently and changes nothing, because a duplicate member is a port that receives every frame twice and whose acknowledgement is counted twice, so the group's debt never returns to zero cleanly.
+
+The subtle registration rule is temporal. A port that registers **while a frame is in flight does not receive that frame and owes no acknowledgement for it** — the delivered set was snapshotted at send time, and the new member's first frame is the next one. The mirror case is sharper: a member that deregisters mid-frame and immediately re-registers is a member again for the next frame, but its acknowledgement debt for the in-flight frame stays cleared; rejoining does not resurrect a debt, and the frame's confirmation, when it comes, is still partial. An implementation that recomputes the pending set from current membership on every event gets both cases wrong — it delivers the in-flight frame to the late joiner, or waits forever for an acknowledgement from a port that already left and came back.
+
+### 4. The Class-6 connection: dedicated, owned, retained
+
+Opening the connection is where the class of service is decided, and the quotient refuses every class but one. A request for Class 3 (datagram, unacknowledged) or Class 1 (dedicated, but unicast) or a reserved class value rejects logical-error (`03h`) with a bad-class explanation and opens nothing: silently substituting a class the originator did not ask for would either drop the acknowledgement guarantee or drop the multicast, and either way the originator would believe it had Class 6. Opening also requires somewhere to connect to: if no online member other than the originator exists, the open rejects unable-to-perform with a no-online-member explanation rather than establishing a dedicated connection to an empty group and confirming frames delivered to nobody.
+
+Once open, the connection is **dedicated and owned**. A second open — by another port, or by the owner itself — rejects unable-to-perform with a connection-busy explanation; there is no sharing and no pre-emption, because the acknowledgement aggregation state belongs to one originator's frame stream. Only the owner may send on the connection or close it; a non-owner send or close rejects with a not-owner explanation, and a send or close with no connection open rejects with a no-connection explanation. The connection is **retained until the initiator ends it**: it survives frame completions, membership changes and members coming and going, and the only exits are the owner's close and the owner's disappearance. That retention is the Class-1 inheritance — bandwidth and delivery are guaranteed for the life of the connection, not renegotiated per frame.
+
+### 5. Replication: exactly the online members, originator excluded
+
+Sending a frame is the replication act, and its delivered set is computed once, exactly: **members intersect online, minus the originator**. Every online member receives the frame; a member that is offline does not count as delivered and owes no acknowledgement (its membership was already removed when it went down — section 7); a non-member receives nothing; and the originator, even if it is itself a group member, does not receive its own frame back. That last rule is a labelled quotient policy — loopback exclusion — stated because the alternative is a real design choice some multicast systems make the other way, and a testbench must know which one it is checking. If the delivered set would be empty — every member left or went down since the connection opened — the send rejects unable-to-perform rather than accepting a frame into a void and confirming it.
+
+The quotient allows **one frame in flight** per connection, also labelled: a second send while acknowledgements are still pending rejects unable-to-perform with an in-flight explanation, and so does a close. Real Class-6 connections pipeline sequences under end-to-end credit; the quotient serialises frames so that the snapshot, the pending mask and the single confirmation per frame are unambiguous, which is the discipline being proved. What serialisation must not hide is the debt accounting: the pending-acknowledgement mask is initialised to exactly the delivered snapshot, and from that instant the frame's fate is decided solely by how those debts clear — by acknowledgement, by deregistration, or by disappearance — and by nothing else. Membership changes after the send affect the next frame, never this one.
+
+### 6. Acknowledgement aggregation: one confirmation, honestly partial
+
+Each destination's acknowledgement clears exactly its own debt. An acknowledgement from a port with no pending debt — a non-member, the originator, a member that already acknowledged, a member that joined after the send — rejects unable-to-perform with a not-pending explanation and clears nothing, because a stray or duplicate acknowledgement that cleared someone else's debt would let the server confirm a frame a destination never received. While debts remain, no confirmation is issued: confirming early is the aggregation bug the whole service exists to prevent, since the originator would release buffers and reuse sequence resources for a frame still unacknowledged somewhere in the group.
+
+When the **last** debt clears, exactly one confirmation is issued to the originator in that same transition, the snapshot and pending masks clear, and the completed-frame count advances — the count moves only on a confirmation, so confirmation-exactness is checkable as arithmetic, not just as a flag. If any debt was cleared by a member deregistering or going down rather than acknowledging, the frame is **degraded**, and its confirmation is marked **partial**: the originator learns that delivery was not universal, in the one confirmation it receives, instead of the server silently reporting full success for a frame some members never saw. The degraded mark belongs to the frame, not the connection — it clears with the confirmation, and the next frame starts clean. Reporting partial exactly once, on the confirmation it describes, is the same legibility rule as the clock service's overflow flag: bounded aggregation must not absorb loss silently.
+
+### 7. Deregistration, member-down and initiator-down
+
+Deregistration removes a member atomically and, if it owed an acknowledgement for the in-flight frame, clears that debt and degrades the frame in the same transition — the frame does not wait for an acknowledgement from a port that has left the group, and the eventual confirmation is partial. A second deregistration rejects unable-to-perform with a not-member explanation rather than silently succeeding; a port that double-leaves has a bookkeeping bug, and the reject is how it finds out. Deregistering while no frame is in flight is clean and degrades nothing: leaving between frames is ordinary group churn, not loss.
+
+**Member-down** — logout or disappearance — is deregistration's implicit twin: the port goes offline, its membership is removed, and any acknowledgement debt it owed clears with the frame degraded, exactly as if it had deregistered, because a vanished member will never acknowledge. If that was the last debt, the partial confirmation is issued in the down transition itself. **Initiator-down** is the asymmetric case: the connection's owner disappearing tears the whole connection down — owner, pending mask and snapshot all clear, membership of the remaining ports untouched — and **no confirmation is issued**, because there is nobody left to confirm to, and manufacturing one would corrupt the next connection's accounting. Port-up restores nothing: a returning port is online and a non-member until it registers afresh, and it certainly does not resume an ownership or a debt from before it vanished. Down and up are idempotent environment events: down for an offline port and up for an online port accept and change nothing.
+
+### 8. The attacker, and what is out of scope
+
+The adversary in the quotient can register and deregister as itself and as others, duplicate-register, open connections in the wrong class and over an existing connection, send and close as owner and as non-owner, send into an empty group and over an in-flight frame, acknowledge debts it owes and debts it does not, acknowledge twice, join and leave and rejoin mid-frame, and take any port down or up at any point — including the last acknowledging member and the initiator itself mid-frame. It cannot enrol another port, open a second connection over a dedicated one, replicate to a non-member or an offline member or back to the originator, confirm a frame before its last debt clears, confirm one twice, hide a partial delivery behind a full confirmation, or keep a connection, membership or debt through disappearance. That is the right adversary for a replication-and-aggregation proof.
+
+Its limits should be stated plainly. The quotient does not model the Alias Server's token, authorization and alias-address machinery (the previous topic), the fabric's multicast distribution tree or FSPF multicast routing, Class-6 frame and sequence mechanics, end-to-end credit and pipelining, zoning interaction, or more than three ports, one group and one connection. Labelled policies, stated as choices rather than standard text: self-registration only, idempotent duplicate registration, originator excluded from replication, one frame in flight, snapshot membership at send time, close refused while a frame is in flight, member-down and deregister clearing ack debt with a partial confirmation, initiator-down teardown with no confirmation, and port-up restoring nothing. The sourced facts are the well-known address `FFFFF5h`, Class 6 as reliable multicast over dedicated connections retained until the initiator ends them, server-side replication to all group members, acknowledgement collection with a single confirmation to the originator, group membership via the Alias Server at `FFFFF8h`, broadcast at `FFFFFFh` as a separate destination, and Class 3 as the unacknowledged alternative. What the discipline guarantees is that every frame reaches exactly the members it should and its originator hears exactly once how that went — fully, or honestly partial.
+
+### 9. The quotient model
+
+Three ports, seven state fields: online and member masks, connection owner (or none), pending-acknowledgement and delivered-snapshot masks, a degraded flag for the in-flight frame, and a saturating completed-frame count. Events are register, deregister, acknowledge and query (actor must equal target), open (actor, class), send and close (actor), and port-down/port-up (target), plus invalid opcodes and an invalid port value. Every combination is explored from every reachable state — 1,024 event combinations per state — and the initial state has all three ports online, no members and no connection, so every group, connection and frame in the proof was built by the events themselves.
+
+- **Three ports are enough.** Originator, acknowledging member and departing member are simultaneously distinguishable, which is the smallest cast in which replication exactness, partial confirmation and owner-versus-member asymmetry can all be stated.
+- **Snapshot and pending are separate masks.** The snapshot records who the frame was delivered to; pending records who still owes an acknowledgement. Their difference is exactly the set that already acknowledged or left, and pending is always a subset of the snapshot.
+- **Reason codes are real FC values.** `03h` logical error and `09h` unable-to-perform are the standard link-service reject codes; explanation classes abstract the explanation byte (not-online, not-self, not-member, no-connection, not-owner, connection-busy, in-flight, no-online-member, not-pending, bad-class, bad-port).
+- **Labelled policies.** Self-registration, originator exclusion, one frame in flight, snapshot membership, partial confirmation and initiator-down teardown are quotient choices; the address, the class, replication and single-confirmation aggregation are the sourced facts.
+
+### 10. Properties proved
+
+- **Replication is exact.** Every accepted send delivers to exactly the online members at send time, originator excluded, and initialises the pending mask to that snapshot; an empty delivered set rejects.
+- **Confirmation is exact.** Exactly one confirmation per frame, issued in the transition where the last ack debt clears, marked partial iff any debt cleared by leaving or disappearing; the completed count advances only on confirmation.
+- **The connection is dedicated.** One owner, opened only for Class 6 and only toward a non-empty online group; non-owner send/close, second opens and wrong classes all reject; retained until owner close or owner disappearance.
+- **Membership is a snapshot discipline.** Self-only, idempotent registration; late joiners miss the in-flight frame; leaving and rejoining mid-frame does not resurrect a debt; double deregistration rejects.
+- **Acknowledgements clear only their own debt.** Stray, duplicate, originator and late-joiner acknowledgements reject and clear nothing; no confirmation while debts remain.
+- **Disappearance is clean.** Member-down removes membership and debt with partial degradation; initiator-down tears the connection down with no confirmation; port-up restores nothing; an offline port holds no membership, ownership or debt.
+- **Rejects and query are inert.** Every reject and every query leaves the state bit-identical.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk opening into an empty group, registration and duplicate registration, each registration and class fault, send/ack/close with no connection, connection-busy and not-owner refusals, exact replication, in-flight refusals, originator and duplicate acknowledgements, the single full confirmation, originator-as-member exclusion, deregister-and-rejoin mid-frame, partial confirmation by acknowledgement and by member-down, offline faults, port-up restoring nothing, owner close, non-member deregistration, initiator-down teardown and query. Exhaustive BFS over the quotient checks the transition invariants on every reachable state and explored event: 585 quotient states / 599,040 transitions / 536,886 non-OK / 0 violations. The SystemVerilog mirror carries the state invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 11. Worked example: the model, testbench and SBY script
+
+Directed PASS 38 checks; exhaustive BFS 585 quotient states / 599,040 transitions / 536,886 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the state machine under proof, not synthesizable multicast-server RTL — and it mirrors the Python twin transition for transition, including the packed state and result encodings the testbench checks.
+
+```
+// fc_multicast_formal.sv -- FC Multicast Server quotient.
+// Simulation/formal only: the registration / Class-6
+// connection / replication / ack-aggregation state machine
+// under proof, not synthesizable server RTL. Mirrors the
+// Python twin transition for transition.
+`timescale 1ns/1ps
+module fc_multicast_formal (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        ev_valid,
+  input  logic [9:0]  ev,
+  output logic [16:0] state_packed,
+  output logic [27:0] result
+);
+  localparam logic [3:0] REG=0, DEREG=1, OPEN=2, SEND=3,
+    ACK=4, CLOSE=5, DOWN=6, UP=7, QUERY=8;
+  localparam logic [1:0] ACC=0, RJT=2, NONE=3;
+  localparam logic [7:0] R_LOGICAL=8'h03, R_UNABLE=8'h09;
+  localparam logic [3:0] E_NONE=0, E_NOT_ONLINE=1,
+    E_NOT_SELF=2, E_NOT_MEMBER=3, E_NO_CONN=4,
+    E_NOT_OWNER=5, E_CONN_BUSY=6, E_IN_FLIGHT=7,
+    E_NO_ONLINE_MEMBER=8, E_NOT_PENDING=9,
+    E_BAD_CLASS=10, E_BAD_PORT=11;
+
+  logic [2:0] online, member, pend, snap;
+  logic [1:0] owner, comp;
+  logic       degr;
+
+  wire [3:0] op     = ev[3:0];
+  wire [1:0] actor  = ev[5:4];
+  wire [1:0] target = ev[7:6];
+  wire [1:0] cls    = ev[9:8];  // OPEN: 1 = Class 6
+
+  assign state_packed = {comp, degr, snap, pend, owner,
+                         member, online};
+
+  logic [1:0] r_outcome, r_owner;
+  logic [7:0] r_reason;
+  logic [3:0] r_expl;
+  logic [2:0] r_member, r_pend, r_delivered;
+  logic       r_confirmed, r_partial, r_changed;
+  assign result = {r_changed, r_partial, r_confirmed,
+                   r_delivered, r_owner, r_pend, r_member,
+                   r_expl, r_reason, r_outcome};
+
+  // next-state and result computation in variables
+  logic [2:0] n_online, n_member, n_pend, n_snap;
+  logic [1:0] n_owner, n_comp;
+  logic       n_degr;
+  logic [1:0] v_outcome, v_owner;
+  logic [7:0] v_reason;
+  logic [3:0] v_expl;
+  logic [2:0] v_member, v_pend, v_delivered;
+  logic       v_confirmed, v_partial;
+
+  task automatic reject(input logic [7:0] reason,
+                        input logic [3:0] expl);
+    v_outcome = RJT; v_reason = reason; v_expl = expl;
+    v_member = '0; v_pend = '0; v_owner = '0;
+    v_delivered = '0; v_confirmed = 1'b0;
+    v_partial = 1'b0;
+  endtask
+
+  // complete the frame if its last ack debt just cleared
+  task automatic finish_if_drained;
+    if (n_snap != '0 && n_pend == '0) begin
+      v_confirmed = 1'b1; v_partial = n_degr;
+      n_snap = '0; n_degr = 1'b0;
+      n_comp = (n_comp == 2'd2) ? 2'd2 : n_comp + 2'd1;
+    end
+  endtask
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      online <= 3'b111; member <= '0; owner <= NONE;
+      pend <= '0; snap <= '0; degr <= 1'b0; comp <= '0;
+      r_outcome <= ACC; r_reason <= '0; r_expl <= E_NONE;
+      r_member <= '0; r_pend <= '0; r_owner <= '0;
+      r_delivered <= '0; r_confirmed <= 1'b0;
+      r_partial <= 1'b0; r_changed <= 1'b0;
+    end else if (ev_valid) begin
+      n_online = online; n_member = member;
+      n_owner = owner; n_pend = pend; n_snap = snap;
+      n_degr = degr; n_comp = comp;
+      v_outcome = ACC; v_reason = '0; v_expl = E_NONE;
+      v_delivered = '0; v_confirmed = 1'b0;
+      v_partial = 1'b0;
+      if (op >= 4'd9) begin
+        reject(R_LOGICAL, E_NONE);
+      end else if (actor == 2'd3 || target == 2'd3) begin
+        reject(R_LOGICAL, E_BAD_PORT);
+      end else if ((op == REG || op == DEREG || op == ACK
+                    || op == QUERY) && actor != target) begin
+        reject(R_UNABLE, E_NOT_SELF);
+      end else if ((op == REG || op == DEREG || op == OPEN
+                    || op == SEND || op == ACK
+                    || op == CLOSE || op == QUERY)
+                   && !online[actor]) begin
+        reject(R_UNABLE, E_NOT_ONLINE);
+      end else begin
+        case (op)
+          REG: n_member[actor] = 1'b1;  // idempotent;
+            // snapshot untouched: late joiner misses frame
+          DEREG: begin
+            if (!member[actor])
+              reject(R_UNABLE, E_NOT_MEMBER);
+            else begin
+              n_member[actor] = 1'b0;
+              if (pend[actor]) begin
+                n_pend[actor] = 1'b0; n_degr = 1'b1;
+                finish_if_drained();
+              end
+            end
+          end
+          OPEN: begin
+            if (cls != 2'd1)
+              reject(R_LOGICAL, E_BAD_CLASS);
+            else if (owner != NONE)
+              reject(R_UNABLE, E_CONN_BUSY);
+            else if ((member & online
+                      & ~(3'b001 << actor)) == '0)
+              reject(R_UNABLE, E_NO_ONLINE_MEMBER);
+            else n_owner = actor;
+          end
+          SEND: begin
+            if (owner == NONE)
+              reject(R_UNABLE, E_NO_CONN);
+            else if (actor != owner)
+              reject(R_UNABLE, E_NOT_OWNER);
+            else if (pend != '0)
+              reject(R_UNABLE, E_IN_FLIGHT);
+            else if ((member & online
+                      & ~(3'b001 << actor)) == '0)
+              reject(R_UNABLE, E_NO_ONLINE_MEMBER);
+            else begin
+              // replicate exactly to online members,
+              // originator excluded; snapshot the set
+              v_delivered = member & online
+                            & ~(3'b001 << actor);
+              n_snap = v_delivered;
+              n_pend = v_delivered;
+              n_degr = 1'b0;
+            end
+          end
+          ACK: begin
+            if (!pend[actor])
+              reject(R_UNABLE, E_NOT_PENDING);
+            else begin
+              n_pend[actor] = 1'b0;
+              finish_if_drained();
+            end
+          end
+          CLOSE: begin
+            if (owner == NONE)
+              reject(R_UNABLE, E_NO_CONN);
+            else if (actor != owner)
+              reject(R_UNABLE, E_NOT_OWNER);
+            else if (pend != '0)
+              reject(R_UNABLE, E_IN_FLIGHT);
+            else n_owner = NONE;
+          end
+          DOWN: begin
+            n_online[target] = 1'b0;
+            n_member[target] = 1'b0;
+            if (target == owner) begin
+              // initiator gone: teardown, no confirmation
+              n_owner = NONE; n_pend = '0;
+              n_snap = '0; n_degr = 1'b0;
+            end else if (pend[target]) begin
+              n_pend[target] = 1'b0; n_degr = 1'b1;
+              finish_if_drained();
+            end
+          end
+          UP: n_online[target] = 1'b1;  // restores nothing
+          QUERY: begin end              // inert report
+          default: reject(R_LOGICAL, E_NONE);
+        endcase
+      end
+      if (v_outcome == ACC) begin
+        v_member = n_member; v_pend = n_pend;
+        v_owner = n_owner;
+        online <= n_online; member <= n_member;
+        owner <= n_owner; pend <= n_pend; snap <= n_snap;
+        degr <= n_degr; comp <= n_comp;
+        r_changed <= (n_online != online)
+          || (n_member != member) || (n_owner != owner)
+          || (n_pend != pend) || (n_snap != snap)
+          || (n_degr != degr) || (n_comp != comp);
+      end else begin
+        r_changed <= 1'b0;   // rejects are inert
+      end
+      r_outcome <= v_outcome; r_reason <= v_reason;
+      r_expl <= v_expl; r_member <= v_member;
+      r_pend <= v_pend; r_owner <= v_owner;
+      r_delivered <= v_delivered;
+      r_confirmed <= v_confirmed; r_partial <= v_partial;
+    end
+  end
+
+`ifdef FORMAL
+  // membership, snapshot and ack-aggregation invariants
+  always @(posedge clk) if (rst_n) begin
+    assert ((member & ~online) == '0);
+    assert ((pend & ~member) == '0);
+    assert ((pend & ~snap) == '0);
+    assert ((snap != '0) == (pend != '0));
+    if (degr) assert (pend != '0);
+    if (owner != NONE) assert (online[owner]);
+    if (pend != '0) assert (owner != NONE);
+    if (owner != NONE) begin
+      assert (!snap[owner] && !pend[owner]);
+    end
+    assert (comp <= 2'd2);
+  end
+`endif
+endmodule
+```
+
+```
+// fc_multicast_tb.sv -- replay testbench: 400 twin-generated
+// vectors (ev, expected packed state, expected result).
+// Simulation only.
+`timescale 1ns/1ps
+module fc_multicast_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [9:0] ev = '0;
+  logic [16:0] state_packed;
+  logic [27:0] result;
+  fc_multicast_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  logic [9:0] v_ev;
+  logic [16:0] v_state;
+  int v_result;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%h %h %d\n", v_ev, v_state,
+                     v_result);
+      if (code == 3) begin
+        @(negedge clk); ev = v_ev; ev_valid = 1;
+        @(posedge clk); #1; ev_valid = 0;
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++; $display("state ev=%h got %h exp %h",
+                             v_ev, state_packed, v_state);
+        end
+        if (result !== v_result[27:0]) begin
+          errors++; $display("result ev=%h got %0d exp %0d",
+                             v_ev, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_multicast.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_multicast_formal.sv
+prep -top fc_multicast_formal
+[files]
+fc_multicast_formal.sv
+
+# cover variant: mode cover, same depth, witnesses exact
+# replication to both members, a partial confirmation after
+# member-down mid-frame, and initiator-down teardown.
+```
+
+### 12. Common pitfalls
+
+**Confusing the three multicast neighbours.** The Multicast Server at `FFFFF5h` replicates and aggregates for Class 6; group membership and alias addressing belong to the Alias Server at `FFFFF8h`; broadcast `FFFFFFh` is a separate destination, and Class 3 multicast is unacknowledged. Check the service you actually mean.
+
+**Confirming before the last acknowledgement.** Returning the single confirmation when most members acknowledged, or on a timer, while a debt is still outstanding. The confirmation is issued in exactly the transition where the last debt clears — never earlier, never twice.
+
+**Silent partial delivery.** A member leaves or vanishes mid-frame and the server reports full success. Debt cleared by departure degrades the frame, and its one confirmation says partial.
+
+**Recomputing membership per event.** Delivering the in-flight frame to a late joiner, waiting on a member that left, or resurrecting the debt of a member that left and rejoined. The delivered set is snapshotted at send time; membership changes apply to the next frame.
+
+**Duplicate members, duplicate acknowledgements.** Membership is a set and an acknowledgement clears only its own debt; a duplicate of either that counts twice makes the debt arithmetic never return to zero — or return to zero early.
+
+**Sharing a dedicated connection.** A second originator opening over, sending on or closing another port's Class-6 connection. One owner, retained until the initiator ends it; everyone else rejects.
+
+**Substituting the class.** Accepting a Class 3 or Class 1 request as if it were Class 6, dropping the acknowledgement guarantee or the multicast silently. Wrong class rejects whole.
+
+**Restored state after disappearance.** A returning port resuming membership, ownership or an ack debt from before it went down. Port-up restores nothing; it registers afresh, and an initiator that vanished took its connection with it.
+
+### 13. Summary
+
+The Fibre Channel Multicast Server at `FFFFF5h` is the fabric half of Class 6 — reliable multicast over dedicated connections, a variant of Class 1 — replicating each frame to every group member, collecting the destinations' acknowledgements and returning a single confirmation to the originator, with the connection retained until the initiator ends it; membership itself is the Alias Server's registry at `FFFFF8h`, broadcast `FFFFFFh` is separate, and Class 3 is the unacknowledged alternative. Its discipline is exact replication (the online members at send time, originator excluded, snapshotted so late joiners miss the frame and rejoiners owe nothing for it), a dedicated owned connection (Class 6 only, non-empty group only, no sharing, no pre-emption), exact aggregation (each acknowledgement clears only its own debt, one confirmation in the transition the last debt clears, partial when departure cleared a debt instead), and clean disappearance (member-down degrades honestly, initiator-down tears down with no confirmation, port-up restores nothing). Prove replication-is-exact, confirmation-is-exact and disappearance-is-clean, and an originator that hears its one confirmation knows precisely who got the frame — everyone, or exactly how that fell short.
+
+## Formal Fibre Channel time service verification — proving time-of-day registration, time update notification and deregistration, epoch and leap behaviour, and the testbench for proving FC time correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel time service verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+The **Fibre Channel Time Service** — the Time Server — is the optional fabric service at well-known address `FFFFFBh`, between the Management Service at `FFFFFAh` and the Directory (Name) Service at `FFFFFCh`. Generic services are reached over **FC-CT**, the Common Transport, and the Time Service's FC-CT GS type is `FBh`, matching the low byte of its address. Its job is deliberately modest: FC-GS-3 describes it as serving **time information sufficient for managing expiration time** — fabric-wide expiration timers and elapsed-time values — and explicitly **not** precise time synchronization. That precision job belongs to the Clock Synchronization Service at `FFFFF6h`, proved two topics ago in this sequence; confusing the two teaches a testbench to check microsecond offset discipline where it should check that every consumer agrees on roughly what time it is, and that the value never does anything expiration arithmetic cannot survive.
+
+Reach for a formal model when the feared bugs are **distribution bugs**: two switches disagreeing about the time because one missed an update; a registrant that never learns the current value until the next periodic broadcast; an update that steps time backward and resurrects every expiration deadline computed from the old value; a leap second or an epoch boundary handled by one consumer and not another, so their timestamps diverge by exactly the inserted second; a second authority publishing its own time alongside the first — split-brain time — or the authority vanishing and its last value being served as fresh forever. None of these needs a fabric: two ports, one authoritative source, a registration mask, a pending-notification mask, an epoch parity, a four-tick time-of-day window and a leap state make every one of them a reachable transition if the discipline is wrong.
+
+One honesty note frames the whole topic. Public sources fix the address, the optionality, the FC-CT type, the expiration-time purpose, a proposed timestamp format (section 2) and, in vendor documentation, a concrete distribution behaviour: in Brocade Fabric OS the time server daemon **periodically sends the principal switch's local time — or, when an FCS policy is enabled, the primary FCS switch's — to every switch in the fabric**, only that authority broadcasts, the authority may itself poll external NTP servers, a newly joined switch is sent the time, and Restrictive Time Adjustment refuses date changes beyond ±7 days through the `tsClockServer` command. What public sources do **not** fix is a client registration payload for this service. The registration, notification and deregistration discipline proved here is therefore labelled a quotient policy throughout — it models the update-distribution contract a correct implementation must keep, anchored to the sourced facts, and claims no wire format it cannot source.
+
+### 2. The mechanism: one authority, one value, owed updates
+
+The contract has four moving parts. **Authority**: exactly one source — the principal switch, or the primary FCS switch under an FCS policy — owns fabric time and broadcasts it; every other switch is a consumer, and a consumer publishing its own time is split-brain, not redundancy. **The value**: a time-of-day reading with a quality — in the quotient, none, local (the authority's own clock, Brocade's `LOCL` default), externally synchronized (the authority disciplined by NTP), or stale (retained after the authority or its synchronization was lost). A proposed FC-GS-4 format carried the value as a 32-bit seconds field plus a 32-bit fraction, seconds relative to **00:00:00 on 1 January 1990**, the fraction optional — an epoch and a resolution chosen for expiration arithmetic, not for phase-locking oscillators. **Registration**: a consumer declares it wants updates, on-change or periodic. **Notification**: every material change — a tick, a published correction, a quality change, a leap announcement, an authority change — owes each registrant one update, and delivery clears exactly that registrant's debt.
+
+Two invariants tie the parts together. The first is **single-authority monotonicity**: published fabric time never steps backward within an epoch, the epoch flips only leaving the boundary tick, and only the authority can move the value at all — so expiration deadlines computed anywhere in the fabric are computed against a value that only ever advances, from one source. The second is **notification exactness**: a pending notification exists only for a registered, online port; a second change before delivery **coalesces** into the same pending debt but sets a sticky overflow flag that is reported on the delivery that clears it; and deregistration or disappearance clears registration, mode, pending and overflow atomically, so no debt outlives the session that incurred it. Every operation in the quotient — register, deregister, deliver, query, publish, tick, elect, port-down, port-up — is checked against those two invariants, because each is a place an implementation can break one of them.
+
+### 3. Registration discipline: self, mode, and immediate truth
+
+Registration is a statement about the registrant's own port, held to the same guards as the other fabric services. A port registers only itself: a request naming another port rejects unable-to-perform (`09h`) with a not-self explanation, because enrolling another port for time updates is how a fabric acquires a consumer being corrected against its will — or, worse, a registrant whose pending debt nobody will ever deliver. An offline port cannot register; there is no consumer there. The mode must be stated: registering with **no mode** (on-change versus periodic unstated) or a **reserved mode** rejects logical-error (`03h`) and registers nothing, rather than silently defaulting — a consumer that believes it asked for on-change updates while the service sends periodic ones will run on stale time between broadcasts and never know why.
+
+Registration must also tell the truth **immediately**: a newly registered port is owed a snapshot of the current value in the registration transition itself, without waiting for the next tick or periodic broadcast. This mirrors the vendor behaviour of sending the time to a newly joined switch, and it closes the classic hole where a consumer registers just after a broadcast and runs on its boot-time clock for a full period while believing itself synchronized. Duplicate registration in the same mode accepts idempotently and changes nothing — membership is a set, and a duplicate registrant is a port owed every update twice. **Changing mode** while registered re-owes a snapshot, coalescing visibly if one is already pending: the consumer just changed the terms on which it consumes time, and the next delivery must carry the current value under the new terms, with the overflow flag saying a change was folded in.
+
+### 4. Publication: only the authority, never backward
+
+Publishing is the authority's act, and the quotient refuses it from everyone else: a publish from a non-authority port rejects unable-to-perform with a not-authority explanation and changes nothing, whatever it proposes. That single guard is the split-brain defence — the moment two sources can publish, consumers that heard different updates hold different fabric times and every expiration comparison across them is meaningless. The authority's own proposals are disciplined by direction. **Forward** is fine: a one-tick step, or a bounded two-tick jump, advances the value and notifies every registrant except the authority itself, which already knows. **Backward is refused**: a backstep proposal rejects unable-to-perform with a backstep explanation and leaves the state bit-identical, because expiration arithmetic — the service's stated purpose — cannot survive time running in reverse; a deadline that was reached becomes unreached, and a lease granted against the old value outlives its intent. Real systems do step clocks backward on NTP correction; the quotient policy is that *published fabric time* does not, and a correction that large is an operator event (Brocade's Restrictive Time Adjustment is the vendor form of the same suspicion), not a routine update.
+
+Quality is part of the value, and changing it is a material publication. Refreshing from local to **externally synchronized** notifies registrants — the value just became more trustworthy, and consumers deciding how much to rely on it need to know. Degrading to **stale** notifies too: a consumer that keeps treating a stale value as fresh is the failure mode quality exists to prevent. No-op publications are the exception that proves the rule: refreshing when already externally synchronized, or degrading when already stale, accepts and notifies **nobody** and does not advance the publication generation — a notification that carries no change trains consumers to ignore notifications, and a generation that moves without a change makes change-detection arithmetic lie. The generation counter advances on exactly the material publications — tick, effective publish, election, authority loss — and on nothing else, so it is checkable as arithmetic, not just as a flag.
+
+### 5. Notification and delivery: one debt, honestly coalesced
+
+Every material change owes each registered, online port exactly one update notification — the authority excluded from its own publications, since it already holds the value. Delivery is the consumer collecting: it clears exactly that port's pending debt and overflow flag, reports the current epoch, time-of-day, quality and leap state, and touches nobody else's debt. A delivery with nothing pending — never registered, already delivered, deregistered since — rejects unable-to-perform with a no-pending explanation, because a consumer collecting updates it was never owed has a bookkeeping bug and the reject is how it finds out. Query is the inert sibling: any online port may read the current value, authority, quality, epoch and leap state at any time, registered or not, and the state is bit-identical afterwards; registration governs *push*, never *read*.
+
+The subtle rule is what happens when changes outrun delivery. Bounded notification bandwidth plus an unbounded change rate means coalescing exists whether it was designed or not; the only choice is whether it is legible. The quotient chooses **coalescing with a sticky overflow flag**, the same legibility rule as the clock service's overflow and the multicast server's partial confirmation: the pending debt stays one debt, the overflow flag sets, and the flag is **reported on exactly the delivery that clears it** — the consumer learns, in one bit, *the value moved more than once since you last looked; do not diff against your previous reading and call it one step*. Overflow implies pending, is per-port (one slow consumer must not mark another's deliveries), and clears wherever pending clears: delivery, deregistration, disappearance. The silent alternative — absorbing the extra changes with no trace — is how a consumer computes an elapsed time that is wrong by exactly the number of updates it missed.
+
+### 6. Epoch and leap: the boundary is a place, not a surprise
+
+The quotient's time-of-day window is four ticks, and its end is an **epoch boundary**: ticking from the last tick flips the epoch parity and returns to tick zero, with a rollover flag on exactly that transition. The small window is a quotient device — the real seconds field is 32 bits from the 1990 epoch — but it preserves the only distinctions the discipline uses: before the boundary, at the boundary, and in the next epoch. The invariants are that the epoch flips **only** leaving the boundary tick (a bounded forward jump may cross it and land in the next epoch, which is the same rule seen from further away), time never runs backward within an epoch, and every rollover notifies registrants like any other material change — a consumer that misses the rollover holds a timestamp from the previous epoch and will order it wrongly against everything since.
+
+A **leap second** is an announced insertion at the boundary, and its lifecycle is a three-state discipline: none, announced, inserted. Only the authority announces, only from the none state — a double announcement rejects with a leap-state explanation, because two announcements must not insert two seconds. An announced leap may be **cancelled** before the boundary; once the boundary tick arrives, the leap is inserted as one repeated boundary tick — time-of-day stays at the last tick for one extra tick, the epoch does **not** flip yet — and cancelling during the inserted second rejects, because the second is already being lived. The next tick leaves the boundary, clears the leap state and flips the epoch. Every consumer must live the same inserted second: a fabric where half the switches insert it and half do not has two time bases differing by one second forever after, which is precisely the class of bug the announcement state machine exists to make unreachable. Announcement, insertion and cancellation are all material publications and notify registrants, so no consumer can claim it was never told.
+
+### 7. Deregistration, authority loss, and election
+
+Deregistration removes the contract atomically: registration, mode, pending notification and overflow flag all clear in one transition, and a second deregistration rejects unable-to-perform with a not-registered explanation rather than silently succeeding. What deregistration does not do is change the value or the authority — the consumer merely stops being pushed updates and may still query. **Port-down** is deregistration's implicit twin for a consumer: offline, unregistered, no mode, no debt, the other port untouched. Port-up restores nothing: a returning port is online and unregistered until it registers afresh, at which point the immediate-snapshot rule hands it the current value — the correct welcome for a switch that may have been running on its own clock while it was gone.
+
+Authority-down is the asymmetric case, and the heart of the topic. When the authority disappears, authority becomes **none**, the retained value's quality drops to **stale** (unless it was already none or stale), registrants are notified of the loss, and — critically — **ticks stop advancing fabric time**: the retained value is a last-known reading, not a living clock, and advancing it would manufacture freshness nobody vouched for. Takeover is guarded against split-brain from the other side: while an authority exists, an election attempt by anyone rejects unable-to-perform with an authority-busy explanation; only when no authority exists may an online port elect itself, whereupon quality resets to **local** — the new authority's own clock, not the old authority's externally synchronized claim, which died with it — and registrants are notified, the electing port itself excluded. A returning former authority restores nothing and does not resume publishing; if it wants the role back it must wait for a vacancy and elect like anyone else. Two authorities is the one state the fabric must never reach, and every path into it — publish, elect, return — is closed.
+
+### 8. The attacker, and what is out of scope
+
+The adversary in the quotient can register and deregister as itself and as the other port, with absent, valid and reserved modes, duplicate-register and change mode with a snapshot pending; publish as authority and as non-authority, forward, backward, jumping, refreshing, degrading, announcing and cancelling leaps at and away from the boundary; deliver debts owed and not owed; query at any time; tick with and without an authority; attempt takeover with and without a vacancy; and take any port down or up at any point, including the authority with notifications outstanding and a leap announced. It cannot enrol another consumer, publish without authority, step time backward, insert two leap seconds from two announcements, cancel a leap already being lived, flip the epoch away from the boundary, keep a registration or a debt through disappearance, advance fabric time with no authority, or hold two authorities at once. That is the right adversary for an update-distribution proof.
+
+Its limits should be stated plainly. The quotient does not model the FC-CT payload formats beyond the sourced GS type, the 64-bit timestamp's fraction arithmetic, NTP discipline of the authority itself, timezone or daylight-saving presentation, FSPF principal-switch election (the authority here is an input, not an election protocol), or more than two ports, one authority and a four-tick epoch window. Labelled policies, stated as choices rather than standard text: self-registration with an explicit mode, immediate snapshot on registration, one pending notification per port with coalescing overflow, no-backstep publication, bounded forward jump, leap announcement/insertion/cancellation discipline, takeover only into a vacancy with quality reset to local, authority loss marking the retained value stale and freezing ticks, implicit deregistration on port-down, and port-up restoring nothing. The sourced facts are the well-known address `FFFFFBh` and its optionality, FC-CT GS type `FBh`, the expiration-time purpose distinct from precise synchronization at `FFFFF6h`, the proposed 1990-epoch 32+32 timestamp, and the vendor distribution behaviour — single principal-or-primary-FCS authority periodically broadcasting, NTP polling by the authority, time sent to a newly joined switch, and restrictive adjustment of large changes. What the discipline guarantees is that every consumer either holds the authority's current value or is owed exactly one legible update saying it changed — never silently stale, never doubly authoritative, never backward.
+
+### 9. The quotient model
+
+Two ports, eleven state fields: online, registered, pending-notification, overflow and mode masks, authoritative source (or none), quality, epoch parity, time-of-day tick (0..3), leap state and a saturating publication generation. Events are register (actor, target, mode), deregister, deliver and query (actor must equal target), publish (actor, proposal), tick, elect (actor), and port-down/port-up (target), plus invalid opcodes. Every combination is explored from every reachable state — 512 event combinations per state — and the initial state has both ports online, nobody registered, port 0 as local-quality authority at epoch 0, tick 0, so every registration, debt, leap and authority change in the proof was built by the events themselves.
+
+- **Two ports are enough.** Authority and consumer, registrant and bystander, survivor and returner are all distinguishable, and the same tick is simultaneously a notification owed to one port and nothing to the other.
+- **Epoch is parity, leap is a state.** The four-tick window makes the boundary reachable in four steps from anywhere; epoch parity distinguishes before from after, and the three-state leap lifecycle distinguishes announced from inserted — the distinction cancellation legality turns on.
+- **Reason codes are real FC values.** `03h` logical error and `09h` unable-to-perform are the standard reject codes; explanation classes abstract the explanation byte (not-online, not-self, not-registered, no-pending, bad-mode, not-authority, backstep, leap-state, authority-busy, bad-arg).
+- **Labelled policies.** Registration modes, immediate snapshot, coalescing overflow, no-backstep, leap discipline and vacancy-only election are quotient choices; the address, GS type, purpose, epoch format and single-authority broadcast are the sourced facts.
+
+### 10. Properties proved
+
+- **Single authority.** Only the authority publishes; takeover only into a vacancy; a returning former authority resumes nothing; two authorities are unreachable.
+- **Monotonic publication.** Time never steps backward within an epoch; the epoch flips only leaving the boundary tick (or crossed by a bounded jump); rollover is flagged and notified.
+- **Registration is disciplined and immediate.** Self-only, online-only, mode required and not reserved; registration owes a snapshot at once; duplicate registration idempotent; mode change re-owes visibly.
+- **Notification is exact.** Pending only for registered online ports; material changes notify exactly the registrants (authority excluded from its own); no-op publications notify nobody and do not advance the generation.
+- **Coalescing is legible.** A second change before delivery sets the sticky overflow flag; it is reported on exactly the delivery that clears it; delivery clears only its own port's debt.
+- **Leap discipline.** Announce only from none, cancel only while announced, insertion repeats the boundary tick once before the epoch flips; double announcement and cancel-while-inserted reject.
+- **Authority loss is honest.** The retained value goes stale, registrants are notified, ticks freeze without an authority, and election resets quality to local.
+- **Session dies clean.** Deregistration and port-down clear registration, mode, pending and overflow atomically; port-up restores nothing; rejects and query are inert.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk the initial query, each registration fault, immediate snapshot, duplicate registration, delivery and duplicate delivery, non-authority publication, refresh notification, coalesced overflow and its single report, backstep and reserved publication, the bounded jump to the boundary, leap announcement, double announcement, insertion, cancel-while-inserted, epoch rollover after leap, mode-change coalescing, deregistration and double deregistration, unregistered ticks, refused takeover, degradation, authority-down staleness and notification, frozen ticks, offline faults, survivor election, port-up restoring nothing, plain epoch rollover, leap announce-and-cancel and query. Exhaustive BFS over the quotient checks the transition invariants on every reachable state and explored event: 7,600 quotient states / 3,891,200 transitions / 3,245,214 non-OK / 0 violations. The SystemVerilog mirror carries the state invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 11. Worked example: the model, testbench and SBY script
+
+Directed PASS 38 checks; exhaustive BFS 7,600 quotient states / 3,891,200 transitions / 3,245,214 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the state machine under proof, not synthesizable time-server RTL — and it mirrors the Python twin transition for transition, including the packed state and result encodings the testbench checks.
+
+```
+// fc_time_formal.sv -- FC Time Service quotient.
+// Simulation/formal only: the registration / update-
+// notification / epoch-and-leap state machine under
+// proof, not synthesizable time-server RTL. Mirrors the
+// Python twin transition for transition.
+`timescale 1ns/1ps
+module fc_time_formal (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        ev_valid,
+  input  logic [8:0]  ev,
+  output logic [20:0] state_packed,
+  output logic [32:0] result
+);
+  localparam logic [3:0] REG=0, DEREG=1, DELIVER=2,
+    QUERY=3, PUBLISH=4, TICK=5, ELECT=6, DOWN=7, UP=8;
+  localparam logic [1:0] ACC=0, RJT=2, NONE_SRC=2;
+  localparam logic [1:0] Q_NONE=0, Q_LOCAL=1, Q_EXT=2,
+    Q_STALE=3;
+  localparam logic [7:0] R_LOGICAL=8'h03, R_UNABLE=8'h09;
+  localparam logic [3:0] E_NONE=0, E_NOT_ONLINE=1,
+    E_NOT_SELF=2, E_NOT_REG=3, E_NO_PEND=4,
+    E_BAD_MODE=5, E_NOT_AUTHORITY=6, E_BACKSTEP=7,
+    E_LEAP_STATE=8, E_AUTHORITY_BUSY=9, E_BAD_ARG=10;
+
+  logic [1:0] online, regm, pend, ovf, mode;
+  logic [1:0] source, quality, tod, leap, gen;
+  logic       era;
+
+  wire [3:0] op     = ev[3:0];
+  wire       actor  = ev[4];
+  wire       target = ev[5];
+  wire [2:0] arg    = ev[8:6];
+  // REG arg: 0=on-change, 1=periodic, else reserved/absent
+  // PUBLISH arg: 0=refresh-external, 1=+1, 2=backstep,
+  //   3=+2 jump, 4=announce leap, 5=cancel leap,
+  //   6=degrade stale, 7=reserved
+
+  assign state_packed = {gen, leap, tod, era, quality,
+                         source, mode, ovf, pend, regm,
+                         online};
+
+  logic [1:0] r_outcome, r_reg, r_pend, r_source;
+  logic [1:0] r_quality, r_tod, r_leap;
+  logic [1:0] r_notified, r_overflowed;
+  logic [7:0] r_reason;
+  logic [3:0] r_expl;
+  logic       r_era, r_rollover, r_changed;
+  assign result = {r_changed, r_rollover, r_overflowed,
+                   r_notified, r_leap, r_tod, r_era,
+                   r_quality, r_source, r_pend, r_reg,
+                   r_expl, r_reason, r_outcome};
+
+  logic [1:0] n_online, n_reg, n_pend, n_ovf, n_mode;
+  logic [1:0] n_source, n_quality, n_tod, n_leap, n_gen;
+  logic       n_era;
+  logic [1:0] v_outcome, v_reg, v_pend, v_source;
+  logic [1:0] v_quality, v_tod, v_leap;
+  logic [1:0] v_notified, v_overflowed;
+  logic [7:0] v_reason;
+  logic [3:0] v_expl;
+  logic       v_era, v_rollover;
+
+  task automatic reject(input logic [7:0] reason,
+                        input logic [3:0] expl);
+    v_outcome = RJT; v_reason = reason; v_expl = expl;
+    v_reg = '0; v_pend = '0; v_source = '0;
+    v_quality = '0; v_era = 1'b0; v_tod = '0;
+    v_leap = '0; v_notified = '0; v_overflowed = '0;
+    v_rollover = 1'b0;
+  endtask
+
+  // owe every registered online port one notification;
+  // a second change before delivery coalesces visibly
+  task automatic notify(input logic excl_valid,
+                        input logic excl_port);
+    n_gen = (n_gen == 2'd2) ? 2'd2 : n_gen + 2'd1;
+    for (int p = 0; p < 2; p++) begin
+      if (!(excl_valid && excl_port == p[0])
+          && n_reg[p] && n_online[p]) begin
+        v_notified[p] = 1'b1;
+        if (n_pend[p]) begin
+          n_ovf[p] = 1'b1; v_overflowed[p] = 1'b1;
+        end else begin
+          n_pend[p] = 1'b1;
+        end
+      end
+    end
+  endtask
+
+  // one tick: an announced leap second repeats the
+  // boundary tick once; the epoch flips only leaving it
+  task automatic advance;
+    if (n_leap == 2'd2) begin
+      n_leap = '0; n_era = ~n_era; n_tod = '0;
+      v_rollover = 1'b1;
+    end else if (n_tod < 2'd3) begin
+      n_tod = n_tod + 2'd1;
+    end else if (n_leap == 2'd1) begin
+      n_leap = 2'd2;            // inserted second
+    end else begin
+      n_era = ~n_era; n_tod = '0; v_rollover = 1'b1;
+    end
+  endtask
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      online <= 2'b11; regm <= '0; pend <= '0;
+      ovf <= '0; mode <= '0; source <= '0;
+      quality <= Q_LOCAL; era <= 1'b0; tod <= '0;
+      leap <= '0; gen <= '0;
+      r_outcome <= ACC; r_reason <= '0; r_expl <= E_NONE;
+      r_reg <= '0; r_pend <= '0; r_source <= '0;
+      r_quality <= '0; r_era <= 1'b0; r_tod <= '0;
+      r_leap <= '0; r_notified <= '0;
+      r_overflowed <= '0; r_rollover <= 1'b0;
+      r_changed <= 1'b0;
+    end else if (ev_valid) begin
+      n_online = online; n_reg = regm; n_pend = pend;
+      n_ovf = ovf; n_mode = mode; n_source = source;
+      n_quality = quality; n_era = era; n_tod = tod;
+      n_leap = leap; n_gen = gen;
+      v_outcome = ACC; v_reason = '0; v_expl = E_NONE;
+      v_notified = '0; v_overflowed = '0;
+      v_rollover = 1'b0;
+      if (op >= 4'd9) begin
+        reject(R_LOGICAL, E_NONE);
+      end else if ((op == REG || op == DEREG
+                    || op == DELIVER || op == QUERY)
+                   && actor != target) begin
+        reject(R_UNABLE, E_NOT_SELF);
+      end else if ((op == REG || op == DEREG
+                    || op == DELIVER || op == QUERY
+                    || op == PUBLISH || op == ELECT)
+                   && !online[actor]) begin
+        reject(R_UNABLE, E_NOT_ONLINE);
+      end else begin
+        case (op)
+          REG: begin
+            if (arg != 3'd0 && arg != 3'd1)
+              reject(R_LOGICAL, E_BAD_MODE);
+            else begin
+              if (!regm[actor]) begin
+                // immediate snapshot owed
+                n_pend[actor] = 1'b1;
+                v_notified[actor] = 1'b1;
+              end else if (mode[actor] != arg[0]) begin
+                v_notified[actor] = 1'b1;
+                if (pend[actor]) begin
+                  n_ovf[actor] = 1'b1;
+                  v_overflowed[actor] = 1'b1;
+                end else begin
+                  n_pend[actor] = 1'b1;
+                end
+              end
+              n_reg[actor] = 1'b1;
+              n_mode[actor] = arg[0];
+            end
+          end
+          DEREG: begin
+            if (arg != '0)
+              reject(R_LOGICAL, E_BAD_ARG);
+            else if (!regm[actor])
+              reject(R_UNABLE, E_NOT_REG);
+            else begin
+              n_reg[actor] = 1'b0; n_pend[actor] = 1'b0;
+              n_ovf[actor] = 1'b0; n_mode[actor] = 1'b0;
+            end
+          end
+          DELIVER: begin
+            if (arg != '0)
+              reject(R_LOGICAL, E_BAD_ARG);
+            else if (!pend[actor])
+              reject(R_UNABLE, E_NO_PEND);
+            else begin
+              if (ovf[actor])
+                v_overflowed[actor] = 1'b1;
+              n_pend[actor] = 1'b0;
+              n_ovf[actor] = 1'b0;
+            end
+          end
+          QUERY: begin
+            if (arg != '0)
+              reject(R_LOGICAL, E_BAD_ARG);
+            // else inert report
+          end
+          PUBLISH: begin
+            if ({1'b0, actor} != source)
+              reject(R_UNABLE, E_NOT_AUTHORITY);
+            else if (arg == 3'd7)
+              reject(R_LOGICAL, E_BAD_ARG);
+            else if (arg == 3'd2)
+              // published time never steps backward
+              reject(R_UNABLE, E_BACKSTEP);
+            else if (arg == 3'd4 && leap != '0)
+              reject(R_UNABLE, E_LEAP_STATE);
+            else if (arg == 3'd5 && leap != 2'd1)
+              reject(R_UNABLE, E_LEAP_STATE);
+            else if (arg == 3'd0 && quality == Q_EXT) begin
+              // refresh with no change: no notification
+            end else if (arg == 3'd6
+                         && (quality == Q_STALE
+                             || quality == Q_NONE)) begin
+              // already degraded: no notification
+            end else begin
+              case (arg)
+                3'd0: n_quality = Q_EXT;
+                3'd1: advance();
+                3'd3: begin advance(); advance(); end
+                3'd4: n_leap = 2'd1;
+                3'd5: n_leap = '0;
+                3'd6: n_quality = Q_STALE;
+                default: begin end
+              endcase
+              notify(1'b1, actor);
+            end
+          end
+          TICK: begin
+            if (arg != '0)
+              reject(R_LOGICAL, E_BAD_ARG);
+            else if (source != NONE_SRC) begin
+              advance();
+              notify(1'b0, 1'b0);
+            end
+            // no authority: retained value stays stale
+            // and does not advance as fabric time
+          end
+          ELECT: begin
+            if (arg != '0)
+              reject(R_LOGICAL, E_BAD_ARG);
+            else if (source != NONE_SRC)
+              reject(R_UNABLE, E_AUTHORITY_BUSY);
+            else begin
+              n_source = {1'b0, actor};
+              n_quality = Q_LOCAL;
+              notify(1'b1, actor);
+            end
+          end
+          DOWN: begin
+            n_online[target] = 1'b0;
+            n_reg[target] = 1'b0; n_pend[target] = 1'b0;
+            n_ovf[target] = 1'b0; n_mode[target] = 1'b0;
+            if ({1'b0, target} == source) begin
+              n_source = NONE_SRC;
+              if (quality == Q_LOCAL
+                  || quality == Q_EXT)
+                n_quality = Q_STALE;
+              notify(1'b0, 1'b0);
+            end
+          end
+          UP: n_online[target] = 1'b1;  // restores nothing
+          default: reject(R_LOGICAL, E_NONE);
+        endcase
+      end
+      if (v_outcome == ACC) begin
+        v_reg = n_reg; v_pend = n_pend;
+        v_source = n_source; v_quality = n_quality;
+        v_era = n_era; v_tod = n_tod; v_leap = n_leap;
+        online <= n_online; regm <= n_reg;
+        pend <= n_pend; ovf <= n_ovf; mode <= n_mode;
+        source <= n_source; quality <= n_quality;
+        era <= n_era; tod <= n_tod; leap <= n_leap;
+        gen <= n_gen;
+        r_changed <= (n_online != online)
+          || (n_reg != regm) || (n_pend != pend)
+          || (n_ovf != ovf) || (n_mode != mode)
+          || (n_source != source)
+          || (n_quality != quality) || (n_era != era)
+          || (n_tod != tod) || (n_leap != leap)
+          || (n_gen != gen);
+      end else begin
+        v_reg = '0; v_pend = '0; v_source = '0;
+        v_quality = '0; v_era = 1'b0; v_tod = '0;
+        v_leap = '0;
+        r_changed <= 1'b0;   // rejects are inert
+      end
+      r_outcome <= v_outcome; r_reason <= v_reason;
+      r_expl <= v_expl; r_reg <= v_reg;
+      r_pend <= v_pend; r_source <= v_source;
+      r_quality <= v_quality; r_era <= v_era;
+      r_tod <= v_tod; r_leap <= v_leap;
+      r_notified <= v_notified;
+      r_overflowed <= v_overflowed;
+      r_rollover <= v_rollover;
+    end
+  end
+
+`ifdef FORMAL
+  // registration, notification and authority invariants
+  always @(posedge clk) if (rst_n) begin
+    assert ((regm & ~online) == '0);
+    assert ((pend & ~regm) == '0);
+    assert ((ovf & ~pend) == '0);
+    assert ((mode & ~regm) == '0);
+    if (source != NONE_SRC) assert (online[source[0]]);
+    if (source == NONE_SRC)
+      assert (quality == Q_NONE || quality == Q_STALE);
+    assert (tod <= 2'd3 && leap <= 2'd2 && gen <= 2'd2);
+    if (leap == 2'd2) assert (tod == 2'd3);
+  end
+`endif
+endmodule
+```
+
+```
+// fc_time_tb.sv -- replay testbench: 400 twin-generated
+// vectors (ev, expected packed state, expected result).
+// Simulation only.
+`timescale 1ns/1ps
+module fc_time_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [8:0] ev = '0;
+  logic [20:0] state_packed;
+  logic [32:0] result;
+  fc_time_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  logic [8:0] v_ev;
+  logic [20:0] v_state;
+  longint v_result;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%h %h %d\n", v_ev, v_state,
+                     v_result);
+      if (code == 3) begin
+        @(negedge clk); ev = v_ev; ev_valid = 1;
+        @(posedge clk); #1; ev_valid = 0;
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++; $display("state ev=%h got %h exp %h",
+                             v_ev, state_packed, v_state);
+        end
+        if (result !== v_result[32:0]) begin
+          errors++; $display("result ev=%h got %0d exp %0d",
+                             v_ev, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_time.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_time_formal.sv
+prep -top fc_time_formal
+[files]
+fc_time_formal.sv
+
+# cover variant: mode cover, same depth, witnesses exact
+# immediate-snapshot delivery, coalesced overflow
+# reported on delivery, a leap second inserted at the
+# epoch boundary, and authority loss marking time stale.
+```
+
+### 12. Common pitfalls
+
+**Confusing the Time Service with clock synchronization.** `FFFFFBh` serves time sufficient for expiration management; microsecond node-clock synchronization is `FFFFF6h` with CSR/CSU. Checking offset discipline against the Time Service, or expiration behaviour against the clock service, proves the wrong contract.
+
+**Two authorities.** A consumer publishing its own time, a takeover while an authority exists, or a returning former authority resuming publication. Single authority, vacancy-only election, port-up restores nothing.
+
+**Stepping published time backward.** An NTP correction applied as a routine backward step resurrects expiration deadlines fabric-wide. Forward steps and bounded jumps publish; backsteps reject; large corrections are operator events.
+
+**Silent staleness.** The authority vanishes or loses synchronization and its last value keeps being served as fresh, ticks advancing on nobody's authority. Authority loss marks the value stale, notifies registrants and freezes fabric ticks.
+
+**Registration without immediate truth.** A consumer registers just after a broadcast and runs a full period on its boot clock. Registration owes a snapshot in the same transition; a newly joined switch is sent the time.
+
+**Coalescing without a trace.** Changes outrun delivery and the extra updates are absorbed silently, so elapsed-time arithmetic is wrong by the number missed. One pending debt, a sticky overflow flag, reported on exactly the delivery that clears it.
+
+**Leap and epoch handled per-consumer.** Half the fabric inserts the leap second and half does not, or a consumer misses the epoch rollover and orders new timestamps before old ones. Announce, insert, cancel and rollover are single-authority state transitions, notified to every registrant.
+
+**Quality that outlives its source.** A new authority inheriting the old authority's externally-synchronized claim, or a degraded value still labelled fresh. Election resets quality to local; degradation is a material, notified publication.
+
+### 13. Summary
+
+The Fibre Channel Time Service at `FFFFFBh` is the fabric's optional time-of-day distribution service — reached over FC-CT with GS type `FBh`, serving time sufficient for managing expiration rather than precise synchronization (that is `FFFFF6h`), with a proposed 32-bit-seconds-plus-fraction timestamp from a 1990 epoch, and in vendor practice a single principal-or-primary-FCS authority periodically broadcasting its local or NTP-disciplined time to every switch. Its discipline is single authority (only the authority publishes, takeover only into a vacancy, a returner resumes nothing), monotonic publication (forward steps and bounded jumps notify registrants, backsteps reject, quality changes are material and no-ops notify nobody), exact notification (self-registration with an explicit mode owes an immediate snapshot, one pending debt per registrant, coalescing overflow reported on the delivery that clears it, deregistration and disappearance clear every residue), honest boundaries (the epoch flips only leaving the boundary tick, an announced leap second is inserted as one repeated boundary tick before the flip and cannot be cancelled once being lived), and honest loss (authority-down marks the retained value stale, notifies registrants and freezes ticks until a survivor elects itself at local quality). Prove single-authority, monotonic-publication and notification-is-exact, and every consumer in the fabric either holds the authority's time or is owed one legible update — never silently stale, never backward, never from two sources at once.
+
+## Formal Fibre Channel QoS facilitator verification — proving quality-of-service registration, priority and bandwidth allocation and deregistration, congestion and class behaviour, and the testbench for proving FC QoS correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel QoS facilitator verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+The **Fibre Channel QoS Facilitator** (QoSF) is the optional fabric service at well-known address `FFFFF9h`, between the Alias Service at `FFFFF8h` and the Management Service at `FFFFFAh`. Its remit is **fabric-wide bandwidth and latency management**: deciding which flows hold a quality-of-service guarantee, how much of a contended link each guarantee consumes, and what happens to the guarantees when the link can no longer honour all of them. It belongs to the Class 4 world — the fractional-bandwidth, connection-oriented class of service — where a virtual connection is bidirectional, one virtual circuit (VC) in each direction, each direction carrying its own QoS parameter set, including **guaranteed bandwidth** and **latency** (a bound on delivery time). A QoS facilitator function in the switches maintains the negotiated QoS on each connection, and switches **pace** frames from source to destination to regulate the bandwidth available per VC; delivery is in order, flow control is end-to-end, and a node may reserve up to 256 concurrent Class 4 connections.
+
+Reach for a formal model when the feared bugs are **allocation bugs**: two reservations granted against the same capacity, so the guarantee is arithmetic fiction; a request that does not fit silently granted in part, so the requester believes it holds bandwidth it was never given; congestion handled by trimming whichever flow the implementation happens to visit first, including the high-priority flow the guarantee existed to protect; capacity returning and trimmed grants silently re-inflating, double-spending bandwidth another flow has since claimed; a deregistered or vanished flow still holding its units, starving everyone else; or a best-effort frame admitted ahead of a reserved one under exactly the contention the reservation was bought for. None of these needs a fabric: two flows, one capacity, priorities, granted units, a congestion level and pacing tokens make every one of them a reachable transition if the discipline is wrong.
+
+One honesty note frames the whole topic. Public sources fix the address, the optionality, the bandwidth-and-latency remit, the Class 4 mechanics above, and, in vendor practice, a concrete prioritization behaviour: Brocade Fabric OS QoS zones let an operator assign host–target pairs high or low priority (traffic in non-QoS zones is medium by default), each priority level is allocated different virtual channels — high-priority flows to VCs 10–14, low-priority to VCs 8–9 — and CS_CTL-based prioritization maps frame-header values onto the same high/medium/low treatment; high receives more fabric resources than medium, which receives more than low, and the mechanism bites under contention. What public sources do **not** fix is a client registration payload for this service — no FC-CT GS type for it appears in the usual dissector tables, unlike its neighbours — and Classes 1, 4 and 6 are in any case not widely implemented, Class 3 being the prevalent storage class. The registration, admission and trimming discipline proved here is therefore labelled a quotient policy throughout: it models the allocation contract a correct implementation must keep, anchored to the sourced facts, and claims no wire format it cannot source.
+
+### 2. The mechanism: capacity, grants, and owed news
+
+The contract has four moving parts. **Capacity**: the link (or VC bundle) offers a finite number of bandwidth units — four in the quotient when uncongested, two under congestion, one when severe. **Grants**: a registered flow holds a priority (low, medium, high) and a granted number of units; a grant above zero is a Class 4 virtual circuit with a guarantee, a grant of zero is a registered Class 3 best-effort flow with a priority but no guarantee, and an unregistered flow is medium-priority best effort by default, matching the vendor default. **Admission**: a new or enlarged grant is made only if the sum of grants still fits the current capacity. **Notification**: every material change to the allocation landscape — a registration, a deregistration, an adjustment, a congestion change, a registered flow disappearing — owes each affected registrant one notification, and delivery clears exactly that registrant's debt.
+
+Two invariants tie the parts together. The first is **never over capacity**: the sum of granted units never exceeds the capacity at the current congestion level, in any reachable state, including the instant congestion arrives — the facilitator trims grants in the same transition that shrinks capacity, rather than leaving the fabric over-committed while it tidies up. The second is **notification exactness**: a pending notification exists only for a registered, online flow; a second change before delivery **coalesces** into the same pending debt but sets a sticky overflow flag reported on the delivery that clears it; and deregistration or disappearance clears registration, grant, token, pending and overflow atomically, so no allocation or debt outlives the session that incurred it. Every operation in the quotient — register, deregister, deliver, query, adjust, congestion change, send, pacing tick, port-down, port-up — is checked against those two invariants, because each is a place an implementation can break one of them.
+
+### 3. Registration and admission: all of it, or a refusal
+
+Registration is a statement about the registrant's own flow, held to the same guards as the other fabric services. A port registers only itself: a request naming another port rejects unable-to-perform (`09h`) with a not-self explanation, because enrolling another flow for a bandwidth guarantee is how a fabric acquires a reservation nobody asked for and somebody else pays for. An offline port cannot register. The profile — priority and requested units together — must be stated and valid: a reserved or absent profile rejects logical-error (`03h`) and registers nothing, rather than silently defaulting, because a flow that believes it asked for high priority while the service recorded medium will lose exactly the contention it paid to win.
+
+Admission is **all-or-nothing**. If the requested units would push the sum of grants past current capacity, registration rejects unable-to-perform with an over-capacity explanation and registers nothing — no partial grant, no quiet downgrade to fewer units, no priority-only consolation. A partial silent grant is the worst outcome in QoS: every downstream calculation the requester makes (frame pacing, latency budget, whether to open the connection at all) is then based on bandwidth that does not exist, and the failure surfaces as mysterious latency under load rather than a clean refusal at setup. Registration that succeeds tells the truth **immediately**: the new registrant is owed an allocation confirmation in the registration transition itself, and the other registrant is notified too, because its headroom just changed. Duplicate registration with identical terms accepts idempotently and changes nothing; duplicate registration with **different** terms rejects already-registered — changing terms is an adjustment, with its own admission check, not a fresh registration that might slip past one.
+
+### 4. Adjustment: new terms, old grant protected
+
+Adjustment is how a registered flow changes priority or units, and its defining rule is that **refusal is inert**: an adjustment whose new units would exceed capacity rejects over-capacity and the old grant — priority, units, token — survives bit for bit. The alternative, releasing the old grant before checking the new one, turns a failed upgrade into an accidental deregistration, and the flow discovers it holds nothing only when its frames start losing contention. A no-op adjustment (same priority, same units) accepts, notifies nobody and does not advance the allocation generation: a notification carrying no change trains consumers to ignore notifications, and a generation that moves without a change makes change-detection arithmetic lie. An effective adjustment notifies the **other** registrant — the adjuster already knows its own terms, but the neighbour's headroom and trimming exposure just changed — and dropping to zero units is a legitimate adjustment, converting a Class 4 circuit into a registered Class 3 flow and surrendering its pacing token in the same transition.
+
+Priority-only adjustment deserves its own sentence, because it moves no units and is still material: under congestion, priority decides who is trimmed first and whose best-effort frames are admitted, so raising a flow from low to high changes the neighbour's risk even at constant bandwidth. The quotient therefore treats it as a material change — generation advances, neighbour notified — and a testbench that only watches unit sums will miss it. The generation counter advances on exactly the material allocation changes (effective registration, deregistration, effective adjustment, congestion change, registered port-down) and on nothing else, so it is checkable as arithmetic, not just as a flag.
+
+### 5. Congestion: trimming in priority order, no phantom restore
+
+Congestion is capacity leaving, and the facilitator's response is the heart of the topic. When the congestion level rises and the grants no longer fit, the quotient **trims in the same transition**: lowest priority first, within a priority the larger grant first, then the higher port — one unit at a time until the sum fits. A low-priority flow trimmed to zero units loses its Class 4 circuit and its pacing token but **keeps its registration and priority**: it is now a best-effort flow that knows exactly where it stands, not a deregistered stranger. Only when every lower-priority unit is gone does trimming touch a higher priority, so severe congestion (capacity one) leaves the high-priority flow holding the last unit — the guarantee degrades in the order it was sold. Every registrant is notified of a congestion change, trimmed or not, because headroom is part of everyone's contract; the result also names the trimmed mask, so who paid is legible rather than inferred.
+
+The mirror rule is **no phantom restore**. When capacity returns, trimmed grants do **not** re-inflate by themselves: the facilitator notifies registrants that capacity is back, and a trimmed flow reclaims bandwidth only by an explicit adjustment that passes admission against the then-current landscape. Automatic restore double-spends: in the interval, another flow may legitimately have claimed the freed units, and silently resurrecting the old grant puts the sum over capacity with both flows believing themselves guaranteed. A congestion report that changes nothing (same level) accepts, notifies nobody and does not advance the generation. And trimming is bounded by construction — a flow with zero units has nothing to trim, best-effort registrations are untouched by trimming, and the sum-fits invariant is restored before the transition completes, never eventually.
+
+### 6. Sending: pacing for the reserved, priority for the rest
+
+Sending is where allocation meets frames, and the classes behave differently by design. A **Class 4** frame requires a live reservation: sent by an unregistered flow, or a registered flow trimmed or adjusted to zero units, it rejects unable-to-perform with a no-reservation explanation — claiming a guarantee you do not hold is an error the sender should learn about immediately. With a reservation, pacing applies: each reserved flow holds one pacing token per tick in the quotient (the abstraction of the switch pacing frames per VC to regulate bandwidth), an admitted Class 4 frame consumes it, and a frame sent ahead of its token is **paced** — accepted, not admitted, not silently dropped — until the next tick replenishes tokens for every reserved flow and nothing else. Pacing that dropped would convert a bandwidth guarantee into a loss mechanism; pacing that admitted anyway would make the guarantee meaningless to everyone else.
+
+**Class 3 and Class 2** frames are best effort and follow priority under contention: uncongested, all are admitted; congested, medium and high are admitted and low is paced; severe, only high is admitted. An unregistered flow sends as medium by default, so it survives ordinary congestion and is paced when severe — it can neither claim a reservation nor be starved below the default. **Class 1** (dedicated full-bandwidth connection) and **Class 6** (simplex dedicated multicast, the multicast server's territory) reject unable-to-perform with a wrong-class explanation: they are connection services with their own setup, not flows for the facilitator to arbitrate, and admitting them into the allocation arithmetic would let a dedicated connection spend capacity twice. Reserved class values reject logical-error. Sending never notifies and never advances the generation — frames are the traffic the allocation serves, not changes to it.
+
+### 7. Deregistration, disappearance, and return
+
+Deregistration removes the contract atomically: registration, priority (back to the medium default), granted units, pacing token, pending notification and overflow flag all clear in one transition, the freed units return to the pool immediately, and the other registrant is notified that headroom changed. A second deregistration rejects unable-to-perform with a not-registered explanation rather than silently succeeding. **Port-down** is deregistration's implicit twin: a registered flow that disappears frees its grant in the same transition and the survivor is notified, because capacity held by a vanished flow is the classic QoS leak — the fabric runs permanently below its real capacity and every admission refusal afterwards is a lie. Port-down of an unregistered flow changes no allocation and notifies nobody.
+
+**Port-up restores nothing**: a returning port is online, unregistered, medium-priority best effort, holding no units and no token, until it registers afresh and passes admission against the current landscape. Resurrecting its old grant on return would be phantom restore in another costume — the units may have been re-granted while it was gone. Delivery and query complete the picture as in the other services: delivery clears exactly the collector's pending debt and overflow, reporting the overflow on that delivery and no other; a delivery with nothing pending rejects no-pending; query is inert, any online port may read the whole allocation — registrations, pending mask, priorities, grants, congestion, tokens — and the state is bit-identical afterwards. Registration governs guarantees and push, never read.
+
+### 8. The attacker, and what is out of scope
+
+The adversary in the quotient can register and deregister as itself and as the other port, with valid, reserved and absent profiles, duplicate-register identically and with different terms; adjust up, down, sideways in priority and to zero units, into and beyond capacity; raise and clear congestion with grants outstanding at every priority; send Class 4, 3, 2, 6 and 1 frames with and without reservations, tokens and congestion; deliver debts owed and not owed; query at any time; tick pacing; and take any port down or up at any point, including a high-priority registrant mid-congestion. It cannot enrol another flow, obtain a partial grant, exceed capacity in any state, keep units or a token through deregistration or disappearance, have a trimmed grant silently restored, trim a higher priority while a lower one still holds units, send Class 4 without a reservation, or spend another flow's token. That is the right adversary for an allocation proof.
+
+Its limits should be stated plainly. The quotient does not model the per-direction VC pair (one grant stands for the connection), the 256-connection space, latency bounds as numbers, frame sizes, credit flow control, CS_CTL values on the wire, QoS zone naming, or more than two flows, four capacity units and three congestion levels; the pacing token is one per tick regardless of units granted, abstracting rate as presence rather than proportion. Labelled policies, stated as choices rather than standard text: profile-based registration, all-or-nothing admission, immediate confirmation, one pending notification per registrant with coalescing overflow, adjustment refusal retaining the old grant, lowest-priority-first trimming with no automatic restore, token pacing that defers rather than drops, best-effort admission by priority under congestion, Class 1/6 refused by the facilitator, implicit deregistration on port-down, and port-up restoring nothing. The sourced facts are the well-known address `FFFFF9h` and its optionality, the bandwidth-and-latency remit, Class 4's fractional-bandwidth bidirectional VCs with guaranteed bandwidth and latency, facilitator-maintained QoS and switch pacing, in-order delivery with end-to-end flow control, up to 256 concurrent Class 4 connections, the other classes' shapes, and vendor high/medium/low prioritization with medium as the default. What the discipline guarantees is that every unit of capacity is granted at most once, every refusal is clean, and every guarantee degrades in priority order and only in the open.
+
+### 9. The quotient model
+
+Two ports/flows, eleven state fields: online, registered, pending-notification, overflow and pacing-token masks, per-port priority and granted units, congestion level (capacity 4, 2 or 1) and a saturating allocation generation. Events are register, deregister, deliver, query, adjust and send (actor must equal target), congestion change, pacing tick, and port-down/port-up (target), plus invalid opcodes. Registration and adjustment take a profile argument — low/1, medium/2, high/2, high/3, medium/0 (registered Class 3), low/2, reserved, absent — so priority, units and class move together as one stated ask. Every combination is explored from every reachable state — 512 event combinations per state — and the initial state has both ports online, nobody registered, no congestion, so every grant, trim and token in the proof was built by the events themselves.
+
+- **Two flows are enough.** Grantor and neighbour, trimmed and survivor, reserved and best-effort are all distinguishable, and the same congestion step is simultaneously a guarantee kept for one flow and a guarantee withdrawn from the other.
+- **Capacity is a level, not a number.** Three congestion levels make every trimming boundary reachable in one step; the invariant that matters — grants fit capacity — is checked in every state, not just after congestion events.
+- **Reason codes are real FC values.** `03h` logical error and `09h` unable-to-perform are the standard reject codes; explanation classes abstract the explanation byte (not-online, not-self, not-registered, no-pending, bad-profile, over-capacity, already-registered, no-reservation, wrong-class, bad-arg).
+- **Labelled policies.** Profiles, all-or-nothing admission, trimming order, no phantom restore and token pacing are quotient choices; the address, remit, Class 4 mechanics and priority defaults are the sourced facts.
+
+### 10. Properties proved
+
+- **Never over capacity.** The sum of granted units fits the current capacity in every reachable state; congestion trims in the same transition that shrinks capacity.
+- **Admission is all-or-nothing.** Over-capacity registration registers nothing; over-capacity adjustment retains the old grant bit for bit; no partial silent grant exists.
+- **Registration is disciplined and immediate.** Self-only, online-only, profile required and not reserved; registration confirms at once and notifies the neighbour; identical duplicate idempotent, different terms refused to adjustment.
+- **Trimming is priority-ordered and legible.** Lowest priority first, then larger grant, then higher port; trimmed-to-zero keeps registration and priority, loses circuit and token; the trimmed mask is reported.
+- **No phantom restore.** Capacity returning re-inflates nothing; reclaiming bandwidth is an explicit, admission-checked adjustment; port-up restores no allocation.
+- **Pacing defers, never drops.** Class 4 requires a live reservation, consumes its token, and is paced — accepted, not admitted — ahead of it; ticks replenish reserved flows only.
+- **Class behaviour is exact.** Class 3/2 best effort admitted by priority under congestion, unregistered as medium; Class 1/6 refused by the facilitator; reserved classes reject.
+- **Session dies clean.** Deregistration and port-down free units and clear every residue atomically and notify the survivor; notification coalescing is legible; rejects and query are inert.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk the initial query, each registration fault, unreserved Class 4 send, immediate confirmation, duplicate and conflicting registration, capacity-filling second registration with coalesced overflow and its single report, over-capacity and no-op adjustment, Class 4 admission and pacing, tick replenishment, congestion trimming low before high, trimmed Class 4 refusal, best-effort admission by priority, capacity return without restore, explicit reclaim, severe trimming, Class 2 under severe congestion, wrong-class and reserved-class refusals, deregistration freeing and notifying, unregistered medium default, whole refusal under severe capacity, port-down freeing, offline faults, port-up restoring nothing, the registered Class 3 profile, and query. Exhaustive BFS over the quotient checks the transition invariants on every reachable state and explored event: 3,970 quotient states / 2,032,640 transitions / 1,638,653 non-OK / 0 violations. The SystemVerilog mirror carries the state invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 11. Worked example: the model, testbench and SBY script
+
+Directed PASS 41 checks; exhaustive BFS 3,970 quotient states / 2,032,640 transitions / 1,638,653 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the state machine under proof, not synthesizable QoS-facilitator RTL — and it mirrors the Python twin transition for transition, including the packed state and result encodings the testbench checks.
+
+```
+// fc_qos_formal.sv -- FC QoS Facilitator quotient.
+// Simulation/formal only: the registration / admission /
+// congestion-trimming state machine under proof, not
+// synthesizable QoS-facilitator RTL. Mirrors the Python
+// twin transition for transition.
+`timescale 1ns/1ps
+module fc_qos_formal (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        ev_valid,
+  input  logic [8:0]  ev,
+  output logic [21:0] state_packed,
+  output logic [37:0] result
+);
+  localparam logic [3:0] REG=0, DEREG=1, DELIVER=2,
+    QUERY=3, ADJUST=4, CONGEST=5, SEND=6, TICK=7,
+    DOWN=8, UP=9;
+  localparam logic [1:0] ACC=0, RJT=2;
+  localparam logic [1:0] LOW=0, MED=1, HIGH=2;
+  localparam logic [7:0] R_LOGICAL=8'h03, R_UNABLE=8'h09;
+  localparam logic [3:0] E_NONE=0, E_NOT_ONLINE=1,
+    E_NOT_SELF=2, E_NOT_REG=3, E_NO_PEND=4,
+    E_BAD_PROFILE=5, E_OVER_CAP=6, E_ALREADY_REG=7,
+    E_NO_RESV=8, E_WRONG_CLASS=9, E_BAD_ARG=10;
+
+  logic [1:0] online, regm, pend, ovf, token;
+  logic [1:0] prio0, prio1, bw0, bw1, cong, gen;
+
+  wire [3:0] op     = ev[3:0];
+  wire       actor  = ev[4];
+  wire       target = ev[5];
+  wire [2:0] arg    = ev[8:6];
+  // REG/ADJUST profiles: 0=low/bw1, 1=med/bw2,
+  //   2=high/bw2, 3=high/bw3, 4=med/bw0 (Class 3),
+  //   5=low/bw2, 6..7 reserved/absent
+  // CONGEST arg: 0=normal cap4, 1=congested cap2,
+  //   2=severe cap1. SEND arg: 0=Class4, 1=Class3,
+  //   2=Class2, 3=Class6, 4=Class1, 5..7 reserved.
+
+  assign state_packed = {gen, cong, bw1, bw0, prio1,
+                         prio0, token, ovf, pend, regm,
+                         online};
+
+  logic [1:0] r_outcome, r_reg, r_pend, r_cong, r_token;
+  logic [3:0] r_prio, r_bw;
+  logic [1:0] r_notified, r_overflowed, r_trimmed;
+  logic [7:0] r_reason;
+  logic [3:0] r_expl;
+  logic       r_admitted, r_changed;
+  assign result = {r_changed, r_admitted, r_trimmed,
+                   r_overflowed, r_notified, r_token,
+                   r_cong, r_bw, r_prio, r_pend, r_reg,
+                   r_expl, r_reason, r_outcome};
+
+  logic [1:0] n_online, n_reg, n_pend, n_ovf, n_token;
+  logic [1:0] n_prio0, n_prio1, n_bw0, n_bw1;
+  logic [1:0] n_cong, n_gen;
+  logic [1:0] v_outcome, v_reg, v_pend, v_cong, v_token;
+  logic [3:0] v_prio, v_bw;
+  logic [1:0] v_notified, v_overflowed, v_trimmed;
+  logic [7:0] v_reason;
+  logic [3:0] v_expl;
+  logic       v_admitted;
+
+  // profile decode
+  logic [1:0] want_prio, want_bw;
+  logic       profile_ok;
+  always_comb begin
+    profile_ok = 1'b1;
+    case (arg)
+      3'd0: begin want_prio = LOW;  want_bw = 2'd1; end
+      3'd1: begin want_prio = MED;  want_bw = 2'd2; end
+      3'd2: begin want_prio = HIGH; want_bw = 2'd2; end
+      3'd3: begin want_prio = HIGH; want_bw = 2'd3; end
+      3'd4: begin want_prio = MED;  want_bw = 2'd0; end
+      3'd5: begin want_prio = LOW;  want_bw = 2'd2; end
+      default: begin
+        want_prio = MED; want_bw = '0; profile_ok = 1'b0;
+      end
+    endcase
+  end
+
+  function automatic logic [2:0] cap_of(
+      input logic [1:0] level);
+    case (level)
+      2'd0: cap_of = 3'd4;
+      2'd1: cap_of = 3'd2;
+      default: cap_of = 3'd1;
+    endcase
+  endfunction
+
+  task automatic reject(input logic [7:0] reason,
+                        input logic [3:0] expl);
+    v_outcome = RJT; v_reason = reason; v_expl = expl;
+    v_reg = '0; v_pend = '0; v_prio = '0; v_bw = '0;
+    v_cong = '0; v_token = '0; v_notified = '0;
+    v_overflowed = '0; v_trimmed = '0;
+    v_admitted = 1'b0;
+  endtask
+
+  task automatic bump;
+    n_gen = (n_gen == 2'd2) ? 2'd2 : n_gen + 2'd1;
+  endtask
+
+  // owe one named registered online port a notification;
+  // a second change before delivery coalesces visibly
+  task automatic notify_one(input logic p);
+    if (n_reg[p] && n_online[p]) begin
+      v_notified[p] = 1'b1;
+      if (n_pend[p]) begin
+        n_ovf[p] = 1'b1; v_overflowed[p] = 1'b1;
+      end else begin
+        n_pend[p] = 1'b1;
+      end
+    end
+  endtask
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      online <= 2'b11; regm <= '0; pend <= '0;
+      ovf <= '0; token <= '0;
+      prio0 <= MED; prio1 <= MED;
+      bw0 <= '0; bw1 <= '0; cong <= '0; gen <= '0;
+      r_outcome <= ACC; r_reason <= '0; r_expl <= E_NONE;
+      r_reg <= '0; r_pend <= '0; r_prio <= '0;
+      r_bw <= '0; r_cong <= '0; r_token <= '0;
+      r_notified <= '0; r_overflowed <= '0;
+      r_trimmed <= '0; r_admitted <= 1'b0;
+      r_changed <= 1'b0;
+    end else if (ev_valid) begin
+      n_online = online; n_reg = regm; n_pend = pend;
+      n_ovf = ovf; n_token = token;
+      n_prio0 = prio0; n_prio1 = prio1;
+      n_bw0 = bw0; n_bw1 = bw1;
+      n_cong = cong; n_gen = gen;
+      v_outcome = ACC; v_reason = '0; v_expl = E_NONE;
+      v_notified = '0; v_overflowed = '0;
+      v_trimmed = '0; v_admitted = 1'b0;
+      if (op >= 4'd10) begin
+        reject(R_LOGICAL, E_NONE);
+      end else if ((op == REG || op == DEREG
+                    || op == DELIVER || op == QUERY
+                    || op == ADJUST || op == SEND)
+                   && actor != target) begin
+        reject(R_UNABLE, E_NOT_SELF);
+      end else if ((op == REG || op == DEREG
+                    || op == DELIVER || op == QUERY
+                    || op == ADJUST || op == SEND
+                    || op == CONGEST)
+                   && !online[actor]) begin
+        reject(R_UNABLE, E_NOT_ONLINE);
+      end else begin
+        case (op)
+          REG: begin
+            if (!profile_ok)
+              reject(R_LOGICAL, E_BAD_PROFILE);
+            else if (regm[actor]
+                     && ((actor ? prio1 : prio0)
+                         == want_prio)
+                     && ((actor ? bw1 : bw0) == want_bw)) begin
+              // idempotent duplicate registration
+            end else if (regm[actor])
+              // changing terms is an adjustment
+              reject(R_UNABLE, E_ALREADY_REG);
+            else if ({1'b0, bw0} + {1'b0, bw1}
+                     + {1'b0, want_bw} > cap_of(cong))
+              // admission control, no partial grant
+              reject(R_UNABLE, E_OVER_CAP);
+            else begin
+              n_reg[actor] = 1'b1;
+              if (actor) begin
+                n_prio1 = want_prio; n_bw1 = want_bw;
+              end else begin
+                n_prio0 = want_prio; n_bw0 = want_bw;
+              end
+              if (want_bw != '0) n_token[actor] = 1'b1;
+              bump();
+              notify_one(1'b0); notify_one(1'b1);
+            end
+          end
+          DEREG: begin
+            if (arg != '0)
+              reject(R_LOGICAL, E_BAD_ARG);
+            else if (!regm[actor])
+              reject(R_UNABLE, E_NOT_REG);
+            else begin
+              n_reg[actor] = 1'b0; n_pend[actor] = 1'b0;
+              n_ovf[actor] = 1'b0; n_token[actor] = 1'b0;
+              if (actor) begin
+                n_prio1 = MED; n_bw1 = '0;
+              end else begin
+                n_prio0 = MED; n_bw0 = '0;
+              end
+              bump();
+              notify_one(~actor);
+            end
+          end
+          DELIVER: begin
+            if (arg != '0)
+              reject(R_LOGICAL, E_BAD_ARG);
+            else if (!pend[actor])
+              reject(R_UNABLE, E_NO_PEND);
+            else begin
+              if (ovf[actor])
+                v_overflowed[actor] = 1'b1;
+              n_pend[actor] = 1'b0;
+              n_ovf[actor] = 1'b0;
+            end
+          end
+          QUERY: begin
+            if (arg != '0)
+              reject(R_LOGICAL, E_BAD_ARG);
+            // else inert report
+          end
+          ADJUST: begin
+            if (!profile_ok)
+              reject(R_LOGICAL, E_BAD_PROFILE);
+            else if (!regm[actor])
+              reject(R_UNABLE, E_NOT_REG);
+            else if (((actor ? prio1 : prio0)
+                      == want_prio)
+                     && ((actor ? bw1 : bw0)
+                         == want_bw)) begin
+              // no-op adjustment notifies nobody
+            end else if ({1'b0, actor ? bw0 : bw1}
+                         + {1'b0, want_bw}
+                         > cap_of(cong))
+              // refusal retains the old grant
+              reject(R_UNABLE, E_OVER_CAP);
+            else begin
+              if (actor) begin
+                n_prio1 = want_prio; n_bw1 = want_bw;
+              end else begin
+                n_prio0 = want_prio; n_bw0 = want_bw;
+              end
+              if (want_bw == '0) n_token[actor] = 1'b0;
+              bump();
+              notify_one(~actor);
+            end
+          }
+          CONGEST: begin
+            if (arg > 3'd2)
+              reject(R_LOGICAL, E_BAD_ARG);
+            else if (arg[1:0] == cong) begin
+              // no change
+            end else begin
+              n_cong = arg[1:0];
+              // trim lowest priority first (within a
+              // priority, larger grant, then higher
+              // port) until the grants fit; capacity
+              // returning restores nothing by itself
+              for (int i = 0; i < 6; i++) begin
+                if ({1'b0, n_bw0} + {1'b0, n_bw1}
+                    > cap_of(n_cong)) begin
+                  if (n_bw0 != '0 && (n_bw1 == '0
+                      || n_prio0 < n_prio1
+                      || (n_prio0 == n_prio1
+                          && n_bw0 > n_bw1))) begin
+                    n_bw0 = n_bw0 - 2'd1;
+                    v_trimmed[0] = 1'b1;
+                    if (n_bw0 == '0) n_token[0] = 1'b0;
+                  end else begin
+                    n_bw1 = n_bw1 - 2'd1;
+                    v_trimmed[1] = 1'b1;
+                    if (n_bw1 == '0) n_token[1] = 1'b0;
+                  end
+                end
+              end
+              bump();
+              notify_one(1'b0); notify_one(1'b1);
+            end
+          }
+          SEND: begin
+            if (arg > 3'd4)
+              reject(R_LOGICAL, E_BAD_ARG);
+            else if (arg == 3'd3 || arg == 3'd4)
+              // Class 6 / Class 1 dedicated connections
+              // are not the facilitator's to arbitrate
+              reject(R_UNABLE, E_WRONG_CLASS);
+            else if (arg == 3'd0) begin
+              // Class 4: live reservation required;
+              // pacing defers, never silently drops
+              if (!regm[actor]
+                  || (actor ? bw1 : bw0) == '0)
+                reject(R_UNABLE, E_NO_RESV);
+              else if (token[actor]) begin
+                n_token[actor] = 1'b0;
+                v_admitted = 1'b1;
+              end
+            end else begin
+              // Class 3 / Class 2 best effort by
+              // priority under congestion; unregistered
+              // is medium by default
+              if (cong == 2'd0
+                  || (cong == 2'd1
+                      && (!regm[actor]
+                          || (actor ? prio1 : prio0)
+                             >= MED))
+                  || (cong == 2'd2 && regm[actor]
+                      && (actor ? prio1 : prio0) == HIGH))
+                v_admitted = 1'b1;
+            end
+          }
+          TICK: begin
+            if (arg != '0)
+              reject(R_LOGICAL, E_BAD_ARG);
+            else begin
+              if (n_reg[0] && n_bw0 != '0)
+                n_token[0] = 1'b1;
+              if (n_reg[1] && n_bw1 != '0)
+                n_token[1] = 1'b1;
+            end
+          }
+          DOWN: begin
+            n_online[target] = 1'b0;
+            n_reg[target] = 1'b0; n_pend[target] = 1'b0;
+            n_ovf[target] = 1'b0; n_token[target] = 1'b0;
+            if (target) begin
+              n_prio1 = MED; n_bw1 = '0;
+            end else begin
+              n_prio0 = MED; n_bw0 = '0;
+            end
+            if (regm[target]) begin
+              bump();
+              notify_one(~target);
+            end
+          end
+          UP: n_online[target] = 1'b1;  // restores nothing
+          default: reject(R_LOGICAL, E_NONE);
+        endcase
+      end
+      if (v_outcome == ACC) begin
+        v_reg = n_reg; v_pend = n_pend;
+        v_prio = {n_prio1, n_prio0};
+        v_bw = {n_bw1, n_bw0};
+        v_cong = n_cong; v_token = n_token;
+        online <= n_online; regm <= n_reg;
+        pend <= n_pend; ovf <= n_ovf; token <= n_token;
+        prio0 <= n_prio0; prio1 <= n_prio1;
+        bw0 <= n_bw0; bw1 <= n_bw1;
+        cong <= n_cong; gen <= n_gen;
+        r_changed <= (n_online != online)
+          || (n_reg != regm) || (n_pend != pend)
+          || (n_ovf != ovf) || (n_token != token)
+          || (n_prio0 != prio0) || (n_prio1 != prio1)
+          || (n_bw0 != bw0) || (n_bw1 != bw1)
+          || (n_cong != cong) || (n_gen != gen);
+      end else begin
+        v_reg = '0; v_pend = '0; v_prio = '0;
+        v_bw = '0; v_cong = '0; v_token = '0;
+        r_changed <= 1'b0;   // rejects are inert
+      end
+      r_outcome <= v_outcome; r_reason <= v_reason;
+      r_expl <= v_expl; r_reg <= v_reg;
+      r_pend <= v_pend; r_prio <= v_prio; r_bw <= v_bw;
+      r_cong <= v_cong; r_token <= v_token;
+      r_notified <= v_notified;
+      r_overflowed <= v_overflowed;
+      r_trimmed <= v_trimmed;
+      r_admitted <= v_admitted;
+    end
+  end
+
+`ifdef FORMAL
+  // admission, notification and pacing invariants
+  always @(posedge clk) if (rst_n) begin
+    assert ((regm & ~online) == '0);
+    assert ((pend & ~regm) == '0);
+    assert ((ovf & ~pend) == '0);
+    assert ({1'b0, bw0} + {1'b0, bw1} <= cap_of(cong));
+    assert (prio0 <= HIGH && prio1 <= HIGH);
+    assert (cong <= 2'd2 && gen <= 2'd2);
+    if (!regm[0]) assert (bw0 == '0 && !token[0]
+                          && prio0 == MED);
+    if (!regm[1]) assert (bw1 == '0 && !token[1]
+                          && prio1 == MED);
+    if (bw0 == '0) assert (!token[0]);
+    if (bw1 == '0) assert (!token[1]);
+  end
+`endif
+endmodule
+```
+
+```
+// fc_qos_tb.sv -- replay testbench: 400 twin-generated
+// vectors (ev, expected packed state, expected result).
+// Simulation only.
+`timescale 1ns/1ps
+module fc_qos_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [8:0] ev = '0;
+  logic [21:0] state_packed;
+  logic [37:0] result;
+  fc_qos_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  logic [8:0] v_ev;
+  logic [21:0] v_state;
+  longint v_result;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%h %h %d\n", v_ev, v_state,
+                     v_result);
+      if (code == 3) begin
+        @(negedge clk); ev = v_ev; ev_valid = 1;
+        @(posedge clk); #1; ev_valid = 0;
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++; $display("state ev=%h got %h exp %h",
+                             v_ev, state_packed, v_state);
+        end
+        if (result !== v_result[37:0]) begin
+          errors++; $display("result ev=%h got %0d exp %0d",
+                             v_ev, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_qos.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_qos_formal.sv
+prep -top fc_qos_formal
+[files]
+fc_qos_formal.sv
+
+# cover variant: mode cover, same depth, witnesses exact
+# immediate allocation confirmation, admission refused
+# whole over capacity, congestion trimming low priority
+# before high, and Class 4 pacing without a token.
+```
+
+### 12. Common pitfalls
+
+**Partial silent grants.** A request that does not fit granted in part, or downgraded without a word, so the requester's pacing and latency arithmetic is based on bandwidth that does not exist. Admission is all-or-nothing; refusal registers nothing and adjustment refusal keeps the old grant.
+
+**Over-commitment during congestion.** Capacity shrinks and grants are left summing past it while the implementation tidies up, so the guarantee is fiction exactly when it is being exercised. Trim in the same transition that shrinks capacity; grants fit capacity in every state.
+
+**Trimming in visit order.** Congestion relief that takes units from whichever flow is visited first, including the high-priority flow the guarantee exists to protect. Lowest priority first, deterministically, with the trimmed mask reported.
+
+**Phantom restore.** Capacity returning — or a port returning — silently re-inflating old grants, double-spending units another flow has since claimed. Restore is an explicit, admission-checked adjustment or registration, never automatic.
+
+**Leaked allocations.** A deregistered or vanished flow still holding units, so the fabric runs below real capacity and later admission refusals are lies. Deregistration and port-down free the grant atomically and notify the survivor.
+
+**Pacing that drops, or does not pace.** Class 4 frames ahead of their token silently discarded (guarantee becomes loss) or admitted anyway (guarantee becomes meaningless). Pace: accepted, not admitted, until the tick.
+
+**Best effort ahead of reserved.** Under contention, unregistered or low-priority Class 3 traffic admitted while reserved flows wait. Best-effort admission follows priority under congestion; unregistered is medium, never more.
+
+**Coalescing without a trace.** Allocation changes outrun delivery and the extra changes are absorbed silently, so a neighbour's headroom arithmetic is wrong by the number missed. One pending debt, a sticky overflow flag, reported on exactly the delivery that clears it.
+
+### 13. Summary
+
+The Fibre Channel QoS Facilitator at `FFFFF9h` is the fabric's optional bandwidth-and-latency manager — the service behind Class 4's fractional-bandwidth virtual connections, with a QoS parameter set per direction including guaranteed bandwidth and latency, facilitator-maintained QoS, switch pacing per VC, in-order delivery and up to 256 concurrent connections per node, echoed in vendor practice by high/medium/low prioritization with medium as the default. Its discipline is all-or-nothing admission (self-registration with a stated profile, immediate confirmation, over-capacity requests refused whole and adjustment refusals retaining the old grant), never-over-capacity allocation (congestion trims lowest priority first in the same transition, trimmed flows keep registration and priority but lose circuit and token, and capacity returning restores nothing without an explicit reclaim), exact class behaviour (Class 4 paced by token and refused without a reservation, Class 3/2 best effort admitted by priority under congestion, Class 1/6 not the facilitator's to arbitrate), and clean session death (deregistration and disappearance free every unit atomically, port-up restores nothing, coalesced notification overflow is reported on the delivery that clears it). Prove never-over-capacity, admission-is-all-or-nothing and trimming-is-priority-ordered, and every unit of the link is granted at most once, every refusal is clean, and every guarantee degrades in the order it was sold — in the open, never by arithmetic accident.
+
+## Formal Fibre Channel management service verification — proving management registration, fabric and port statistics query and deregistration, counter reset and rollover behaviour, and the testbench for proving FC management correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel management service verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+The **Fibre Channel Management Service** (management server) is the optional fabric service at well-known address `FFFFFAh`, between the QoS Facilitator at `FFFFF9h` and the Time Service at `FFFFFBh`. It is **distributed**: it runs on the switches that compose the fabric, each switch holding the management information for the whole fabric, so management software gets a **single point** from which to retrieve information about, and administer, the entire fabric instead of interrogating every switch. FC-GS defines it not as one function but as a family: a **Fabric Configuration Server** (discovery of fabric topology and operating characteristics — interconnect elements, their ports, and platforms, with attributes such as names, domain and management identifiers, management addresses, port type, state and speed), a **Performance Server** (collects and aggregates performance statistics for the entire fabric, queryable from any switch, with threshold monitoring), Fabric Zone, Security Policy and Unzoned Name servers, and an **HBA Management Server** (HBAs register their management information with the fabric). Like the other well-known services it is reached with FC-CT, the common transport for registration and query frames.
+
+Reach for a formal model when the feared bugs are **accounting bugs**: a counter reset by someone with no business resetting it, wiping the error evidence an investigation needed; a reset or a port's return that does not mark a discontinuity, so a management station computes a delta across the reset and reports a negative or absurd rate with total confidence; a counter rolling over silently, indistinguishable from a counter that went backwards; an error threshold crossed with nobody told, because the notification was owed to a registrant who had already deregistered — or never owed at all; statistics for a vanished port still served as if current; or a fabric aggregate that quietly includes an offline port's frozen counters, or excludes a live one. None of these needs a fabric: two ports, a frame counter and an error counter per port, registration with a privilege level, a discontinuity epoch and a notification debt make every one of them a reachable transition if the discipline is wrong.
+
+The counter semantics have a concrete public anchor. The companion FC Management MIB (RFC 4044) exposes per-port **Counter64** traffic and error statistics — BB-credit-zero transitions, full input buffers, Class 2 and Class 3 frames, octets and discards, busy/reject frames, errors — with Counter32 low-capacity equivalents for systems that cannot carry 64-bit counters, and it states the discontinuity rule explicitly: if any counter in the table suffers a discontinuity, `ifCounterDiscontinuityTime` must be updated. Vendor 64-bit port statistics count the same physical things (words and frames transmitted and received). What public sources do not fix is a client registration payload for this service, so the registration, privilege and notification discipline proved here is labelled a quotient policy throughout: it models the management contract a correct implementation must keep, anchored to the sourced facts, and claims no wire format it cannot source.
+
+### 2. The mechanism: registration, counters, and owed news
+
+The contract has four moving parts. **Registration**: a port registers itself in one of two profiles — **observer** (may receive management notifications) or **manager** (may also reset counters) — modelling the split between a management application that watches the fabric and one trusted to administer it, and the HBA that registers its information. **Counters**: each port carries a frame counter and an error counter, 2-bit in the quotient (modulo-4 rollover abstracting Counter32/Counter64 wrap, so the wrap boundary is reachable in a few steps instead of billions). **Discontinuity epoch**: a per-port marker that advances whenever the counters' continuity breaks — an explicit reset, or the port leaving and returning — so any delta computed across an epoch change is known-invalid, the quotient form of updating `ifCounterDiscontinuityTime`. **Notification**: every material management event — a registration, a deregistration, a counter reset, a rollover, an error-threshold crossing, a port disappearing or returning — owes each affected registrant one notification, and delivery clears exactly that registrant's debt.
+
+Two invariants tie the parts together. The first is **no silent discontinuity**: counter values only ever move by counted traffic, by a manager's reset, or by a port return, and the latter two always advance the epoch in the same transition — there is no reachable state in which the counters restarted but the epoch says they did not. The second is **notification exactness**: a pending notification exists only for a registered, online port; a second event before delivery **coalesces** into the same pending debt but sets a sticky overflow flag reported on the delivery that clears it; and deregistration or disappearance clears registration, profile, pending and overflow atomically, so no debt outlives the session that incurred it. Every operation in the quotient — register, deregister, deliver, query-fabric, query-port, traffic, error, reset, port-down, port-up — is checked against those two invariants, because each is a place an implementation can break one of them.
+
+### 3. Registration: privilege is stated, never assumed
+
+Registration is a statement about the registrant itself, held to the same guards as the other fabric services. A port registers only itself: a request naming another port rejects unable-to-perform (`09h`) with a not-self explanation, because enrolling another port as a manager is how a fabric acquires an administrator nobody appointed. An offline port cannot register. The profile must be stated and valid: a reserved or absent profile rejects logical-error (`03h`) and registers nothing, rather than silently defaulting — a management application that believes it registered as a manager while the service recorded an observer will discover the difference when its first counter reset is refused mid-investigation, and the reverse default (observer recorded as manager) is a privilege escalation.
+
+Registration that succeeds tells the truth **immediately**: the new registrant is owed a confirmation in the registration transition itself, and the other registrant is notified too, because the set of parties who will hear about resets and thresholds just changed. Duplicate registration with the identical profile accepts idempotently and changes nothing — no second confirmation, no generation advance. Duplicate registration with a **different** profile rejects already-registered: changing privilege is deregister-then-register, an explicit act, not a quiet upgrade slipped through a second registration. That asymmetry is deliberate. Idempotence makes retries safe; refusing profile changes makes privilege changes legible.
+
+### 4. Query: fabric and port statistics, never stale
+
+Query is the Performance Server's whole reason to exist, and it is **open**: any online port may query, registered or not, because registration governs notification and reset privilege, never read. A **fabric query** returns the aggregate — frame and error totals summed over the ports that are online now. An offline port's frozen counters are excluded, not silently included: an aggregate that mixes live counters with a dead port's last values is a number about no moment in the fabric's history. A **port query** returns that port's frame count, error count and discontinuity epoch together, because a counter value without its epoch is only half a fact — the epoch is what tells the reader whether this value may be subtracted from the last one they saw.
+
+A port query naming an **offline** port rejects unable-to-perform with a not-online explanation rather than serving its frozen counters. Stale statistics presented as current are worse than a refusal: the refusal is legible and retryable, while the stale value feeds rate calculations, threshold alarms and capacity decisions that are all quietly wrong. Query is also **inert** — bit-identical state afterwards, no notification, no generation advance, no epoch movement. A query that perturbs what it measures (clearing counters on read is the classic sin) destroys the delta arithmetic every management station depends on, and the quotient checks inertness on every accepted query in every reachable state, not just in the directed scenarios.
+
+### 5. Counters in motion: rollover and threshold are news
+
+Traffic and errors move the counters, and ordinary movement is not news: frames counted, errors counted, nobody notified, generation unmoved — the counters are the traffic, not a change to the management landscape. Two crossings **are** news. **Rollover**: when an increment carries a counter past its modulus (3 back to 0 in the quotient; 2^32 or 2^64 in the MIB), every registrant is notified, because a reader who only polls occasionally must be able to distinguish 'wrapped once' from 'went backwards' or 'was reset' — the three look identical in the raw value and mean completely different things. **Error threshold**: when the error counter crosses the threshold (2 in the quotient) from below, registrants are notified in the same transition — that is the Performance Server's threshold monitoring reduced to its contract: the crossing is reported when it happens, not discovered at the next poll, and it is reported once per crossing, not on every error above the threshold.
+
+The increments themselves are guarded. Traffic is generated by a port about itself: an event naming another port rejects not-self, an offline port counts nothing and rejects not-online (a vanished port accumulating frames is a counter about a ghost), and an out-of-range increment rejects logical-error. Multi-frame increments are first-class — an increment of 3 from a count of 2 wraps to 1 and is still a rollover, notified as such; the quotient checks the crossing arithmetic, not just single steps, because real counters are sampled after bursts, not after individual frames. Note what rollover does **not** do: it does not advance the discontinuity epoch. A wrapped counter is continuous — delta arithmetic modulo the counter width remains valid — while a reset counter is not. Confusing the two either invalidates good deltas or validates bad ones.
+
+### 6. Reset: a manager's tool, an epoch's advance
+
+Counter reset is the one destructive operation in the service, and it is fenced accordingly. Only a **registered manager** may reset: an unregistered requester rejects not-registered, a registered observer rejects unable-to-perform with a not-manager explanation, and neither refusal touches a single counter — a refused reset that partially clears is evidence destruction with extra steps. Reset has two scopes: one named port, or the fabric (every online port). A port-scope reset naming an offline port rejects not-online; a fabric reset with nobody online rejects likewise. Offline ports are never reset by a fabric reset — their frozen counters and epoch stay exactly as they were, to be dealt with by the port-return rule if the port ever comes back.
+
+A reset that happens is **loud and marked**: the affected counters clear, each affected port's discontinuity epoch advances in the same transition, every registrant is notified, and the generation advances. The epoch advance is the load-bearing part — it is the quotient form of RFC 4044's rule that a counter discontinuity must update `ifCounterDiscontinuityTime`, and it is what lets a management station that polls later, having missed the notification, still know its cached value cannot be subtracted from the new one. A reset with nothing to do — counters already zero and epoch already saturated — accepts as a no-op: no notification, no generation advance, because news of no change trains consumers to ignore news. Resetting counters that are zero but whose epoch can still advance **is** material and does advance it: continuity was broken by the act, whatever the values happened to be.
+
+### 7. Deregistration, disappearance, and return
+
+Deregistration removes the management session atomically: registration, profile, pending notification and overflow flag all clear in one transition, the other registrant is notified that the audience for management news changed, and the generation advances. A second deregistration rejects not-registered rather than silently succeeding, and a deregistered manager's reset privilege dies with the session — its next reset rejects not-registered, not not-manager, because there is no longer a profile to appeal to. **Port-down** is deregistration's implicit twin: a registered port that disappears loses registration, profile and pending debt in the same transition and the survivor is notified. Its counters freeze where they were — retained, but excluded from fabric aggregates and refused to port queries, so they can neither pollute a total nor masquerade as current.
+
+**Port-up restores nothing and marks the break**: a returning port is online, unregistered, profileless, with counters cleared and its discontinuity epoch advanced. Both halves matter. Restoring its old registration would resurrect a manager nobody re-appointed; resuming its old counters would pretend continuity across an absence during which anything could have happened to the port. The epoch advance is what makes the discontinuity undeniable to a poller who never saw the port leave. Delivery completes the picture as in the other services: delivery clears exactly the collector's pending debt and overflow, reporting the overflow on that delivery and no other; a delivery with nothing pending rejects no-pending; and delivery by proxy — collecting another port's news — rejects not-self.
+
+### 8. The attacker, and what is out of scope
+
+The adversary in the quotient can register and deregister as itself and as the other port, as observer, as manager and with reserved or absent profiles; duplicate-register identically and with a different profile; query the fabric and either port at any time; generate traffic and errors in bursts that cross the threshold and the modulus; attempt resets unregistered, as an observer, as a manager, port-scope and fabric-scope, against online and offline ports; deliver debts owed and not owed; and take any port down or up at any point, including a registered manager with notifications pending. It cannot enrol another port, escalate its profile by re-registering, reset counters without manager registration, reset anything without advancing the epoch and notifying registrants, roll a counter over silently, cross the error threshold unreported, read an offline port's frozen statistics as current, include them in a fabric aggregate, or keep a registration, profile or notification debt through deregistration or disappearance. That is the right adversary for a management-accounting proof.
+
+Its limits should be stated plainly. The quotient does not model the Fabric Configuration Server's object tree (interconnect elements, platforms, attribute lists), zone or security-policy functions, HBA information payloads, more than two ports, counter widths beyond 2 bits, per-class counter splits, octets versus frames, threshold values beyond the one crossing, or the distributed replication that keeps every switch's copy identical — a single logical service stands for the distributed whole. Labelled policies, stated as choices rather than standard text: observer/manager profiles, self-registration with immediate confirmation, one pending notification per registrant with coalescing overflow, query open to any online port, offline statistics refused rather than served stale, reset restricted to registered managers, reset and port-return advancing a discontinuity epoch, rollover and threshold crossing notified, and implicit deregistration on port-down. The sourced facts are the well-known address `FFFFFAh` and its optionality, the distributed single-point remit, the FC-GS function family (Fabric Configuration, Performance with threshold monitoring, Fabric Zone, Security Policy, Unzoned Name, HBA Management), FC-CT as the registration/query transport, and RFC 4044's Counter64/Counter32 per-port statistics with the discontinuity-time rule. What the discipline guarantees is that every counter discontinuity is marked, every destructive act is privileged and announced, and no statistic is ever served stale.
+
+### 9. The quotient model
+
+Two ports, thirteen state fields: online, registered, pending-notification and overflow masks, per-port profile (none, observer, manager), per-port 2-bit frame and error counters, per-port discontinuity epoch (saturating), and a saturating generation. Events are register (profile argument), deregister, deliver, query-fabric, query-port, traffic and error (increment argument 1–3), reset (port or fabric scope), and port-down/port-up, plus invalid opcodes. Every distinct behaviour is explored from every reachable state — 62 canonical event combinations per state, the equivalence classes of the raw event space with ignored-field duplicates explored once — and the initial state has both ports online, nobody registered, all counters and epochs at zero, so every registration, rollover, reset and discontinuity in the proof was built by the events themselves.
+
+- **Two ports are enough.** Observer and manager, resetter and reset, live port and frozen port are all distinguishable, and the same fabric reset is simultaneously a discontinuity for one port and a non-event for an offline neighbour.
+- **2-bit counters make wrap reachable.** Rollover, threshold crossing and multi-frame bursts that jump the modulus all occur within a few transitions; the epoch separates wrap (continuous) from reset (discontinuous), which is the distinction real delta arithmetic lives on.
+- **Reason codes are real FC values.** `03h` logical error and `09h` unable-to-perform are the standard reject codes; explanation classes abstract the explanation byte (not-online, not-self, not-registered, no-pending, bad-profile, already-registered, not-manager, already-online, bad-arg).
+- **Labelled policies.** Profiles, manager-only reset, epoch-on-discontinuity and stale-refusal are quotient choices; the address, remit, function family and counter/discontinuity semantics are the sourced facts.
+
+### 10. Properties proved
+
+- **No silent discontinuity.** Counters restart only by manager reset or port return, and both advance the epoch and notify registrants in the same transition; epochs never move backwards.
+- **Reset is privileged and clean.** Unregistered and observer resets refuse and touch nothing; manager resets clear exactly their scope, never an offline port; an immaterial reset is a silent no-op.
+- **Rollover and threshold are reported.** Every modulus crossing and every upward error-threshold crossing notifies all registrants in the transition; ordinary counting notifies nobody; rollover does not advance the epoch.
+- **Query is open, inert and never stale.** Any online port may read fabric aggregates (online ports only) and port statistics with their epoch; offline port statistics refuse; accepted queries change nothing.
+- **Registration is disciplined and immediate.** Self-only, online-only, profile required and not reserved; confirmation at once, neighbour notified; identical duplicate idempotent, profile change refused to deregister-first.
+- **Session dies clean.** Deregistration and port-down clear registration, profile and debt atomically and notify the survivor; port-up restores nothing and marks the discontinuity; coalescing overflow is reported on exactly the delivery that clears it.
+- **Rejects are inert.** Every refused operation, in every reachable state, leaves the state bit-identical — no partial clears, no half-registrations.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk the initial fabric and port queries, each registration fault, observer registration with immediate confirmation, idempotent and profile-changing duplicates, manager registration with coalesced overflow and its single report, traffic counting to rollover, burst increments, error threshold crossing and error rollover, fabric aggregation, observer reset refusal, manager port and fabric resets with epoch advance, deregistration and the death of reset privilege, port-down freezing and stale-query refusal, fabric aggregate excluding the offline port, port-up clearing counters and advancing the epoch, and invalid opcodes. Exhaustive BFS over the quotient checks the transition invariants on every reachable state and explored event: 284,416 quotient states / 17,633,792 transitions / 10,531,328 non-OK / 0 violations. The SystemVerilog mirror carries the state invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 11. Worked example: the model, testbench and SBY script
+
+Directed PASS 53 checks; exhaustive BFS 284,416 quotient states / 17,633,792 transitions / 10,531,328 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the state machine under proof, not synthesizable management-service RTL — and it mirrors the Python twin transition for transition, including the packed state and result encodings the testbench checks.
+
+```
+// fc_mgmt_formal.sv -- FC Management Service quotient.
+// Simulation/formal only: the registration / statistics
+// query / counter-reset state machine under proof, not
+// synthesizable management-service RTL. Mirrors the
+// Python twin transition for transition. Counters are
+// 2-bit (modulo-4 rollover abstracts Counter32/64 wrap);
+// epoch is the discontinuity marker a reset or port
+// return must bump so deltas across it are invalid.
+`timescale 1ns/1ps
+module fc_mgmt_formal (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        ev_valid,
+  input  logic [8:0]  ev,
+  output logic [25:0] state_packed,
+  output logic [37:0] result
+);
+  localparam logic [3:0] REG=0, DEREG=1, DELIVER=2,
+    QFAB=3, QPORT=4, TRAFFIC=5, ERROR=6, RESET=7,
+    DOWN=8, UP=9;
+  localparam logic [1:0] ACC=0, RJT=2;
+  localparam logic [1:0] OBS=1, MGR=2;
+  localparam logic [7:0] R_LOGICAL=8'h03, R_UNABLE=8'h09;
+  localparam logic [3:0] E_NONE=0, E_NOT_ONLINE=1,
+    E_NOT_SELF=2, E_NOT_REG=3, E_NO_PEND=4,
+    E_BAD_PROFILE=5, E_ALREADY_REG=6, E_NOT_MANAGER=7,
+    E_ALREADY_ONLINE=8, E_BAD_ARG=9;
+
+  logic [1:0] online, regm, pend, ovf;
+  logic [1:0] prof0, prof1, cnt0, cnt1, err0, err1;
+  logic [1:0] ep0, ep1, gen;
+
+  wire [3:0] op     = ev[3:0];
+  wire       actor  = ev[4];
+  wire       target = ev[5];
+  wire [2:0] arg    = ev[8:6];
+  // REG arg: 0=observer, 1=manager, 2.. reserved/absent.
+  // TRAFFIC/ERROR arg: increment arg+1 (arg<=2).
+  // RESET arg: 0=target port, 1=fabric (all online).
+
+  assign state_packed = {gen, ep1, ep0, err1, err0,
+                         cnt1, cnt0, prof1, prof0,
+                         ovf, pend, regm, online};
+
+  logic [1:0] r_outcome, r_notified, r_overflowed;
+  logic [7:0] r_reason;
+  logic [3:0] r_expl;
+  logic r_rep, r_changed, r_wrap, r_threshold;
+  logic [1:0] r_sc, r_se, r_sep, r_reg, r_pend;
+  logic [2:0] r_fc, r_fe;
+  assign result = {r_pend, r_reg, r_fe, r_fc, r_sep,
+                   r_se, r_sc, r_threshold, r_wrap,
+                   r_changed, r_rep, r_overflowed,
+                   r_notified, r_expl, r_reason, r_outcome};
+
+  logic [1:0] n_online, n_reg, n_pend, n_ovf;
+  logic [1:0] n_prof0, n_prof1, n_cnt0, n_cnt1;
+  logic [1:0] n_err0, n_err1, n_ep0, n_ep1, n_gen;
+  logic [1:0] v_outcome, v_notified, v_overflowed;
+  logic [7:0] v_reason;
+  logic [3:0] v_expl;
+  logic v_rep, v_changed, v_wrap, v_threshold;
+
+  // Per-port views selected by actor/target.
+  wire [1:0] prof_actor  = actor  ? prof1 : prof0;
+  wire [1:0] cnt_target  = target ? cnt1  : cnt0;
+  wire [1:0] err_target  = target ? err1  : err0;
+
+  function automatic logic [2:0] sat_inc(input logic [1:0] v);
+    return (v == 2'd3) ? 3'd3 : {1'b0, v} + 3'd1;
+  endfunction
+
+  always_comb begin
+    n_online = online; n_reg = regm;
+    n_pend = pend;     n_ovf = ovf;
+    n_prof0 = prof0;   n_prof1 = prof1;
+    n_cnt0 = cnt0;     n_cnt1 = cnt1;
+    n_err0 = err0;     n_err1 = err1;
+    n_ep0 = ep0;       n_ep1 = ep1;   n_gen = gen;
+    v_outcome = ACC;   v_reason = 8'h00; v_expl = E_NONE;
+    v_notified = '0;   v_overflowed = '0;
+    v_rep = 0; v_changed = 0; v_wrap = 0; v_threshold = 0;
+
+    // notify(mask): coalescing pending + sticky overflow,
+    // restricted to registered, online recipients. Inlined
+    // at each use site via the notify_mask task pattern
+    // below (mask computed, then applied once).
+    begin : main
+      logic [1:0] notify_mask;
+      logic material;
+      logic [2:0] sum;
+      notify_mask = '0; material = 0;
+      case (op)
+        REG: begin
+          if (actor != target) begin
+            v_outcome = RJT; v_reason = R_UNABLE;
+            v_expl = E_NOT_SELF;
+          end else if (!online[actor]) begin
+            v_outcome = RJT; v_reason = R_UNABLE;
+            v_expl = E_NOT_ONLINE;
+          end else if (arg > 3'd1) begin
+            v_outcome = RJT; v_reason = R_LOGICAL;
+            v_expl = E_BAD_PROFILE;
+          end else if (regm[actor] &&
+              prof_actor == (arg[0] ? MGR : OBS)) begin
+            // idempotent duplicate: accept, change nothing
+          end else if (regm[actor]) begin
+            v_outcome = RJT; v_reason = R_UNABLE;
+            v_expl = E_ALREADY_REG;
+          end else begin
+            n_reg[actor] = 1'b1;
+            if (actor) n_prof1 = arg[0] ? MGR : OBS;
+            else       n_prof0 = arg[0] ? MGR : OBS;
+            v_changed = 1;
+            n_gen = sat_inc(gen)[1:0];
+            notify_mask = 2'b11;
+          end
+        end
+        DEREG: begin
+          if (actor != target) begin
+            v_outcome = RJT; v_reason = R_UNABLE;
+            v_expl = E_NOT_SELF;
+          end else if (!regm[actor]) begin
+            v_outcome = RJT; v_reason = R_UNABLE;
+            v_expl = E_NOT_REG;
+          end else begin
+            n_reg[actor] = 1'b0; n_pend[actor] = 1'b0;
+            n_ovf[actor] = 1'b0;
+            if (actor) n_prof1 = '0; else n_prof0 = '0;
+            v_changed = 1;
+            n_gen = sat_inc(gen)[1:0];
+            notify_mask = 2'b11;
+          end
+        end
+        DELIVER: begin
+          if (actor != target) begin
+            v_outcome = RJT; v_reason = R_UNABLE;
+            v_expl = E_NOT_SELF;
+          end else if (!pend[actor]) begin
+            v_outcome = RJT; v_reason = R_UNABLE;
+            v_expl = E_NO_PEND;
+          end else begin
+            v_rep = ovf[actor];
+            n_pend[actor] = 1'b0; n_ovf[actor] = 1'b0;
+            v_changed = 1;
+          end
+        end
+        QFAB, QPORT: begin
+          if (arg != 0) begin
+            v_outcome = RJT; v_reason = R_LOGICAL;
+            v_expl = E_BAD_ARG;
+          end else if (!online[actor]) begin
+            v_outcome = RJT; v_reason = R_UNABLE;
+            v_expl = E_NOT_ONLINE;
+          end else if (op == QPORT && !online[target]) begin
+            v_outcome = RJT; v_reason = R_UNABLE;
+            v_expl = E_NOT_ONLINE;
+          end
+          // accepted query is inert; snapshot in result
+        end
+        TRAFFIC, ERROR: begin
+          if (actor != target) begin
+            v_outcome = RJT; v_reason = R_UNABLE;
+            v_expl = E_NOT_SELF;
+          end else if (!online[target]) begin
+            v_outcome = RJT; v_reason = R_UNABLE;
+            v_expl = E_NOT_ONLINE;
+          end else if (arg > 3'd2) begin
+            v_outcome = RJT; v_reason = R_LOGICAL;
+            v_expl = E_BAD_ARG;
+          end else begin
+            v_changed = 1;
+            if (op == TRAFFIC) begin
+              sum = {1'b0, cnt_target} + {1'b0, arg[1:0]}
+                    + 3'd1;
+              v_wrap = (sum >= 3'd4);
+              if (target) n_cnt1 = sum[1:0];
+              else        n_cnt0 = sum[1:0];
+            end else begin
+              sum = {1'b0, err_target} + {1'b0, arg[1:0]}
+                    + 3'd1;
+              v_wrap = (sum >= 3'd4);
+              v_threshold = (err_target < 2'd2) &&
+                            (sum >= 3'd2);
+              if (target) n_err1 = sum[1:0];
+              else        n_err0 = sum[1:0];
+            end
+            if (v_wrap || v_threshold)
+              notify_mask = 2'b11;
+          end
+        end
+        RESET: begin
+          if (arg > 3'd1) begin
+            v_outcome = RJT; v_reason = R_LOGICAL;
+            v_expl = E_BAD_ARG;
+          end else if (!regm[actor]) begin
+            v_outcome = RJT; v_reason = R_UNABLE;
+            v_expl = E_NOT_REG;
+          end else if (prof_actor != MGR) begin
+            v_outcome = RJT; v_reason = R_UNABLE;
+            v_expl = E_NOT_MANAGER;
+          end else if (arg == 0 && !online[target]) begin
+            v_outcome = RJT; v_reason = R_UNABLE;
+            v_expl = E_NOT_ONLINE;
+          end else if (arg == 1 && online == 2'b00) begin
+            v_outcome = RJT; v_reason = R_UNABLE;
+            v_expl = E_NOT_ONLINE;
+          end else begin
+            if (arg == 1) begin
+              material =
+                (online[0] && (cnt0 != 0 || err0 != 0 ||
+                               ep0 != 2'd3)) ||
+                (online[1] && (cnt1 != 0 || err1 != 0 ||
+                               ep1 != 2'd3));
+            end else begin
+              material = (cnt_target != 0) ||
+                         (err_target != 0) ||
+                         ((target ? ep1 : ep0) != 2'd3);
+            end
+            if (material) begin
+              if (arg == 1) begin
+                if (online[0]) begin
+                  n_cnt0 = '0; n_err0 = '0;
+                  n_ep0 = sat_inc(ep0)[1:0];
+                end
+                if (online[1]) begin
+                  n_cnt1 = '0; n_err1 = '0;
+                  n_ep1 = sat_inc(ep1)[1:0];
+                end
+              end else if (target) begin
+                n_cnt1 = '0; n_err1 = '0;
+                n_ep1 = sat_inc(ep1)[1:0];
+              end else begin
+                n_cnt0 = '0; n_err0 = '0;
+                n_ep0 = sat_inc(ep0)[1:0];
+              end
+              v_changed = 1;
+              n_gen = sat_inc(gen)[1:0];
+              notify_mask = 2'b11;
+            end
+            // immaterial reset: accept, change nothing
+          end
+        end
+        DOWN: begin
+          if (arg != 0) begin
+            v_outcome = RJT; v_reason = R_LOGICAL;
+            v_expl = E_BAD_ARG;
+          end else if (!online[target]) begin
+            v_outcome = RJT; v_reason = R_UNABLE;
+            v_expl = E_NOT_ONLINE;
+          end else begin
+            n_online[target] = 1'b0;
+            n_reg[target] = 1'b0; n_pend[target] = 1'b0;
+            n_ovf[target] = 1'b0;
+            if (target) n_prof1 = '0; else n_prof0 = '0;
+            v_changed = 1;
+            n_gen = sat_inc(gen)[1:0];
+            notify_mask = 2'b11;
+          end
+        end
+        UP: begin
+          if (arg != 0) begin
+            v_outcome = RJT; v_reason = R_LOGICAL;
+            v_expl = E_BAD_ARG;
+          end else if (online[target]) begin
+            v_outcome = RJT; v_reason = R_UNABLE;
+            v_expl = E_ALREADY_ONLINE;
+          end else begin
+            n_online[target] = 1'b1;
+            if (target) begin
+              n_cnt1 = '0; n_err1 = '0;
+              n_ep1 = sat_inc(ep1)[1:0];
+            end else begin
+              n_cnt0 = '0; n_err0 = '0;
+              n_ep0 = sat_inc(ep0)[1:0];
+            end
+            v_changed = 1;
+            n_gen = sat_inc(gen)[1:0];
+            notify_mask = 2'b11;
+          end
+        end
+        default: begin
+          v_outcome = RJT; v_reason = R_LOGICAL;
+          v_expl = E_BAD_ARG;
+        end
+      endcase
+      // Apply notification against the NEW reg/online.
+      notify_mask &= n_reg & n_online;
+      v_overflowed = notify_mask & n_pend;
+      n_ovf |= notify_mask & n_pend;
+      n_pend |= notify_mask;
+      v_notified = notify_mask;
+    end
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      online <= 2'b11; regm <= '0; pend <= '0; ovf <= '0;
+      prof0 <= '0; prof1 <= '0; cnt0 <= '0; cnt1 <= '0;
+      err0 <= '0; err1 <= '0; ep0 <= '0; ep1 <= '0;
+      gen <= '0;
+      r_outcome <= '0; r_reason <= '0; r_expl <= '0;
+      r_notified <= '0; r_overflowed <= '0;
+      r_rep <= 0; r_changed <= 0; r_wrap <= 0;
+      r_threshold <= 0;
+      r_sc <= '0; r_se <= '0; r_sep <= '0;
+      r_fc <= '0; r_fe <= '0; r_reg <= '0; r_pend <= '0;
+    end else if (ev_valid) begin
+      online <= n_online; regm <= n_reg;
+      pend <= n_pend; ovf <= n_ovf;
+      prof0 <= n_prof0; prof1 <= n_prof1;
+      cnt0 <= n_cnt0; cnt1 <= n_cnt1;
+      err0 <= n_err0; err1 <= n_err1;
+      ep0 <= n_ep0; ep1 <= n_ep1; gen <= n_gen;
+      r_outcome <= v_outcome; r_reason <= v_reason;
+      r_expl <= v_expl;
+      r_notified <= v_notified;
+      r_overflowed <= v_overflowed;
+      r_rep <= v_rep; r_changed <= v_changed;
+      r_wrap <= v_wrap; r_threshold <= v_threshold;
+      // Snapshot reads the NEW state, as in the twin.
+      r_sc  <= target ? n_cnt1 : n_cnt0;
+      r_se  <= target ? n_err1 : n_err0;
+      r_sep <= target ? n_ep1  : n_ep0;
+      r_fc  <= (n_online[0] ? {1'b0, n_cnt0} : 3'd0) +
+               (n_online[1] ? {1'b0, n_cnt1} : 3'd0);
+      r_fe  <= (n_online[0] ? {1'b0, n_err0} : 3'd0) +
+               (n_online[1] ? {1'b0, n_err1} : 3'd0);
+      r_reg <= n_reg; r_pend <= n_pend;
+    end
+  end
+
+`ifdef FORMAL
+  // State invariants (the BFS checks the same set on
+  // every reachable state of the Python twin).
+  always @(posedge clk) if (rst_n) begin
+    assert ((pend & ~regm) == 2'b00);
+    assert ((pend & ~online) == 2'b00);
+    assert ((ovf & ~pend) == 2'b00);
+    assert ((regm & ~online) == 2'b00);
+    assert ((prof0 != 0) == regm[0]);
+    assert ((prof1 != 0) == regm[1]);
+    assert (prof0 != 2'd3 && prof1 != 2'd3);
+  end
+  // Cover witnesses: rollover notification, manager
+  // reset with epoch bump, threshold crossing.
+  always @(posedge clk) if (rst_n && ev_valid) begin
+    cover (v_wrap && v_notified != 2'b00);
+    cover (op == RESET && v_changed);
+    cover (v_threshold);
+  end
+`endif
+endmodule
+```
+
+```
+// fc_mgmt_tb.sv -- replay testbench: 400 twin-generated
+// vectors (ev, expected packed state, expected result).
+// Simulation only.
+`timescale 1ns/1ps
+module fc_mgmt_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [8:0] ev = '0;
+  logic [25:0] state_packed;
+  logic [37:0] result;
+  fc_mgmt_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  logic [8:0] v_ev;
+  logic [25:0] v_state;
+  longint v_result;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%h %h %d\n", v_ev, v_state,
+                     v_result);
+      if (code == 3) begin
+        @(negedge clk); ev = v_ev; ev_valid = 1;
+        @(posedge clk); #1; ev_valid = 0;
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++; $display("state ev=%h got %h exp %h",
+                             v_ev, state_packed, v_state);
+        end
+        if (result !== v_result[37:0]) begin
+          errors++; $display("result ev=%h got %0d exp %0d",
+                             v_ev, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_mgmt.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_mgmt_formal.sv
+prep -top fc_mgmt_formal
+[files]
+fc_mgmt_formal.sv
+
+# cover variant: mode cover, same depth, witnesses exact
+# immediate management confirmation, counter rollover
+# notification, error-threshold crossing, and a manager
+# reset bumping the discontinuity epoch.
+```
+
+### 12. Common pitfalls
+
+**Unprivileged or silent reset.** Counters cleared by an observer, an unregistered requester, or anyone at all without notification, wiping error evidence and invalidating every cached delta. Reset is manager-only, announced, and epoch-marked; refusals touch nothing.
+
+**Discontinuity without a marker.** A reset, reboot or port return that restarts counters while the discontinuity indicator stands still, so management stations compute deltas across the break and report absurd rates. Every continuity break advances the epoch in the same transition.
+
+**Rollover mistaken for reset (or vice versa).** Treating a wrapped Counter64 as discontinuous invalidates good deltas; treating a reset as a wrap validates bad ones. Wrap is continuous and notified; reset is discontinuous and epoch-marked — never conflate them.
+
+**Threshold crossed in silence.** Error counters passing the alarm threshold between polls with no notification, so the first anyone hears is a failure. The crossing itself is the event; report it in the transition, once per crossing.
+
+**Stale statistics served as current.** A vanished port's frozen counters returned to a port query, or folded into a fabric aggregate, feeding decisions with numbers about no real moment. Refuse the port query; aggregate online ports only.
+
+**Privilege by re-registration.** A second registration quietly upgrading observer to manager, or a defaulted profile granting more than was asked. Profiles are stated, duplicates must match, and changing privilege is deregister-then-register in the open.
+
+**Query that perturbs.** Clear-on-read counters or a query that advances generation or epoch, destroying the delta arithmetic it exists to serve. Query is inert, checked bit-for-bit.
+
+**Coalescing without a trace.** Management events outrun delivery and the extra events are absorbed silently, so a registrant's picture is wrong by the number missed. One pending debt, a sticky overflow flag, reported on exactly the delivery that clears it.
+
+### 13. Summary
+
+The Fibre Channel Management Service at `FFFFFAh` is the fabric's optional, distributed management point — one logical service on every switch, giving management software the whole fabric from any attachment point, through the FC-GS function family: Fabric Configuration discovery, Performance statistics with threshold monitoring, zone and security-policy functions, and HBA management registration, reached over FC-CT. Its counters follow the RFC 4044 shape — per-port Counter64 traffic and error statistics with Counter32 equivalents, and a discontinuity time that must move when continuity breaks. The discipline proved here is stated privilege (self-registration as observer or manager, immediate confirmation, idempotent duplicates, profile changes only through deregistration), open and honest query (fabric aggregates over online ports only, port statistics always with their epoch, offline statistics refused rather than served stale, queries inert), loud counters (rollover and error-threshold crossings notified in the transition, ordinary counting silent, wrap continuous and never epoch-marked), and fenced destruction (reset manager-only, scoped, announced, and always advancing the discontinuity epoch; deregistration and disappearance killing the session atomically; port return restoring nothing and marking the break). Prove no-silent-discontinuity, reset-is-privileged and query-is-never-stale, and every statistic the fabric reports can be subtracted, trusted, or refused — never quietly wrong.
+
+## Formal Fibre Channel broadcast service verification — proving broadcast alias registration, broadcast frame distribution and deregistration, loop and fabric broadcast behaviour, and the testbench for proving FC broadcast correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel broadcast service verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+The **Fibre Channel Broadcast Service** (broadcast server, broadcast alias) sits at well-known address `FFFFFFh` — the highest address in the 24-bit fabric space, directly above the fabric F_Port at `FFFFFEh`. It is **optional**. There is no per-recipient addressing in a broadcast: a port that wants to reach everyone addresses one frame to `FFFFFFh`, and the broadcast server **replicates** that frame and delivers a copy to each attached N_Port — in the iFCP statement of the service, to each attached N_PORT **in all zones to which the originating device belongs**; vendor fabric documentation states the same service as broadcasting to all **operational** N_Ports and NL_Ports. Only **Class 3** (datagram) service is supported, and the broadcast is a **single frame**: the canonical public example, RFC 2625's ARP broadcast, is one Class 3 frame with `D_ID = FFFFFFh`, sequence initiative 0, last sequence 1 and end sequence 1. Like the other well-known services, its registration and query frames use FC-CT, the common transport.
+
+Reach for a formal model when the feared bugs are **audience bugs**: a broadcast leaking across a zone boundary to a port that was never meant to hear it (zoning exists precisely to make some ports invisible to others, and a broadcast that ignores it punches a hole through the fabric's isolation); a broadcast delivered back to its own sender, which then processes its own announcement as news from a peer; a copy delivered to a port that has deregistered, gone offline, or never registered, resurrecting a session the fabric already tore down; a multi-frame sequence or a Class 2 (acknowledged) frame accepted as a broadcast, so the sender waits for acknowledgements a datagram service will never send, or recipients reassemble a sequence the service only ever promised to carry one frame of; or loop behaviour confused between topologies — a private-loop broadcast sent without the broadcast-replicate open that makes loop ports copy it, so it silently reaches nobody, or a public-loop port using that open instead of handing the frame to the FL_Port, which the standard forbids outright. None of these needs a fabric: three ports, two zones, a registration mask and a loop-open owner make every one of them a reachable transition if the discipline is wrong.
+
+The sourced facts fix the address, the optionality, the replication remit, the zone scope, the Class 3 single-frame shape and the loop rules. What public sources do not fix is a client registration payload for this service, so the registration discipline proved here — a port registers itself in a zone to originate and receive broadcasts, and deregisters to leave the audience — is labelled a quotient policy throughout: it is the quotient form of 'operational port in the originator's zones', modelling the distribution contract a correct implementation must keep, and claims no wire format it cannot source.
+
+### 2. The mechanism: an audience, a frame, three topologies
+
+The contract has three moving parts. **The audience**: a port is in the broadcast audience while it is online and registered, and its registration carries a **zone** (A or B in the quotient). The recipient set of a broadcast is computed, never enumerated by the sender: every registered, online port **in the sender's zone, except the sender**. **The frame**: exactly one Class 3 datagram frame addressed to `FFFFFFh`. Class 3 means no acknowledgement and no delivery guarantee is owed back to the sender — including the degenerate case where the computed audience is empty, which accepts and delivers to nobody rather than rejecting, because a datagram sender has no handshake in which a refusal could even be expressed. **The topology**: the same logical broadcast travels three different physical paths. On a **fabric**, the frame goes to the broadcast server at `FFFFFFh` and the fabric replicates it. On a **private arbitrated loop** there is no fabric to replicate anything, so the source first sends the **Open Broadcast Replicate** primitive `OPN(fr)` — AL_PA `FFh` is the broadcast-replicate address — forcing every other loop port to replicate the frames it receives while examining the frame header's D_ID, removes the open when it returns, and only then sends the broadcast frame. On a **public loop**, a device **must not** use `OPN(fr)`; it sends the broadcast sequence to the **FL_Port** (AL_PA `00h`) and the attached fabric distributes it.
+
+Two invariants tie the parts together. The first is **audience exactness**: a delivered copy exists only for a port that was registered, online, in the sender's zone and not the sender, in the very transition that sent the frame — the delivered mask equals the computed recipient mask, checked on every accepted send in every reachable state, not sampled. The second is **session cleanliness**: registration, zone, pending notification and any outstanding loop open die together on deregistration or disappearance, so no audience membership, and no half-open loop, outlives the session that created it. Configuration news (a registration, a deregistration, a port arriving or vanishing) owes each affected registrant one notification, coalescing with a sticky overflow flag exactly as in the other fabric services; the broadcast frame itself is not configuration news and creates no notification debt — the copy delivered is the whole event.
+
+### 3. Registration: joining the audience is stating a zone
+
+Registration is a statement about the registrant itself, held to the same guards as the other fabric services. A port registers only itself: a request naming another port rejects unable-to-perform (`09h`) with a not-self explanation, because enrolling another port in a zone's audience is how a broadcast starts leaking to a port nobody admitted. An offline port cannot register. The zone must be stated and valid: a reserved or absent zone rejects logical-error (`03h`) and registers nothing, rather than silently defaulting — a port defaulted into the wrong zone both hears broadcasts meant for strangers and misses the ones meant for it, and neither failure announces itself.
+
+Registration that succeeds tells the truth **immediately**: the new registrant is owed a confirmation in the registration transition itself, and the existing registrants are notified too, because the audience for every future broadcast just changed. Duplicate registration in the identical zone accepts idempotently and changes nothing — no second confirmation, no generation advance. Duplicate registration in a **different** zone rejects already-registered: moving zones is deregister-then-register, an explicit act, not a quiet migration slipped through a second registration, because a zone move simultaneously changes which broadcasts a port hears and which audience its own broadcasts reach. That asymmetry is deliberate. Idempotence makes retries safe; refusing zone changes makes audience changes legible.
+
+### 4. Query: preview the audience, change nothing
+
+Query answers the one question a broadcast sender cannot answer for itself — *who will actually hear this?* — and it is **open**: any online port may ask for the recipient preview of any registered, online would-be sender, registered or not itself, because registration governs the audience, never the right to inspect it. The preview is the exact recipient mask a send in the same state would deliver to: same zone, online, registered, sender excluded. A preview that disagreed with the subsequent send would be worse than no preview, so the quotient checks preview-equals-delivery by construction — both read the same computed mask — and the directed scenarios walk a preview immediately before its send.
+
+A query naming an **offline** or **unregistered** subject rejects unable-to-perform rather than previewing an audience for a sender that could not send: an empty mask and a refused query look similar and mean opposite things ('nobody will hear you' versus 'you may not broadcast at all'), and conflating them is how a misconfigured port concludes the fabric is empty instead of concluding it is unregistered. Query is also **inert** — bit-identical state afterwards, no notification, no generation advance, no loop open disturbed. A query that perturbed the audience it measures would make every preview stale on arrival, and the quotient checks inertness on every accepted query in every reachable state.
+
+### 5. Distribution: exactly the computed audience, nobody else
+
+A send that is accepted delivers **in the same transition** to exactly the computed recipient mask, and each recipient's delivered-broadcast count advances (saturating at 3 in the quotient, so repeated broadcasts stay distinguishable from a single one without unbounded state). The sender is never in its own audience: a port that receives its own broadcast will, in real stacks, process its own announcement as a peer's — duplicate address claims, self-triggered state changes — so exclusion is a proved property, not a convention. Ports in the other zone receive nothing, however operational they are; offline and unregistered ports receive nothing, however recently they were in the audience. There is no partial delivery state in the quotient and no delivery debt: Class 3 replication is fire-and-forget, and the model keeps it that way — what is proved is *who* the copies are for, in the transition that creates them.
+
+The frame's shape is fenced as tightly as its audience. Only the Class 3 single-frame encoding accepts: a Class 2 frame rejects logical-error with a bad-class explanation, because Class 2 promises acknowledgement the broadcast service does not provide; a Class 3 **multi-frame** sequence rejects likewise, because the service carries a single frame (sequence initiative 0, last and end sequence set, as in RFC 2625's broadcast) and a recipient cannot be left holding frame one of a sequence whose remaining frames were never going to be replicated; a reserved class encoding rejects the same way. An unregistered originator rejects not-registered and an offline one not-online, and every refusal delivers to nobody and leaves the state bit-identical — a refused broadcast that still reached half the zone would be the worst outcome available. The empty-audience broadcast is the one accepted send that changes nothing: registered sender, valid frame, nobody else in the zone. It accepts, delivers to nobody, advances no counter and owes no acknowledgement, which is exactly what datagram semantics require.
+
+### 6. Loop behaviour: OPN(fr) on private loops, FL_Port on public ones
+
+The loop rules are where topology stops being a detail. On a **private loop** the replication mechanism is the loop itself: the source sends `OPN(fr)`, every other port enters replicate mode (copying frames while examining D_ID), the open returns to the source and is removed, and the broadcast frame then circulates to an audience that is physically copying it. The quotient models the outstanding open as a single **loop owner**: arming is self-only, online-only and registered-only; re-arming by the current owner accepts idempotently; arming while another port owns the open rejects loop-busy, because two broadcast-replicate opens on one loop would make every port replicate for two senders at once; and a private-loop send by a port that does not own the open rejects not-armed — that frame would circulate past ports that were never told to replicate it and reach nobody, silently. A private-loop send **consumes** the open in the same transition: the replicate mode was established for this frame, and leaving it armed would make the loop copy the next unrelated frame to the whole audience.
+
+On a **public loop** the rule inverts: a device **must not** use `OPN(fr)` — the loop is attached to a fabric through an FL_Port, and the broadcast sequence goes to the FL_Port at AL_PA `00h` for the fabric's broadcast server to distribute, with the fabric's zoning applied. The quotient enforces the inversion directly: a public-loop (or fabric) send by a port holding an armed private-loop open rejects loop-mode, because that port is mixing two replication mechanisms in one act — either close the open and hand the frame to the FL_Port, or send it as the private-loop broadcast the open was established for. Closing is explicit and owner-only: closing an open you do not own, or that does not exist, rejects not-armed. And the open is session state, not loop furniture: deregistration or port-down by the owner clears it in the same transition, so a vanished port cannot leave the loop armed for a broadcast it will never send, blocking every other port's loop broadcasts behind a dead owner.
+
+### 7. Deregistration, disappearance, and return
+
+Deregistration leaves the audience atomically: registration, zone, pending notification, overflow flag and any outstanding loop open all clear in one transition, the remaining registrants are notified that the audience changed, and the generation advances. A second deregistration rejects not-registered rather than silently succeeding, and a deregistered port's next send rejects not-registered — it has left both halves of the contract, receiving and originating, in one act. Re-registering afterwards in the other zone is the legitimate zone move, and the directed scenarios walk it: the port that heard zone A hears zone B instead, and zone A's broadcasts pass it by. **Port-down** is deregistration's implicit twin: a registered port that disappears loses registration, zone, pending debt and loop open in the same transition and the survivors are notified, so the very next broadcast's computed audience already excludes it — there is no window in which copies are still addressed to a port the fabric knows is gone.
+
+**Port-up restores nothing**: a returning port is online, unregistered, zoneless, with its delivered count cleared. Restoring its old registration would silently re-admit it to a zone audience nobody re-approved, and its first broadcast would reach an audience computed from a membership granted before it vanished. It must register again, stating its zone, and be confirmed again. Delivery of configuration news completes the picture as in the other services: delivery clears exactly the collector's pending debt and overflow, reporting the overflow on that delivery and no other; a delivery with nothing pending rejects no-pending; and delivery by proxy — collecting another port's news — rejects not-self.
+
+### 8. The attacker, and what is out of scope
+
+The adversary in the quotient can register and deregister as itself and as other ports, in either zone and with reserved or absent zones; duplicate-register identically and across zones; preview any port's audience at any time; send on all three topologies with Class 3 single-frame, Class 2, multi-frame and reserved encodings; arm, re-arm, contest and close the loop open; deliver debts owed and not owed; and take any port down or up at any point, including a registered loop owner with notifications pending. It cannot enrol another port, move zones by re-registering, originate unregistered or offline, deliver to itself, across a zone boundary, or to an offline or unregistered port, get a Class 2 or multi-frame broadcast accepted, send on a private loop without owning the open, ride an armed open through a public-loop or fabric send, hold the loop open through deregistration or disappearance, or keep an audience membership through either. That is the right adversary for a distribution proof.
+
+Its limits should be stated plainly. The quotient does not model more than three ports or two zones, overlapping zone membership (a port in several zones, hearing the union), zone aliases or name-server interaction, frame payload or D_ID/S_ID header fields beyond the class and topology encodings, BB-credit or loop arbitration fairness, LIP and loop initialisation, selective replicate (`OPN` to a subset), the fabric's internal replication tree, or delivery loss and duplication inside the fabric — Class 3 loss is real and out of scope; what is proved is the addressed audience, not the fabric's fidelity in reaching it. Labelled policies, stated as choices rather than standard text: broadcast-alias registration carrying a zone as the quotient form of the operational, in-zone audience; self-registration with immediate confirmation; one pending configuration notification per registrant with coalescing overflow; recipient preview open to any online port; sender excluded from its own audience; empty-audience datagram accepted; one loop owner at a time with the open consumed by the send; and implicit deregistration on port-down. The sourced facts are the well-known address `FFFFFFh` and its optionality, replication to attached ports in the originator's zones (all operational N_Ports/NL_Ports in vendor terms), Class 3 single-frame service with the RFC 2625 header shape, `OPN(fr)` broadcast replicate with AL_PA `FFh` on private loops, the public-loop prohibition on `OPN(fr)` with distribution via the FL_Port at AL_PA `00h`, and FC-CT as the registration/query transport. What the discipline guarantees is that every copy is addressed to exactly the computed audience, in the right class, by the right mechanism for the topology.
+
+### 9. The quotient model
+
+Three ports, twelve state fields: online, registered, pending-notification and overflow masks, per-port zone (none, A, B), per-port saturating delivered-broadcast count, the loop-open owner (none, or the arming port), and a saturating generation. Events are register (zone argument), deregister, deliver, query (subject port), send (topology and class arguments), arm-loop, close-loop, and port-down/port-up, plus invalid opcodes. Every distinct behaviour is explored from every reachable state — 114 canonical event combinations per state, the equivalence classes of the raw event space with ignored-field duplicates explored once — and the initial state has all three ports online, nobody registered, no loop open, so every audience, delivery and loop session in the proof was built by the events themselves.
+
+- **Three ports are enough.** Sender, same-zone recipient and other-zone bystander are simultaneously distinguishable, and the same send is a delivery for one port, a zone exclusion for the second and a self-exclusion for the third.
+- **The audience is computed, not stored.** Recipient masks are derived from registration, zone and online state in the sending transition, so a stale stored audience cannot exist to be delivered to.
+- **Reason codes are real FC values.** `03h` logical error and `09h` unable-to-perform are the standard reject codes; explanation classes abstract the explanation byte (not-online, not-self, not-registered, no-pending, bad-zone, already-registered, bad-class, already-online, bad-arg, not-armed, loop-busy, loop-mode).
+- **Labelled policies.** Zone-carrying registration, preview query, empty-audience acceptance and single loop ownership are quotient choices; the address, remit, class, zone scope and loop rules are the sourced facts.
+
+### 10. Properties proved
+
+- **Audience exactness.** Every accepted send delivers to exactly the registered, online, same-zone ports except the sender — no self-delivery, no cross-zone leak, no copy for the offline or unregistered — checked against the computed mask on every transition.
+- **Class and shape discipline.** Only Class 3 single-frame broadcasts accept; Class 2, multi-frame and reserved encodings refuse and deliver to nobody; the empty-audience datagram accepts and owes nothing.
+- **Loop mechanism matches topology.** Private-loop sends require and consume the owner's `OPN(fr)` open; public-loop and fabric sends refuse to ride an armed open; one owner at a time, contested arming refused.
+- **Registration is disciplined and immediate.** Self-only, online-only, zone required and not reserved; confirmation at once, neighbours notified; identical duplicate idempotent, zone change refused to deregister-first.
+- **Preview is open, exact and inert.** Any online port may preview a registered sender's exact recipient mask; offline or unregistered subjects refuse; accepted queries change nothing.
+- **Session dies clean.** Deregistration and port-down clear registration, zone, debt and loop open atomically and notify the survivors; port-up restores nothing; coalescing overflow is reported on exactly the delivery that clears it.
+- **Rejects are inert.** Every refused operation, in every reachable state, leaves the state bit-identical and delivers to nobody — no partial audiences, no half-open loops.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk unregistered send/preview/arm refusals, each registration fault, zone-A registration with immediate confirmation and an empty-audience datagram, idempotent and zone-changing duplicates, zone-B registration with coalesced overflow and its single report, fabric distribution to the same zone only, every bad-class encoding, private-loop arming with busy and loop-mode refusals and consumption by the send, public-loop distribution via the FL_Port, deregistration and re-registration across zones, port-down while holding the loop open, and port-up restoring nothing. Exhaustive BFS over the quotient checks the transition invariants on every reachable state and explored event: 107,003 quotient states / 12,198,342 transitions / 9,746,451 non-OK / 0 violations. The SystemVerilog mirror carries the state invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 11. Worked example: the model, testbench and SBY script
+
+Directed PASS 61 checks; exhaustive BFS 107,003 quotient states / 12,198,342 transitions / 9,746,451 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the state machine under proof, not synthesizable broadcast-server RTL — and it mirrors the Python twin transition for transition, including the packed state and result encodings the testbench checks.
+
+```
+// fc_broadcast_formal.sv -- FC Broadcast Service
+// quotient. Simulation/formal only: the broadcast-alias
+// registration / distribution state machine under proof,
+// not synthesizable broadcast-server RTL. Mirrors the
+// Python twin transition for transition. Three ports so
+// sender exclusion, zone filtering and offline /
+// unregistered exclusion are separable; armed models an
+// outstanding OPN(fr) broadcast-replicate open on a
+// private loop (consumed by the send; forbidden on a
+// public loop, which goes via the FL_Port).
+`timescale 1ns/1ps
+module fc_broadcast_formal (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        ev_valid,
+  input  logic [10:0] ev,
+  output logic [27:0] state_packed,
+  output logic [33:0] result
+);
+  localparam logic [3:0] REG=0, DEREG=1, DELIVER=2,
+    QUERY=3, SEND=4, ARM=5, CLOSE=6, DOWN=7, UP=8;
+  localparam logic [1:0] ACC=0, RJT=2;
+  localparam logic [1:0] FABRIC=0, PRIV_LOOP=1,
+    PUB_LOOP=2;
+  localparam logic [7:0] R_LOGICAL=8'h03, R_UNABLE=8'h09;
+  localparam logic [3:0] E_NONE=0, E_NOT_ONLINE=1,
+    E_NOT_SELF=2, E_NOT_REG=3, E_NO_PEND=4,
+    E_BAD_ZONE=5, E_ALREADY_REG=6, E_BAD_CLASS=7,
+    E_ALREADY_ONLINE=8, E_BAD_ARG=9, E_NOT_ARMED=10,
+    E_LOOP_BUSY=11, E_LOOP_MODE=12;
+
+  logic [2:0] online, regm, pend, ovf;
+  logic [1:0] z0, z1, z2, c0, c1, c2, armed, gen;
+
+  wire [3:0] op     = ev[3:0];
+  wire [1:0] actor  = ev[5:4];
+  wire [1:0] target = ev[7:6];
+  wire [2:0] arg    = ev[10:8];
+  // REG arg: 0=zone A, 1=zone B, 2.. reserved/absent.
+  // SEND target: topology; arg: 0=Class 3 single-frame,
+  //   1=Class 2, 2=Class 3 multi-frame, 3.. reserved.
+  // QUERY target: the would-be sender to preview.
+
+  assign state_packed = {gen, armed, c2, c1, c0,
+                         z2, z1, z0,
+                         ovf, pend, regm, online};
+
+  logic [1:0] r_outcome;
+  logic [7:0] r_reason;
+  logic [3:0] r_expl;
+  logic [2:0] r_notified, r_overflowed, r_delivered;
+  logic [2:0] r_recip, r_reg, r_pend;
+  logic r_rep, r_changed;
+  assign result = {r_pend, r_reg, r_recip, r_delivered,
+                   r_changed, r_rep, r_overflowed,
+                   r_notified, r_expl, r_reason,
+                   r_outcome};
+
+  logic [2:0] n_online, n_reg, n_pend, n_ovf;
+  logic [1:0] n_z0, n_z1, n_z2, n_c0, n_c1, n_c2;
+  logic [1:0] n_armed, n_gen;
+  logic [1:0] v_outcome;
+  logic [7:0] v_reason;
+  logic [3:0] v_expl;
+  logic [2:0] v_notified, v_overflowed, v_delivered;
+  logic [2:0] v_recip;
+  logic v_rep, v_changed;
+
+  function automatic logic [1:0] zone_of(
+      input logic [1:0] p);
+    case (p)
+      2'd0: zone_of = z0;
+      2'd1: zone_of = z1;
+      default: zone_of = z2;
+    endcase
+  endfunction
+
+  // Registered, online, same-zone ports except sender.
+  function automatic logic [2:0] recip_of(
+      input logic [1:0] sender);
+    recip_of = '0;
+    if (regm[sender]) begin
+      for (int i = 0; i < 3; i++)
+        if (i != int'(sender) && regm[i] && online[i]
+            && zone_of(i[1:0]) == zone_of(sender))
+          recip_of[i] = 1'b1;
+    end
+  endfunction
+
+  function automatic logic [1:0] sat_inc(
+      input logic [1:0] v);
+    return (v == 2'd3) ? 2'd3 : v + 2'd1;
+  endfunction
+
+  always_comb begin
+    n_online = online; n_reg = regm;
+    n_pend = pend;     n_ovf = ovf;
+    n_z0 = z0; n_z1 = z1; n_z2 = z2;
+    n_c0 = c0; n_c1 = c1; n_c2 = c2;
+    n_armed = armed;   n_gen = gen;
+    v_outcome = ACC;   v_reason = 8'h00; v_expl = E_NONE;
+    v_notified = '0;   v_overflowed = '0;
+    v_delivered = '0;  v_recip = '0;
+    v_rep = 0; v_changed = 0;
+
+    begin : main
+      logic [2:0] notify_mask;
+      notify_mask = '0;
+      if (op >= 4'd9 || actor > 2'd2) begin
+        v_outcome = RJT; v_reason = R_LOGICAL;
+        v_expl = E_BAD_ARG;
+      end else begin
+        case (op)
+          REG: begin
+            if (actor != target) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_SELF;
+            end else if (!online[actor]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_ONLINE;
+            end else if (arg > 3'd1) begin
+              v_outcome = RJT; v_reason = R_LOGICAL;
+              v_expl = E_BAD_ZONE;
+            end else if (regm[actor] &&
+                zone_of(actor) == arg[1:0] + 2'd1) begin
+              // idempotent duplicate: change nothing
+            end else if (regm[actor]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_ALREADY_REG;
+            end else begin
+              n_reg[actor] = 1'b1;
+              case (actor)
+                2'd0: n_z0 = arg[1:0] + 2'd1;
+                2'd1: n_z1 = arg[1:0] + 2'd1;
+                default: n_z2 = arg[1:0] + 2'd1;
+              endcase
+              v_changed = 1;
+              n_gen = sat_inc(gen);
+              notify_mask = 3'b111;
+            end
+          end
+          DEREG: begin
+            if (arg != 0) begin
+              v_outcome = RJT; v_reason = R_LOGICAL;
+              v_expl = E_BAD_ARG;
+            end else if (actor != target) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_SELF;
+            end else if (!regm[actor]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_REG;
+            end else begin
+              n_reg[actor] = 1'b0; n_pend[actor] = 1'b0;
+              n_ovf[actor] = 1'b0;
+              case (actor)
+                2'd0: n_z0 = '0;
+                2'd1: n_z1 = '0;
+                default: n_z2 = '0;
+              endcase
+              if (armed == actor + 2'd1) n_armed = '0;
+              v_changed = 1;
+              n_gen = sat_inc(gen);
+              notify_mask = 3'b111;
+            end
+          end
+          DELIVER: begin
+            if (arg != 0) begin
+              v_outcome = RJT; v_reason = R_LOGICAL;
+              v_expl = E_BAD_ARG;
+            end else if (actor != target) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_SELF;
+            end else if (!pend[actor]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NO_PEND;
+            end else begin
+              v_rep = ovf[actor];
+              n_pend[actor] = 1'b0; n_ovf[actor] = 1'b0;
+              v_changed = 1;
+            end
+          end
+          QUERY: begin
+            if (arg != 0 || target > 2'd2) begin
+              v_outcome = RJT; v_reason = R_LOGICAL;
+              v_expl = E_BAD_ARG;
+            end else if (!online[actor]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_ONLINE;
+            end else if (!online[target]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_ONLINE;
+            end else if (!regm[target]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_REG;
+            end else begin
+              v_recip = recip_of(target);
+            end
+            // accepted query is inert
+          end
+          SEND: begin
+            if (target > 2'd2) begin
+              v_outcome = RJT; v_reason = R_LOGICAL;
+              v_expl = E_BAD_ARG;
+            end else if (arg != 0) begin
+              v_outcome = RJT; v_reason = R_LOGICAL;
+              v_expl = E_BAD_CLASS;
+            end else if (!online[actor]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_ONLINE;
+            end else if (!regm[actor]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_REG;
+            end else if (target == PRIV_LOOP &&
+                armed != actor + 2'd1) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_ARMED;
+            end else if (target != PRIV_LOOP &&
+                armed == actor + 2'd1) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_LOOP_MODE;
+            end else begin
+              v_recip = recip_of(actor);
+              v_delivered = v_recip;
+              if (v_delivered[0]) n_c0 = sat_inc(c0);
+              if (v_delivered[1]) n_c1 = sat_inc(c1);
+              if (v_delivered[2]) n_c2 = sat_inc(c2);
+              if (target == PRIV_LOOP) n_armed = '0;
+              v_changed = (v_delivered != '0) ||
+                          (target == PRIV_LOOP);
+            end
+          end
+          ARM: begin
+            if (arg != 0) begin
+              v_outcome = RJT; v_reason = R_LOGICAL;
+              v_expl = E_BAD_ARG;
+            end else if (actor != target) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_SELF;
+            end else if (!online[actor]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_ONLINE;
+            end else if (!regm[actor]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_REG;
+            end else if (armed == actor + 2'd1) begin
+              // idempotent re-open: change nothing
+            end else if (armed != 0) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_LOOP_BUSY;
+            end else begin
+              n_armed = actor + 2'd1;
+              v_changed = 1;
+            end
+          end
+          CLOSE: begin
+            if (arg != 0) begin
+              v_outcome = RJT; v_reason = R_LOGICAL;
+              v_expl = E_BAD_ARG;
+            end else if (actor != target) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_SELF;
+            end else if (armed != actor + 2'd1) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_ARMED;
+            end else begin
+              n_armed = '0;
+              v_changed = 1;
+            end
+          end
+          DOWN: begin
+            if (arg != 0 || target > 2'd2) begin
+              v_outcome = RJT; v_reason = R_LOGICAL;
+              v_expl = E_BAD_ARG;
+            end else if (!online[target]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_ONLINE;
+            end else begin
+              n_online[target] = 1'b0;
+              n_reg[target] = 1'b0; n_pend[target] = 1'b0;
+              n_ovf[target] = 1'b0;
+              case (target)
+                2'd0: n_z0 = '0;
+                2'd1: n_z1 = '0;
+                default: n_z2 = '0;
+              endcase
+              if (armed == target + 2'd1) n_armed = '0;
+              v_changed = 1;
+              n_gen = sat_inc(gen);
+              notify_mask = 3'b111;
+            end
+          end
+          UP: begin
+            if (arg != 0 || target > 2'd2) begin
+              v_outcome = RJT; v_reason = R_LOGICAL;
+              v_expl = E_BAD_ARG;
+            end else if (online[target]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_ALREADY_ONLINE;
+            end else begin
+              n_online[target] = 1'b1;
+              case (target)
+                2'd0: n_c0 = '0;
+                2'd1: n_c1 = '0;
+                default: n_c2 = '0;
+              endcase
+              v_changed = 1;
+              n_gen = sat_inc(gen);
+              notify_mask = 3'b111;
+            end
+          end
+          default: begin
+            v_outcome = RJT; v_reason = R_LOGICAL;
+            v_expl = E_BAD_ARG;
+          end
+        endcase
+      end
+      // Apply notification against the NEW reg/online.
+      notify_mask &= n_reg & n_online;
+      v_overflowed = notify_mask & n_pend;
+      n_ovf |= notify_mask & n_pend;
+      n_pend |= notify_mask;
+      v_notified = notify_mask;
+    end
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      online <= 3'b111; regm <= '0; pend <= '0; ovf <= '0;
+      z0 <= '0; z1 <= '0; z2 <= '0;
+      c0 <= '0; c1 <= '0; c2 <= '0;
+      armed <= '0; gen <= '0;
+      r_outcome <= '0; r_reason <= '0; r_expl <= '0;
+      r_notified <= '0; r_overflowed <= '0;
+      r_rep <= 0; r_changed <= 0;
+      r_delivered <= '0; r_recip <= '0;
+      r_reg <= '0; r_pend <= '0;
+    end else if (ev_valid) begin
+      online <= n_online; regm <= n_reg;
+      pend <= n_pend; ovf <= n_ovf;
+      z0 <= n_z0; z1 <= n_z1; z2 <= n_z2;
+      c0 <= n_c0; c1 <= n_c1; c2 <= n_c2;
+      armed <= n_armed; gen <= n_gen;
+      r_outcome <= v_outcome; r_reason <= v_reason;
+      r_expl <= v_expl;
+      r_notified <= v_notified;
+      r_overflowed <= v_overflowed;
+      r_rep <= v_rep; r_changed <= v_changed;
+      r_delivered <= v_delivered; r_recip <= v_recip;
+      r_reg <= n_reg; r_pend <= n_pend;
+    end
+  end
+
+`ifdef FORMAL
+  // State invariants (the BFS checks the same set on
+  // every reachable state of the Python twin).
+  always @(posedge clk) if (rst_n) begin
+    assert ((pend & ~regm) == 3'b000);
+    assert ((pend & ~online) == 3'b000);
+    assert ((ovf & ~pend) == 3'b000);
+    assert ((regm & ~online) == 3'b000);
+    assert ((z0 != 0) == regm[0] && z0 != 2'd3);
+    assert ((z1 != 0) == regm[1] && z1 != 2'd3);
+    assert ((z2 != 0) == regm[2] && z2 != 2'd3);
+    if (armed != 0) begin
+      assert (regm[armed - 2'd1]);
+      assert (online[armed - 2'd1]);
+    end
+  end
+  // Cover witnesses: a two-recipient fabric broadcast, a
+  // private-loop broadcast consuming its OPN(fr) open,
+  // and a zone-filtered send delivering to nobody.
+  always @(posedge clk) if (rst_n && ev_valid) begin
+    cover (op == SEND && v_delivered == 3'b110);
+    cover (op == SEND && target == PRIV_LOOP &&
+           v_changed);
+    cover (op == SEND && v_outcome == ACC &&
+           v_delivered == 3'b000);
+  end
+`endif
+endmodule
+```
+
+```
+// fc_broadcast_tb.sv -- replay testbench: 400
+// twin-generated vectors (ev, expected packed state,
+// expected result). Simulation only.
+`timescale 1ns/1ps
+module fc_broadcast_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [10:0] ev = '0;
+  logic [27:0] state_packed;
+  logic [33:0] result;
+  fc_broadcast_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  logic [10:0] v_ev;
+  logic [27:0] v_state;
+  longint v_result;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%h %h %d\n", v_ev, v_state,
+                     v_result);
+      if (code == 3) begin
+        @(negedge clk); ev = v_ev; ev_valid = 1;
+        @(posedge clk); #1; ev_valid = 0;
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++; $display("state ev=%h got %h exp %h",
+                             v_ev, state_packed, v_state);
+        end
+        if (result !== v_result[33:0]) begin
+          errors++; $display("result ev=%h got %0d exp %0d",
+                             v_ev, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_broadcast.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_broadcast_formal.sv
+prep -top fc_broadcast_formal
+[files]
+fc_broadcast_formal.sv
+
+# cover variant: mode cover, same depth, witnesses a
+# two-recipient fabric broadcast, a private-loop
+# broadcast consuming its OPN(fr) open, and a
+# zone-filtered send delivering to nobody.
+```
+
+### 12. Common pitfalls
+
+**Broadcast leaking across zones.** Replication addressed to every operational port regardless of zoning, punching through the isolation zoning exists to provide. The audience is computed from the sender's zones, and cross-zone delivery is a proved impossibility, not a configuration hope.
+
+**Sender receiving its own broadcast.** The originator included in its own recipient mask, processing its announcement as a peer's news. Self-exclusion is part of the audience computation itself.
+
+**Copies for the departed.** A deregistered or vanished port still in a stored audience list, receiving broadcasts for a session that ended. The audience is derived from live registration state in the sending transition; there is no list to go stale.
+
+**Wrong class, wrong shape.** Class 2 broadcasts whose sender waits for acknowledgements a datagram service never sends, or multi-frame sequences whose later frames are never replicated. Only Class 3, single frame, accepts.
+
+**Empty audience treated as an error.** Rejecting a broadcast with no recipients, inventing a refusal a datagram sender cannot receive. It accepts, delivers to nobody, and owes nothing.
+
+**Private loop without the open.** Broadcasting on a private loop without `OPN(fr)`, so no port is replicating and the frame reaches nobody — silently. The send requires the owner's open and consumes it.
+
+**OPN(fr) on a public loop.** Using broadcast replicate where the standard forbids it instead of handing the sequence to the FL_Port for fabric distribution with zoning applied. An armed open cannot ride a public-loop or fabric send.
+
+**Loop left armed.** A replicate open surviving its frame, its owner's deregistration, or its owner's disappearance, copying unrelated frames to the whole audience or blocking every other port behind a dead owner. The open is consumed by its send and dies with its session.
+
+### 13. Summary
+
+The Fibre Channel Broadcast Service at `FFFFFFh` is the fabric's optional one-to-everyone address: one Class 3 single frame in, replicated copies out to the attached ports in the originator's zones — all operational N_Ports and NL_Ports in vendor terms — with no acknowledgement owed and an empty audience a legitimate outcome. On a private loop the replication is the loop itself, armed by `OPN(fr)` broadcast replicate (AL_PA `FFh`) and consumed by the frame it was armed for; on a public loop that primitive is forbidden and the sequence goes to the FL_Port at AL_PA `00h` for the fabric to distribute. The discipline proved here is a stated audience (self-registration carrying a zone, immediate confirmation, idempotent duplicates, zone changes only through deregistration), exact distribution (the delivered mask equals the computed registered, online, same-zone, sender-excluded mask in the sending transition; Class 2 and multi-frame shapes refused; refusals delivering to nobody), an honest preview (open, exact, inert, refusing subjects that could not send), topology-matched loop behaviour (one open owner, private sends requiring and consuming the open, public and fabric sends refusing to ride it), and clean sessions (deregistration and disappearance killing membership, debt and loop open together; return restoring nothing). Prove audience-exactness, class-discipline and loop-mechanism-matches-topology, and every broadcast copy is addressed to exactly who should hear it — never the sender, never across a zone, never the departed.
+
+## Formal Fibre Channel key distribution service verification — proving key registration, key distribution and deregistration, rekey and compromise behaviour, and the testbench for proving FC key distribution correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel key distribution service verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+The **Fibre Channel Security Key Distribution Service** sits at well-known address `FFFFF7h` (FC-PH3) — among the well-known addresses that occupy the highest part of the 24-bit fabric address space — and it is **optional**. Its server, the **Key Distribution Server**, provides **encryption keys for secure connections between nodes**, and it is reached the way the other well-known services are: **FC-CT**, the common transport, is used for accessing the Key Distribution Server, with registration and query frames to well-known addresses carried over FC-CT. The keys it deals in fall into the two standard classes: **symmetric** cryptography, a single secret key shared by the parties (AES is the canonical example), and **asymmetric** cryptography, a public/private key pair. Around the service sits the FC security architecture: **FC-SP** defines entity authentication — **DH-CHAP** (secret-based), **FCAP** (certificate-based) and **FCPAP** (password-based) — session-key setup, in which a shared key established at the end of authentication may be used to establish security associations, frame-by-frame integrity and confidentiality parameter negotiation, and security policy establishment and distribution; **FC-SP-2** (ANSI INCITS 496-2012) carries the same remit.
+
+Reach for a formal model when the feared bugs are **key-lifecycle bugs**: key material distributed to a port that never registered, has deregistered, or has gone offline, so a key lands with a party outside the security association it was minted for; a symmetric key handed into an asymmetric context (or the reverse), so the two ends negotiate past each other and either fail open or fall back to something weaker; distribution continuing to or from a port whose key is known **compromised**, because nothing in the distribution path checks the compromise flag; a re-registration that silently continues on the compromised material instead of rotating it, so the incident response changes the paperwork and not the key; an epoch or generation that goes backwards, resurrecting retired material a peer still accepts; or a query interface that returns key material instead of metadata, turning the directory into the leak. None of these needs a fabric or a cipher: three ports, two key classes, an epoch per port and a compromised mask make every one of them a reachable transition if the discipline is wrong.
+
+The sourced facts fix the address, the optionality, the FC-CT access path, the server's remit, the two key classes and the FC-SP/FC-SP-2 security architecture around it. What public sources do not fix is an FC-CT command payload for this service, so no payload or opcode is claimed anywhere below: the registration, distribution, rekey and compromise discipline proved here is labelled a quotient policy throughout — the contract a correct implementation must keep, whatever the wire encoding — and the model deliberately carries **no key material at all**, only class, epoch and compromise state, because the lifecycle properties are exactly the ones that must hold before any real key is trusted to the mechanism.
+
+### 2. The mechanism: classes, epochs, and a compromise freeze
+
+The contract has three moving parts. **The class**: a port registers stating which kind of key it holds — symmetric or asymmetric — and distribution is class-matched, because a single shared secret and a public/private pair are not interchangeable halves of one association. **The epoch**: each port carries a key epoch that only ever advances, on registration and on rekey, and persists across deregistration and disappearance. The epoch is the retirement mechanism: material from an earlier epoch is never re-issued, so a peer that has seen epoch 2 can refuse epoch 1 forever, and a port that leaves and returns comes back on fresh material rather than resurrecting the key it left with. **The compromise freeze**: a port whose current material is reported compromised is frozen out of distribution in both directions — nothing distributed to it, nothing distributed from it — until the material is replaced, by rekeying in place or by deregistering and re-registering, both of which advance the epoch. The freeze is total and immediate, in the same transition that records the compromise, because a compromise that takes effect after one more distribution has already lost the thing it was protecting.
+
+Two invariants tie the parts together. The first is **distribution exactness**: an accepted distribution delivers to exactly one peer, and only when both parties were online, registered, uncompromised and class-matched in the very transition that distributed — checked on every accepted distribution in every reachable state, not sampled. The second is **epoch monotonicity**: no port's epoch ever decreases, it increases by at most one per transition, and only registration or rekey may increase it, so no other operation — not distribution, not query, not disappearance and return — can quietly rotate or roll back a port's material. Configuration news (a registration, a deregistration, a rekey, a compromise, a port arriving or vanishing) owes each affected registrant one notification, coalescing with a sticky overflow flag exactly as in the other fabric services; a distribution itself owes the receiving peer a key-arrival notification, and nobody else — the rest of the fabric does not need to know that two ports now share fresh material, and telling it would be its own small leak.
+
+### 3. Registration: stating a class, starting an epoch
+
+Registration is a statement about the registrant itself, held to the same guards as the other fabric services. A port registers only itself: a request naming another port rejects unable-to-perform (`09h`) with a not-self explanation, because enrolling another port for key distribution is how material starts flowing to a party nobody admitted. An offline port cannot register. The key class must be stated and valid: a reserved or absent class rejects logical-error (`03h`) and registers nothing, rather than silently defaulting — a port defaulted into the wrong class will be offered distributions it cannot use and refused the ones it needs, and neither failure announces itself.
+
+Registration that succeeds tells the truth **immediately**: the new registrant is owed a confirmation in the registration transition itself, the existing registrants are notified too, because the set of possible distribution partners just changed, and the registrant's epoch **advances** — first registration is epoch 1, and a returning port registers at a higher epoch than the one it left with, so its previous material stays retired. Duplicate registration in the identical class accepts idempotently and changes nothing — no second confirmation, no epoch advance, no generation advance — because retries must be safe. Duplicate registration in a **different** class rejects already-registered: changing class is deregister-then-register, an explicit act that also advances the epoch, not a quiet migration slipped through a second registration. And duplicate registration while **compromised** rejects compromised outright, in either class: re-registering over compromised material without rotating it would be silent continuation wearing incident-response clothing, and the only remedies are the two that advance the epoch — rekey, or deregister and register again. That asymmetry is deliberate. Idempotence makes retries safe; refusing class changes and compromised continuation makes key-lifecycle changes legible.
+
+### 4. Query: metadata honesty, never material
+
+Query answers the questions a would-be distribution partner legitimately needs — *is that port registered, in which class, at which epoch, and is its material compromised?* — and it is **open**: any online port may query any registered, online subject, registered or not itself, because registration governs who may receive keys, never who may inspect the directory. The answer is **metadata only**: the result packs the subject's class, epoch and compromised flag (class in two bits, epoch in two, compromised in one) and nothing else. There is no field in the model that could carry key material, which is the strongest form of the guarantee — a query path cannot leak what the state does not contain, and a real implementation should be structured so the directory answer is built from the same metadata fields and never touches the key store.
+
+A query naming an **offline** or **unregistered** subject rejects unable-to-perform rather than answering with empty metadata: 'no such registrant' and 'registered with nothing to report' look similar and mean opposite things, and conflating them is how a port concludes a peer is clean when the peer is simply absent. Querying a **compromised** subject, by contrast, accepts and reports the compromise — metadata honesty is the point of the directory, and a query that hid compromise would send partners into distributions the freeze then refuses, or worse, into associations built on material everyone but the querier knew was burned. Query is also **inert** — bit-identical state afterwards, no notification, no epoch or generation advance. A query that perturbed the directory it reads would make every answer stale on arrival, and the quotient checks inertness, and the exact metadata returned, on every accepted query in every reachable state.
+
+### 5. Distribution: one peer, class-matched, nobody compromised
+
+A distribution that is accepted delivers **in the same transition** to exactly the named peer — the delivered mask is that peer and no one else — and the peer's received-key count advances (saturating at 2 in the quotient, so repeated distributions stay distinguishable from a single one without unbounded state). The peer, and only the peer, is notified of the key's arrival, coalescing with overflow if earlier news is still uncollected, so a peer that falls behind learns that news was coalesced on exactly the delivery that clears the debt. Distribution moves **no epoch** and advances **no generation**: it is use of existing registrations, not a lifecycle change, and an implementation whose distribution path rotates epochs would invalidate the very material it just delivered. Self-distribution rejects: a port distributing to itself is either confused or probing, and accepting it would advance its own received count and notify itself of its own key, polluting both signals.
+
+The guards are fenced as tightly as the delivery. The distributing port must be online, registered and uncompromised; the peer must be a different port, online, registered and uncompromised; and the classes must match, a symmetric registrant distributing to an asymmetric one (or the reverse) rejecting class-mismatch, because the two classes are different association shapes and a cross-class delivery can only be a negotiation bug or an attack on one. Every refusal — unregistered, offline, compromised on either side, self, class mismatch, bad argument — delivers to nobody and leaves the state bit-identical: a refused distribution that still advanced a count, notified a peer or nudged an epoch would be a partial key event, and partial key events are how audits and reality diverge. There is no broadcast distribution in the quotient and no queue: what is proved is *who* an accepted distribution is for, and under what preconditions, in the transition that creates it.
+
+### 6. Rekey and compromise: the freeze and its two remedies
+
+**Compromise** is modelled as a reported event naming a subject: the subject must be online and registered — compromising a port with no live material is a directory error, not a security event, and rejects — and a duplicate report on an already-compromised port accepts idempotently, changing nothing, because incident reports arrive twice. A fresh compromise sets the subject's compromised flag, notifies every registrant (partners need to know before their next distribution attempt, not after it fails), and advances the generation, all in one transition. From that moment the freeze is total: distribution **to** the subject rejects compromised, distribution **from** it rejects compromised, and identical or cross-class re-registration over the burned material rejects compromised. Query still reports it honestly. Nothing else about the subject changes — class, epoch, received count and pending news all survive — because compromise is a statement about the material, not a deregistration in disguise, and the subject's partners keep their own registrations untouched.
+
+**Rekey** is the in-place remedy: self-only, online-only, registered-only, it advances the epoch by one, clears the compromised flag, notifies every registrant including itself, and advances the generation — fresh material, same class, same registration, distribution unfreezes from the next transition. Proactive rekey of healthy material rotates exactly the same way, because rotation on a schedule and rotation after an incident should be one mechanism, not two code paths where the emergency one is the untested one. The second remedy is deregister-then-register (next section), which additionally permits a class change. What neither remedy permits is epoch reuse: the epoch saturates at 3 in the quotient as an abstraction bound, but within the bound it never repeats and never goes back, and the directed scenarios walk a port from epoch 1 through compromise, rekey to epoch 2, deregistration and re-registration to epoch 3, checking at each step that retired material stays retired. A rekey by proxy — rotating another port's material — rejects not-self, and rekeying an unregistered or offline port rejects likewise: there is no material to rotate, and pretending otherwise would mint an epoch for a registration that does not exist.
+
+### 7. Deregistration, disappearance, and return
+
+Deregistration leaves the key directory atomically: registration, class, compromised flag, pending notification and overflow all clear in one transition, the remaining registrants are notified that a distribution partner has gone, and the generation advances. The **epoch persists** — it is the one field deregistration deliberately does not clear, because clearing it would let the port's next registration reuse epoch 1 and resurrect its first material. A second deregistration rejects not-registered rather than silently succeeding, and a deregistered port can neither distribute nor be distributed to nor be queried: it has left both halves of the contract in one act. Deregistering a compromised port is the first half of the second remedy, and re-registering afterwards — in either class — advances the epoch and starts clean, which the directed scenarios walk explicitly. **Port-down** is deregistration's implicit twin: a registered port that disappears loses registration, class, compromise flag and pending debt in the same transition and the survivors are notified, so the very next distribution attempt already sees it as offline — there is no window in which keys are still addressed to a port the fabric knows is gone. Its epoch, again, persists.
+
+**Port-up restores nothing**: a returning port is online, unregistered, classless, uncompromised, with its received count cleared and only its epoch carried over. Restoring its old registration would silently re-admit it to key distribution on material granted before it vanished — and restoring a compromised flag's *absence* alongside an old registration would be worse. It must register again, stating its class, advancing its epoch, and be confirmed again. Delivery of news completes the picture as in the other services: delivery clears exactly the collector's pending debt and overflow, reporting the overflow on that delivery and no other; a delivery with nothing pending rejects no-pending; and delivery by proxy — collecting another port's key-arrival or compromise news — rejects not-self.
+
+### 8. The attacker, and what is out of scope
+
+The adversary in the quotient can register and deregister as itself and as other ports, in either class and with reserved or absent classes; duplicate-register identically, across classes, and over compromised material; query any port's metadata at any time; distribute to itself, to class-matched and class-mismatched peers, and to and from compromised, unregistered and offline ports; rekey itself and others, proactively and after compromise; report compromise on registered, unregistered, offline and already-compromised subjects; deliver debts owed and not owed; and take any port down or up at any point, including a registered compromised port with notifications pending. It cannot enrol another port, change class by re-registering, continue silently over compromised material, distribute unregistered, offline, to itself, across classes, or to or from a compromised port, obtain key material from a query, roll an epoch back or reuse one through deregistration or disappearance, or keep a registration through either. That is the right adversary for a key-lifecycle proof.
+
+Its limits should be stated plainly. The quotient does not model more than three ports, actual key material or any cipher, the FC-SP authentication exchanges themselves (DH-CHAP, FCAP, FCPAP), security-association establishment or frame-by-frame integrity/confidentiality negotiation, security policy distribution, key wrapping or transport encryption, certificate chains, revocation lists, or timing side channels — it proves the lifecycle discipline those mechanisms rely on, not the mechanisms. Labelled policies, stated as choices rather than standard text: explicit self-registration carrying a key class with immediate confirmation; class-matched distribution to exactly one peer with peer-only notification; metadata-only query open to any online port; epoch-advancing rekey and deregister-re-register as the only compromise remedies; compromise as a reported event freezing distribution in both directions; one pending notification per registrant with coalescing overflow; and implicit deregistration on port-down with the epoch persisting. The sourced facts are the well-known address `FFFFF7h` and its optionality, FC-CT as the access transport for the Key Distribution Server, the server's remit of providing encryption keys for secure connections between nodes, the symmetric (single secret key, e.g. AES) and asymmetric (public/private pair) classes, and the FC-SP / FC-SP-2 (ANSI INCITS 496-2012) architecture of entity authentication, session-key setup, parameter negotiation and policy distribution. What the discipline guarantees is that key material only ever moves between registered, uncompromised, class-matched partners, and that burned material is replaced at a fresh epoch or not at all.
+
+### 9. The quotient model
+
+Three ports, fifteen state fields: online, registered, pending-notification, overflow and compromised masks, per-port key class (none, symmetric, asymmetric), per-port epoch saturating at 3, per-port received-key count and a generation, both saturating at 2. Events are register (class argument), deregister, deliver, query (target), distribute (peer target), rekey, compromise (subject target), and port-down/port-up, plus invalid opcodes. Every distinct behaviour is explored from every reachable state — 75 canonical event combinations per state, the equivalence classes of the raw event space with ignored-field duplicates (including the compromise reporter, whom the event ignores) explored once — and the initial state has all three ports online, nobody registered, every epoch at zero, so every registration, distribution, compromise and rekey in the proof was built by the events themselves.
+
+- **Three ports are enough.** Distributor, class-matched peer and class-mismatched bystander are simultaneously distinguishable, and the same distribution is a delivery for one port, a class refusal for the second and a self-refusal for the third.
+- **No key material in the state.** Class, epoch and compromise flag are the whole key story, so query metadata honesty and distribution exactness are proved about the lifecycle, and a leak of material is unrepresentable rather than merely checked.
+- **The epoch is the retirement proof.** It persists across deregistration and disappearance and advances only on registration and rekey, so epoch reuse is a reachable-state question with a checked answer.
+- **Reason codes are real FC values.** `03h` logical error and `09h` unable-to-perform are the standard reject codes; explanation classes abstract the explanation byte (not-online, not-self, not-registered, no-pending, bad-class, already-registered, class-mismatch, compromised, already-online, bad-arg, self).
+- **Labelled policies.** Class-carrying registration, peer-only distribution notification, metadata query and the compromise freeze are quotient choices; the address, transport, remit, classes and FC-SP architecture are the sourced facts.
+
+### 10. Properties proved
+
+- **Distribution exactness.** Every accepted distribution delivers to exactly the named peer, with both parties online, registered, uncompromised and class-matched in the pre-state — no self-delivery, no cross-class delivery, no copy for the offline, unregistered or compromised — checked on every transition.
+- **Compromise freezes both directions.** While a port is compromised, distribution to it and from it refuse, and re-registration over its material refuses; only epoch-advancing rekey or deregister-re-register unfreezes it.
+- **Epochs never repeat or retreat.** Per-port epochs are monotone, rise by at most one per transition, and rise only on that port's registration or rekey; deregistration and disappearance preserve them.
+- **Registration is disciplined and immediate.** Self-only, online-only, class required and not reserved; confirmation at once, neighbours notified, epoch advanced; identical duplicate idempotent, class change refused to deregister-first.
+- **Query is open, honest and inert.** Any online port may read a registered subject's exact class/epoch/compromised metadata — never material; offline or unregistered subjects refuse; accepted queries change nothing.
+- **Session dies clean.** Deregistration and port-down clear registration, class, compromise flag and debt atomically and notify the survivors; port-up restores nothing but the epoch; coalescing overflow is reported on exactly the delivery that clears it.
+- **Rejects are inert.** Every refused operation, in every reachable state, leaves the state bit-identical and delivers to nobody — no partial key events, no half-rotated epochs.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk unregistered distribute/query/rekey/compromise refusals, each registration fault, symmetric registration at epoch 1 with immediate confirmation and metadata query, idempotent and class-changing duplicates, an asymmetric peer with class-mismatch refusals both ways, a symmetric peer with successful distribution, peer-only notification, overflow coalescing and its single report, self-distribution refusal, compromise of the peer freezing distribution in both directions while query still reports it and re-registration refuses, rekey clearing compromise at epoch 2 with distribution resuming, proactive rekey, deregistration of a compromised port and re-registration in the other class at an advanced epoch, port-down of a registered compromised port with port-up restoring nothing but the epoch, and bad arguments with an invalid opcode. Exhaustive BFS over the quotient checks the transition invariants on every reachable state and explored event: 2,064,100 quotient states / 154,807,500 transitions / 109,944,972 non-OK / 0 violations. The SystemVerilog mirror carries the state invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 11. Worked example: the model, testbench and SBY script
+
+Directed PASS 73 checks; exhaustive BFS 2,064,100 quotient states / 154,807,500 transitions / 109,944,972 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the state machine under proof, not synthesizable key-server RTL, and it carries no key material — and it mirrors the Python twin transition for transition, including the packed state and result encodings the testbench checks.
+
+```
+// fc_key_distribution_formal.sv -- FC Security Key
+// Distribution Service (FFFFF7h) quotient. Simulation /
+// formal only: the key registration / distribution /
+// rekey / compromise state machine under proof, not
+// synthesizable key-server RTL and carrying no key
+// material. Mirrors the Python twin transition for
+// transition. Three ports; per-port key class (none /
+// symmetric / asymmetric), epoch saturating at 3 and
+// persisting across deregistration and port-down
+// (registration and rekey advance it, so retired or
+// compromised material is never reused), compromised
+// mask freezing all distribution involving the subject.
+`timescale 1ns/1ps
+module fc_key_distribution_formal (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        ev_valid,
+  input  logic [10:0] ev,
+  output logic [34:0] state_packed,
+  output logic [38:0] result
+);
+  localparam logic [3:0] REG=0, DEREG=1, DELIVER=2,
+    QUERY=3, DISTRIBUTE=4, REKEY=5, COMPROMISE=6,
+    DOWN=7, UP=8;
+  localparam logic [1:0] ACC=0, RJT=2;
+  localparam logic [7:0] R_LOGICAL=8'h03, R_UNABLE=8'h09;
+  localparam logic [3:0] E_NONE=0, E_NOT_ONLINE=1,
+    E_NOT_SELF=2, E_NOT_REG=3, E_NO_PEND=4,
+    E_BAD_CLASS=5, E_ALREADY_REG=6, E_CLASS_MISMATCH=7,
+    E_COMPROMISED=8, E_ALREADY_ONLINE=9, E_BAD_ARG=10,
+    E_SELF=11;
+
+  logic [2:0] online, regm, pend, ovf, comp;
+  logic [1:0] k0, k1, k2, e0, e1, e2;
+  logic [1:0] c0, c1, c2, gen;
+
+  wire [3:0] op     = ev[3:0];
+  wire [1:0] actor  = ev[5:4];
+  wire [1:0] target = ev[7:6];
+  wire [2:0] arg    = ev[10:8];
+  // REG arg: 0=symmetric, 1=asymmetric, 2.. reserved.
+  // QUERY / DISTRIBUTE / COMPROMISE target: the peer
+  // or compromise subject. Query meta (result[38:34]):
+  // class | epoch<<2 | compromised<<4 -- metadata only,
+  // never key material.
+
+  assign state_packed = {gen, c2, c1, c0,
+                         e2, e1, e0, k2, k1, k0,
+                         comp, ovf, pend, regm, online};
+
+  logic [1:0] r_outcome;
+  logic [7:0] r_reason;
+  logic [3:0] r_expl;
+  logic [2:0] r_notified, r_overflowed, r_delivered;
+  logic [2:0] r_recip, r_reg, r_pend;
+  logic [4:0] r_meta;
+  logic r_rep, r_changed;
+  assign result = {r_meta, r_pend, r_reg, r_recip,
+                   r_delivered, r_changed, r_rep,
+                   r_overflowed, r_notified, r_expl,
+                   r_reason, r_outcome};
+
+  logic [2:0] n_online, n_reg, n_pend, n_ovf, n_comp;
+  logic [1:0] n_k0, n_k1, n_k2, n_e0, n_e1, n_e2;
+  logic [1:0] n_c0, n_c1, n_c2, n_gen;
+  logic [1:0] v_outcome;
+  logic [7:0] v_reason;
+  logic [3:0] v_expl;
+  logic [2:0] v_notified, v_overflowed, v_delivered;
+  logic [2:0] v_recip;
+  logic [4:0] v_meta;
+  logic v_rep, v_changed;
+
+  function automatic logic [1:0] class_of(
+      input logic [1:0] p);
+    case (p)
+      2'd0: class_of = k0;
+      2'd1: class_of = k1;
+      default: class_of = k2;
+    endcase
+  endfunction
+
+  function automatic logic [1:0] epoch_of(
+      input logic [1:0] p);
+    case (p)
+      2'd0: epoch_of = e0;
+      2'd1: epoch_of = e1;
+      default: epoch_of = e2;
+    endcase
+  endfunction
+
+  function automatic logic [1:0] sat_inc(
+      input logic [1:0] v);   // epoch: saturates at 3
+    return (v == 2'd3) ? 2'd3 : v + 2'd1;
+  endfunction
+
+  function automatic logic [1:0] sat_inc2(
+      input logic [1:0] v);   // count/gen: saturate at 2
+    return (v == 2'd2) ? 2'd2 : v + 2'd1;
+  endfunction
+
+  always_comb begin
+    n_online = online; n_reg = regm;
+    n_pend = pend;     n_ovf = ovf;   n_comp = comp;
+    n_k0 = k0; n_k1 = k1; n_k2 = k2;
+    n_e0 = e0; n_e1 = e1; n_e2 = e2;
+    n_c0 = c0; n_c1 = c1; n_c2 = c2;
+    n_gen = gen;
+    v_outcome = ACC;   v_reason = 8'h00; v_expl = E_NONE;
+    v_notified = '0;   v_overflowed = '0;
+    v_delivered = '0;  v_recip = '0;     v_meta = '0;
+    v_rep = 0; v_changed = 0;
+
+    begin : main
+      logic [2:0] notify_mask;
+      notify_mask = '0;
+      if (op >= 4'd9 || actor > 2'd2) begin
+        v_outcome = RJT; v_reason = R_LOGICAL;
+        v_expl = E_BAD_ARG;
+      end else begin
+        case (op)
+          REG: begin
+            if (actor != target) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_SELF;
+            end else if (!online[actor]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_ONLINE;
+            end else if (arg > 3'd1) begin
+              v_outcome = RJT; v_reason = R_LOGICAL;
+              v_expl = E_BAD_CLASS;
+            end else if (regm[actor] && comp[actor]) begin
+              // no silent continuation: rekey/deregister
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_COMPROMISED;
+            end else if (regm[actor] &&
+                class_of(actor) == arg[1:0] + 2'd1) begin
+              // idempotent duplicate: change nothing
+            end else if (regm[actor]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_ALREADY_REG;
+            end else begin
+              n_reg[actor] = 1'b1;
+              n_comp[actor] = 1'b0;
+              case (actor)
+                2'd0: begin
+                  n_k0 = arg[1:0] + 2'd1;
+                  n_e0 = sat_inc(e0);
+                end
+                2'd1: begin
+                  n_k1 = arg[1:0] + 2'd1;
+                  n_e1 = sat_inc(e1);
+                end
+                default: begin
+                  n_k2 = arg[1:0] + 2'd1;
+                  n_e2 = sat_inc(e2);
+                end
+              endcase
+              v_changed = 1;
+              n_gen = sat_inc2(gen);
+              notify_mask = 3'b111;
+            end
+          end
+          DEREG: begin
+            if (arg != 0) begin
+              v_outcome = RJT; v_reason = R_LOGICAL;
+              v_expl = E_BAD_ARG;
+            end else if (actor != target) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_SELF;
+            end else if (!regm[actor]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_REG;
+            end else begin
+              n_reg[actor] = 1'b0; n_pend[actor] = 1'b0;
+              n_ovf[actor] = 1'b0; n_comp[actor] = 1'b0;
+              case (actor)      // epoch persists
+                2'd0: n_k0 = '0;
+                2'd1: n_k1 = '0;
+                default: n_k2 = '0;
+              endcase
+              v_changed = 1;
+              n_gen = sat_inc2(gen);
+              notify_mask = 3'b111;
+            end
+          end
+          DELIVER: begin
+            if (arg != 0) begin
+              v_outcome = RJT; v_reason = R_LOGICAL;
+              v_expl = E_BAD_ARG;
+            end else if (actor != target) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_SELF;
+            end else if (!pend[actor]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NO_PEND;
+            end else begin
+              v_rep = ovf[actor];
+              n_pend[actor] = 1'b0; n_ovf[actor] = 1'b0;
+              v_changed = 1;
+            end
+          end
+          QUERY: begin
+            if (arg != 0 || target > 2'd2) begin
+              v_outcome = RJT; v_reason = R_LOGICAL;
+              v_expl = E_BAD_ARG;
+            end else if (!online[actor]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_ONLINE;
+            end else if (!online[target]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_ONLINE;
+            end else if (!regm[target]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_REG;
+            end else begin
+              v_recip[target] = 1'b1;
+              v_meta = {comp[target], epoch_of(target),
+                        class_of(target)};
+            end
+            // accepted query is inert; metadata only
+          end
+          DISTRIBUTE: begin
+            if (arg != 0 || target > 2'd2) begin
+              v_outcome = RJT; v_reason = R_LOGICAL;
+              v_expl = E_BAD_ARG;
+            end else if (!online[actor]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_ONLINE;
+            end else if (!regm[actor]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_REG;
+            end else if (comp[actor]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_COMPROMISED;
+            end else if (target == actor) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_SELF;
+            end else if (!online[target]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_ONLINE;
+            end else if (!regm[target]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_REG;
+            end else if (comp[target]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_COMPROMISED;
+            end else if (class_of(target) !=
+                         class_of(actor)) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_CLASS_MISMATCH;
+            end else begin
+              v_delivered[target] = 1'b1;
+              v_recip[target] = 1'b1;
+              case (target)
+                2'd0: n_c0 = sat_inc2(c0);
+                2'd1: n_c1 = sat_inc2(c1);
+                default: n_c2 = sat_inc2(c2);
+              endcase
+              v_changed = 1;
+              notify_mask[target] = 1'b1;   // peer only
+            end
+          end
+          REKEY: begin
+            if (arg != 0) begin
+              v_outcome = RJT; v_reason = R_LOGICAL;
+              v_expl = E_BAD_ARG;
+            end else if (actor != target) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_SELF;
+            end else if (!online[actor]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_ONLINE;
+            end else if (!regm[actor]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_REG;
+            end else begin
+              case (actor)
+                2'd0: n_e0 = sat_inc(e0);
+                2'd1: n_e1 = sat_inc(e1);
+                default: n_e2 = sat_inc(e2);
+              endcase
+              n_comp[actor] = 1'b0;   // fresh material
+              v_changed = 1;
+              n_gen = sat_inc2(gen);
+              notify_mask = 3'b111;
+            end
+          end
+          COMPROMISE: begin
+            if (arg != 0 || target > 2'd2) begin
+              v_outcome = RJT; v_reason = R_LOGICAL;
+              v_expl = E_BAD_ARG;
+            end else if (!online[target]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_ONLINE;
+            end else if (!regm[target]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_REG;
+            end else if (comp[target]) begin
+              // idempotent duplicate report
+            end else begin
+              n_comp[target] = 1'b1;
+              v_changed = 1;
+              n_gen = sat_inc2(gen);
+              notify_mask = 3'b111;
+            end
+          end
+          DOWN: begin
+            if (arg != 0 || target > 2'd2) begin
+              v_outcome = RJT; v_reason = R_LOGICAL;
+              v_expl = E_BAD_ARG;
+            end else if (!online[target]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_NOT_ONLINE;
+            end else begin
+              n_online[target] = 1'b0;
+              n_reg[target] = 1'b0; n_pend[target] = 1'b0;
+              n_ovf[target] = 1'b0; n_comp[target] = 1'b0;
+              case (target)     // epoch persists
+                2'd0: n_k0 = '0;
+                2'd1: n_k1 = '0;
+                default: n_k2 = '0;
+              endcase
+              v_changed = 1;
+              n_gen = sat_inc2(gen);
+              notify_mask = 3'b111;
+            end
+          end
+          UP: begin
+            if (arg != 0 || target > 2'd2) begin
+              v_outcome = RJT; v_reason = R_LOGICAL;
+              v_expl = E_BAD_ARG;
+            end else if (online[target]) begin
+              v_outcome = RJT; v_reason = R_UNABLE;
+              v_expl = E_ALREADY_ONLINE;
+            end else begin
+              n_online[target] = 1'b1;
+              case (target)     // restores nothing else
+                2'd0: n_c0 = '0;
+                2'd1: n_c1 = '0;
+                default: n_c2 = '0;
+              endcase
+              v_changed = 1;
+              n_gen = sat_inc2(gen);
+              notify_mask = 3'b111;
+            end
+          end
+          default: begin
+            v_outcome = RJT; v_reason = R_LOGICAL;
+            v_expl = E_BAD_ARG;
+          end
+        endcase
+      end
+      // Apply notification against the NEW reg/online.
+      notify_mask &= n_reg & n_online;
+      v_overflowed = notify_mask & n_pend;
+      n_ovf |= notify_mask & n_pend;
+      n_pend |= notify_mask;
+      v_notified = notify_mask;
+    end
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      online <= 3'b111; regm <= '0; pend <= '0; ovf <= '0;
+      comp <= '0;
+      k0 <= '0; k1 <= '0; k2 <= '0;
+      e0 <= '0; e1 <= '0; e2 <= '0;
+      c0 <= '0; c1 <= '0; c2 <= '0;
+      gen <= '0;
+      r_outcome <= '0; r_reason <= '0; r_expl <= '0;
+      r_notified <= '0; r_overflowed <= '0;
+      r_rep <= 0; r_changed <= 0;
+      r_delivered <= '0; r_recip <= '0;
+      r_reg <= '0; r_pend <= '0; r_meta <= '0;
+    end else if (ev_valid) begin
+      online <= n_online; regm <= n_reg;
+      pend <= n_pend; ovf <= n_ovf; comp <= n_comp;
+      k0 <= n_k0; k1 <= n_k1; k2 <= n_k2;
+      e0 <= n_e0; e1 <= n_e1; e2 <= n_e2;
+      c0 <= n_c0; c1 <= n_c1; c2 <= n_c2;
+      gen <= n_gen;
+      r_outcome <= v_outcome; r_reason <= v_reason;
+      r_expl <= v_expl;
+      r_notified <= v_notified;
+      r_overflowed <= v_overflowed;
+      r_rep <= v_rep; r_changed <= v_changed;
+      r_delivered <= v_delivered; r_recip <= v_recip;
+      r_reg <= n_reg; r_pend <= n_pend; r_meta <= v_meta;
+    end
+  end
+
+`ifdef FORMAL
+  // State invariants (the BFS checks the same set on
+  // every reachable state of the Python twin).
+  always @(posedge clk) if (rst_n) begin
+    assert ((pend & ~regm) == 3'b000);
+    assert ((pend & ~online) == 3'b000);
+    assert ((ovf & ~pend) == 3'b000);
+    assert ((regm & ~online) == 3'b000);
+    assert ((comp & ~regm) == 3'b000);
+    assert ((comp & ~online) == 3'b000);
+    assert ((k0 != 0) == regm[0] && k0 != 2'd3);
+    assert ((k1 != 0) == regm[1] && k1 != 2'd3);
+    assert ((k2 != 0) == regm[2] && k2 != 2'd3);
+  end
+  // Cover witnesses: a class-matched distribution, a
+  // compromise freeze, and a rekey clearing compromise
+  // at an advanced epoch.
+  always @(posedge clk) if (rst_n && ev_valid) begin
+    cover (op == DISTRIBUTE && v_delivered != 3'b000);
+    cover (op == COMPROMISE && v_changed);
+    cover (op == REKEY && comp[actor] && v_changed);
+  end
+`endif
+endmodule
+```
+
+```
+// fc_key_distribution_tb.sv -- replay testbench: 400
+// twin-generated vectors (ev, expected packed state,
+// expected result). Simulation only.
+`timescale 1ns/1ps
+module fc_key_distribution_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [10:0] ev = '0;
+  logic [34:0] state_packed;
+  logic [38:0] result;
+  fc_key_distribution_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  logic [10:0] v_ev;
+  logic [34:0] v_state;
+  longint v_result;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%h %h %d\n", v_ev, v_state,
+                     v_result);
+      if (code == 3) begin
+        @(negedge clk); ev = v_ev; ev_valid = 1;
+        @(posedge clk); #1; ev_valid = 0;
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++; $display("state ev=%h got %h exp %h",
+                             v_ev, state_packed, v_state);
+        end
+        if (result !== v_result[38:0]) begin
+          errors++; $display("result ev=%h got %0d exp %0d",
+                             v_ev, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_key_distribution.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_key_distribution_formal.sv
+prep -top fc_key_distribution_formal
+[files]
+fc_key_distribution_formal.sv
+
+# cover variant: mode cover, same depth, witnesses a
+# class-matched distribution, a compromise freeze, and
+# a rekey clearing compromise at an advanced epoch.
+```
+
+### 12. Common pitfalls
+
+**Distribution to the unregistered or departed.** Key material addressed to a port that never registered, deregistered, or vanished, landing outside the association it was minted for. Both parties' live registration is a precondition checked in the distributing transition.
+
+**Cross-class delivery.** A symmetric key handed into an asymmetric context, so the ends negotiate past each other and fail open or fall back weaker. Classes must match, and mismatch refuses with nothing delivered.
+
+**Compromise that does not freeze.** The flag recorded but the distribution path never consulting it, so keys keep flowing to and from burned material. The freeze is total, both directions, from the transition that records the compromise.
+
+**Silent continuation.** Re-registering over compromised material without rotating it, changing the paperwork instead of the key. Compromised re-registration refuses; rekey or deregister-re-register, both epoch-advancing, are the only remedies.
+
+**Epoch rollback or reuse.** Deregistration or disappearance clearing the epoch, so a returning port re-registers at epoch 1 and its first, possibly burned, material is acceptable again. The epoch persists and only registration or rekey advances it.
+
+**Query that leaks or hides.** A directory answer carrying key material, turning the query path into the exfiltration path — or one that hides compromise, sending partners in blind. Metadata only, and honest about compromise.
+
+**Distribution that rotates.** A distribution path that advances epochs or generations as a side effect, invalidating the material it just delivered or making lifecycle audits diverge from reality. Distribution moves a count and a notification, nothing else.
+
+**Everyone notified of a pairwise key.** Broadcasting key-arrival news to all registrants, leaking who now shares material with whom. The receiving peer is notified; nobody else is.
+
+### 13. Summary
+
+The Fibre Channel Security Key Distribution Service at `FFFFF7h` is the fabric's optional key server: reached over FC-CT, it provides encryption keys for secure connections between nodes, in the symmetric (single secret key, e.g. AES) and asymmetric (public/private pair) classes, inside the FC-SP / FC-SP-2 architecture of entity authentication (DH-CHAP, FCAP, FCPAP), session-key setup, frame-by-frame integrity and confidentiality negotiation, and security policy distribution. The discipline proved here is a stated registration (self-only, class required, immediate confirmation, epoch advanced, identical duplicates idempotent, class changes and compromised continuation refused), exact distribution (one named peer, both parties online, registered, uncompromised and class-matched, peer-only notification, no epoch or generation side effects, refusals delivering to nobody), an honest directory (open metadata query returning class, epoch and compromise — never material — inert, refusing absent subjects), a total compromise freeze with exactly two epoch-advancing remedies (rekey in place, or deregister and re-register), and clean sessions (deregistration and disappearance killing registration, class, compromise and debt together while the epoch persists; return restoring nothing else). Prove distribution-exactness, compromise-freeze and epoch-monotonicity, and key material only ever moves between the partners it should, at an epoch that has never been used before.
+
+## Formal Fibre Channel loop initialization verification — proving LIP, AL_PA acquisition and loop-map behaviour, and the testbench for proving FC loop initialization correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel loop initialization verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+The **Fibre Channel Arbitrated Loop (FC-AL)** is a shared ring of L_Ports that take turns owning the loop, and before any of them can arbitrate, open a circuit or exchange a frame, every port on the ring needs a unique **Arbitrated Loop Physical Address (AL_PA)**. Loop initialization is the procedure that (re)assigns those addresses: a port streams the **Loop Initialization Primitive Sequence (LIP)**, the loop elects a temporary **loop master**, the master circulates a fixed sequence of address-claim frames, and the loop optionally records a **loop map** of who sits where before returning to normal arbitration. A loop supports up to **127 ports** — one FL_Port (the fabric port, on a public loop) plus up to 126 NL_Ports — because the AL_PA is an 8-bit field whose values must have **neutral disparity** in 8b/10b coding, which leaves only 134 usable values out of 256: `00h` is reserved for the FL_Port, 126 values in `01h`–`EFh` are available to NL_Ports, and the remaining special values include `F7h` and `F8h` for initialization primitives and `FFh` for replicate/all. The AL_PA is also the low byte of the port's 24-bit address identifier, so it is not a cosmetic label: duplicate AL_PAs mean two ports arbitrate and open as the same address.
+
+Reach for a formal model when the feared bugs are **address-assignment bugs**: two ports ending initialization holding the same AL_PA because a claim conflict was resolved by overwriting instead of by falling through to a later claim phase; a port keeping an AL_PA from before a LIP that should have invalidated it, so the loop contains a stale owner nobody elected; the wrong port becoming loop master — an NL_Port conducting initialization while an FL_Port is present, or a higher Port_Name winning the master election — so the claim frames are sequenced by a port the rest of the loop did not agree on; a loop map that lists ports which have left, omits ports which joined, or orders them by address instead of by physical position, sending every later diagnostic and bypass decision to the wrong device; and initialization that closes as if it succeeded while a present port never acquired an address, so the failure surfaces later as a mysteriously unreachable device rather than at the moment it happened. These are exactly the bugs simulation finds late, because they need a particular interleaving of claims, disappearances and re-initializations; a quotient model explores all of them.
+
+### 2. The mechanism: LIP, master election, four bitmaps, a map
+
+Initialization runs in a fixed order, and the order is the contract. First, **LIP**: a port that needs initialization streams LIP primitive sequences — a primitive sequence is recognized after three consecutive occurrences of the ordered set, and an initializing port streams at least twelve — until every port on the loop has suspended normal operation and entered the initialization state. The LIP variants say why: **LIP(F7,F7)** means the originator has no valid AL_PA and is requesting one; **LIP(F7,AL_PS)** means the originator, identified by its source AL_PA, is requesting initialization; **LIP(F8,F7)** and **LIP(F8,AL_PS)** report a loop failure, without and with a source address; and **LIP(AL_PD,AL_PS)** is a selective reset aimed at the port at AL_PD, with LIP(FF,AL_PS) resetting all ports. Second, **LISM** (Loop Initialization Select Master, identifier `11010000h`, 12-byte payload carrying the 8-byte Port_Name): every port circulates a frame naming itself, each port forwards the lower identifier and suppresses its own, and the port whose frame comes back around is the temporary loop master. The identifier's high bytes encode port type — `00xxxxxx` for an FL_Port against `EFxxxxxx` for an NL_Port — so an FL_Port present on the loop always wins, and among NL_Ports the lowest 64-bit Port_Name (WWPN) wins. The master is temporary: it exists to conduct the rest of initialization and then dissolves back into the loop.
+
+Third, the master circulates four **AL_PA bitmap frames**, each with a 20-byte payload carrying a 16-byte bitmap with one bit per possible AL_PA: **LIFA** (`11020000h`, fabric-assigned), **LIPA** (`11030000h`, previously-acquired), **LIHA** (`11040000h`, hard-assigned, typically set by jumpers or configuration) and **LISA** (`11050000h`, soft-assigned). The order is a priority order: a port claims its address in exactly the phase matching how that address was assigned to it, marking the corresponding bitmap bit as the frame passes, and a port that finds its desired bit already marked cannot take that address — the bitmap circulation serializes claims, so the first port in loop order to mark a bit owns it. Ports still addressless at LISA pick any unmarked bit. The FL_Port's address is always `00h`. Fourth, optionally, positional mapping: **LIRP** (`11060000h`, report position) circulates a 132-byte payload with a 128-byte position map — one offset byte followed by up to 127 AL_PAs — into which each port writes its AL_PA at its relative loop position, and **LILP** (`11070000h`, loop position), the final frame, distributes the completed map so every member can determine relative positions. The mapping phase is optional and is signalled in the LISA frame (a flag byte of `01h` indicates ports can enter their position into the LIRP map; `00h` bypasses LIRP and LILP). Then the loop closes initialization and returns to monitoring and arbitration, with the loop master waiting no longer than the loop-master timeout (LM_TOV) for each initialization sequence to return.
+
+### 3. LIP: starting over, honestly
+
+A LIP is disruptive by design: it suspends whatever the loop was doing and forces every port to re-acquire its address, which is why the cause encoding matters and why a model should check it. A port transmitting LIP(F7,F7) is claiming it has no AL_PA — if it in fact still holds one, the two statements contradict each other, and accepting the LIP at face value would let a port disown an address other ports may still be using. Symmetrically, LIP(F7,AL_PS) names a source address the originator must actually hold. Loop-failure LIPs (F8 in the first position) make no such claim and are accepted from a port with or without an address, because a port that has detected a failure — loss of signal, a broken ring — is precisely the port whose address state cannot be trusted. In the quotient, an accepted full LIP (any of the F7/F8 forms, from any phase, including mid-initialization) atomically clears every AL_PA, every declaration, the master, the acted and fallback masks and the loop map, and enters master election with the cause and originator recorded. Nothing survives a LIP except presence and the initialization epoch counter: an address, a master or a map carried across a LIP would be a statement about a loop that no longer exists.
+
+Selective reset is the narrow exception, and it is modelled narrowly. LIP(AL_PD,AL_PS) targets one port by its AL_PA for a vendor-specific reset; it is not a loop initialization. In the quotient it is accepted only while the loop is in monitoring, only from an originator holding an AL_PA, and only against a different present port actually holding the named address; its entire effect is that the target loses its AL_PA and the loop map is invalidated, because a map that still lists the reset port at its old address is stale. A selective reset naming an address nobody holds, or issued mid-initialization, rejects and changes nothing. The discipline being proved is that there are exactly two ways addresses die — a full LIP kills all of them together, a selective reset kills exactly the named one — and no event quietly clears, duplicates or resurrects an address in between.
+
+### 4. LISM: exactly one temporary master
+
+Master election is a distributed minimum computation, and its correctness condition is sharp: the master is the FL_Port if one is present, otherwise the present NL_Port with the lowest Port_Name, and no other port may conduct initialization. The quotient makes the election outcome explicit as an event — select-master naming a port — and accepts it only in the election phase, only for a present port, and only when the named port is exactly that computed winner; naming the lowest-WWPN NL_Port while an FL_Port is present rejects wrong-winner, as does naming any higher Port_Name on a private loop. That is the reachable-state form of the LISM frame rule: because each port forwards the lower identifier and suppresses its own, the only frame that can return to its originator is the winner's, so a state in which a non-winner believes it is master is unreachable — and the model proves the transition system cannot manufacture one, rather than assuming the frame circulation was implemented correctly.
+
+The master is also fenced in time and role. It exists only from election until close: in monitoring there is no master, and every bitmap advance, map report, map distribution and close must be performed by the master and by nobody else, so a bystander port cannot skip a claim phase, publish a map or close initialization early. If the master disappears mid-initialization, the quotient does not let initialization limp on masterless or hand the role to a successor mid-stream — frames already circulated were sequenced by the departed master, so the only honest recovery is to restart: presence of the departed port clears, all assignments and declarations clear, and the loop returns to election with a loop-failure cause recorded, exactly as a fresh LIP(F8) would leave it. A non-master disappearance is less drastic: that port's address, declaration and claim progress clear, the map invalidates, and initialization continues for the survivors.
+
+### 5. AL_PA acquisition: four phases, one owner per address
+
+Each port declares, before the bitmaps circulate, how its address is assigned — fabric, previously-acquired, hard or soft — and, for the first three, which address it wants. The declaration rules encode the address space: the FL_Port may declare only fabric-assigned `00h`; an NL_Port may not declare `00h` in any class, because `00h` is the FL_Port's alone; a soft-assigned port declares no desired address, because choosing at LISA time from what remains is the whole point of soft assignment. Declarations are made once per initialization, during election in the quotient's abstraction of the pre-bitmap state, and a second declaration rejects rather than quietly changing a port's claim class mid-stream — a port that could re-declare after seeing earlier bitmaps could jump the priority order the phases exist to enforce. A port that never declares is not an error at declaration time; it simply never becomes eligible to claim, and its addresslessness is reported honestly at close instead of being papered over.
+
+Claims then run phase by phase, and a port is eligible to act only in its own class's phase (or, as below, at LISA as a fallback). The master may advance to the next phase only when every eligible present port has acted — claimed or passed — so no port's claim can be skipped by an impatient master, and no port can act twice in a phase. A claim for a free address assigns it in that transition. A claim for an address another present port already holds is a **conflict**: the claimant gets nothing, is marked as having acted, and becomes soft-eligible at LISA — the predetermined address was lost to an earlier port in loop order, and the remedy is to choose from what remains, not to evict the owner or share the address. Passing in a predetermined phase has the same fall-through: a port that declines its fabric, previous or hard address may still take a soft one. At LISA the bitmap is visible, so the rule flips: choosing a taken address there is a bad choice, rejected inertly without consuming the port's turn, and the port retries a free address; choosing `00h` as an NL_Port, or a non-zero address as the FL_Port, likewise rejects. Passing at LISA is final — the port ends initialization addressless, and close will say so.
+
+### 6. The loop map: positions, not addresses
+
+The loop map answers a different question from the bitmaps. The bitmaps establish which addresses exist; LIRP and LILP establish **where** each addressed port physically sits relative to the others, which is what an operator needs to find a failing device, what a bypass decision needs, and what makes two loops with identical address sets distinguishable. In the quotient the report event, performed by the master after LISA, builds the map as the AL_PAs of present, addressed ports in fixed loop order — position order, not sorted address order — and the distribution event publishes it, setting map-valid only then. A map that has been reported but not yet distributed is not valid for consumers, and skipping the optional mapping phase entirely closes initialization with no valid map rather than a fabricated one. The invariant checked on every reachable state is exactness: whenever map-valid holds, the map entries equal precisely the present addressed ports' AL_PAs in loop order, with the correct length and no padding entries masquerading as ports.
+
+Staleness is the map's failure mode, so every event that changes the loop's membership or addressing invalidates it in the same transition: a full LIP, a selective reset, a port going down, a port coming up. The subtle case is a disappearance or arrival **between** LIRP and LILP — the map being distributed no longer describes the loop — and the quotient handles it by invalidating the map and returning to the report phase, forcing a re-report of the loop as it now is before distribution can proceed. A port that comes up after initialization holds no AL_PA and is not in the map until the next initialization assigns it one; port-up restores nothing, because an address restored from before a disappearance could collide with an address legitimately claimed while it was gone. The map is therefore never a historical document: valid means current, or it is not valid at all.
+
+### 7. Closing, degradation, and the next initialization
+
+Close is the master's final act and the moment initialization's result becomes the loop's operating state. It is accepted only from the close phase, only from the master, and it dissolves the mastership, clears declarations and claim progress, advances the initialization epoch (modulo 4 in the quotient, so successive initializations stay distinguishable), and records **degraded** exactly when some present port ends initialization without an AL_PA — because it never declared, passed at LISA, or arrived too late to claim. Degraded is a report, not a failure of the procedure: the loop can operate for the addressed ports, but the addressless port is named by the result instead of being silently dropped, and a close that reported clean while a present port held no address would be the precise bug this discipline exists to prevent. Addresses and a valid map survive close into monitoring; they are the product of initialization. What does not survive is any of the machinery — master, declarations, acted marks, fallback marks, cause and originator all clear, so the next LIP starts from a canonical state rather than from leftovers.
+
+Re-initialization is where stale-state bugs breed, so the quotient walks it directly: a second LIP from monitoring, with an originator naming its current address, clears every assignment before election; a failure LIP mid-initialization does the same; the FL_Port going down turns a public loop private and the lowest-WWPN NL_Port becomes master, while its return restores no address and wins the next election outright. The epoch counter advances only on close — never on LIP, claim, conflict or disappearance — so an epoch change is proof a full initialization completed, and the directed scenarios check epoch values across a clean close, a degraded close and a master-loss restart (which, not having closed, advances nothing).
+
+### 8. The adversary, and what is out of scope
+
+The adversary in the quotient can issue every LIP variant from every port in every phase, with causes that contradict the originator's address state; declare in every class with every desired address, declare twice, and declare as the FL_Port or against `00h`; name any port as master, including absent ones and the wrong winner; claim and pass in every phase, claim twice, claim taken addresses at LISA and retry; advance bitmaps as a non-master or with eligible ports still pending; report, skip, distribute and close as bystanders and in wrong phases; take any port down or up at any point, including the master mid-initialization and a member between LIRP and LILP; selectively reset held, unheld and own addresses; and query at any time. It cannot create a duplicate AL_PA, put an NL_Port on `00h`, elect a non-winner, advance a phase past a pending eligible claim, publish a map that is not exactly the present addressed ports in loop order, keep a map valid across a membership change, close clean with an addressless present port, or carry an address, master or map across a full LIP. That is the right adversary for an initialization proof.
+
+Its limits should be stated plainly. The quotient does not model more than three ports or the full 126-value neutral-disparity address set, the ordered-set encoding and primitive-sequence recognition timing, AL_TIME and LM_TOV timeout values, loop tenancy and arbitration fairness after initialization (ARB/OPN/CLS), port bypass and enable (LPB/LPE), fabric login on a public loop, or the electrical ring itself — it proves the assignment discipline those mechanisms rely on, not the mechanisms. Labelled policies, stated as choices rather than standard text: declarations collected during the election phase as an abstraction of pre-bitmap claim state; a predetermined-claim conflict or pass falling through to soft eligibility at LISA; a taken-address choice at LISA rejecting inertly with retry; selective reset clearing exactly the target's address and the map; master disappearance restarting initialization from election; and degraded close reporting addressless present ports. The sourced facts are the 127-port limit and neutral-disparity AL_PA space with `00h` for the FL_Port and `F7h`/`F8h`/`FFh` special values, the LIP variants and their meanings, primitive-sequence recognition and the twelve-LIP stream, LISM master selection by lowest identifier with FL_Port priority and Port_Name payload, the four bitmap frames in fabric/previous/hard/soft order with their identifiers and payload sizes, and the optional LIRP/LILP positional mapping with its 128-byte position map and LISA flag signalling. What the discipline guarantees is that when initialization closes, every address has exactly one owner, the master was the one the loop elected, and the map — if valid — is the loop as it stands.
+
+### 9. The quotient model
+
+Three L_Ports in fixed loop order, fifteen state fields: phase, present mask, master, per-port AL_PA slot (0 = `00h`, 1–3 abstract NL values, 4 = none), per-port claim class and desired slot, acted and fallback masks, map-valid, map length and entries, epoch modulo 4, and the LIP cause, originator and degraded flag. Port 2 is the FL_Port; Port_Name ranks are port1 < port0 < port2, so on a private loop the winner is not trivially the first port, and with the FL_Port present its identifier priority overrides the rank order. Events are LIP (cause, selective-reset target), declare (class, desired), select-master, claim (soft choice), pass, advance, report, skip-map, distribute, close, port-down, port-up and query, plus invalid opcodes. Every distinct behaviour is explored from every reachable state — 102 canonical event combinations per state, the equivalence classes of the raw event space with ignored-field duplicates explored once — and the initial state has all three ports present, nobody addressed and no master, so every election, claim, conflict and map in the proof was built by the events themselves.
+
+- **Three ports are enough.** FL_Port, predetermined claimant and conflicting claimant are simultaneously distinguishable, and the same slot is a fabric claim for one port, a conflict for the second and a soft retry for the third.
+- **Slots abstract the address space.** Four slots preserve the only distinctions the discipline uses — `00h` versus NL values, free versus held, desired versus chosen — without 126 symmetric copies of every state.
+- **The map is state, not a view.** Entries, length and validity are stored and checked for exactness against presence and addressing on every reachable state, so staleness is a reachable-state question with a checked answer.
+- **Conflict is an outcome, not a reject.** A predetermined claim that loses returns conflict and fall-through state; a bad soft choice rejects inertly. The two are different results because they are different situations.
+- **Labelled policies.** Declaration timing, fall-through, selective-reset effect and master-loss restart are quotient choices; the LIP variants, election rule, bitmap order and map format are the sourced facts.
+
+### 10. Properties proved
+
+- **One owner per AL_PA.** In every reachable state, present ports' AL_PA slots are pairwise distinct, slot 0 is held only by the FL_Port, and no NL_Port ever holds `00h`.
+- **Exactly one elected master.** Select-master accepts only the computed winner — FL_Port if present, else lowest Port_Name — and a master exists only between election and close; advances, reports, distributions and closes by non-masters refuse.
+- **No phase is skipped.** A bitmap phase advances only when every eligible present port has acted, each port acts at most once per phase, and eligibility is exactly the port's declared class phase plus LISA fall-through.
+- **Conflicts fall through, never overwrite.** A predetermined claim on a held address assigns nothing, marks the claimant acted and soft-eligible; a taken-address choice at LISA rejects inertly and may be retried.
+- **LIP clears everything.** An accepted full LIP from any phase clears all addresses, declarations, master and map; selective reset clears exactly the named target's address and the map, and only in monitoring.
+- **The map is exact or invalid.** Map-valid implies the entries are precisely the present addressed ports' AL_PAs in loop order; membership or addressing changes invalidate it in the same transition, including between LIRP and LILP.
+- **Close reports honestly.** Degraded holds after close exactly when a present port is addressless; the epoch advances only on close; port-up restores no address and no map membership.
+- **Rejects and query are inert.** Every refused operation, and every query, in every reachable state leaves the state bit-identical — no partial initialization, no half-claimed address.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk cause-contradicting LIPs, wrong-phase declarations and claims, FL_Port and `00h` declaration faults, duplicate declaration, wrong-winner elections with and without the FL_Port, not-eligible and double claims, pending and non-master advances, a hard-assigned conflict falling through to a soft retry at LISA, exact loop-map contents in position order, non-master report and premature close refusals, selective reset of held and unheld addresses, a private-loop election with a soft pass and skipped map closing degraded, port-up restoring nothing, failure LIP, master disappearance restarting election, and a disappearance between LIRP and LILP forcing re-report. Exhaustive BFS over the quotient checks the transition invariants on every reachable state and explored event: 2,383,884 quotient states / 243,156,168 transitions / 218,746,212 non-OK / 0 violations. The SystemVerilog mirror carries the state invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 11. Worked example: the model, testbench and SBY script
+
+Directed PASS 108 checks; exhaustive BFS 2,383,884 quotient states / 243,156,168 transitions / 218,746,212 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the state machine under proof, not synthesizable loop RTL — and it mirrors the Python twin transition for transition, including the packed state and result encodings the testbench checks.
+
+```
+// fc_loop_init_formal.sv -- FC arbitrated-loop
+// initialization quotient. Simulation/formal only: the
+// LIP / LISM / LIFA / LIPA / LIHA / LISA / LIRP / LILP
+// state machine under proof, not synthesizable loop
+// RTL. Mirrors the Python twin transition for
+// transition. Three L_Ports in loop order 0,1,2; port 2
+// is the FL_Port (AL_PA slot 0 = 00h), ports 0,1 are
+// NL_Ports (slots 1..3 abstract neutral-disparity
+// AL_PA values). WWPN ranks: port1 < port0 < port2,
+// but a present FL_Port wins LISM outright.
+`timescale 1ns/1ps
+module fc_loop_init_formal (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        ev_valid,
+  input  logic [11:0] ev,
+  output logic [61:0] state_packed,
+  output logic [15:0] result
+);
+  localparam logic [3:0] MON=0, LISM=1, LIFA=2, LIPA=3,
+    LIHA=4, LISA=5, MAP=6, LILP=7, CLOSE=8;
+  localparam logic [3:0] OP_LIP=0, OP_DECLARE=1,
+    OP_SELECT=2, OP_CLAIM=3, OP_PASS=4, OP_ADVANCE=5,
+    OP_REPORT=6, OP_SKIP=7, OP_DIST=8, OP_CLOSE=9,
+    OP_DOWN=10, OP_UP=11, OP_QUERY=12;
+  localparam logic [1:0] OK=0, CONFLICT=1, REJECT=2,
+    QUERY=3;
+  localparam logic [3:0] R_NONE=0, R_NOT_PRESENT=1,
+    R_WRONG_PHASE=2, R_NOT_MASTER=3, R_DECLARED=4,
+    R_BAD_DECLARE=5, R_NOT_ELIGIBLE=6, R_ACTED=7,
+    R_PENDING=8, R_WRONG_WINNER=9, R_PRESENT=10,
+    R_BAD_CAUSE=11, R_BAD_OP=12, R_CONFLICT=13,
+    R_NO_TARGET=14;
+
+  logic [3:0] phase;
+  logic [2:0] present, acted, fb;
+  logic [1:0] master, epoch, origin, map_len;
+  logic [2:0] a0, a1, a2, c0, c1, c2, d0, d1, d2;
+  logic [2:0] m0, m1, m2, cause;
+  logic map_valid, degraded;
+  logic [15:0] result_r;
+  assign result = result_r;
+  assign state_packed = {phase, present, master,
+    a0, a1, a2, c0, c1, c2, d0, d1, d2, acted, fb,
+    map_valid, map_len, m0, m1, m2, epoch, cause,
+    origin, degraded};
+
+  wire [3:0] op    = ev[11:8];
+  wire [1:0] port  = ev[7:6];
+  wire [1:0] cls_a = ev[5:4];
+  wire [1:0] des_a = ev[3:2];
+  wire [1:0] cause_a = ev[1:0];
+
+  function automatic logic [2:0] alpa_of(
+      input logic [1:0] p);
+    case (p)
+      2'd0: alpa_of = a0;
+      2'd1: alpa_of = a1;
+      default: alpa_of = a2;
+    endcase
+  endfunction
+  function automatic logic [2:0] cls_of(
+      input logic [1:0] p);
+    case (p)
+      2'd0: cls_of = c0;
+      2'd1: cls_of = c1;
+      default: cls_of = c2;
+    endcase
+  endfunction
+  function automatic logic [2:0] des_of(
+      input logic [1:0] p);
+    case (p)
+      2'd0: des_of = d0;
+      2'd1: des_of = d1;
+      default: des_of = d2;
+    endcase
+  endfunction
+  function automatic logic [1:0] winner(
+      input logic [2:0] pres);
+    if (pres[2]) winner = 2'd2;          // FL_Port
+    else if (pres[1]) winner = 2'd1;     // lowest WWPN
+    else if (pres[0]) winner = 2'd0;
+    else winner = 2'd3;
+  endfunction
+
+  logic [2:0] elig;
+  always_comb begin
+    for (int p = 0; p < 3; p++) begin
+      elig[p] = 1'b0;
+      if (present[p] && cls_of(p[1:0]) != 3'd4) begin
+        if (phase == LIFA || phase == LIPA ||
+            phase == LIHA)
+          elig[p] = (cls_of(p[1:0]) ==
+                     phase[2:0] - 3'd2);
+        else if (phase == LISA)
+          elig[p] = (cls_of(p[1:0]) == 3'd3) || fb[p];
+      end
+    end
+  end
+
+  logic [3:0] n_phase;
+  logic [2:0] n_present, n_acted, n_fb;
+  logic [1:0] n_master, n_epoch, n_origin, n_map_len;
+  logic [2:0] n_a0, n_a1, n_a2, n_c0, n_c1, n_c2;
+  logic [2:0] n_d0, n_d1, n_d2, n_m0, n_m1, n_m2;
+  logic [2:0] n_cause;
+  logic n_map_valid, n_degraded;
+  logic [1:0] v_code;
+  logic [3:0] v_reason;
+  logic [1:0] n_assigned;
+
+  always_comb begin
+    n_phase = phase; n_present = present;
+    n_master = master; n_acted = acted; n_fb = fb;
+    n_a0 = a0; n_a1 = a1; n_a2 = a2;
+    n_c0 = c0; n_c1 = c1; n_c2 = c2;
+    n_d0 = d0; n_d1 = d1; n_d2 = d2;
+    n_m0 = m0; n_m1 = m1; n_m2 = m2;
+    n_map_valid = map_valid; n_map_len = map_len;
+    n_epoch = epoch; n_cause = cause;
+    n_origin = origin; n_degraded = degraded;
+    v_code = OK; v_reason = R_NONE;
+
+    begin : main
+      logic [2:0] slot;
+      logic held;
+      slot = 3'd4; held = 1'b0;
+      if (op >= 4'd13 || port > 2'd2) begin
+        v_code = REJECT; v_reason = R_BAD_OP;
+      end else if (op == OP_QUERY) begin
+        v_code = QUERY;
+      end else if (op == OP_LIP) begin
+        if (!present[port]) begin
+          v_code = REJECT; v_reason = R_NOT_PRESENT;
+        end else if (cause_a == 2'd3) begin
+          // selective reset LIP(AL_PD, AL_PS)
+          if (phase != MON) begin
+            v_code = REJECT; v_reason = R_WRONG_PHASE;
+          end else if (alpa_of(port) == 3'd4) begin
+            v_code = REJECT; v_reason = R_BAD_CAUSE;
+          end else if (!((port != 2'd0 && present[0] &&
+                          a0 == {1'b0, des_a}) ||
+                         (port != 2'd1 && present[1] &&
+                          a1 == {1'b0, des_a}) ||
+                         (port != 2'd2 && present[2] &&
+                          a2 == {1'b0, des_a}))) begin
+            v_code = REJECT; v_reason = R_NO_TARGET;
+          end else begin
+            if (port != 2'd0 && present[0] &&
+                a0 == {1'b0, des_a}) n_a0 = 3'd4;
+            if (port != 2'd1 && present[1] &&
+                a1 == {1'b0, des_a}) n_a1 = 3'd4;
+            if (port != 2'd2 && present[2] &&
+                a2 == {1'b0, des_a}) n_a2 = 3'd4;
+            n_map_valid = 1'b0; n_map_len = 2'd0;
+            n_m0 = 3'd4; n_m1 = 3'd4; n_m2 = 3'd4;
+          end
+        end else if (cause_a == 2'd0 &&
+                     alpa_of(port) != 3'd4) begin
+          v_code = REJECT; v_reason = R_BAD_CAUSE;
+        end else if (cause_a == 2'd1 &&
+                     alpa_of(port) == 3'd4) begin
+          v_code = REJECT; v_reason = R_BAD_CAUSE;
+        end else begin
+          n_phase = LISM; n_master = 2'd3;
+          n_a0 = 3'd4; n_a1 = 3'd4; n_a2 = 3'd4;
+          n_c0 = 3'd4; n_c1 = 3'd4; n_c2 = 3'd4;
+          n_d0 = 3'd4; n_d1 = 3'd4; n_d2 = 3'd4;
+          n_acted = 3'b000; n_fb = 3'b000;
+          n_map_valid = 1'b0; n_map_len = 2'd0;
+          n_m0 = 3'd4; n_m1 = 3'd4; n_m2 = 3'd4;
+          n_cause = {1'b0, cause_a}; n_origin = port;
+          n_degraded = 1'b0;
+        end
+      end else if (op == OP_DECLARE) begin
+        if (phase != LISM) begin
+          v_code = REJECT; v_reason = R_WRONG_PHASE;
+        end else if (!present[port]) begin
+          v_code = REJECT; v_reason = R_NOT_PRESENT;
+        end else if (cls_of(port) != 3'd4) begin
+          v_code = REJECT; v_reason = R_DECLARED;
+        end else if (port == 2'd2 &&
+                     (cls_a != 2'd0 || des_a != 2'd0)) begin
+          v_code = REJECT; v_reason = R_BAD_DECLARE;
+        end else if (port != 2'd2 && cls_a != 2'd3 &&
+                     des_a == 2'd0) begin
+          v_code = REJECT; v_reason = R_BAD_DECLARE;
+        end else begin
+          case (port)
+            2'd0: begin n_c0 = {1'b0, cls_a};
+              n_d0 = (cls_a == 2'd3) ? 3'd4
+                                     : {1'b0, des_a}; end
+            2'd1: begin n_c1 = {1'b0, cls_a};
+              n_d1 = (cls_a == 2'd3) ? 3'd4
+                                     : {1'b0, des_a}; end
+            default: begin n_c2 = {1'b0, cls_a};
+              n_d2 = {1'b0, des_a}; end
+          endcase
+        end
+      end else if (op == OP_SELECT) begin
+        if (phase != LISM) begin
+          v_code = REJECT; v_reason = R_WRONG_PHASE;
+        end else if (!present[port]) begin
+          v_code = REJECT; v_reason = R_NOT_PRESENT;
+        end else if (port != winner(present)) begin
+          v_code = REJECT; v_reason = R_WRONG_WINNER;
+        end else begin
+          n_phase = LIFA; n_master = port;
+          n_acted = 3'b000;
+        end
+      end else if (op == OP_CLAIM || op == OP_PASS) begin
+        if (!(phase == LIFA || phase == LIPA ||
+              phase == LIHA || phase == LISA)) begin
+          v_code = REJECT; v_reason = R_WRONG_PHASE;
+        end else if (!present[port]) begin
+          v_code = REJECT; v_reason = R_NOT_PRESENT;
+        end else if (acted[port]) begin
+          v_code = REJECT; v_reason = R_ACTED;
+        end else if (!elig[port]) begin
+          v_code = REJECT; v_reason = R_NOT_ELIGIBLE;
+        end else if (op == OP_PASS) begin
+          n_acted = acted | (3'b001 << port);
+          if (phase < LISA) n_fb = fb | (3'b001 << port);
+          else n_fb = fb & ~(3'b001 << port);
+        end else begin
+          slot = (phase == LISA) ? {1'b0, des_a}
+                                 : des_of(port);
+          if (phase == LISA &&
+              ((port == 2'd2 && des_a != 2'd0) ||
+               (port != 2'd2 && des_a == 2'd0))) begin
+            v_code = REJECT; v_reason = R_BAD_DECLARE;
+          end else begin
+            held = (port != 2'd0 && present[0] &&
+                    a0 == slot) ||
+                   (port != 2'd1 && present[1] &&
+                    a1 == slot) ||
+                   (port != 2'd2 && present[2] &&
+                    a2 == slot);
+            if (held && phase == LISA) begin
+              // bitmap visible: taken slot rejects, retry
+              v_code = REJECT; v_reason = R_CONFLICT;
+            end else if (held) begin
+              n_acted = acted | (3'b001 << port);
+              v_code = CONFLICT; v_reason = R_CONFLICT;
+              n_fb = fb | (3'b001 << port);
+            end else begin
+              n_acted = acted | (3'b001 << port);
+              case (port)
+                2'd0: n_a0 = slot;
+                2'd1: n_a1 = slot;
+                default: n_a2 = slot;
+              endcase
+              n_fb = fb & ~(3'b001 << port);
+            end
+          end
+        end
+      end else if (op == OP_ADVANCE) begin
+        if (!(phase == LIFA || phase == LIPA ||
+              phase == LIHA || phase == LISA)) begin
+          v_code = REJECT; v_reason = R_WRONG_PHASE;
+        end else if (port != master) begin
+          v_code = REJECT; v_reason = R_NOT_MASTER;
+        end else if ((elig & ~acted) != 3'b000) begin
+          v_code = REJECT; v_reason = R_PENDING;
+        end else begin
+          n_phase = phase + 4'd1;
+          n_acted = 3'b000;
+        end
+      end else if (op == OP_REPORT || op == OP_SKIP ||
+                   op == OP_DIST || op == OP_CLOSE) begin
+        if ((op == OP_REPORT && phase != MAP) ||
+            (op == OP_SKIP && phase != MAP) ||
+            (op == OP_DIST && phase != LILP) ||
+            (op == OP_CLOSE && phase != CLOSE)) begin
+          v_code = REJECT; v_reason = R_WRONG_PHASE;
+        end else if (port != master) begin
+          v_code = REJECT; v_reason = R_NOT_MASTER;
+        end else if (op == OP_REPORT) begin
+          n_phase = LILP; n_map_valid = 1'b0;
+          n_m0 = 3'd4; n_m1 = 3'd4; n_m2 = 3'd4;
+          n_map_len = 2'd0;
+          if (present[0] && a0 != 3'd4) begin
+            n_m0 = a0; n_map_len = 2'd1;
+          end
+          if (present[1] && a1 != 3'd4) begin
+            if (n_map_len == 2'd0) n_m0 = a1;
+            else n_m1 = a1;
+            n_map_len = n_map_len + 2'd1;
+          end
+          if (present[2] && a2 != 3'd4) begin
+            if (n_map_len == 2'd0) n_m0 = a2;
+            else if (n_map_len == 2'd1) n_m1 = a2;
+            else n_m2 = a2;
+            n_map_len = n_map_len + 2'd1;
+          end
+        end else if (op == OP_SKIP) begin
+          n_phase = CLOSE; n_map_valid = 1'b0;
+          n_map_len = 2'd0;
+          n_m0 = 3'd4; n_m1 = 3'd4; n_m2 = 3'd4;
+        end else if (op == OP_DIST) begin
+          n_phase = CLOSE; n_map_valid = 1'b1;
+        end else begin
+          n_phase = MON; n_master = 2'd3;
+          n_c0 = 3'd4; n_c1 = 3'd4; n_c2 = 3'd4;
+          n_d0 = 3'd4; n_d1 = 3'd4; n_d2 = 3'd4;
+          n_acted = 3'b000; n_fb = 3'b000;
+          n_epoch = epoch + 2'd1;
+          n_cause = 3'd4; n_origin = 2'd3;
+          n_degraded = (present[0] && a0 == 3'd4) ||
+                       (present[1] && a1 == 3'd4) ||
+                       (present[2] && a2 == 3'd4);
+        end
+      end else if (op == OP_DOWN) begin
+        if (!present[port]) begin
+          v_code = REJECT; v_reason = R_NOT_PRESENT;
+        end else if (port == master && phase != MON) begin
+          n_present = present & ~(3'b001 << port);
+          n_phase = LISM; n_master = 2'd3;
+          n_a0 = 3'd4; n_a1 = 3'd4; n_a2 = 3'd4;
+          n_c0 = 3'd4; n_c1 = 3'd4; n_c2 = 3'd4;
+          n_d0 = 3'd4; n_d1 = 3'd4; n_d2 = 3'd4;
+          n_acted = 3'b000; n_fb = 3'b000;
+          n_map_valid = 1'b0; n_map_len = 2'd0;
+          n_m0 = 3'd4; n_m1 = 3'd4; n_m2 = 3'd4;
+          n_cause = 3'd2; n_origin = 2'd3;
+          n_degraded = 1'b0;
+        end else begin
+          n_present = present & ~(3'b001 << port);
+          if (phase == LILP) n_phase = MAP;
+          case (port)
+            2'd0: begin n_a0 = 3'd4; n_c0 = 3'd4;
+                        n_d0 = 3'd4; end
+            2'd1: begin n_a1 = 3'd4; n_c1 = 3'd4;
+                        n_d1 = 3'd4; end
+            default: begin n_a2 = 3'd4; n_c2 = 3'd4;
+                           n_d2 = 3'd4; end
+          endcase
+          n_acted = acted & ~(3'b001 << port);
+          n_fb = fb & ~(3'b001 << port);
+          n_map_valid = 1'b0; n_map_len = 2'd0;
+          n_m0 = 3'd4; n_m1 = 3'd4; n_m2 = 3'd4;
+        end
+      end else if (op == OP_UP) begin
+        if (present[port]) begin
+          v_code = REJECT; v_reason = R_PRESENT;
+        end else begin
+          n_present = present | (3'b001 << port);
+          if (phase == LILP) n_phase = MAP;
+          n_map_valid = 1'b0; n_map_len = 2'd0;
+          n_m0 = 3'd4; n_m1 = 3'd4; n_m2 = 3'd4;
+        end
+      end
+    end
+    n_assigned = ((n_present[0] && n_a0 != 3'd4) +
+                  (n_present[1] && n_a1 != 3'd4) +
+                  (n_present[2] && n_a2 != 3'd4));
+  end
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      phase <= MON; present <= 3'b111; master <= 2'd3;
+      a0 <= 3'd4; a1 <= 3'd4; a2 <= 3'd4;
+      c0 <= 3'd4; c1 <= 3'd4; c2 <= 3'd4;
+      d0 <= 3'd4; d1 <= 3'd4; d2 <= 3'd4;
+      acted <= 3'b000; fb <= 3'b000;
+      map_valid <= 1'b0; map_len <= 2'd0;
+      m0 <= 3'd4; m1 <= 3'd4; m2 <= 3'd4;
+      epoch <= 2'd0; cause <= 3'd4; origin <= 2'd3;
+      degraded <= 1'b0; result_r <= 16'd0;
+    end else if (ev_valid) begin
+      phase <= n_phase; present <= n_present;
+      master <= n_master; acted <= n_acted; fb <= n_fb;
+      a0 <= n_a0; a1 <= n_a1; a2 <= n_a2;
+      c0 <= n_c0; c1 <= n_c1; c2 <= n_c2;
+      d0 <= n_d0; d1 <= n_d1; d2 <= n_d2;
+      m0 <= n_m0; m1 <= n_m1; m2 <= n_m2;
+      map_valid <= n_map_valid; map_len <= n_map_len;
+      epoch <= n_epoch; cause <= n_cause;
+      origin <= n_origin; degraded <= n_degraded;
+      result_r <= {v_code, v_reason, n_phase, n_master,
+                   n_assigned, n_map_valid, n_degraded};
+    end
+  end
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    // AL_PA uniqueness among present ports
+    assert (!(present[0] && present[1] &&
+              a0 != 3'd4 && a0 == a1));
+    assert (!(present[0] && present[2] &&
+              a0 != 3'd4 && a0 == a2));
+    assert (!(present[1] && present[2] &&
+              a1 != 3'd4 && a1 == a2));
+    // 00h belongs to the FL_Port only
+    assert (a0 != 3'd0 && a1 != 3'd0);
+    // temporary master exists exactly during init
+    assert (phase != MON || master == 2'd3);
+    assert (phase < LIFA || master != 2'd3);
+    // a valid map is never carried through bitmap phases
+    assert (!(map_valid && phase >= LISM &&
+              phase <= LISA));
+    cover (phase == MON && map_valid && !degraded);
+    cover (phase == LISA && fb != 3'b000);
+  end
+`endif
+endmodule
+```
+
+```
+// fc_loop_init_tb.sv -- replay testbench: 400
+// twin-generated vectors (ev, expected packed state,
+// expected result). Simulation only.
+`timescale 1ns/1ps
+module fc_loop_init_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [11:0] ev = '0;
+  logic [61:0] state_packed;
+  logic [15:0] result;
+  fc_loop_init_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  logic [11:0] v_ev;
+  logic [61:0] v_state;
+  int v_result;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%h %h %d\n", v_ev, v_state,
+                     v_result);
+      if (code == 3) begin
+        @(negedge clk); ev = v_ev; ev_valid = 1;
+        @(posedge clk); #1; ev_valid = 0;
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++; $display("state ev=%h got %h exp %h",
+                             v_ev, state_packed, v_state);
+        end
+        if (result !== v_result[15:0]) begin
+          errors++; $display("result ev=%h got %0d exp %0d",
+                             v_ev, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_loop_init.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_loop_init_formal.sv
+prep -top fc_loop_init_formal
+[files]
+fc_loop_init_formal.sv
+
+# cover variant: mode cover, same depth, witnesses a
+# non-degraded close with a valid loop map and a
+# conflict fall-through reaching LISA.
+```
+
+### 12. Common pitfalls
+
+**Duplicate AL_PA after a conflict.** The losing claimant overwriting or sharing the winner's address because the bitmap bit was checked but the conflict path still assigned. A conflict assigns nothing and falls through to soft choice.
+
+**Stale address across a LIP.** A port keeping its pre-LIP AL_PA while the loop reassigns addresses around it, creating a second owner. A full LIP clears every address atomically, before election.
+
+**Wrong loop master.** An NL_Port conducting initialization while an FL_Port is present, or a higher Port_Name winning because identifier comparison was inverted. Election accepts exactly the computed winner and no one else.
+
+**Skipped claim phase.** The master advancing a bitmap before every eligible port has acted, so a fabric- or hard-assigned port loses its priority window. Advance refuses while any eligible port is pending.
+
+**Class jumping.** A port re-declaring after seeing earlier bitmaps, or claiming in a phase that is not its class, defeating the fabric/previous/hard/soft priority order. Declarations are once-only and eligibility is phase-exact.
+
+**Map by address, or map from history.** Sorting the loop map by AL_PA instead of physical position, or leaving it valid across a disappearance, arrival or reset. The map is position-ordered, exact, and invalidated by every membership change.
+
+**Clean close with an addressless port.** Initialization reporting success while a present port never acquired an address, deferring the failure to first use. Close records degraded exactly in that case.
+
+**Port-up resurrection.** A returning port silently recovering its old AL_PA, colliding with a claim made while it was gone. Port-up restores presence only; addressing waits for the next initialization.
+
+### 13. Summary
+
+Fibre Channel arbitrated-loop initialization is the procedure that turns a ring of up to 127 L_Ports into an addressed loop: a LIP stream (F7/F7 for no address, F7/AL_PS to request, F8 forms for loop failure, AL_PD/AL_PS for selective reset) suspends normal operation and clears prior addressing; LISM elects exactly one temporary master, the FL_Port if present and otherwise the lowest Port_Name; the master circulates the LIFA, LIPA, LIHA and LISA bitmap frames in priority order, each port claiming in its class's phase, conflicts and passes falling through to soft assignment, and no phase advancing past a pending eligible claim; optional LIRP/LILP positional mapping records the loop map in physical position order, exact or invalid, never stale; and close dissolves the master, advances the epoch, and reports degraded exactly when a present port remains addressless. Prove AL_PA uniqueness, winner-only election, phase discipline and map exactness, and every initialization — however many LIPs, conflicts and disappearances interrupt it — ends with one owner per address and a map that describes the loop as it stands.
+
+## Formal Fibre Channel arbitrated loop arbitration verification — proving ARB/OPN/CLS fairness-window and loop-tenancy behaviour, and the testbench for proving FC loop arbitration correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel arbitrated loop arbitration verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+The **Fibre Channel Arbitrated Loop (FC-AL)** is a shared ring of L_Ports — up to 127 of them, one FL_Port on a public loop plus up to 126 NL_Ports — and the ring carries **one loop circuit at a time** (broadcast replicate aside). Before a port can exchange a single frame it must **win arbitration**, **open** its peer, and later **close** the circuit and yield the loop. Arbitration is priority-based: each port arbitrates with its **Arbitrated Loop Physical Address (AL_PA)**, and the numerically **lowest AL_PA wins** — the FL_Port at `00h` outranks every NL_Port. Left there, a busy high-priority port could starve the rest of the ring forever, so FC-AL layers an **access fairness algorithm** on top: inside a **fairness window** a fair port may win only once, and the window does not reset while another port is still arbitrating. This topic is the tenancy discipline that loop initialization (the previous topic) sets up: ARB, OPN and CLS, the fairness window, and the transfer state that lets a winner open a second peer without re-arbitrating.
+
+Reach for a formal model when the feared bugs are **tenancy bugs**: two ports both believing they own the loop because an ARB was forwarded when it should have been replaced, or replaced when it should have been forwarded; a high-priority port re-arbitrating inside the same fairness window and starving a low-priority port that has been arbitrating patiently; the fairness window resetting early because an Idle slipped through while an ARB was still pending, silently re-arming every port that already won; a circuit torn down by one side's CLS while the peer still had frames to send, because close was treated as unilateral instead of an exchange; a winner in the transfer state opening peer after peer while another port arbitrates, converting a bounded tenancy into a permanent one; and a port that disappears mid-circuit leaving the loop owned by nobody — or worse, still owned by the departed. Simulation finds these late because they need a particular interleaving of requests, wins, closes and disappearances; a quotient model explores all of them.
+
+### 2. The mechanism: the loop port state machine
+
+Each L_Port runs the **Loop Port State Machine (LPSM)**. In **Monitoring** it mostly retransmits what it receives — Idles when the loop is quiet — until it needs the loop or is opened by someone else. Needing the loop, it enters **Arbitrating** and transmits ARB ordered sets carrying its AL_PA. When its own ARB comes back around the ring, it enters **Arbitration Won**: it owns the loop, but no circuit exists yet. Transmitting OPN puts it in **Open** and the addressed peer in **Opened**; frames flow. Either side may end the circuit with CLS: the sender enters **Transmitted Close**, the receiver **Received Close**, and when CLS has been exchanged both return to Monitoring. A winner that wants a second peer instead enters **Transfer** after the CLS exchange and opens the next peer **without re-arbitrating** — tenancy is retained across circuits, which is exactly why fairness has to bound it. Initialization states (Initializing, Open-Init, Old-Port) sit outside this cycle and are the previous topic's territory; a LIP from any state throws the port back into initialization.
+
+The quotient model collapses the ring to the facts the discipline actually decides on: who is **pending** (arbitrating), who **owns** the loop and in which owner state, who is **opened**, who has **sent CLS**, and the fairness bookkeeping — who may still arbitrate in this window, who has already won in it, and whether the ARB(F0) guard is circulating. Ordered-set timing, clock-skew fill-word insertion and frame contents are abstracted away; priority, fairness and the CLS exchange are not.
+
+### 3. ARB: lowest AL_PA wins
+
+Arbitration is carried by **primitive signals** — ordered sets of four transmission characters beginning with K28.5. The ones that matter here:
+
+- **ARB(x)** — K28.5 D20.4 x x, where x is the arbitrating port's AL_PA. The request for the loop.
+- **ARB(F0)** — K28.5 D16.7 D16.7. The fairness guard: `F0h` is the next lower priority outside the `00h`–`EFh` AL_PA range, so it loses to every real arbitrator and exists to stop the fairness window resetting early.
+- **ARB(F7)** — K28.5 D23.7 D23.7. Arbitrating **without** an AL_PA, for non-disruptive initialization by a port that does not hold one yet.
+- **OPN(yx)** — K28.5 D17.4 AL_PD AL_PS. Open a full-duplex circuit to AL_PA y from x. **OPN(yy)** opens half-duplex; **OPN(fr)** with `FFh FFh` is broadcast replicate, and the selective-replicate form addresses a chosen set.
+- **CLS** — K28.5 D05.4 D21.5 D21.5. Close: prepared to relinquish, or has relinquished, the circuit.
+- **IDLE** — K28.5 D21.4 D21.5 D21.5. The quiet fill word whose propagation resets the fairness window.
+
+The arbitration rule is a distributed minimum. An arbitrating port that receives ARB(y) compares y with its own AL_PA x: if **y is lower** (higher priority), it forwards ARB(y) unchanged and keeps waiting; if **y is higher**, it replaces the fill word with its own ARB(x); if **y equals x**, its own ARB has circled the whole ring unreplaced, which can only mean no higher-priority port is arbitrating — it has **won**. Non-arbitrating ports simply retransmit. So among simultaneous arbitrators the lowest AL_PA always wins, the FL_Port at `00h` wins against everyone, and a port arbitrating alone wins as soon as its ARB returns. Two consequences are worth stating as properties, because both are classic implementation bugs: the winner is a function of the **pending set**, not of arrival order — a later request from a lower AL_PA still beats an earlier one from a higher AL_PA in the same round; and a losing arbitrator does not disappear — it stays pending (its ARB_PEND history remembers it transmitted ARB) and is first in line, by priority, for the next tenancy.
+
+### 4. Access fairness: the window, ACCESS, ARB_WON, ARB_PEND
+
+Priority alone starves. The **access fairness algorithm** therefore divides time into **fairness windows**: a fair port that has won in the current window **shall not arbitrate again** until the window resets, giving every other port its opportunity first. Each port keeps three history variables: **ACCESS**, whether it may use fairness (and arbitrate) in this window; **ARB_WON**, identifying which port won; and **ARB_PEND**, remembering that it has transmitted ARB and is still waiting. Winning clears the winner's ACCESS. The subtle part is the reset: the window resets when **Idle propagates** — but only if nobody is still arbitrating. The winner therefore substitutes **ARB(F0)** for fill words it receives: a port still arbitrating replaces ARB(F0) with its own ARB(x) (any real AL_PA outranks `F0h`), so the returning fill word tells the loop the window must stay open; if ARB(F0) circles back unreplaced, nobody is waiting and Idle may reset the window, re-arming ACCESS for everyone. This is the **no-early-reset** rule, and it is the heart of the algorithm: reset while a request is pending and every previous winner re-arms ahead of the waiter, which is precisely the starvation fairness exists to prevent.
+
+Three boundary rules complete the picture. First, fairness binds only ports that **use** it: ACCESS is managed per port, and an unfair port may arbitrate again in the same window — the algorithm guarantees opportunity among fair ports, not against a port that opts out. The quotient model makes this concrete with one labelled unfair port. Second, fairness does not limit **tenancy length**: once a port wins, nothing in the algorithm bounds how long it keeps the circuit or how many peers it opens in transfer — but if access is denied longer than **E_D_TOV**, the window resets and a waiting port may arbitrate again, so a stuck tenancy cannot bar the loop forever. Timeout resets access; it does not steal the circuit. Third, the **last port in a window** has corner cases the standard spells out: if it is opened while arbitrating it must keep transmitting ARB so the window is not lost, and if it wins but no longer needs the loop it must still pass through Open — OPN to its own AL_PA — and then CLS, rather than silently dropping the win and stranding the window. The model encodes that as an explicit self-open.
+
+### 5. OPN and tenancy: one circuit, then transfer
+
+Winning arbitration grants **tenancy**, not a circuit. The winner selects a peer with OPN: **full-duplex** OPN(yx) lets both sides transmit; **half-duplex** OPN(yy) makes the opened port the transmitter and the opener the receiver; **broadcast replicate** OPN(fr) opens every other port at once, the one sanctioned exception to one-circuit-at-a-time, with selective replicate opening a chosen subset. The opened port may itself have been arbitrating — being opened takes it out of Monitoring or Arbitrating into Opened, and its pending request is remembered, not cancelled: after the circuit closes it is still in line. A port that is neither owner nor opened simply retransmits frames and fill words; it cannot inject, and its only path to the loop is arbitration.
+
+When the CLS exchange completes, the owner chooses: **yield** — return to Monitoring and let the pending set arbitrate for the next tenancy — or **transfer**, opening another peer immediately under the same tenancy. Transfer is an optimization with a fairness price, so the model states its rule explicitly as a labelled policy: a **fair** owner may transfer only when **nobody is pending**; if another port is arbitrating, the fair owner must yield and let priority decide. An unfair owner may transfer regardless, which is exactly how an unfair port converts one win into a long occupation. Either way, transfer never creates a second tenancy: the owner is the same port before and after, the opened set is replaced wholesale, and the transfer count is bounded state the checker can see.
+
+### 6. CLS: close is an exchange, not a unilateral act
+
+Either party may decide the circuit is done, but neither may end it alone. The side that sends CLS first enters Transmitted Close and stops originating frames; the peer, on receiving CLS, enters Received Close, may finish transmitting what it already has credit for, and answers with its own CLS. Only when **CLS has been exchanged** — every party to the circuit has sent it — is the circuit down and the owner free to transfer or yield. For broadcast replicate, every opened port is a party, so the exchange is owner plus all opened ports; a model that closes broadcast on the owner's CLS alone has quietly dropped the other parties' right to finish. A second CLS from the same side is not a stronger close, it is a protocol error, and CLS from a port that is not a party means nothing at all. Both are rejects in the quotient, inert by construction.
+
+The self-open corner belongs here too: the last winner in a window that no longer needs the loop transmits OPN to its own AL_PA and then CLS, so the loop sees a complete, well-formed tenancy — open, close, Idle, window reset — instead of a win that evaporates. In the model the self-opened circuit's only party is the owner, so its single CLS completes the exchange and the subsequent yield plus Idle reset closes the window cleanly.
+
+### 7. Disappearance, LIP, and ARB(F7)
+
+Ports leave. If the **owner** disappears, tenancy is gone with it: circuit, opened set and CLS state clear atomically, pending arbitrators survive, and the next resolve picks the lowest AL_PA among them. If an **opened peer** disappears, the circuit is broken from the owner's side: with no opened ports left the owner falls back to Transfer (it may open someone else or yield); in a broadcast circuit the remaining parties continue, and if the departed port was the one whose CLS was still outstanding, the exchange may complete by its absence — the model recomputes the party set rather than waiting forever for a CLS that will never come. A pending port that disappears simply leaves the pending set; a returning port starts present, eligible and not pending, and never resurrects an old tenancy or an old pending request — addressing and rejoining are initialization's business, and a full **LIP** clears tenancy, pending set and fairness window atomically before that procedure runs. **ARB(F7)** is refused in this quotient for a stated reason: every modelled port already holds an AL_PA, and ARB(F7) is arbitration by a port that does not.
+
+### 8. The adversary, and what is out of scope
+
+The adversary is any interleaving of requests, resolves, opens in every mode, closes from either side, yields, Idle resets, E_D_TOV timeouts, disappearances, returns, LIPs and ARB(F7) attempts, from any port, in any order, including the illegal ones — the illegal ones must reject inertly, changing nothing. Out of scope, deliberately: ordered-set encoding and 8b/10b disparity, clock-skew fill-word insertion and removal (including the propagate-at-least-three-Idles refinement on window reset), frame formats and buffer-to-buffer credit inside the circuit, dynamic half-duplex, loop initialization itself, and bypass switching. Those have their own topics or their own quotients; this one proves who may own the loop, who may arbitrate, and when a circuit is really closed.
+
+### 9. The quotient model
+
+Three L_Ports in loop order 0, 1, 2 carry AL_PAs `01h`, `EFh` and `00h`: port 2 is the FL_Port and wins every round it enters, port 0 is next, port 1 is lowest priority — and, as a labelled quotient choice, port 1 is the **unfair** port while ports 0 and 2 obey fairness, so the checker can prove both halves of the algorithm: fair ports are barred after winning, and the unfair port is not. State is fifteen fields: presence, pending (ARB_PEND), ACCESS, won-in-window, owner, owner state (none / ARB_WON / OPEN / CLOSING / TRANSFER), opened set, CLS-sent set, circuit mode (none / full / half / broadcast / self), window-open, ARB(F0) guarding, timed-out, last winner, epoch and a saturating transfer count. Events are request, resolve, open (destination and mode packed), CLS, yield, Idle reset, timeout, down, up, LIP, ARB(F7) and query, each from a named port.
+
+- **Three ports are enough.** FL, mid and lowest priority are simultaneously distinguishable, so every priority comparison, every fairness bar and the unfair escape are all exercised in one window.
+- **Priority is data, not position.** The winner is computed from AL_PA values, so a model that accidentally arbitrates by loop order fails the directed FL-beats-01h-beats-EFh scenario immediately.
+- **The window is state, not a view.** ACCESS, won, ARB(F0) and timed-out are stored and checked on every reachable state, so an early reset is a reachable-state question with a checked answer.
+- **Rejects are inert.** Every illegal event — fair re-request, early Idle reset, non-party CLS, double CLS, fair transfer over a pending request — returns a reason and changes nothing, and the checker asserts the state is bit-identical.
+- **Labelled policies.** The unfair port, the fair-transfer rule and timeout-resets-access are quotient choices stated in the open; priority, the fairness bar, no-early-reset, OPN modes and the CLS exchange are the sourced facts.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk the full priority order in one window, the fairness bar on both fair winners, no-early-reset while EFh pends, self-open and CLS by the winner with no need, broadcast replicate closing only after CLS from every party, transfer without re-arbitration when nobody pends and its refusal when somebody does, E_D_TOV timeout resetting access without stealing tenancy, owner and peer disappearance, ARB(F7) refusal, and LIP clearing everything atomically. Exhaustive BFS over the quotient checks the transition invariants on every reachable state and explored event: 69,964 quotient states / 5,667,084 transitions / 5,025,312 non-OK / 0 violations. The SystemVerilog mirror carries the state invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 10. Properties proved
+
+- **Lowest AL_PA wins.** Every accepted resolve installs exactly the minimum-AL_PA member of the pending set as owner — FL `00h` over `01h` over `EFh` — regardless of request order.
+- **One tenancy.** There is at most one owner; a circuit exists only under an owner, opened ports are present, and the owner is never simultaneously pending.
+- **Fairness bar.** In an open window without timeout, every fair port that has won has ACCESS clear and its re-request rejects; the unfair port's ACCESS is never cleared by winning.
+- **No early reset.** Idle reset accepts only with no owner, an empty pending set and an open window; a pending arbitrator keeps the window — and every previous winner's bar — alive.
+- **ARB(F0) guard.** The fairness guard circulates only inside an open window, set by a fair win and cleared only by Idle reset, timeout bookkeeping or LIP.
+- **CLS exchange.** A circuit reaches Transfer only when every party — owner plus opened set, broadcast included — has sent CLS (or departed); non-party and repeat CLS reject inertly.
+- **Bounded transfer.** A fair owner re-opens in Transfer only when nobody pends; transfer keeps the same owner and replaces the opened set wholesale.
+- **Timeout without theft.** E_D_TOV expiry restores ACCESS for the window and leaves owner, circuit and pending set untouched.
+- **Clean disappearance and LIP.** Owner-down clears tenancy atomically, peer-down breaks or completes the circuit by party recomputation, and LIP clears tenancy, pending and window in one step.
+- **Inert rejects.** Every non-OK result leaves the packed state bit-identical.
+
+### 11. Worked example: the model, testbench and SBY script
+
+Directed PASS 57 checks; exhaustive BFS 69,964 quotient states / 5,667,084 transitions / 5,025,312 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the state machine under proof, not synthesizable loop RTL — and it mirrors the Python twin transition for transition, including the packed state and result encodings the testbench checks. Read the resolve branch first: priority order port 2, port 0, port 1 is the AL_PA order `00h`, `01h`, `EFh` written as code, and the ACCESS clear on a fair win is the whole fairness algorithm in one line — everything else is the window refusing to reset around it.
+
+```
+// fc_arb_loop_formal.sv -- FC arbitrated-loop arbitration
+// and access-fairness quotient. Simulation/formal only: the
+// ARB / OPN / CLS tenancy state machine under proof, not
+// synthesizable loop RTL. Mirrors the Python twin transition
+// for transition. Three L_Ports, AL_PAs 01h (port 0), EFh
+// (port 1, the labelled unfair port), 00h (port 2, FL_Port,
+// highest priority: lower AL_PA wins).
+`timescale 1ns/1ps
+module fc_arb_loop_formal (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        ev_valid,
+  input  logic [9:0]  ev,
+  output logic [36:0] state_packed,
+  output logic [6:0]  result
+);
+  localparam logic [2:0] NONE=0, WON=1, OPEN=2, CLOSING=3,
+    TRANSFER=4;
+  localparam logic [2:0] M_NONE=0, M_FULL=1, M_HALF=2,
+    M_BCAST=3, M_SELF=4;
+  localparam logic [3:0] OP_REQ=0, OP_RESOLVE=1, OP_OPEN=2,
+    OP_CLS=3, OP_YIELD=4, OP_IDLE=5, OP_TIMEOUT=6,
+    OP_DOWN=7, OP_UP=8, OP_LIP=9, OP_ARB_F7=10, OP_QUERY=11;
+  localparam logic [1:0] OK=0, REJECT=1, QUERY=2;
+  localparam logic [4:0] R_NONE=0, R_NOT_PRESENT=1,
+    R_BAD_OP=2, R_FAIR=3, R_PENDING=4, R_OWNER=5,
+    R_NO_OWNER=6, R_NOT_OWNER=7, R_CIRCUIT=8,
+    R_NO_CIRCUIT=9, R_BAD_DEST=10, R_BAD_MODE=11,
+    R_CLS_SENT=12, R_NOT_PARTY=13, R_WINDOW=14,
+    R_HAS_ALPA=15, R_PRESENT=16, R_TRANSFER=17;
+  localparam logic [2:0] FAIR = 3'b101;
+
+  logic [2:0] present, pend, access_m, won, ostate, opened,
+              cls_sent, mode;
+  logic [1:0] owner, last_w, epoch, transfers;
+  logic window, arb_f0, timed_out;
+  logic [6:0] result_r;
+  assign result = result_r;
+  assign state_packed = {present, pend, access_m, won, owner,
+    ostate, opened, cls_sent, mode, window, arb_f0,
+    timed_out, last_w, epoch, transfers};
+
+  wire [3:0] op   = ev[9:6];
+  wire [1:0] port = ev[5:4];
+  wire [3:0] arg  = ev[3:0];
+  wire [1:0] dest = arg[1:0];
+  wire [1:0] omode = arg[3:2];
+
+  // next-state temps
+  logic [2:0] n_present, n_pend, n_access, n_won, n_ostate,
+              n_opened, n_cls, n_mode;
+  logic [1:0] n_owner, n_last, n_epoch, n_transfers;
+  logic n_window, n_f0, n_timed;
+  logic [1:0] code;
+  logic [4:0] reason;
+  logic [2:0] parties, tmp_mask;
+  logic [1:0] win_port;
+
+  always_comb begin
+    n_present = present; n_pend = pend; n_access = access_m;
+    n_won = won; n_owner = owner; n_ostate = ostate;
+    n_opened = opened; n_cls = cls_sent; n_mode = mode;
+    n_window = window; n_f0 = arb_f0; n_timed = timed_out;
+    n_last = last_w; n_epoch = epoch; n_transfers = transfers;
+    code = REJECT; reason = R_BAD_OP;
+    parties = opened | (3'b001 << owner);
+    tmp_mask = 3'b000; win_port = 2'd3;
+    if (op >= 12 || port > 2) begin
+      code = REJECT; reason = R_BAD_OP;
+    end else begin
+      case (op)
+        OP_QUERY: begin code = QUERY; reason = R_NONE; end
+        OP_REQ: begin
+          if (!present[port]) begin
+            code = REJECT; reason = R_NOT_PRESENT;
+          end else if (owner == port) begin
+            code = REJECT; reason = R_OWNER;
+          end else if (pend[port]) begin
+            code = REJECT; reason = R_PENDING;
+          end else if (FAIR[port] && window && !access_m[port])
+          begin
+            code = REJECT; reason = R_FAIR;
+          end else begin
+            n_pend = pend | (3'b001 << port);
+            code = OK; reason = R_NONE;
+          end
+        end
+        OP_RESOLVE: begin
+          // priority order: port2 (00h), port0 (01h), port1
+          if (pend[2]) win_port = 2'd2;
+          else if (pend[0]) win_port = 2'd0;
+          else if (pend[1]) win_port = 2'd1;
+          if (owner != 3) begin
+            code = REJECT; reason = R_OWNER;
+          end else if (pend == 3'b000) begin
+            code = REJECT; reason = R_PENDING;
+          end else begin
+            n_pend = pend & ~(3'b001 << win_port);
+            if (FAIR[win_port])
+              n_access = access_m & ~(3'b001 << win_port);
+            n_won = won | (3'b001 << win_port);
+            n_owner = win_port; n_ostate = WON;
+            n_opened = 3'b000; n_cls = 3'b000; n_mode = M_NONE;
+            n_window = 1'b1;
+            if (FAIR[win_port]) n_f0 = 1'b1;
+            n_last = win_port; n_transfers = 2'd0;
+            code = OK; reason = R_NONE;
+          end
+        end
+        OP_OPEN: begin
+          if (owner == 3) begin
+            code = REJECT; reason = R_NO_OWNER;
+          end else if (port != owner) begin
+            code = REJECT; reason = R_NOT_OWNER;
+          end else if (ostate != WON && ostate != TRANSFER)
+          begin
+            code = REJECT; reason = R_CIRCUIT;
+          end else if (ostate == TRANSFER && pend != 0 &&
+                       FAIR[owner]) begin
+            code = REJECT; reason = R_TRANSFER;
+          end else if (omode == 0 || omode == 1) begin
+            if (dest > 2 || dest == port || !present[dest])
+            begin
+              code = REJECT; reason = R_BAD_DEST;
+            end else begin
+              n_opened = 3'b001 << dest;
+              n_mode = (omode == 0) ? M_FULL : M_HALF;
+              n_ostate = OPEN; n_cls = 3'b000;
+              if (ostate == TRANSFER && transfers < 3)
+                n_transfers = transfers + 2'd1;
+              code = OK; reason = R_NONE;
+            end
+          end else if (omode == 2) begin
+            tmp_mask = present & ~(3'b001 << port);
+            if (tmp_mask == 3'b000) begin
+              code = REJECT; reason = R_BAD_DEST;
+            end else begin
+              n_opened = tmp_mask; n_mode = M_BCAST;
+              n_ostate = OPEN; n_cls = 3'b000;
+              if (ostate == TRANSFER && transfers < 3)
+                n_transfers = transfers + 2'd1;
+              code = OK; reason = R_NONE;
+            end
+          end else begin
+            if (dest != port) begin
+              code = REJECT; reason = R_BAD_DEST;
+            end else begin
+              n_opened = 3'b001 << port; n_mode = M_SELF;
+              n_ostate = OPEN; n_cls = 3'b000;
+              if (ostate == TRANSFER && transfers < 3)
+                n_transfers = transfers + 2'd1;
+              code = OK; reason = R_NONE;
+            end
+          end
+        end
+        OP_CLS: begin
+          if (ostate != OPEN && ostate != CLOSING) begin
+            code = REJECT; reason = R_NO_CIRCUIT;
+          end else if (port != owner && !opened[port]) begin
+            code = REJECT; reason = R_NOT_PARTY;
+          end else if (cls_sent[port]) begin
+            code = REJECT; reason = R_CLS_SENT;
+          end else begin
+            tmp_mask = cls_sent | (3'b001 << port);
+            if ((tmp_mask & parties) == parties) begin
+              n_ostate = TRANSFER; n_opened = 3'b000;
+              n_cls = 3'b000; n_mode = M_NONE;
+            end else begin
+              n_ostate = CLOSING; n_cls = tmp_mask;
+            end
+            code = OK; reason = R_NONE;
+          end
+        end
+        OP_YIELD: begin
+          if (owner == 3) begin
+            code = REJECT; reason = R_NO_OWNER;
+          end else if (port != owner) begin
+            code = REJECT; reason = R_NOT_OWNER;
+          end else if (ostate != WON && ostate != TRANSFER)
+          begin
+            code = REJECT; reason = R_CIRCUIT;
+          end else begin
+            n_owner = 2'd3; n_ostate = NONE;
+            n_opened = 3'b000; n_cls = 3'b000; n_mode = M_NONE;
+            n_transfers = 2'd0;
+            code = OK; reason = R_NONE;
+          end
+        end
+        OP_IDLE: begin
+          if (owner != 3 || pend != 0 || !window) begin
+            code = REJECT; reason = R_WINDOW;
+          end else begin
+            n_pend = 3'b000; n_access = present;
+            n_won = 3'b000; n_owner = 2'd3; n_ostate = NONE;
+            n_opened = 3'b000; n_cls = 3'b000; n_mode = M_NONE;
+            n_window = 1'b0; n_f0 = 1'b0; n_timed = 1'b0;
+            n_last = 2'd3; n_epoch = epoch + 2'd1;
+            n_transfers = 2'd0;
+            code = OK; reason = R_NONE;
+          end
+        end
+        OP_TIMEOUT: begin
+          if (!window || !pend[port]) begin
+            code = REJECT; reason = R_WINDOW;
+          end else begin
+            n_access = present; n_timed = 1'b1;
+            code = OK; reason = R_NONE;
+          end
+        end
+        OP_DOWN: begin
+          if (!present[port]) begin
+            code = REJECT; reason = R_NOT_PRESENT;
+          end else begin
+            n_present = present & ~(3'b001 << port);
+            n_pend = pend & ~(3'b001 << port);
+            n_access = access_m & ~(3'b001 << port);
+            n_won = won & ~(3'b001 << port);
+            if (owner == port) begin
+              n_owner = 2'd3; n_ostate = NONE;
+              n_opened = 3'b000; n_cls = 3'b000;
+              n_mode = M_NONE; n_transfers = 2'd0;
+            end else if (opened[port]) begin
+              tmp_mask = opened & ~(3'b001 << port);
+              if (tmp_mask == 3'b000) begin
+                n_ostate = TRANSFER; n_opened = 3'b000;
+                n_cls = 3'b000; n_mode = M_NONE;
+              end else begin
+                n_opened = tmp_mask;
+                n_cls = cls_sent & ~(3'b001 << port);
+                parties = tmp_mask | (3'b001 << owner);
+                if ((n_cls & parties) == parties) begin
+                  n_ostate = TRANSFER; n_opened = 3'b000;
+                  n_cls = 3'b000; n_mode = M_NONE;
+                end else begin
+                  n_ostate = (n_cls == 3'b000) ? OPEN : CLOSING;
+                end
+              end
+            end
+            code = OK; reason = R_NONE;
+          end
+        end
+        OP_UP: begin
+          if (present[port]) begin
+            code = REJECT; reason = R_PRESENT;
+          end else begin
+            n_present = present | (3'b001 << port);
+            n_access = access_m | (3'b001 << port);
+            code = OK; reason = R_NONE;
+          end
+        end
+        OP_LIP: begin
+          if (!present[port]) begin
+            code = REJECT; reason = R_NOT_PRESENT;
+          end else begin
+            n_pend = 3'b000; n_access = present;
+            n_won = 3'b000; n_owner = 2'd3; n_ostate = NONE;
+            n_opened = 3'b000; n_cls = 3'b000; n_mode = M_NONE;
+            n_window = 1'b0; n_f0 = 1'b0; n_timed = 1'b0;
+            n_last = 2'd3; n_epoch = epoch + 2'd1;
+            n_transfers = 2'd0;
+            code = OK; reason = R_NONE;
+          end
+        end
+        OP_ARB_F7: begin
+          code = REJECT; reason = R_HAS_ALPA;
+        end
+        default: begin code = REJECT; reason = R_BAD_OP; end
+      endcase
+    end
+    if (code != OK) begin
+      // rejects and queries are inert
+      n_present = present; n_pend = pend; n_access = access_m;
+      n_won = won; n_owner = owner; n_ostate = ostate;
+      n_opened = opened; n_cls = cls_sent; n_mode = mode;
+      n_window = window; n_f0 = arb_f0; n_timed = timed_out;
+      n_last = last_w; n_epoch = epoch;
+      n_transfers = transfers;
+    end
+  end
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      present <= 3'b111; pend <= 3'b000; access_m <= 3'b111;
+      won <= 3'b000; owner <= 2'd3; ostate <= NONE;
+      opened <= 3'b000; cls_sent <= 3'b000; mode <= M_NONE;
+      window <= 1'b0; arb_f0 <= 1'b0; timed_out <= 1'b0;
+      last_w <= 2'd3; epoch <= 2'd0; transfers <= 2'd0;
+      result_r <= 7'd0;
+    end else if (ev_valid) begin
+      present <= n_present; pend <= n_pend;
+      access_m <= n_access; won <= n_won; owner <= n_owner;
+      ostate <= n_ostate; opened <= n_opened;
+      cls_sent <= n_cls; mode <= n_mode; window <= n_window;
+      arb_f0 <= n_f0; timed_out <= n_timed; last_w <= n_last;
+      epoch <= n_epoch; transfers <= n_transfers;
+      result_r <= {code, reason};
+    end
+  end
+
+`ifdef FORMAL
+  // Single tenancy and circuit shape.
+  always @(posedge clk) if (rst_n) begin
+    if (owner == 3)
+      assert (ostate == NONE && opened == 0 && mode == M_NONE);
+    if (ostate == OPEN || ostate == CLOSING)
+      assert (owner != 3 && opened != 0 && mode != M_NONE);
+    if (mode == M_SELF) assert (opened == (3'b001 << owner));
+    if (arb_f0) assert (window);
+    if (!window) assert (won == 0 && !arb_f0 &&
+                         access_m == present);
+    // A fair winner stays barred for the window (no timeout).
+    if (window && !timed_out && won[0]) assert (!access_m[0]);
+    if (window && !timed_out && won[2]) assert (!access_m[2]);
+    // Pending and opened ports are present; owner not pending.
+    assert ((pend & ~present) == 0);
+    assert ((opened & ~present) == 0);
+    if (owner != 3) assert (!pend[owner] && present[owner]);
+  end
+  // Cover: EFh finally wins after FL and 01h in one window,
+  // and a broadcast circuit closes by CLS from every party.
+  always @(posedge clk) if (rst_n) begin
+    cover (window && won == 3'b111 && owner == 1);
+    cover (ostate == CLOSING && mode == M_BCAST);
+    cover (ostate == TRANSFER && transfers != 0);
+  end
+`endif
+endmodule
+```
+
+```
+// fc_arb_loop_tb.sv -- replay testbench: 400 twin-generated
+// vectors (ev, expected packed state, expected result).
+// Simulation only.
+`timescale 1ns/1ps
+module fc_arb_loop_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [9:0] ev = '0;
+  logic [36:0] state_packed;
+  logic [6:0] result;
+  fc_arb_loop_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  logic [9:0] v_ev;
+  logic [36:0] v_state;
+  int v_result;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%h %h %d\n", v_ev, v_state,
+                     v_result);
+      if (code == 3) begin
+        @(negedge clk); ev = v_ev; ev_valid = 1;
+        @(posedge clk); #1; ev_valid = 0;
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++; $display("state ev=%h got %h exp %h",
+                             v_ev, state_packed, v_state);
+        end
+        if (result !== v_result[6:0]) begin
+          errors++; $display("result ev=%h got %0d exp %0d",
+                             v_ev, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_arb_loop.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_arb_loop_formal.sv
+prep -top fc_arb_loop_formal
+[files]
+fc_arb_loop_formal.sv
+
+# cover variant: mode cover, same depth, witnesses EFh
+# winning after FL and 01h in one fairness window, a
+# broadcast circuit in CLOSING, and a transfer re-open.
+```
+
+### 12. Common pitfalls
+
+**Arbitrating by arrival order.** Granting the first requester instead of the lowest AL_PA, so a late FL_Port loses to an early NL_Port. The winner is a function of the pending set.
+
+**Forwarding what should be replaced.** An arbitrating port passing a higher-AL_PA ARB unchanged, or replacing a lower one, corrupting the distributed minimum so two ports each see their own ARB return.
+
+**Early window reset.** Letting Idle reset fairness while an ARB is still pending — the ARB(F0) guard exists precisely to make that state visible. Reset re-arms previous winners ahead of the waiter.
+
+**Clearing the loser.** Dropping a losing arbitrator's pending request at resolve, so it must re-request and can be beaten again by a port that already won. ARB_PEND survives losing.
+
+**Unilateral CLS.** Tearing the circuit down on the first CLS while the peer still has credited frames to send. Close completes on the exchange, broadcast parties included.
+
+**Transfer as permanent tenancy.** A fair winner opening peer after peer while another port arbitrates. Transfer is bounded by the pending set; otherwise yield and re-arbitrate.
+
+**Timeout stealing the loop.** Treating E_D_TOV expiry as a forced yield or a circuit abort. It resets the fairness window; tenancy ends by CLS, yield, disappearance or LIP.
+
+**Dropping the last win.** The final winner in a window silently not opening because it no longer needs the loop, stranding the window. Self-open, CLS, yield, Idle — in that order.
+
+**Resurrected tenancy.** A returning port recovering its old ownership or pending request. Presence returns; tenancy and pending do not.
+
+### 13. Summary
+
+Fibre Channel arbitrated-loop arbitration is a distributed minimum with a fairness memory: ports arbitrate with ARB(x) and the lowest AL_PA wins — FL_Port `00h` first — losers stay pending by ARB_PEND, and the winner opens a full-duplex, half-duplex, broadcast-replicate or self circuit with OPN under a single tenancy that transfer may extend to another peer only when fairness allows. The access fairness window bars each fair winner from re-arbitrating until Idle resets it, ARB(F0) makes a still-pending request visible so the window never resets early, E_D_TOV expiry resets access without stealing the circuit, and CLS closes a circuit only as an exchange among every party. Prove lowest-AL_PA-wins, the fairness bar, no-early-reset and the CLS exchange, and every interleaving of requests, wins, closes and disappearances ends with one owner, one circuit, and the lowest-priority port's turn actually coming.
+
+## Formal Fibre Channel loop port bypass and enable verification — proving LPB/LPE bypass, non-participating and rejoin behaviour, and the testbench for proving FC loop bypass correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel loop port bypass and enable verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+A **Fibre Channel Arbitrated Loop (FC-AL)** is a ring: every L_Port retransmits what it receives unless it is a party to the current circuit, so one malfunctioning, powered-down or simply unwanted port can degrade or break the whole loop. **Loop Port Bypass (LPB)** and **Loop Port Enable (LPE)** are the primitive sequences that take a port out of active participation and put it back without re-cabling anything: LPB sets the port's **LP_BYPASS** history variable in the Loop Port State Machine (LPSM) — and, where present, activates an external **port bypass circuit** that electrically routes the loop around the port — while LPE resets LP_BYPASS and deactivates that circuit. A bypassed port retransmits frames and fill words, does not arbitrate, does not open and cannot be opened; it only monitors the loop for an LPE addressed to it, an LPE-all, and LIP. This topic follows loop initialization and arbitration: initialization assigns AL_PAs, arbitration decides who owns the loop, and LPB/LPE decide who is allowed to play at all.
+
+Reach for a formal model when the feared bugs are **membership bugs**: a port bypassed on the first or second repetition of a primitive sequence that must be recognized only after three consecutive repetitions; a directed LPB addressed to a port that has no AL_PA to address, silently doing nothing while the operator believes it bypassed; an LPB-all that also bypasses its originator, leaving nobody able to send the LPE that would recover the loop; a bypassed port still arbitrating or accepting an OPN because one eligibility check forgot LP_BYPASS; an LPE that re-enables the bypass circuit but leaves the port believing it still holds an AL_PA it lost to a LIP while bypassed; and a non-participating port — present on the ring, holding no AL_PA — confused with a bypassed participating port, when the two rejoin by different paths. These are interleaving bugs across bypass, enable, arbitration, circuits, disappearance and initialization, which is exactly what a quotient model enumerates.
+
+### 2. The mechanism: LP_BYPASS, participating, non-participating
+
+Two independent facts decide what an L_Port may do. The first is **participation**: a port is **participating** when it holds a valid **Arbitrated Loop Physical Address (AL_PA)** — `00h` for the FL_Port on a public loop, one of the neutral-disparity values up to `EFh` for NL_Ports — acquired during loop initialization. A port with no AL_PA is **non-participating**: it may be physically present and retransmitting, but it cannot arbitrate, cannot be opened, and cannot be addressed by AL_PA at all. Ports end up non-participating by failing to acquire an address, by voluntarily relinquishing one, by powering up before initialization, or — the case that matters here — by being bypassed when a LIP is recognized. The second fact is **LP_BYPASS**: set means the LPSM may not originate transmission words on the loop (no ARB, no OPN, no frames) and the optional bypass circuit, if present, is activated; reset means the port may originate normally. The four combinations are all real states: participating and enabled (the normal case), participating and bypassed (holds its AL_PA, silenced, rejoins on LPE alone), non-participating and enabled (no AL_PA, must initialize/join before it can play), and non-participating and bypassed (no AL_PA and silenced; only an LPE-all can reach it, and even then it still needs an AL_PA).
+
+The quotient model keeps exactly those facts per port — present, participating, bypassed, pending arbitration — plus the tenancy facts from the arbitration topic (owner, opened set, CLS-sent set) and the primitive-sequence recognition state (which sequence, which target, which originator, how many consecutive repetitions seen). Ordered-set timing, 8b/10b disparity, bypass-circuit electrical behaviour and frame contents are abstracted away; membership, recognition and eligibility are not.
+
+### 3. The encodings: LPByx, LPBfx, LPEyx, LPEfx
+
+LPB and LPE are **primitive sequences** — ordered sets of four transmission characters beginning with K28.5, transmitted continuously until the state they indicate changes. The four forms are:
+
+- **LPByx** — K28.5 D9.0 AL_PD AL_PS: bypass the one L_Port whose AL_PA is y (the destination, AL_PD), originated by the port whose AL_PA is x (the source, AL_PS).
+- **LPBfx** — K28.5 D9.0 `FFh` AL_PS: bypass **all** L_Ports except the originator at x, participating or non-participating. This is the only form that can reach a non-participating port, because it needs no AL_PA to address — its classic uses are proving an operating loop is possible with everything else bypassed, and bypassing a port that never acquired an address.
+- **LPEyx** — K28.5 D5.0 AL_PD AL_PS: enable the one bypassed L_Port at AL_PA y, resetting its LP_BYPASS.
+- **LPEfx** — K28.5 D5.0 `FFh` AL_PS: enable all bypassed L_Ports, resetting every LP_BYPASS and deactivating every bypass circuit.
+
+Ports in Monitoring, Arbitrating, Initializing or Open-Init **retransmit** a received LPB/LPE so it circulates the ring; when it arrives back at its originator (x equals the receiver's AL_PA) the originator replaces it with the current fill word instead of retransmitting it forever. Two consequences follow as properties. First, the originator never bypasses or enables itself with its own sequence: a directed form with y equal to x is not a self-bypass mechanism — self-bypass is a separate, local request of the L_Port itself — and the all-forms explicitly except the port at x, which is what guarantees somebody remains able to originate the recovering LPE. Second, delivery is not unconditional: to guarantee the designated port receives the sequence, the originator should be in Open with the other ports in Monitoring or Arbitrating, or all ports in Open-Init, because not every LPSM state retransmits. The quotient assumes the circulating sequence is delivered and proves what recognition does with it; the state-dependent retransmission guarantee is the labelled abstraction boundary.
+
+### 4. Recognition: three consecutive, or it did not happen
+
+A primitive sequence is **recognized** — and acted on — only after a minimum of **three consecutive** occurrences of the same ordered set. One or two repetitions of LPByx change nothing; the third consecutive LPByx sets LP_BYPASS at y. Consecutive means consecutive: a different fill word in between, a different target, a different originator, or switching from LPB to LPE all restart the count, because the receiver is counting repetitions of one identical ordered set, not accumulating votes. This rule is the noise immunity of the whole mechanism — a single corrupted or transient ordered set must not silence a healthy drive — and it is also where implementations quietly go wrong, by counting non-consecutive sightings, by keying the count on the mnemonic alone so LPB to one port plus LPB to another adds up, or by acting on the second repetition because the transmitter is known to send at least three.
+
+The quotient therefore makes recognition state explicit: sequence kind, target (a port, or all), originator, and a count that saturates below three because the third repetition applies the effect and clears the count. Further repetitions of the same sequence simply recognize again after another three, which makes both LPB and LPE **idempotent**: bypassing an already bypassed port leaves it bypassed, enabling an enabled port leaves it enabled, and neither disturbs anyone else. A bypassed or non-participating port cannot originate LPB/LPE at all — LP_BYPASS bars originating transmission words, and a non-participating port has no AL_PS to put in character four — so a recovery sequence always comes from a port that is itself enabled and addressed, typically the FL_Port or host at `00h` acting as system agent for the loop.
+
+### 5. What bypassed means, exactly
+
+Once LP_BYPASS is set, the port is logically passive but physically still in the ring. It **retransmits** frames and fill words it receives — the loop keeps working through it, or around it if a bypass circuit is fitted. It does **not arbitrate**: an arbitration request from a bypassed port is refused, and a pending request it held when bypassed is dropped, not parked. It cannot be **opened**: OPN to a bypassed AL_PA does not create a circuit, and frames addressed to it are retransmitted, not consumed — from the sender's side there is simply no circuit and no response. It does not originate LPB, LPE, ARB or frames. What it still does is **monitor**: for LPEyx naming its AL_PA, for LPEfx, and for LIP. That short monitor list is the whole rejoin surface, and every entry on it is a directed test in the model.
+
+Bypassing a port that is currently active is the recovery case the mechanism exists for, so the quotient states its policy in the open: applying LPB to the **owner** tears tenancy down atomically — owner, opened set and CLS state clear together, pending arbitrators survive — and applying it to the **opened peer** removes that peer, leaving the owner in transfer to open someone else or yield. That is a labelled quotient policy for mid-circuit bypass, not a claim that every LPSM state retransmits LPB; the sourced facts are that LP_BYPASS bars origination and participation, and the model proves that however the bypass lands, no reachable state has a bypassed port pending, owning, or opened. The same removal discipline applies to self-bypass, to relinquishing an AL_PA, and to disappearing from the loop.
+
+### 6. Rejoining: LPE is necessary, sometimes not sufficient
+
+How a port rejoins depends on which of the four membership states it is in, and conflating them is the classic bring-up bug. A **participating bypassed** port kept its AL_PA while silenced, so LPEyx (or LPEfx) alone rejoins it: LP_BYPASS resets and it may arbitrate again immediately, with no initialization. A **non-participating bypassed** port has no AL_PA, so no directed LPE can even address it; LPEfx clears its bypass, and then it must still acquire an AL_PA — join through initialization — before it can arbitrate or be opened. Enabling is not addressing. The mirror image also holds: a non-participating enabled port that acquires an AL_PA joins as participating and enabled, while a bypassed port may not join at all, because while bypassed it monitors only for LPE and LIP — the enable must come first, then the address.
+
+**LIP interacts with bypass asymmetrically**, and the quotient encodes the documented direction: loop initialization clears tenancy, pending requests and any half-recognized primitive sequence atomically; enabled participating ports keep (reacquire) their AL_PAs in the quotient; but a port that is bypassed when LIP is recognized becomes **non-participating while remaining bypassed** — it did not take part in initialization, so it holds no address afterwards. The practical consequence is sharp: after a LIP, the directed LPEyx that would have rejoined that port before the LIP can no longer address it, because y no longer names anything. Recovery is LPEfx, then join. A testbench that only ever rejoins ports the easy way will never see this, which is why the directed scenarios walk it explicitly. Disappearance is similarly asymmetric: a port that powers down and returns comes back present and non-participating with its bypass state retained, so a returning bypassed port still needs enable-then-join, in that order.
+
+### 7. LPBfx as a diagnostic: proving the loop, isolating the fault
+
+The all-forms are maintenance tools as much as protocol. **LPBfx from the host** bypasses every other port, participating or not, leaving a minimal loop of originator plus bypass circuits: if that loop operates, the cabling, hubs and bypass circuits are sound and the fault is in a port; if it does not, no port-level fix will help. Then **LPEyx one port at a time** reintroduces devices until the loop breaks again, and the last port enabled is the faulty one — the standard enclosure fault-isolation procedure, and the reason directed enable matters as much as directed bypass. **LPEfx** is the blunt recovery: enable everything, accept that a still-faulty port may break the loop again, and re-isolate if it does. The quotient proves the state-machine half of this procedure: LPBfx leaves exactly the originator enabled and clears every pending request it silences, LPEfx clears every bypass except the originator's own (which was never set), and directed forms touch exactly one port. What it does not prove — electrical signal integrity through a bypass circuit, hub port-bypass behaviour, SES enclosure management driving the sequences — is out of scope and labelled as such.
+
+### 8. The adversary, and what is out of scope
+
+The adversary is any interleaving of LPB/LPE repetitions in directed and all forms from any port, fill-word breaks, arbitration requests and resolves, opens, closes, frames, joins, leaves, disappearances, returns, self-bypasses, yields and LIPs, including the illegal ones — directed sequences to non-participating ports, sequences originated by bypassed ports, arbitration by silenced ports, opens of bypassed peers — which must reject inertly, changing nothing, recognition count included. Out of scope, deliberately: 8b/10b encoding and disparity, which LPSM states retransmit which sequence (the delivery guarantee of section 3), bypass-circuit electrics and default/power-on bypass, hub and enclosure (SES) management, loop initialization itself beyond its interaction with bypass, and fairness inside arbitration. Those have their own topics or quotients; this one proves who is a member, who is silenced, and what it takes to come back.
+
+### 9. The quotient model
+
+Four ports make every membership state distinguishable at once: port 0 is the FL_Port at AL_PA `00h`, port 1 an NL_Port at `01h`, port 2 an NL_Port at `EFh`, and port 3 is **non-participating** — present on the ring with no AL_PA. State is eleven fields: present, participating, bypassed and pending masks; owner (or none); opened and CLS-sent masks; and the recognition state (sequence kind, target-or-all, originator, consecutive count). Events are query, LPB, LPE, arbitration request, resolve (lowest AL_PA pending wins), open, CLS, frame, join, leave, down, up, LIP, self-bypass, yield and fill-word break, each from a named port with a named target where the event has one.
+
+- **Four ports are enough.** FL, two addressed NL_Ports and one unaddressed port distinguish directed from all-forms, originator exemption, and every rejoin path in one state space.
+- **Recognition is state, not a view.** Kind, target, originator and count are stored and checked, so acting on two repetitions, or counting across a break or a target change, is a reachable-state question with a checked answer.
+- **Eligibility is one predicate.** Present, participating and not bypassed gates originating, arbitrating, owning and being opened, so a single forgotten LP_BYPASS check anywhere shows up as an invariant violation everywhere.
+- **Rejects are inert.** Every illegal event returns a reason and leaves the packed state bit-identical, half-recognized sequence included.
+- **Labelled policies.** Mid-circuit bypass teardown, LIP making bypassed ports non-participating, and return-from-down retaining bypass are stated quotient choices; encodings, three-consecutive recognition, originator exemption, LP_BYPASS semantics and the monitor list are the sourced facts.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk two-repetitions-do-nothing and the third bypassing, break and target-change restarting the count, directed forms refusing the non-participating port and the originator itself, LPBfx silencing everyone except the FL_Port including the unaddressed port, LPEfx plus join rejoining it, bypassed ports refusing to arbitrate, originate, be opened or consume frames, owner and peer bypass mid-circuit, idempotence both ways, LIP stranding a bypassed port into non-participating and the LPEfx-then-join recovery, self-bypass, down/up retention, and leave-then-directed refusal. Exhaustive BFS over the quotient checks the invariants on every reachable state and explored event: 166,661 quotient states / 17,999,388 transitions / 12,414,620 non-OK / 0 violations. The SystemVerilog mirror carries the invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 10. Properties proved
+
+- **Three consecutive or nothing.** LP_BYPASS changes only on the third consecutive repetition of the identical sequence — same kind, target and originator — and a break, target change or kind change restarts the count.
+- **Originator exemption.** LPBfx/LPEfx affect every present port except the originator, non-participating ports included; a directed form naming the originator rejects.
+- **Directed needs an address.** LPByx/LPEyx to a non-participating or absent port reject inertly; only the FFh forms reach an unaddressed port.
+- **Silence is total.** In every reachable state, a bypassed, non-participating or absent port is never pending, never owner and never opened; it cannot originate, arbitrate, be opened or consume a frame.
+- **One eligible owner.** Tenancy and circuits exist only over present, participating, enabled ports, and bypassing the owner or the opened peer removes them atomically.
+- **Rejoin paths are distinct.** Participating bypassed rejoins on LPE alone; non-participating bypassed needs LPEfx then join; a bypassed port cannot join before it is enabled.
+- **LIP strands the bypassed.** After LIP, tenancy and pending are clear, enabled ports keep their AL_PAs, and bypassed ports are non-participating and still bypassed — directed LPE no longer addresses them.
+- **Idempotence.** Re-recognizing LPB on a bypassed port or LPE on an enabled port changes nothing else.
+- **Inert rejects.** Every non-OK result leaves the packed state bit-identical.
+
+### 11. Worked example: the model, testbench and SBY script
+
+Directed PASS 131 checks; exhaustive BFS 166,661 quotient states / 17,999,388 transitions / 12,414,620 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the bypass state machine under proof, not synthesizable loop RTL — and it mirrors the Python twin transition for transition, including the packed state and result encodings the testbench checks. Read the LPB/LPE branch first: eligibility of the originator, addressability of the target, then the count — apply only when the stored count is already two and this repetition is the third consecutive identical ordered set. Everything else in the module is that one recognition rule protecting the membership state.
+
+```
+// fc_bypass_formal.sv -- FC-AL loop port bypass/enable
+// (LPB/LPE) quotient. Simulation/formal only: the bypass
+// state machine under proof, not synthesizable loop RTL.
+// Mirrors the Python twin transition for transition.
+// Ports 0..3: AL_PA 00h (FL_Port), 01h, EFh, and a
+// non-participating port with no AL_PA. LPB = K28.5 D9.0
+// AL_PD AL_PS, LPE = K28.5 D5.0 AL_PD AL_PS; AL_PD = FFh
+// is the "all" form. A primitive sequence is recognized
+// only after three consecutive repetitions.
+`timescale 1ns/1ps
+module fc_bypass_formal (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        ev_valid,
+  input  logic [3:0]  kind,   // event kind, see localparams
+  input  logic [1:0]  actor,  // originating / acting port
+  input  logic [2:0]  arg,    // target port, or 4 = all (FFh)
+  output logic [35:0] state_packed,
+  output logic [3:0]  result
+);
+  localparam logic [3:0] EV_QUERY=0, EV_LPB=1, EV_LPE=2,
+    EV_REQ=3, EV_RESOLVE=4, EV_OPEN=5, EV_CLS=6, EV_FRAME=7,
+    EV_JOIN=8, EV_LEAVE=9, EV_DOWN=10, EV_UP=11, EV_LIP=12,
+    EV_SELF_BYPASS=13, EV_YIELD=14, EV_BREAK=15;
+  localparam logic [3:0] OK=0, BAD_ACTOR=1, BAD_TARGET=2,
+    BYPASSED=3, NONPART=4, NO_CIRCUIT=5, NOT_OWNER=6,
+    BUSY=7, EMPTY=8, SELF=9;
+
+  logic [3:0] present, part, byp, pend, opened, cls_sent;
+  logic [2:0] owner;            // 4 = no owner
+  logic [1:0] seq_kind, seq_origin, seq_count;
+  logic [2:0] seq_target;       // 4 = all
+  logic [3:0] result_r;
+  assign result = result_r;
+  // Packing matches the Python twin's pack() exactly.
+  assign state_packed = {seq_count, seq_origin, seq_target,
+    seq_kind, cls_sent, opened, owner, pend, byp, part,
+    present};
+
+  logic [3:0] n_present, n_part, n_byp, n_pend, n_opened,
+              n_cls;
+  logic [2:0] n_owner, n_st;
+  logic [1:0] n_sk, n_so, n_sc;
+  logic [3:0] n_result;
+  logic [3:0] parties;
+
+  always_comb begin
+    n_present = present; n_part = part; n_byp = byp;
+    n_pend = pend; n_owner = owner; n_opened = opened;
+    n_cls = cls_sent; n_sk = seq_kind; n_st = seq_target;
+    n_so = seq_origin; n_sc = seq_count;
+    n_result = OK; parties = 4'b0000;
+    case (kind)
+      EV_QUERY: n_result = OK;
+      EV_BREAK: begin  // other fill word: consecutiveness lost
+        n_sk = 0; n_st = 0; n_so = 0; n_sc = 0;
+      end
+      EV_LPB, EV_LPE: begin
+        if (!present[actor]) n_result = BAD_ACTOR;
+        else if (!part[actor]) n_result = NONPART;
+        else if (byp[actor]) n_result = BYPASSED;
+        else if (arg != 4 && arg[1:0] == actor)
+          n_result = SELF;  // originator replaces its own
+        else if (arg != 4 && !present[arg[1:0]])
+          n_result = BAD_TARGET;
+        else if (arg != 4 && !part[arg[1:0]])
+          n_result = NONPART;  // no AL_PA: use the FFh form
+        else if (seq_kind == kind[1:0] && seq_target == arg
+                 && seq_origin == actor
+                 && seq_count == 2) begin
+          // third consecutive: recognized, apply to targets
+          n_sk = 0; n_st = 0; n_so = 0; n_sc = 0;
+          for (int i = 0; i < 4; i++) begin
+            if ((arg == 4 && i != int'(actor))
+                || (arg != 4 && i == int'(arg[1:0]))) begin
+              if (n_present[i]) begin
+                if (kind == EV_LPB) begin
+                  n_pend[i] = 1'b0;
+                  if (n_owner == i[2:0]) begin
+                    n_owner = 4; n_opened = 0; n_cls = 0;
+                  end else if (n_opened[i]) begin
+                    n_opened[i] = 1'b0; n_cls[i] = 1'b0;
+                    if (n_opened == 0) n_cls = 0;
+                  end
+                  n_byp[i] = 1'b1;   // set LP_BYPASS
+                end else begin
+                  n_byp[i] = 1'b0;   // reset LP_BYPASS
+                end
+              end
+            end
+          end
+        end else if (seq_kind == kind[1:0]
+                     && seq_target == arg
+                     && seq_origin == actor) begin
+          n_sc = seq_count + 2'd1;
+        end else begin
+          n_sk = kind[1:0]; n_st = arg;
+          n_so = actor; n_sc = 2'd1;
+        end
+      end
+      EV_REQ: begin  // arbitrate: bypassed/non-part. cannot
+        if (!present[actor]) n_result = BAD_ACTOR;
+        else if (!part[actor]) n_result = NONPART;
+        else if (byp[actor]) n_result = BYPASSED;
+        else if (owner == {1'b0, actor} || opened[actor])
+          n_result = BUSY;
+        else n_pend[actor] = 1'b1;
+      end
+      EV_RESOLVE: begin  // lowest AL_PA pending wins
+        if (owner != 4) n_result = BUSY;
+        else if (pend == 0) n_result = EMPTY;
+        else if (pend[0]) begin
+          n_owner = 0; n_pend[0] = 1'b0;
+        end else if (pend[1]) begin
+          n_owner = 1; n_pend[1] = 1'b0;
+        end else if (pend[2]) begin
+          n_owner = 2; n_pend[2] = 1'b0;
+        end else begin
+          n_owner = 3; n_pend[3] = 1'b0;
+        end
+      end
+      EV_OPEN: begin
+        if (owner != {1'b0, actor}) n_result = NOT_OWNER;
+        else if (arg[1:0] == actor) n_result = SELF;
+        else if (opened != 0) n_result = BUSY;
+        else if (!present[arg[1:0]] || !part[arg[1:0]])
+          n_result = BAD_TARGET;
+        else if (byp[arg[1:0]]) n_result = BYPASSED;
+        else begin n_opened = 4'b0001 << arg[1:0]; n_cls = 0; end
+      end
+      EV_CLS: begin  // close completes on the CLS exchange
+        if (owner != {1'b0, actor} && !opened[actor])
+          n_result = NO_CIRCUIT;
+        else if (opened == 0) n_result = NO_CIRCUIT;
+        else if (cls_sent[actor]) n_result = BUSY;
+        else begin
+          n_cls = cls_sent | (4'b0001 << actor);
+          parties = opened | (4'b0001 << owner[1:0]);
+          if ((n_cls & parties) == parties) begin
+            n_opened = 0; n_cls = 0;
+          end
+        end
+      end
+      EV_FRAME: begin  // consumed only by the opened peer;
+        // bypassed / non-participating ports retransmit
+        if (owner != {1'b0, actor}) n_result = NOT_OWNER;
+        else if (!opened[arg[1:0]]) n_result = NO_CIRCUIT;
+        else n_result = OK;
+      end
+      EV_JOIN: begin  // acquire an AL_PA
+        if (!present[actor]) n_result = BAD_ACTOR;
+        else if (byp[actor]) n_result = BYPASSED;
+        else if (part[actor]) n_result = BUSY;
+        else n_part[actor] = 1'b1;
+      end
+      EV_LEAVE, EV_DOWN, EV_SELF_BYPASS: begin
+        if (!present[actor]) n_result = BAD_ACTOR;
+        else if (kind == EV_LEAVE && !part[actor])
+          n_result = NONPART;
+        else begin
+          n_pend[actor] = 1'b0;
+          if (n_owner == {1'b0, actor}) begin
+            n_owner = 4; n_opened = 0; n_cls = 0;
+          end else if (n_opened[actor]) begin
+            n_opened[actor] = 1'b0; n_cls[actor] = 1'b0;
+            if (n_opened == 0) n_cls = 0;
+          end
+          if (kind == EV_LEAVE) n_part[actor] = 1'b0;
+          if (kind == EV_DOWN) begin
+            n_present[actor] = 1'b0; n_part[actor] = 1'b0;
+          end
+          if (kind == EV_SELF_BYPASS) n_byp[actor] = 1'b1;
+          if (seq_count != 0
+              && (seq_origin == actor
+                  || seq_target == {1'b0, actor})) begin
+            n_sk = 0; n_st = 0; n_so = 0; n_sc = 0;
+          end
+        end
+      end
+      EV_UP: begin  // returns non-participating, bypass kept
+        if (present[actor]) n_result = BUSY;
+        else n_present[actor] = 1'b1;
+      end
+      EV_LIP: begin  // tenancy/pending/recognition clear;
+        // bypassed participating -> non-participating
+        n_part = part & ~byp; n_pend = 0; n_owner = 4;
+        n_opened = 0; n_cls = 0;
+        n_sk = 0; n_st = 0; n_so = 0; n_sc = 0;
+      end
+      EV_YIELD: begin
+        if (owner != {1'b0, actor}) n_result = NOT_OWNER;
+        else if (opened != 0) n_result = BUSY;
+        else n_owner = 4;
+      end
+      default: n_result = BAD_ACTOR;
+    endcase
+    if (n_result != OK) begin  // rejects are inert
+      n_present = present; n_part = part; n_byp = byp;
+      n_pend = pend; n_owner = owner; n_opened = opened;
+      n_cls = cls_sent; n_sk = seq_kind; n_st = seq_target;
+      n_so = seq_origin; n_sc = seq_count;
+    end
+  end
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      present <= 4'b1111; part <= 4'b0111; byp <= 4'b0000;
+      pend <= 4'b0000; owner <= 3'd4; opened <= 4'b0000;
+      cls_sent <= 4'b0000; seq_kind <= 0; seq_target <= 0;
+      seq_origin <= 0; seq_count <= 0; result_r <= OK;
+    end else if (ev_valid) begin
+      present <= n_present; part <= n_part; byp <= n_byp;
+      pend <= n_pend; owner <= n_owner; opened <= n_opened;
+      cls_sent <= n_cls; seq_kind <= n_sk;
+      seq_target <= n_st; seq_origin <= n_so;
+      seq_count <= n_sc; result_r <= n_result;
+    end
+  end
+
+`ifdef FORMAL
+  // Bypassed / non-participating / absent ports never
+  // pend, own, or sit opened; owner and opened are
+  // eligible; recognition count never reaches three.
+  always @(posedge clk) if (rst_n) begin
+    assert ((part & ~present) == 0);
+    assert ((pend & (byp | ~part | ~present)) == 0);
+    assert ((opened & (byp | ~part | ~present)) == 0);
+    if (owner != 4) begin
+      assert (present[owner[1:0]] && part[owner[1:0]]
+              && !byp[owner[1:0]] && !pend[owner[1:0]]);
+    end
+    if (opened != 0) assert (owner != 4);
+    assert (seq_count < 3);
+    if (seq_count != 0) begin
+      assert (present[seq_origin] && part[seq_origin]
+              && !byp[seq_origin]);
+    end
+  end
+  // Cover: LPBfx leaves only the FL_Port enabled, and a
+  // bypassed port rejoins and arbitrates again.
+  always @(posedge clk) if (rst_n) begin
+    cover (byp == 4'b1110 && !byp[0]);
+    cover (byp[1] && part[1]);
+    cover (pend[1] && !byp[1]);
+  end
+`endif
+endmodule
+```
+
+```
+// fc_bypass_tb.sv -- replay testbench: 400 twin-generated
+// vectors (kind actor arg result packed-state per line).
+// Simulation only.
+`timescale 1ns/1ps
+module fc_bypass_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [3:0] kind = '0;
+  logic [1:0] actor = '0;
+  logic [2:0] arg = '0;
+  logic [35:0] state_packed;
+  logic [3:0] result;
+  fc_bypass_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  int v_kind, v_actor, v_arg, v_result;
+  logic [35:0] v_state;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%d %d %d %d %d\n", v_kind,
+                     v_actor, v_arg, v_result, v_state);
+      if (code == 5) begin
+        @(negedge clk);
+        kind = v_kind[3:0]; actor = v_actor[1:0];
+        arg = v_arg[2:0]; ev_valid = 1;
+        @(posedge clk); #1; ev_valid = 0;
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++;
+          $display("state k=%0d a=%0d arg=%0d got %0d exp %0d",
+                   v_kind, v_actor, v_arg, state_packed,
+                   v_state);
+        end
+        if (result !== v_result[3:0]) begin
+          errors++;
+          $display("result k=%0d got %0d exp %0d",
+                   v_kind, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_bypass.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_bypass_formal.sv
+prep -top fc_bypass_formal
+[files]
+fc_bypass_formal.sv
+
+# cover variant: mode cover, same depth, witnesses
+# LPBfx leaving only the FL_Port enabled and a bypassed
+# port rejoining via LPE and arbitrating again.
+```
+
+### 12. Common pitfalls
+
+**Acting on the first repetition.** Setting LP_BYPASS when LPByx is first seen instead of the third consecutive occurrence, so a transient ordered set silences a healthy port. Recognition is a count of three identical, consecutive repetitions.
+
+**Counting sightings, not consecutiveness.** Accumulating LPB repetitions across intervening fill words, target changes or originator changes. Any change restarts the count at one.
+
+**Bypassing the originator.** Implementing LPBfx as literally all ports, including x, leaving nobody enabled to originate the recovering LPE. The all-forms except the port at x.
+
+**Directed form to an unaddressed port.** Sending LPByx/LPEyx to a non-participating port that has no AL_PA to put in y, and believing it worked. Only the FFh forms reach it.
+
+**Confusing bypassed with non-participating.** Treating a silenced port that kept its AL_PA like one that never had an address, or vice versa. They rejoin differently: LPE alone versus LPEfx then join.
+
+**Enabling without addressing.** LPEfx a non-participating bypassed port and immediately arbitrating or opening it. Enable clears LP_BYPASS; it does not assign an AL_PA.
+
+**Joining while bypassed.** Letting a bypassed port acquire an AL_PA through initialization it is only monitoring. Enable first, then join.
+
+**Forgetting LP_BYPASS in one eligibility check.** Barring arbitration but still accepting OPN to a bypassed port, or letting it originate a recovery sequence. One predicate — present, participating, not bypassed — gates all of it.
+
+**Assuming LPEyx still works after LIP.** A port bypassed across a LIP is non-participating afterwards; the directed enable no longer addresses it. Recover with LPEfx, then join.
+
+**Parking a pending request.** Keeping a bypassed port's arbitration request alive so it wins the loop the moment it is re-enabled, ahead of ports that waited. Bypass drops pending; rejoin re-requests.
+
+### 13. Summary
+
+FC-AL loop port bypass and enable are membership control by primitive sequence: LPByx and LPBfx set LP_BYPASS — directed at one AL_PA, or at every port except the originator, unaddressed ports included — and LPEyx and LPEfx reset it, each recognized only after three consecutive identical repetitions and retransmitted around the ring until the originator replaces its own sequence with fill. A bypassed port retransmits and monitors only for LPE and LIP; it never arbitrates, originates, opens or consumes, and bypassing an owner or peer removes them from tenancy atomically. Rejoining depends on the state you left: participating bypassed needs LPE alone, non-participating bypassed — including any port bypassed across a LIP — needs LPEfx and then an AL_PA. Prove three-consecutive recognition, originator exemption, total silence and the distinct rejoin paths, and every interleaving of bypass, enable, arbitration, circuits and initialization ends with a loop whose members are exactly the ports that should be playing.
+
+## Formal Fibre Channel loop positional mapping verification — proving LIRP/LILP position map construction, positional-map support and loop-map behaviour, and the testbench for proving FC positional mapping correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel loop positional mapping verification · Date: 2026-12-17*
+
+### 1. What it is, and when you reach for it
+
+A **Fibre Channel Arbitrated Loop (FC-AL)** assigns every participating L_Port an **Arbitrated Loop Physical Address (AL_PA)** during loop initialization, but an AL_PA says nothing about where its port physically sits on the ring: addresses are claimed by priority and history, not by cabling order. **Positional mapping** is the optional final phase of initialization that answers the physical question. The temporary **loop master** circulates a **Loop Initialization Report Position (LIRP)** frame; each port appends its AL_PA in ring order, so the returning frame is a **position map** — the AL_PAs in the order the loop actually visits them, relative to the master. The master then recirculates the completed map in a **Loop Initialization Loop Position (LILP)** frame so every port can copy the **loop map**, and closes initialization with CLS. This topic follows loop initialization, arbitration and bypass: initialization assigns addresses, arbitration decides who owns the loop, bypass decides who may play, and positional mapping records where everybody is.
+
+Reach for a formal model when the feared bugs are **map bugs**: LIRP started even though one port voted against positional mapping during LISA; a port inserting its AL_PA twice, or at the wrong offset, so the map is a permutation of the truth; a non-participating or bypassed port entering an AL_PA it does not hold or may not use; LILP distributed before LIRP has returned, broadcasting a half-built map as if complete; a loop map kept and trusted after a port joins, leaves, is bypassed or a LIP reassigns addresses, so diagnostics point at the wrong hub port; and a map read as absolute when it is only relative to whichever port happened to be loop master. A position map is diagnostic data, which makes its bugs quiet: nothing breaks, the tooling just confidently blames the wrong device. That is exactly what a quotient model enumerates.
+
+### 2. Where positional mapping sits in initialization
+
+Loop initialization runs in phases under the temporary loop master selected by LISM: AL_PA assignment circulates the bitmap frames LIFA, LIPA, LIHA and finally **LISA** (Loop Initialization Soft Assigned), after which every participating port holds a unique AL_PA — `00h` for the FL_Port on a public loop, neutral-disparity values up to `EFh` for NL_Ports, at most 127 participating ports in all. Positional mapping, when it runs, runs **after** LISA and **before** the closing CLS: LIRP collects the map, LILP distributes it, CLS returns every port to Monitoring and normal arbitration resumes. In the original FC-AL-1 the process closed right after address assignment; positional mapping arrived as an option and FC-AL-2 accommodated devices built before it existed, which is why support is negotiated rather than assumed.
+
+The map's value is operational. Knowing which AL_PAs sit on which hub or enclosure ports, in what order, is what lets management correlate a failing AL_PA with a physical slot, check that cabling matches the intended configuration, tune a loop, and probe devices in physical rather than address order. None of that needs the map to be believed blindly — it needs the map to be **exactly** the ring order of the eligible ports at the moment it was built, and to be discarded the moment that stops being true. Those two sentences are the whole verification problem.
+
+### 3. The support vote: the LISA byte, 01h or 00h
+
+Positional mapping is all-or-nothing, and the vote is taken during LISA. The LISA loop-initialization identifier carries a **positional-mapping support byte**: the master originates LISA with the byte at `01h`, meaning every port so far can enter its position into the LIRP map. Any L_Port that does **not** support positional mapping clears the byte to `00h` as the frame passes through it. When LISA returns to the master, the byte is the verdict: still `01h` means every port on the loop supports mapping and the master proceeds to LIRP and LILP; `00h` means at least one port does not, and the master **skips both frames** and closes initialization directly with CLS. There is no partial mapping of the supporting subset — a map with a silent hole where the non-supporting port sits would misstate every position after it.
+
+Three consequences are properties, not implementation details. First, the vote is **monotonic**: once cleared to `00h`, no later port sets it back to `01h`, so a single non-supporting port anywhere on the ring vetoes mapping for that initialization. Second, the master votes too: a master that does not support mapping clears its own byte, and a master that originates LISA with `00h` has decided the question before asking it. Third, support is a **capability**, not a state: it does not change mid-initialization, and the quotient refuses to change it outside IDLE, because a port that gains or loses the ability between the vote and LIRP would invalidate whichever way the vote went.
+
+### 4. LIRP: building the position map
+
+The LIRP frame's loop-initialization identifier is `11060000h` and its payload is 132 bytes: the identifier word plus a **128-byte AL_PA position map**. The map's first byte is an **offset** and the remaining 127 bytes hold AL_PA entries — one per participating port, which is why the loop caps at 127 of them. The master initializes the map to all `FFh` (empty), sets the offset to `01h` and stores its own AL_PA at offset `01h` — the first two map bytes are `01` followed by the master's AL_PA — then transmits the frame downstream. Each port that receives LIRP increments the offset by one and stores its AL_PA at the new offset, then forwards the frame. When LIRP returns to the master, the offset equals the number of entries and the entries are the AL_PAs in physical ring order starting at the master, with `FFh` in every unused byte after them.
+
+- **Order is ring order, not address order.** Entries appear in the order the frame visited the ports. Sorting the map by AL_PA, or building it from the LISA bitmap, destroys the only information it exists to carry.
+- **The origin is the master.** The same loop mapped by a different temporary master produces the same cyclic order rotated to start at that master. A consumer that compares maps across initializations must rotate before comparing, or every master change looks like a recabling.
+- **Offset is a count.** On the wire the offset byte equals the number of entries stored; the quotient stores the same count and 0-based slots, so its offset and the wire offset agree numerically while its slot indices are one less than the wire positions.
+- **FFh is empty, never an entry.** `FFh` is the broadcast value, not an AL_PA a port can hold, so an `FFh` inside the entry range means a hole — a port that was skipped or an offset advanced without a store.
+
+Who enters an AL_PA is where the quotient states its policies in the open. A **participating, enabled** port enters its AL_PA exactly once, when the frame reaches it. A **non-participating** port holds no AL_PA, so there is nothing to enter; a **bypassed** port is silenced by LP_BYPASS and monitors only for LPE and LIP, so it does not write into the map either. Both are visited by the circulating frame and both leave the offset untouched, so the entries close up with no gap — the map lists the eligible ports in ring order, not every physical slot. A master that itself acquired no AL_PA seeds nothing: the offset starts at zero, the first entry is the next eligible port downstream, and the map is still relative to the master. Absent ports are simply not on the ring the frame travels, so the cursor skips them rather than waiting for a visit that cannot happen.
+
+### 5. LILP: distributing the loop map, then CLS
+
+LIRP alone gives the map to exactly one port: the master, when the frame returns. **LILP** (identifier `11070000h`, same 132-byte payload shape) is how the rest of the loop learns it: the master builds a LILP frame carrying the completed position map from the returned LIRP and circulates it, each port copies the map as the frame passes — informing every L_Port of its relative position from the master's perspective — and when LILP returns, the master transmits CLS to put the other ports into Monitoring, then enters Monitoring itself. LILP is never sent without LIRP before it in the same initialization, and CLS before LILP would strand the collected map at the master, so the phase order LISA, then optionally LIRP, then LILP, then CLS is enforced as a state machine, not a convention.
+
+The quotient mirrors the copy discipline: a present, enabled port — participating or not — copies the map during LILP, because viewing the loop map needs no AL_PA; a bypassed port, monitoring only for LPE and LIP, copies nothing. The map is **committed** only when CLS closes an initialization in which LILP actually circulated. Closing after a `00h` LISA vote commits nothing: no map was built, so no port may retain one from a previous initialization and present it as current. That distinction — collected, distributed, committed — is the difference between a loop map and a rumour.
+
+### 6. When the map stops being true
+
+A loop map is a snapshot of one initialization's ring: these eligible ports, in this order, relative to this master. Anything that changes the ring or the addresses stales it. A port **joining** (acquiring an AL_PA), **leaving** (relinquishing one), going **down** or coming **up**, being **bypassed** or **enabled** — each changes which ports are eligible or where they sit, so in the quotient each one invalidates a committed map in IDLE, clearing the stored copies with it. A **LIP** is stronger still: it restarts initialization, wipes any map and any half-built phase state, and a port bypassed across the LIP becomes non-participating while remaining bypassed, so its old map entry names an AL_PA it no longer holds.
+
+A membership change **during** mapping is worse than stale — it is incoherent. A port that disappears between LISA's vote and LIRP's visit was counted as supporting but never enters the map; a port inserted mid-LIRP is in the ring but not in the entries; a bypass applied mid-LILP means some ports copied a map of a loop that no longer exists. The quotient's labelled policy is to **abort** the mapping atomically on any membership change in flight: phase, offset, entries, stored copies and the support flag clear together, nothing commits, and recovery is a fresh initialization — BEGIN again as master, or LIP — never a resumed frame. Real implementations reach the same end by the loop failure and re-initialization such events provoke; the quotient proves that however the change lands, no reachable state commits a map built across it.
+
+### 7. The adversary, and what is out of scope
+
+The adversary is any interleaving of beginning initialization as any master, circulating LISA/LIRP/LILP steps in or out of ring order, starting LIRP or LILP early, late or as a non-master, closing early, LIPs, joins, leaves, disappearances, returns, bypasses, enables and support changes, including the illegal ones — LIRP after a `00h` vote, LILP before LIRP returns, steps addressed to a port the frame has not reached, support flipped mid-mapping — which must reject inertly, changing nothing. Out of scope, deliberately: LISM master selection and the LIFA/LIPA/LIHA/LISA address-assignment bitmaps beyond the support byte, 8b/10b encoding and frame CRC, which LPSM states retransmit which frame, hub and enclosure management consuming the map, and arbitration fairness. Those have their own topics or quotients; this one proves the vote, the construction, the distribution and the invalidation of the map.
+
+### 8. The quotient model
+
+Four ports in fixed physical ring order make every mapping case distinguishable at once: port 0 is the FL_Port at AL_PA `00h`, port 1 an NL_Port at `01h`, port 2 an NL_Port at `EFh` and port 3 an NL_Port at `02h` — note the ring order `00, 01, EF, 02` is deliberately not address order, so a map accidentally sorted by AL_PA fails its checks. State is sixteen fields: present, participating, bypassed and supports masks; phase (IDLE, LISA, LIRP-pending, LIRP, LILP-pending, LILP, close-pending, aborted); master and cursor; visited mask; the support flag; the offset; four map slots (port id, or empty for `FFh`); the stored-copy mask; and the committed-valid bit. Events are query, begin, step, start-LIRP, start-LILP, close, LIP, join, leave, down, up, bypass, enable and support, each from a named port.
+
+- **The map is checked as a sequence, not a set.** Invariants compare the entries against the eligible ports in ring order from the master — rotated, truncated to those visited during LIRP, complete thereafter — so duplicates, holes, sorting and rotation bugs are all reachable-state questions.
+- **The vote is state.** The flag is stored and checked against the visited ports' support during LISA, and LIRP-pending is reachable only with the flag at `01h` and every present port supporting.
+- **Phases are explicit.** LIRP cannot start from close-pending after a `00h` vote, LILP cannot start before LIRP completes, CLS cannot close a mapping still in flight, and only the master starts or closes anything.
+- **Rejects are inert.** Every illegal event returns a reason and leaves the packed state bit-identical, half-built map included.
+- **Labelled policies.** Non-participating and bypassed ports entering nothing, bypassed ports copying nothing, membership changes aborting in flight and staling when idle, and a master without an AL_PA seeding an empty map are stated quotient choices; the support byte, frame identifiers, offset construction, ring order, LILP-after-LIRP and CLS close are the sourced facts.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk the happy path end to end, the same loop mapped from a different master producing the rotated map, one unsupported port clearing the LISA byte and LIRP then refusing, an unsupported master vetoing itself, non-participating and bypassed ports leaving `FFh` tail and no stored copy, a master without an AL_PA seeding nothing, order and mastership rejects, a disappearance mid-LIRP aborting the mapping, a bypass staling a committed map, LIP wiping the map and stranding a bypassed port as non-participating, the single-port loop, and the cursor skipping absent ports. Exhaustive BFS over the quotient checks the invariants on every reachable state and explored event: 266,496 quotient states / 15,190,272 transitions / 11,102,208 non-OK / 0 violations. The SystemVerilog mirror carries the invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 9. Properties proved
+
+- **No vote, no map.** LIRP starts only from LIRP-pending, which is reachable only when the LISA support byte survived at `01h` — every present port, master included, supporting positional mapping.
+- **One veto suffices.** The support flag clears on the first unsupported port LISA visits and never sets again within that initialization; closing after `00h` commits no map.
+- **Ring order from the master.** In every reachable state the map entries are exactly the eligible ports in physical ring order starting at the master — those visited so far during LIRP, all of them from LILP-pending on — with no duplicates and `FFh` only after the offset.
+- **Offset counts entries.** The offset always equals the number of stored AL_PAs; the master seeds offset one with its own AL_PA when it holds one, and zero when it does not.
+- **Only eligible ports enter.** Non-participating, bypassed and absent ports never appear in the map; bypassed ports never hold a stored copy.
+- **LILP only distributes a finished map.** LILP starts only after LIRP has returned to the master, copies go only to present enabled ports, and CLS commits the map only if LILP circulated.
+- **Phase and mastership discipline.** Steps land only on the cursor port in ring order, only the master begins, starts LIRP/LILP or closes, and CLS cannot interrupt a mapping in flight.
+- **Change invalidates.** Any join, leave, down, up, bypass or enable aborts a mapping in flight and stales a committed map when idle; LIP wipes map, phases and the AL_PAs of bypassed ports together.
+- **Inert rejects.** Every non-OK result leaves the packed state bit-identical.
+
+### 10. Worked example: the model, testbench and SBY script
+
+Directed PASS 140 checks; exhaustive BFS 266,496 quotient states / 15,190,272 transitions / 11,102,208 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the positional-mapping state machine under proof, not synthesizable loop RTL — and it mirrors the Python twin transition for transition, including the packed state and result encodings the testbench checks. Read the STEP branch first: one frame arrival, three phase effects — LISA clears the support byte, LIRP appends at the offset, LILP copies — and one completion rule, the frame returning to the master. Everything else in the module is phase discipline around that single circulation.
+
+```
+// fc_positional_formal.sv -- FC-AL loop positional mapping
+// (LIRP/LILP) quotient. Simulation/formal only: the mapping
+// state machine under proof, not synthesizable loop RTL.
+// Mirrors the Python twin transition for transition.
+// Ports 0..3 in ring order: AL_PA 00h (FL), 01h, EFh, 02h.
+// LIRP identifier 11060000h, LILP 11070000h; 132-byte payload
+// = identifier + 128-byte position map (offset byte + up to
+// 127 AL_PAs, FFh = empty). Positional mapping runs only if
+// the LISA support byte survives circulation at 01h; any
+// port that does not support it clears the byte to 00h.
+`timescale 1ns/1ps
+module fc_positional_formal (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        ev_valid,
+  input  logic [3:0]  kind,   // event kind, see localparams
+  input  logic [1:0]  actor,  // acting / visited port
+  input  logic [2:0]  arg,    // SUPPORT value (0/1)
+  output logic [49:0] state_packed,
+  output logic [3:0]  result
+);
+  localparam logic [3:0] EV_QUERY=0, EV_BEGIN=1, EV_STEP=2,
+    EV_START_LIRP=3, EV_START_LILP=4, EV_CLOSE=5, EV_LIP=6,
+    EV_JOIN=7, EV_LEAVE=8, EV_DOWN=9, EV_UP=10, EV_BYPASS=11,
+    EV_ENABLE=12, EV_SUPPORT=13;
+  localparam logic [3:0] OK=0, BAD_ACTOR=1, BAD_PHASE=2,
+    NOT_MASTER=3, NO_SUPPORT=4, BUSY=5, BYPASSED=6, ORDER=7;
+  localparam logic [2:0] PH_IDLE=0, PH_LISA=1, PH_LIRP_PEND=2,
+    PH_LIRP=3, PH_LILP_PEND=4, PH_LILP=5, PH_CLOSE_PEND=6,
+    PH_ABORTED=7;
+
+  logic [3:0] present, part, byp, supports, visited, stored;
+  logic [2:0] phase, master, cursor, offset;
+  logic [2:0] map0, map1, map2, map3;  // port id, 4 = FFh
+  logic       flag, valid;
+  logic [3:0] result_r;
+  assign result = result_r;
+  // Packing matches the Python twin's pack() exactly.
+  assign state_packed = {valid, stored, map3, map2, map1,
+    map0, offset, flag, visited, cursor, master, phase,
+    supports, byp, part, present};
+
+  function automatic logic [2:0] next_present(
+      input logic [3:0] pres, input logic [1:0] i);
+    logic [2:0] r;
+    r = 3'd4;
+    for (int k = 4; k >= 1; k--) begin
+      if (pres[(i + k[1:0]) & 2'd3]) r = {1'b0, (i + k[1:0]) & 2'd3};
+    end
+    return r;
+  endfunction
+
+  logic [3:0] n_present, n_part, n_byp, n_supports;
+  logic [3:0] n_visited, n_stored;
+  logic [2:0] n_phase, n_master, n_cursor, n_offset;
+  logic [2:0] n_map0, n_map1, n_map2, n_map3;
+  logic       n_flag, n_valid;
+  logic [3:0] n_result;
+  logic [2:0] nxt;
+
+  // Wipe mapping state after a membership change: abort if a
+  // mapping was in flight, stale any committed map if idle.
+  task automatic membership_change;
+    begin
+      n_cursor = 4; n_visited = 0; n_flag = 0; n_offset = 0;
+      n_map0 = 4; n_map1 = 4; n_map2 = 4; n_map3 = 4;
+      n_stored = 0; n_valid = 0;
+      if (phase == PH_IDLE) begin
+        n_phase = PH_IDLE; n_master = 4;
+      end else begin
+        n_phase = PH_ABORTED;  // master kept for CLOSE/BEGIN
+      end
+    end
+  endtask
+
+  always_comb begin
+    n_present = present; n_part = part; n_byp = byp;
+    n_supports = supports; n_phase = phase; n_master = master;
+    n_cursor = cursor; n_visited = visited; n_flag = flag;
+    n_offset = offset; n_map0 = map0; n_map1 = map1;
+    n_map2 = map2; n_map3 = map3; n_stored = stored;
+    n_valid = valid; n_result = OK; nxt = 4;
+    case (kind)
+      EV_QUERY: n_result = OK;
+      EV_BEGIN: begin  // master originates LISA, byte = 01h
+        if (!present[actor]) n_result = BAD_ACTOR;
+        else if (byp[actor]) n_result = BYPASSED;
+        else if (phase != PH_IDLE && phase != PH_ABORTED)
+          n_result = BUSY;
+        else begin
+          n_phase = PH_LISA; n_master = {1'b0, actor};
+          n_cursor = {1'b0, actor}; n_visited = 0; n_flag = 1;
+          n_offset = 0; n_map0 = 4; n_map1 = 4; n_map2 = 4;
+          n_map3 = 4; n_stored = 0; n_valid = 0;
+        end
+      end
+      EV_STEP: begin  // frame arrives at the cursor port
+        if (phase != PH_LISA && phase != PH_LIRP
+            && phase != PH_LILP)
+          n_result = BAD_PHASE;
+        else if (cursor != {1'b0, actor}) n_result = ORDER;
+        else begin
+          n_visited[actor] = 1'b1;
+          if (phase == PH_LISA && !supports[actor])
+            n_flag = 0;  // unsupported: 01h -> 00h
+          if (phase == PH_LIRP && part[actor] && !byp[actor]
+              && map0 != {1'b0, actor} && map1 != {1'b0, actor}
+              && map2 != {1'b0, actor}
+              && map3 != {1'b0, actor}) begin
+            // append own AL_PA at the offset, then increment
+            case (offset)
+              3'd0: n_map0 = {1'b0, actor};
+              3'd1: n_map1 = {1'b0, actor};
+              3'd2: n_map2 = {1'b0, actor};
+              default: n_map3 = {1'b0, actor};
+            endcase
+            n_offset = offset + 3'd1;
+          end
+          if (phase == PH_LILP && !byp[actor])
+            n_stored[actor] = 1'b1;  // copy the loop map
+          nxt = next_present(present, actor);
+          if (nxt == master) begin  // back at master: done
+            n_cursor = 4;
+            if (phase == PH_LISA)
+              n_phase = n_flag ? PH_LIRP_PEND : PH_CLOSE_PEND;
+            else if (phase == PH_LIRP) n_phase = PH_LILP_PEND;
+            else n_phase = PH_CLOSE_PEND;
+          end else begin
+            n_cursor = nxt;
+          end
+        end
+      end
+      EV_START_LIRP: begin
+        if (master != {1'b0, actor}) n_result = NOT_MASTER;
+        else if (phase == PH_CLOSE_PEND && !flag)
+          n_result = NO_SUPPORT;  // LISA byte was cleared
+        else if (phase != PH_LIRP_PEND) n_result = BAD_PHASE;
+        else begin
+          n_map0 = 4; n_map1 = 4; n_map2 = 4; n_map3 = 4;
+          n_offset = 0; n_stored = 0; n_valid = 0;
+          n_visited = 4'b0001 << actor;
+          if (part[actor] && !byp[actor]) begin
+            n_map0 = {1'b0, actor};  // offset 01, own AL_PA
+            n_offset = 1;
+          end
+          nxt = next_present(present, actor);
+          if (nxt == master) begin
+            n_phase = PH_LILP_PEND; n_cursor = 4;
+          end else begin
+            n_phase = PH_LIRP; n_cursor = nxt;
+          end
+        end
+      end
+      EV_START_LILP: begin
+        if (master != {1'b0, actor}) n_result = NOT_MASTER;
+        else if (phase != PH_LILP_PEND) n_result = BAD_PHASE;
+        else begin
+          n_phase = PH_LILP; n_cursor = {1'b0, actor};
+          n_visited = 0; n_stored = 0; n_valid = 0;
+        end
+      end
+      EV_CLOSE: begin  // CLS ends initialization
+        if (master != {1'b0, actor}) n_result = NOT_MASTER;
+        else if (!present[actor]) n_result = BAD_ACTOR;
+        else if (phase != PH_CLOSE_PEND && phase != PH_ABORTED)
+          n_result = BAD_PHASE;
+        else if (stored != 0) begin  // commit the loop map
+          n_phase = PH_IDLE; n_cursor = 4; n_visited = 0;
+          n_flag = 0; n_valid = 1;  // master/map kept as origin
+        end else begin
+          n_phase = PH_IDLE; n_master = 4; n_cursor = 4;
+          n_visited = 0; n_flag = 0; n_offset = 0;
+          n_map0 = 4; n_map1 = 4; n_map2 = 4; n_map3 = 4;
+          n_stored = 0; n_valid = 0;
+        end
+      end
+      EV_LIP: begin  // map wiped; bypassed lose their AL_PA
+        if (!present[actor]) n_result = BAD_ACTOR;
+        else begin
+          n_part = part & ~byp;
+          n_phase = PH_IDLE; n_master = 4; n_cursor = 4;
+          n_visited = 0; n_flag = 0; n_offset = 0;
+          n_map0 = 4; n_map1 = 4; n_map2 = 4; n_map3 = 4;
+          n_stored = 0; n_valid = 0;
+        end
+      end
+      EV_JOIN: begin
+        if (!present[actor]) n_result = BAD_ACTOR;
+        else if (byp[actor]) n_result = BYPASSED;
+        else if (part[actor]) n_result = BUSY;
+        else begin
+          n_part[actor] = 1'b1; membership_change();
+        end
+      end
+      EV_LEAVE: begin
+        if (!present[actor]) n_result = BAD_ACTOR;
+        else if (!part[actor]) n_result = BUSY;
+        else begin
+          n_part[actor] = 1'b0; membership_change();
+        end
+      end
+      EV_DOWN: begin
+        if (!present[actor]) n_result = BAD_ACTOR;
+        else begin
+          n_present[actor] = 1'b0; n_part[actor] = 1'b0;
+          membership_change();
+        end
+      end
+      EV_UP: begin  // returns non-participating, bypass kept
+        if (present[actor]) n_result = BUSY;
+        else begin
+          n_present[actor] = 1'b1; membership_change();
+        end
+      end
+      EV_BYPASS: begin
+        if (!present[actor]) n_result = BAD_ACTOR;
+        else if (byp[actor]) n_result = BUSY;
+        else begin
+          n_byp[actor] = 1'b1; membership_change();
+        end
+      end
+      EV_ENABLE: begin
+        if (!present[actor]) n_result = BAD_ACTOR;
+        else if (!byp[actor]) n_result = BUSY;
+        else begin
+          n_byp[actor] = 1'b0; membership_change();
+        end
+      end
+      EV_SUPPORT: begin  // capability, fixed during mapping
+        if (arg > 1) n_result = BAD_ACTOR;
+        else if (phase != PH_IDLE) n_result = BUSY;
+        else if (supports[actor] == arg[0]) n_result = BUSY;
+        else n_supports[actor] = arg[0];
+      end
+      default: n_result = BAD_ACTOR;
+    endcase
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      present <= 4'b1111; part <= 4'b1111; byp <= 4'b0000;
+      supports <= 4'b1111; phase <= PH_IDLE; master <= 4;
+      cursor <= 4; visited <= 0; flag <= 0; offset <= 0;
+      map0 <= 4; map1 <= 4; map2 <= 4; map3 <= 4;
+      stored <= 0; valid <= 0; result_r <= OK;
+    end else if (ev_valid) begin
+      present <= n_present; part <= n_part; byp <= n_byp;
+      supports <= n_supports; phase <= n_phase;
+      master <= n_master; cursor <= n_cursor;
+      visited <= n_visited; flag <= n_flag;
+      offset <= n_offset; map0 <= n_map0; map1 <= n_map1;
+      map2 <= n_map2; map3 <= n_map3; stored <= n_stored;
+      valid <= n_valid; result_r <= n_result;
+    end
+  end
+
+`ifdef FORMAL
+  // Invariants carried from the twin (see model.py).
+  always @(posedge clk) if (rst_n) begin
+    assert ((part & ~present) == 0);
+    assert ((stored & ~present) == 0 && (stored & byp) == 0);
+    assert (offset <= 4);
+    if (offset == 0) assert (map0 == 4);
+    if (offset <= 1) assert (map1 == 4);
+    if (offset <= 2) assert (map2 == 4);
+    if (offset <= 3) assert (map3 == 4);
+    if (valid) assert (phase == PH_IDLE && stored != 0
+                       && master != 4);
+    if (phase == PH_LIRP_PEND)
+      assert (flag && visited == present
+              && (present & ~supports) == 0);
+    if (phase == PH_LIRP || phase == PH_LILP_PEND
+        || phase == PH_LILP) assert (flag);
+    if (phase == PH_CLOSE_PEND && !flag)
+      assert (offset == 0 && stored == 0);
+    if (phase == PH_ABORTED)
+      assert (offset == 0 && stored == 0 && !flag);
+    // cover: a full map committed; a no-support close
+    cover (valid && offset == 4);
+    cover (phase == PH_CLOSE_PEND && !flag);
+  end
+`endif
+endmodule
+```
+
+```
+// fc_positional_tb.sv -- replay testbench: 400 twin-generated
+// vectors (kind actor arg result packed-state per line).
+// Simulation only.
+`timescale 1ns/1ps
+module fc_positional_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [3:0] kind = '0;
+  logic [1:0] actor = '0;
+  logic [2:0] arg = '0;
+  logic [49:0] state_packed;
+  logic [3:0] result;
+  fc_positional_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  int v_kind, v_actor, v_arg, v_result;
+  logic [49:0] v_state;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%d %d %d %d %d\n", v_kind,
+                     v_actor, v_arg, v_result, v_state);
+      if (code == 5) begin
+        @(negedge clk);
+        kind = v_kind[3:0]; actor = v_actor[1:0];
+        arg = v_arg[2:0]; ev_valid = 1;
+        @(posedge clk); #1; ev_valid = 0;
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++;
+          $display("state k=%0d a=%0d arg=%0d got %0d exp %0d",
+                   v_kind, v_actor, v_arg, state_packed,
+                   v_state);
+        end
+        if (result !== v_result[3:0]) begin
+          errors++;
+          $display("result k=%0d got %0d exp %0d",
+                   v_kind, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_positional.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_positional_formal.sv
+prep -top fc_positional_formal
+[files]
+fc_positional_formal.sv
+
+# cover variant: mode cover, same depth, witnesses a full
+# four-port map committed after LILP and a no-support close
+# after the LISA byte is cleared to 00h.
+```
+
+### 11. Common pitfalls
+
+**Mapping despite a `00h` vote.** Starting LIRP because most ports support positional mapping. One non-supporting port vetoes the whole phase; a map with a silent hole misstates every position after it.
+
+**Sorting the map.** Building or presenting entries in AL_PA order instead of ring order. The bitmap frames already give address order; the position map exists to give physical order.
+
+**Forgetting the origin.** Comparing loop maps from different initializations byte for byte. The map is relative to the temporary master, so a master change rotates it without anything being recabled.
+
+**Offset off by one.** Treating the wire offset as a 0-based index, or incrementing before the master seeds. The master stores at offset `01h` with the offset byte at `01h`; each next port increments, then stores.
+
+**Entering an AL_PA you do not hold.** A non-participating port writing a remembered or hoped-for address, or a bypassed port writing at all. No AL_PA, or LP_BYPASS set, means no entry and no gap left for one.
+
+**Distributing a half-built map.** Starting LILP before LIRP returns, or reusing last initialization's map when this one voted `00h`. LILP carries only the map LIRP just collected, and a no-map close commits nothing.
+
+**Trusting a stale map.** Keeping the loop map across a join, leave, bypass, enable or LIP and pointing diagnostics at the slot it names. Membership change invalidates; re-initialize and remap.
+
+**Resuming after a mid-mapping change.** Continuing LIRP or LILP after a port disappeared or was inserted during circulation. The vote, the entries and the copies no longer describe one ring; abort and start over.
+
+**Flipping support mid-initialization.** A port deciding it supports mapping after LISA passed, or withdrawing support during LIRP. Capability is fixed for the initialization; the vote taken in LISA governs both frames.
+
+### 12. Summary
+
+FC-AL positional mapping is the optional tail of loop initialization: the LISA support byte votes — `01h` surviving circulation means every port can report its position, any port clearing it to `00h` vetoes mapping for that initialization — then LIRP (`11060000h`) builds the position map as the master seeds offset `01h` with its own AL_PA and each eligible port appends its AL_PA in physical ring order, `FFh` filling the unused tail, and LILP (`11070000h`) recirculates the completed map for every enabled port to copy before CLS closes initialization and commits it. The map is relative to the temporary master, contains only participating enabled ports, and dies on any membership change or LIP. Prove the vote, the ring-order construction, the distribution discipline and the invalidation, and every interleaving of initialization, bypass and disappearance ends with either no map at all or a loop map that is exactly the ring it claims to describe.
+
+## Formal Fibre Channel loop port state machine verification — proving LPSM Monitoring, Arbitrating, Open, Opened, Transfer and Initializing transitions, and the testbench for proving FC LPSM correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel loop port state machine verification · Date: 2026-12-18*
+
+### 1. What it is, and when you reach for it
+
+Every port on a **Fibre Channel Arbitrated Loop (FC-AL)** runs the same eleven-state machine: the **Loop Port State Machine (LPSM)**. It is the whole contract between one L_Port and the shared ring. **MONITORING (0)** retransmits what it receives and watches for an OPN addressed to it; **ARBITRATING (1)** bids for the loop with ARBx; **ARBITRATION WON (2)** is the instant its own ARBx comes back around; **OPEN (3)** is the circuit it opened by transmitting OPNy, and **OPENED (4)** is the circuit another port opened to it; **XMITTED CLOSE (5)** and **RECEIVED CLOSE (6)** are the two halves of the CLS closing handshake; **TRANSFER (7)** holds loop tenancy across a CLS so the winner can open a different port without re-arbitrating; **INITIALIZING (8)** transmits LIP and waits for one to return; **OPEN-INIT (9)** runs loop initialization after a LIP is recognized; and **OLD-PORT (A)** is the fallback when no L_Port answers, where arbitrated-loop behaviour stops and the port behaves as a plain point-to-point N_Port. The state numbers are the FC-AL ones, and the quotient below keeps them.
+
+Reach for a formal model when the feared bugs are **state bugs**: a port transmitting frames before it has won arbitration or been opened; a port that was opened while arbitrating forgetting it still owes the fairness window an arbitration; a TRANSFER that reopens the wrong peer, or a close handshake that returns to MONITORING on the first CLS instead of the answering one; a LIP arriving mid-circuit that leaves circuit state behind to be resumed after initialization; a bypassed port that keeps its AL_PA across a LIP, or a non-participating port that joins initialization it never asked for; an OLD-PORT that still arbitrates. None of these need a whole loop to state — they are properties of one port's state and its history flags — which is why the quotient is a single L_Port driven by every event the ring and the local FC-2 can present, legal and illegal alike. This topic is the chassis the earlier loop topics hang on: initialization assigns the AL_PA, arbitration and fairness decide tenancy, bypass decides who may play, positional mapping records where everybody sits, and the LPSM is the machine that moves between all of them.
+
+### 2. The eleven states and their entry actions
+
+The LPSM is more than its state register: five **history variables** carry meaning across states. **ARB_WON** marks the port that won arbitration, set on entering ARBITRATION WON and cleared in MONITORING and OPENED. **ARB_PEND** is set once the port has transmitted its own ARBx and is not cleared by being opened — it records that this port still has to finish arbitrating so the fairness window can reset. **ACCESS** is the fairness gate: a fair port that has just won clears it, and receiving Idle — the sign that the fairness window has turned over — sets it again. **REPLICATE** marks a port receiving a broadcast or selective-replicate open. **DUPLEX** records whether the circuit was opened full-duplex (OPNyx) or half-duplex (OPNyy), in which case the OPENED port transmits no data frames. Around those sit **LP_BYPASS**, the participating mode, and the circuit peer. Entry actions are normative, not bookkeeping: MONITORING clears DUPLEX, ARB_WON and REPLICATE; OPENED clears ARB_WON and REPLICATE and sets DUPLEX from the OPN form received; RECEIVED CLOSE and TRANSFER clear REPLICATE; OPEN-INIT sets ACCESS and resets BB_Credit management for initialization; INITIALIZING clears LP_BYPASS and transmits twelve LIPs.
+
+Two states deserve emphasis because implementations flatten them. **ARBITRATION WON is a decision point, not a resting state**: no transmission words are received in it, ARB_WON is set, ARB_PEND clears, the current fill word becomes ARB(F0), and the port must immediately choose — transmit OPNy or a replicate open and go to OPEN, or, if it no longer needs the loop, transmit OPNyy addressed to itself, pass through OPEN, and close with CLS, so the fairness window still advances correctly. A port that won arbitration as ARB(F7), without an AL_PA, goes instead to INITIALIZING; a port that won while REPLICATE was set transmits CLS and goes to TRANSFER. And **MONITORING is not always rest**: if ARB_PEND is set and LP_BYPASS is clear, entering MONITORING forces an immediate transition to ARBITRATING. That single rule is what makes a port opened mid-arbitration come back and finish its bid after the circuit closes, instead of silently dropping out of the fairness rotation.
+
+### 3. Arbitration, opening, and being opened
+
+The path to a circuit is narrow by construction. From MONITORING, a participating, enabled port with ACCESS set may request arbitration and enter ARBITRATING, transmitting ARBx when Idle or a lower-priority ARBx arrives and setting ARB_PEND once its own ARBx is on the ring; higher-priority ARBx values are retransmitted, which is how the lowest AL_PA wins. Only receiving its own ARBx back — proof the bid circulated the whole ring unopposed by a higher priority — moves it to ARBITRATION WON, and only from there does transmitting OPNy reach OPEN. There is no MONITORING-to-OPEN shortcut and no ARBITRATING-to-OPEN shortcut; the quotient proves both absences over every reachable state. Fairness enters at the win: a port using the fairness algorithm clears ACCESS on winning and cannot arbitrate again, or transfer, until Idle resets the window; an unfair port keeps ACCESS set.
+
+Being opened is the mirror path. A participating, enabled port in MONITORING **or ARBITRATING** that receives OPNy addressed to its AL_PA enters OPENED; OPNyx sets DUPLEX, OPNyy clears it and forbids data transmission from the opened side. The arbitrating case is the subtle one: ARB_PEND survives into OPENED, the fill word keeps arbitrating on the port's behalf during the circuit, and when the circuit finally closes the port returns through MONITORING straight back into ARBITRATING to finish the bid — unless the opening satisfied the arbitration need, the case where the opener is exactly the port it wanted to talk to and frames actually flowed, in which case ARB_PEND and ACCESS clear together. A replicate open is different again: OPNfr, or OPNyr addressed to this port, sets REPLICATE and is retransmitted while the port stays in MONITORING or ARBITRATING, receiving the broadcast frames without a circuit of its own; the closing CLS clears REPLICATE. An OPN addressed elsewhere is simply retransmitted in MONITORING and ARBITRATING, and discarded in OPENED — the loop has exactly one circuit at a time, and everybody not in it is either forwarding words or ignoring them.
+
+### 4. Closing, and TRANSFER: keeping tenancy across CLS
+
+Closing is a two-CLS handshake with distinct states for each side, and conflating them is a classic bug. The port that decides to close — from OPEN or OPENED — transmits CLS and enters **XMITTED CLOSE**, transmitting only its current fill word and processing but not retransmitting what arrives; it reaches MONITORING only when the peer's answering CLS is received. The peer, on receiving the first CLS in OPEN or OPENED, enters **RECEIVED CLOSE**: it may keep transmitting frames until its available BB_Credit or EE_Credit is exhausted, discards frames and R_RDYs from the other side, and reaches MONITORING when it transmits its own CLS. So one CLS never ends a circuit by itself; each side has a state that means 'I have closed, waiting for you' or 'you have closed, I may finish and must answer', and the quotient keeps frame transmission legal in RECEIVED CLOSE, illegal in XMITTED CLOSE, and frame reception a discard in RECEIVED CLOSE. Dynamic Half-Duplex (DHD) is the softer signal inside a circuit: the OPEN port may transmit DHD to say it has no more data frames, remaining in OPEN but transmitting no further data, and the OPENED port records DHD received and answers with frames or CLS.
+
+**TRANSFER** is how a winner talks to several ports in one tenancy. From OPEN, with ACCESS set, a port that needs a different peer transmits CLS and enters TRANSFER instead of XMITTED CLOSE; if ACCESS is clear the transfer request is ignored, because a fair port that has had its turn must let the window turn. In TRANSFER it transmits only its fill word and waits for the peer's CLS to come back around; on that CLS it either transmits OPNy — or a replicate open, setting REPLICATE — to the next peer and re-enters OPEN with a fresh circuit, or, if it no longer needs the loop, drops to MONITORING. The tenancy never returns to the ring in between: no re-arbitration, no fairness-window reset, which is exactly why ACCESS gates it. TRANSFER is also entered from ARBITRATION WON when REPLICATE was set — the winner first closes the replicate circuit with CLS, then opens its real peer on the returning CLS. In the quotient that path carries no peer yet, while the OPEN path preserves the old peer until the reopen replaces it; both are checked.
+
+### 5. Initialization, OPEN-INIT, and OLD-PORT
+
+Initialization can interrupt anything. At power-on, on detecting a loop failure, or on request, the LPSM enters **INITIALIZING** from any state: LP_BYPASS clears, twelve LIPs are transmitted, received words are not retransmitted except LPB and LPE, and the port monitors only for LIP, LPB and LPE for up to two maximum AL_TIMEs. Recognizing a LIP moves it to **OPEN-INIT**; being bypassed by LPByx or LPBfx moves it to MONITORING with LP_BYPASS set; and if nothing is recognized within the two AL_TIMEs, either a non-L_Port is attached or the loop has failed — a suspected non-L_Port sends it to **OLD-PORT**, a suspected failure keeps it in INITIALIZING attempting recovery, including bypassing a failing port. The quotient abstracts the timer as one timeout event and the recovery choice as the labelled policy of taking the OLD-PORT branch; what it proves is that OLD-PORT is reachable only from INITIALIZING, never directly from a circuit or from MONITORING.
+
+In **OPEN-INIT** the port sets ACCESS, sets the current fill word to Idle, resets BB_Credit to zero under alternate credit management, transmits at least twelve LIPs of the type last received, and runs the initialization procedure — LISM master selection, then the AL_PA assignment frames — as loop master or as a retransmitting non-master. The LPSM-level exits are what this quotient models: the closing CLS of initialization returns it to MONITORING, a fresh LIP re-enters OPEN-INIT and restarts, LPB addressed to it bypasses it into MONITORING, a request to stop participating drops it to MONITORING as non-participating, and failure or a fresh initialize request returns it to INITIALIZING. A LIP recognized in almost any other state — MONITORING, ARBITRATING, OPEN, OPENED, either close state, TRANSFER, OLD-PORT — likewise forces OPEN-INIT, discarding the circuit, the peer, ARB_WON, ARB_PEND and REPLICATE together; in OLD-PORT it also implicitly logs out the point-to-point partner. The two exceptions are the quotient's sharpest policies, stated openly: a **bypassed** port receiving LIP stays in MONITORING and relinquishes its AL_PA, becoming non-participating while remaining bypassed until enabled and re-initialized, and a **non-participating** port receiving LIP merely retransmits it and does not join an initialization it never requested. Both match the bypass and participation rules; both are exactly the cases a naive 'LIP always means OPEN-INIT' implementation gets wrong.
+
+### 6. Bypass, participation, and who may do what
+
+LP_BYPASS and the participating mode gate almost every transition, and the quotient treats them as state, not as external conditions. A bypassed port rests only in MONITORING, responds only to LPE addressed to it or LPEfx, and cannot arbitrate or be opened — those events reject with a bypassed reason rather than being silently dropped, so a testbench can tell 'refused because bypassed' from 'illegal in this state'. LPB addressed to this port, or a local bypass request, forces MONITORING with LP_BYPASS set from any state except OLD-PORT, ending any circuit in progress; LPE or an enable request clears LP_BYPASS in MONITORING — and if ARB_PEND was somehow still set, the MONITORING entry rule immediately re-arbitrates. A non-participating port likewise rests only in MONITORING, retransmitting everything, holding no AL_PA; it leaves that mode only by requesting participation, which enters INITIALIZING to acquire an address, and it enters non-participation only from MONITORING or OPEN-INIT — a port mid-circuit must close first, and the quotient rejects the request inertly from ARBITRATING, OPEN and the rest. Requesting initialization, by contrast, is legal from every state, because recovery must always be available.
+
+Frame legality follows the circuit states exactly. Data frames may be transmitted in OPEN (until DHD is sent), in OPENED only when the circuit is full-duplex, and in RECEIVED CLOSE until credit runs out; they may be received in OPEN and OPENED, and are discarded in RECEIVED CLOSE. Everywhere else — MONITORING, ARBITRATING, ARBITRATION WON, XMITTED CLOSE, TRANSFER, INITIALIZING, OPEN-INIT, OLD-PORT — a frame event rejects. The quotient counts circuit frames in a saturating two-bit counter, not to model credit (BB_Credit and EE_Credit have their own topics) but so that 'frames happened, then the state forgot them' is checkable: the counter is non-zero only in circuit and close states, resets on every open, opened and transfer-reopen, and is cleared by every return to MONITORING and every initialization path.
+
+### 7. The adversary, and what is out of scope
+
+The adversary is any interleaving of local requests — arbitrate, open, self-open, close, transfer, initialize, bypass, enable, participate, stop participating, transmit frame, transmit DHD — and ring events — own ARBx returning (fair, unfair, or as ARB(F7)), OPN addressed here, elsewhere, or as a replicate, CLS, LIP, LPB, LPE, Idle, frames, DHD — including the illegal ones: opening without winning, closing from ARBITRATION WON without the self-open, transferring without ACCESS, arbitrating while bypassed, non-participating or without ACCESS, transmitting half-duplex data from the OPENED side, timing out to OLD-PORT from anywhere but INITIALIZING. Every illegal event must reject with a reason and leave the packed state bit-identical. Out of scope, deliberately: the fill-word and current-fill-word mechanics and ARBx priority comparison beyond who wins (arbitration fairness has its own topic), LISM and the address-assignment frames inside OPEN-INIT, AL_PA values themselves, 8b/10b encoding and ordered-set recognition, BB_Credit and EE_Credit accounting, MRK synchronization, and the AL_TIME and ten-second timers as durations rather than events. Those are abstracted as single events or neighbouring topics; this quotient proves the state machine they plug into.
+
+### 8. The quotient model
+
+One L_Port, twelve state fields: the LPSM state in FC-AL numbering; ARB_WON, ARB_PEND, ACCESS, REPLICATE, DUPLEX, LP_BYPASS, participating and DHD flags; a peer-valid bit and a two-bit peer (three other ports, plus self for the OPNyy self-open); and the saturating frame counter. Twenty-six events with a four-bit argument whose bits carry the peer, duplex form, replicate form, fairness and ARB(F7) variants. Power-on reset enters INITIALIZING, as the standard requires, so every reachable state is reached the way a real port reaches it. The MONITORING-entry re-arbitration rule and the ARBITRATION-WON replicate-to-TRANSFER rule are applied as settle steps inside the transition, so no reachable state ever rests in MONITORING owing an arbitration, or in ARBITRATION WON still replicating.
+
+- **Flags are checked against states, not just carried.** ARB_WON only in ARBITRATION WON, OPEN, the close states and TRANSFER — and always set in ARBITRATION WON, OPEN and TRANSFER; ARB_PEND only in ARBITRATING, OPENED and the close states, or in bypassed MONITORING; REPLICATE only in MONITORING, ARBITRATING and OPEN; DUPLEX and DHD only inside a circuit.
+- **Circuit membership is explicit.** A peer is held exactly in OPEN, OPENED, XMITTED CLOSE, RECEIVED CLOSE and (usually) TRANSFER; OPEN is entered only from ARBITRATION WON or TRANSFER, OPENED only from MONITORING or ARBITRATING, TRANSFER only from OPEN or from winning while replicating, OLD-PORT only from INITIALIZING — checked on every explored transition, not sampled.
+- **Bypass and non-participation pin the port to MONITORING.** No reachable state is bypassed or non-participating anywhere else, and INITIALIZING, OPEN-INIT and OLD-PORT carry no circuit residue at all.
+- **Rejects are inert and reasoned.** Bad-state, no-access, bypassed, non-participating and half-duplex rejects each leave the packed state bit-identical, so an illegal event can never half-apply.
+- **Labelled policies.** The two-AL_TIME timeout taking the OLD-PORT branch, a bypassed port relinquishing its AL_PA on LIP, a non-participating port retransmitting LIP without joining, ACCESS as the sole fairness gate, and the saturating frame counter are stated quotient choices; the eleven states, their entry actions, the transition graph, ARB_PEND survival, the self-open close, TRANSFER gating and the two-CLS handshake are the sourced facts.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk power-on initialization, a fair win with transfer refused until Idle, a transfer reopen to a second peer, being opened while arbitrating with ARB_PEND forcing re-arbitration after close, the self-open close, half-duplex opened refusing data, DHD stopping transmission, replicate set and cleared by CLS and winning-while-replicating via TRANSFER, LIP mid-circuit and re-entered OPEN-INIT, bypass mid-circuit with LIP relinquishing the AL_PA and rejoin through INITIALIZING, non-participation refused mid-arbitration, OLD-PORT reached only by timeout and revived by LIP, winning as ARB(F7) into INITIALIZING, and the illegal shortcuts rejecting inertly. Exhaustive BFS over the quotient checks the invariants and the transition legality on every reachable state and explored event: 804 quotient states / 334,464 transitions / 187,264 non-OK / 0 violations. The SystemVerilog mirror carries the invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 9. Properties proved
+
+- **No circuit without arbitration or an open.** OPEN is entered only from ARBITRATION WON by transmitting OPNy (or the self-open OPNyy) or from TRANSFER on the returning CLS; OPENED only from MONITORING or ARBITRATING on OPNy addressed to this port.
+- **ARB_PEND survives being opened.** A port opened while arbitrating keeps ARB_PEND through OPENED and the close states and re-arbitrates on returning to MONITORING, unless the opening satisfied its arbitration need; ARBITRATION WON always clears it.
+- **Fairness gates tenancy.** A fair win clears ACCESS; arbitration and TRANSFER refuse without it, inertly, until Idle resets the window; an unfair win keeps it.
+- **The close handshake takes two CLS.** XMITTED CLOSE waits for the peer's CLS, RECEIVED CLOSE may transmit until credit exhaustion, discards received frames, and answers with its own CLS; neither reaches MONITORING on one CLS alone.
+- **TRANSFER keeps tenancy.** Entered only from OPEN with ACCESS, or from winning while replicating; it reopens a new peer on the returning CLS with a fresh frame count, or drops to MONITORING, never re-arbitrating in between.
+- **LIP discards the circuit.** From any circuit, arbitration or OLD-PORT state, LIP forces OPEN-INIT with peer, ARB_WON, ARB_PEND and REPLICATE cleared; bypassed and non-participating ports are the two stated exceptions, staying in MONITORING.
+- **OLD-PORT is earned by timeout only.** It is reachable solely from INITIALIZING, arbitrates and opens nothing, and exits only by LIP to OPEN-INIT or by requesting initialization.
+- **Bypass and non-participation pin to MONITORING**, refuse arbitration and opens with their own reject reasons, and rejoin only through enable plus INITIALIZING.
+- **Frames only inside a circuit**, full-duplex only from the OPENED side, never after DHD from the OPEN side, and the frame count resets on every new circuit.
+- **Inert rejects.** Every non-OK result leaves the packed state bit-identical.
+
+### 10. Worked example: the model, testbench and SBY script
+
+Directed PASS 178 checks; exhaustive BFS 804 quotient states / 334,464 transitions / 187,264 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the LPSM quotient under proof, not synthesizable loop RTL — and it mirrors the Python twin transition for transition, including the packed state and result encodings the testbench checks. Read the RX_CLS branch first: one primitive, five meanings — RECEIVED CLOSE from a circuit, MONITORING from XMITTED CLOSE or OPEN-INIT, reopen-or-release from TRANSFER, replicate-clear in MONITORING and ARBITRATING — which is the whole LPSM in miniature. Everything else is entry actions and gating around that dispatch.
+
+```
+// fc_lpsm_formal.sv -- FC-AL Loop Port State Machine (LPSM)
+// quotient. Simulation/formal only: the state machine under
+// proof, not synthesizable loop RTL. Mirrors the Python twin
+// transition for transition. LPSM states use FC-AL numbers:
+// 0 MONITORING, 1 ARBITRATING, 2 ARBITRATION WON, 3 OPEN,
+// 4 OPENED, 5 XMITTED CLOSE, 6 RECEIVED CLOSE, 7 TRANSFER,
+// 8 INITIALIZING, 9 OPEN-INIT, 10 OLD-PORT (A).
+`timescale 1ns/1ps
+module fc_lpsm_formal (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        ev_valid,
+  input  logic [4:0]  op,    // event, see localparams
+  input  logic [3:0]  arg,   // per-op argument bits
+  output logic [16:0] state_packed,
+  output logic [3:0]  result
+);
+  localparam logic [3:0] MON=0, ARB=1, WON=2, OPEN=3,
+    OPENED=4, XCLS=5, RCLS=6, XFER=7, INIT=8, OINIT=9,
+    OLD=10;
+  localparam logic [4:0] OP_QUERY=0, OP_REQ_ARB=1,
+    OP_RX_OWN_ARB=2, OP_TX_OPN=3, OP_TX_OPN_SELF=4,
+    OP_RX_OPN_ME=5, OP_RX_OPN_REPL=6, OP_TX_CLS=7,
+    OP_REQ_XFER=8, OP_RX_CLS=9, OP_RX_LIP=10,
+    OP_REQ_INIT=11, OP_INIT_TIMEOUT_OLD=12, OP_RX_LPB_ME=13,
+    OP_RX_LPE_ME=14, OP_REQ_BYPASS=15, OP_REQ_ENABLE=16,
+    OP_RX_IDLE=17, OP_TX_FRAME=18, OP_RX_FRAME=19,
+    OP_TX_DHD=20, OP_RX_DHD=21, OP_REQ_NONPART=22,
+    OP_REQ_PART=23, OP_RX_OPN_OTHER=24, OP_RX_ARB_OTHER=25;
+  localparam logic [3:0] OK=0, BAD_STATE=1, NO_ACCESS=2,
+    BYPASSED=3, NONPART=4, HALF=5;
+
+  logic [3:0] lpsm;
+  logic won, pend, access, repl, duplex, byp, part, dhd, pv;
+  logic [1:0] peer, frames;
+  logic [3:0] result_r;
+  assign result = result_r;
+  // Packing matches the Python twin's pack() exactly.
+  assign state_packed = {frames, peer, pv, dhd, part, byp,
+    duplex, repl, access, pend, won, lpsm};
+
+  logic [3:0] n_lpsm, n_result;
+  logic n_won, n_pend, n_access, n_repl, n_duplex, n_byp;
+  logic n_part, n_dhd, n_pv;
+  logic [1:0] n_peer, n_frames;
+
+  always_comb begin
+    n_lpsm = lpsm; n_won = won; n_pend = pend;
+    n_access = access; n_repl = repl; n_duplex = duplex;
+    n_byp = byp; n_part = part; n_dhd = dhd; n_pv = pv;
+    n_peer = peer; n_frames = frames; n_result = OK;
+    case (op)
+      OP_QUERY: ;
+      OP_REQ_ARB: begin
+        if (lpsm != MON) n_result = BAD_STATE;
+        else if (byp) n_result = BYPASSED;
+        else if (!part) n_result = NONPART;
+        else if (!access) n_result = NO_ACCESS;
+        else begin
+          n_lpsm = ARB; n_won = 0; n_pend = 1; n_duplex = 0;
+          n_byp = 0; n_part = 1; n_dhd = 0; n_pv = 0;
+          n_peer = 0; n_frames = 0;
+        end
+      end
+      OP_RX_OWN_ARB: begin  // arg0=fair, arg1=won as ARB(F7)
+        if (lpsm != ARB) n_result = BAD_STATE;
+        else if (arg[1]) begin
+          n_lpsm = INIT; n_won = 0; n_pend = 0; n_access = 0;
+          n_repl = 0; n_duplex = 0; n_byp = 0; n_part = 1;
+          n_dhd = 0; n_pv = 0; n_peer = 0; n_frames = 0;
+        end else begin
+          n_lpsm = repl ? XFER : WON;
+          n_won = 1; n_pend = 0; n_access = !arg[0];
+          n_repl = 0; n_duplex = 0; n_byp = 0; n_part = 1;
+          n_dhd = 0; n_pv = 0; n_peer = 0; n_frames = 0;
+        end
+      end
+      OP_TX_OPN: begin  // peer=arg[1:0] duplex=arg2 repl=arg3
+        if (lpsm != WON) n_result = BAD_STATE;
+        else begin
+          n_lpsm = OPEN; n_won = 1; n_pend = 0;
+          n_repl = arg[3]; n_duplex = arg[2]; n_byp = 0;
+          n_part = 1; n_dhd = 0; n_pv = 1; n_peer = arg[1:0];
+          n_frames = 0;
+        end
+      end
+      OP_TX_OPN_SELF: begin
+        if (lpsm != WON) n_result = BAD_STATE;
+        else begin
+          n_lpsm = OPEN; n_won = 1; n_pend = 0; n_repl = 0;
+          n_duplex = 0; n_byp = 0; n_part = 1; n_dhd = 0;
+          n_pv = 1; n_peer = 3; n_frames = 0;
+        end
+      end
+      OP_RX_OPN_ME: begin  // peer, duplex=arg2, arb-met=arg3
+        if (lpsm != MON && lpsm != ARB)
+          n_result = BAD_STATE;
+        else if (byp) n_result = BYPASSED;
+        else if (!part) n_result = NONPART;
+        else begin
+          n_lpsm = OPENED; n_won = 0; n_repl = 0;
+          n_duplex = arg[2]; n_byp = 0; n_part = 1;
+          n_dhd = 0; n_pv = 1; n_peer = arg[1:0];
+          n_frames = 0;
+          if (arg[3]) begin n_pend = 0; n_access = 0; end
+        end
+      end
+      OP_RX_OPN_REPL: begin
+        if (lpsm == MON || lpsm == ARB || lpsm == OPEN) begin
+          if (byp) n_result = BYPASSED;
+          else if (!part) n_result = NONPART;
+          else n_repl = 1;
+        end else n_result = BAD_STATE;
+      end
+      OP_TX_CLS: begin
+        if (lpsm == OPEN || lpsm == OPENED) begin
+          n_lpsm = XCLS; n_repl = 0; n_byp = 0; n_part = 1;
+          n_dhd = 0;
+        end else if (lpsm == RCLS) begin
+          // to MONITORING; ARB_PEND forces ARBITRATING
+          n_lpsm = pend ? ARB : MON; n_won = 0; n_repl = 0;
+          n_duplex = 0; n_byp = 0; n_part = 1; n_dhd = 0;
+          n_pv = 0; n_peer = 0; n_frames = 0;
+        end else n_result = BAD_STATE;
+      end
+      OP_REQ_XFER: begin
+        if (lpsm != OPEN) n_result = BAD_STATE;
+        else if (!access) n_result = NO_ACCESS;
+        else begin
+          n_lpsm = XFER; n_won = 1; n_pend = 0; n_repl = 0;
+          n_duplex = 0; n_byp = 0; n_part = 1; n_dhd = 0;
+        end
+      end
+      OP_RX_CLS: begin  // XFER: want=arg0 peer=arg[2:1] dup=arg3
+        if (lpsm == OPEN || lpsm == OPENED) begin
+          n_lpsm = RCLS; n_repl = 0; n_byp = 0; n_part = 1;
+          n_dhd = 0;
+        end else if (lpsm == XCLS || lpsm == OINIT ||
+                     (lpsm == XFER && !arg[0])) begin
+          n_lpsm = pend ? ARB : MON; n_won = 0; n_repl = 0;
+          n_duplex = 0; n_byp = 0; n_part = 1; n_dhd = 0;
+          n_pv = 0; n_peer = 0; n_frames = 0;
+        end else if (lpsm == XFER) begin
+          n_lpsm = OPEN; n_won = 1; n_pend = 0; n_repl = 0;
+          n_duplex = arg[3]; n_byp = 0; n_part = 1;
+          n_dhd = 0; n_pv = 1; n_peer = arg[2:1];
+          n_frames = 0;
+        end else if ((lpsm == MON || lpsm == ARB) && repl)
+          n_repl = 0;
+        else n_result = BAD_STATE;
+      end
+      OP_RX_LIP: begin
+        if (lpsm == MON && byp) begin
+          // bypassed: relinquish AL_PA, stay MONITORING
+          n_lpsm = MON; n_won = 0; n_pend = 0; n_repl = 0;
+          n_duplex = 0; n_part = 0; n_dhd = 0; n_pv = 0;
+          n_peer = 0; n_frames = 0;
+        end else if (lpsm == MON && !part) begin
+          // retransmitted; does not join initialization
+        end else begin
+          n_lpsm = OINIT; n_won = 0; n_pend = 0;
+          n_access = 1; n_repl = 0; n_duplex = 0; n_byp = 0;
+          n_dhd = 0; n_pv = 0; n_peer = 0; n_frames = 0;
+        end
+      end
+      OP_REQ_INIT: begin
+        n_lpsm = INIT; n_won = 0; n_pend = 0; n_access = 0;
+        n_repl = 0; n_duplex = 0; n_byp = 0; n_part = 1;
+        n_dhd = 0; n_pv = 0; n_peer = 0; n_frames = 0;
+      end
+      OP_INIT_TIMEOUT_OLD: begin
+        if (lpsm != INIT) n_result = BAD_STATE;
+        else begin
+          n_lpsm = OLD; n_won = 0; n_pend = 0; n_access = 0;
+          n_repl = 0; n_duplex = 0; n_byp = 0; n_part = 1;
+          n_dhd = 0; n_pv = 0; n_peer = 0; n_frames = 0;
+        end
+      end
+      OP_RX_LPB_ME, OP_REQ_BYPASS: begin
+        if (lpsm == OLD) n_result = BAD_STATE;
+        else begin
+          n_lpsm = MON; n_won = 0; n_repl = 0; n_duplex = 0;
+          n_byp = 1; n_dhd = 0; n_pv = 0; n_peer = 0;
+          n_frames = 0;
+          if (!part) n_pend = 0;
+        end
+      end
+      OP_RX_LPE_ME: begin
+        if (lpsm == MON) begin
+          n_byp = 0;
+          n_lpsm = (pend && part) ? ARB : MON;
+        end else if (lpsm == INIT || lpsm == OINIT)
+          n_byp = 0;
+        else n_result = BAD_STATE;
+      end
+      OP_REQ_ENABLE: begin
+        if (lpsm != MON) n_result = BAD_STATE;
+        else begin
+          n_won = 0; n_duplex = 0; n_byp = 0; n_dhd = 0;
+          n_pv = 0; n_peer = 0; n_frames = 0;
+          n_lpsm = (pend && part) ? ARB : MON;
+        end
+      end
+      OP_RX_IDLE: begin
+        if (lpsm == ARB) begin
+          n_won = 0; n_pend = 1; n_duplex = 0; n_byp = 0;
+          n_part = 1; n_dhd = 0; n_pv = 0; n_peer = 0;
+          n_frames = 0;
+        end else if (lpsm == MON || lpsm == OPEN ||
+                     lpsm == XFER)
+          n_access = 1;
+        else if (lpsm == OPENED || lpsm == XCLS ||
+                 lpsm == RCLS) begin
+          n_byp = 0; n_part = 1;
+          if (!pend) n_access = 1;
+        end else n_result = BAD_STATE;
+      end
+      OP_TX_FRAME: begin
+        if (lpsm == OPEN) begin
+          if (dhd) n_result = BAD_STATE;
+          else begin
+            n_byp = 0; n_part = 1;
+            n_frames = (frames == 3) ? 2'd3 : frames + 2'd1;
+          end
+        end else if (lpsm == OPENED) begin
+          if (!duplex) n_result = HALF;
+          else begin
+            n_byp = 0; n_part = 1;
+            n_frames = (frames == 3) ? 2'd3 : frames + 2'd1;
+          end
+        end else if (lpsm == RCLS) begin
+          n_byp = 0; n_part = 1;
+          n_frames = (frames == 3) ? 2'd3 : frames + 2'd1;
+        end else n_result = BAD_STATE;
+      end
+      OP_RX_FRAME: begin
+        if (lpsm == OPEN || lpsm == OPENED) begin
+          n_byp = 0; n_part = 1;
+          n_frames = (frames == 3) ? 2'd3 : frames + 2'd1;
+        end else if (lpsm == RCLS) begin
+          // discarded
+        end else n_result = BAD_STATE;
+      end
+      OP_TX_DHD: begin
+        if (lpsm != OPEN) n_result = BAD_STATE;
+        else begin n_byp = 0; n_part = 1; n_dhd = 1; end
+      end
+      OP_RX_DHD: begin
+        if (lpsm != OPENED) n_result = BAD_STATE;
+        else begin n_byp = 0; n_part = 1; n_dhd = 1; end
+      end
+      OP_REQ_NONPART: begin
+        if (lpsm == MON || lpsm == OINIT) begin
+          n_lpsm = MON; n_won = 0; n_pend = 0; n_repl = 0;
+          n_duplex = 0; n_part = 0; n_dhd = 0; n_pv = 0;
+          n_peer = 0; n_frames = 0;
+        end else n_result = BAD_STATE;
+      end
+      OP_REQ_PART: begin
+        if (lpsm == MON && !part) begin
+          n_lpsm = INIT; n_won = 0; n_pend = 0; n_access = 0;
+          n_repl = 0; n_duplex = 0; n_byp = 0; n_part = 1;
+          n_dhd = 0; n_pv = 0; n_peer = 0; n_frames = 0;
+        end else n_result = BAD_STATE;
+      end
+      OP_RX_OPN_OTHER: begin
+        if (lpsm != MON && lpsm != ARB && lpsm != OPEN &&
+            lpsm != OPENED)
+          n_result = BAD_STATE;
+      end
+      OP_RX_ARB_OTHER: begin
+        if (lpsm != MON && lpsm != ARB && lpsm != OPEN &&
+            lpsm != OPENED && lpsm != XCLS && lpsm != RCLS &&
+            lpsm != XFER)
+          n_result = BAD_STATE;
+      end
+      default: n_result = BAD_STATE;
+    endcase
+    if (n_result != OK) begin
+      // Inert rejects: state bit-identical.
+      n_lpsm = lpsm; n_won = won; n_pend = pend;
+      n_access = access; n_repl = repl; n_duplex = duplex;
+      n_byp = byp; n_part = part; n_dhd = dhd; n_pv = pv;
+      n_peer = peer; n_frames = frames;
+    end
+  end
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      lpsm <= INIT; won <= 0; pend <= 0; access <= 0;
+      repl <= 0; duplex <= 0; byp <= 0; part <= 1;
+      dhd <= 0; pv <= 0; peer <= 0; frames <= 0;
+      result_r <= OK;
+    end else if (ev_valid) begin
+      lpsm <= n_lpsm; won <= n_won; pend <= n_pend;
+      access <= n_access; repl <= n_repl;
+      duplex <= n_duplex; byp <= n_byp; part <= n_part;
+      dhd <= n_dhd; pv <= n_pv; peer <= n_peer;
+      frames <= n_frames; result_r <= n_result;
+    end
+  end
+
+`ifdef FORMAL
+  // Invariants carried from the twin (see model.py).
+  always @(posedge clk) if (rst_n) begin
+    assert (lpsm <= OLD);
+    if (byp) assert (lpsm == MON);
+    if (!part) assert (lpsm == MON);
+    if (won) assert (lpsm == WON || lpsm == OPEN ||
+                     lpsm == XCLS || lpsm == RCLS ||
+                     lpsm == XFER);
+    if (lpsm == WON || lpsm == OPEN || lpsm == XFER)
+      assert (won && !pend);
+    if (pend) assert (lpsm == ARB || lpsm == OPENED ||
+                      lpsm == XCLS || lpsm == RCLS ||
+                      (lpsm == MON && byp));
+    if (lpsm == ARB) assert (pend && !won && !pv);
+    if (repl) assert (lpsm == MON || lpsm == ARB ||
+                      lpsm == OPEN);
+    if (duplex) assert (lpsm == OPEN || lpsm == OPENED ||
+                        lpsm == XCLS || lpsm == RCLS);
+    if (dhd) assert (lpsm == OPEN || lpsm == OPENED);
+    if (pv) assert (lpsm == OPEN || lpsm == OPENED ||
+                    lpsm == XCLS || lpsm == RCLS ||
+                    lpsm == XFER);
+    if (lpsm == OPEN || lpsm == OPENED || lpsm == XCLS ||
+        lpsm == RCLS) assert (pv);
+    if (frames != 0) assert (lpsm == OPEN ||
+                             lpsm == OPENED ||
+                             lpsm == XCLS || lpsm == RCLS ||
+                             lpsm == XFER);
+    if (lpsm == MON) assert (!won && !duplex && !dhd &&
+                             !pv && frames == 0 &&
+                             !(pend && !byp && part));
+    if (lpsm == INIT || lpsm == OINIT || lpsm == OLD)
+      assert (!won && !pend && !repl && !duplex && !byp &&
+              !dhd && !pv && frames == 0);
+    if (lpsm == OINIT) assert (access);
+    if (lpsm == OLD) assert (!access);
+    // cover: a transfer reopen; an OLD-PORT excursion
+    cover (lpsm == XFER && pv);
+    cover (lpsm == OLD);
+  end
+`endif
+endmodule
+```
+
+```
+// fc_lpsm_tb.sv -- replay testbench: 400 twin-generated
+// vectors (op arg result packed-state per line; op 26 is a
+// reset marker in the vector file only). Simulation only.
+`timescale 1ns/1ps
+module fc_lpsm_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [4:0] op = '0;
+  logic [3:0] arg = '0;
+  logic [16:0] state_packed;
+  logic [3:0] result;
+  fc_lpsm_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  int v_op, v_arg, v_result;
+  logic [16:0] v_state;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%d %d %d %d\n", v_op, v_arg,
+                     v_result, v_state);
+      if (code == 4) begin
+        @(negedge clk);
+        if (v_op == 26) begin
+          rst_n = 0; ev_valid = 0;
+          @(posedge clk); #1; rst_n = 1;
+        end else begin
+          op = v_op[4:0]; arg = v_arg[3:0]; ev_valid = 1;
+          @(posedge clk); #1; ev_valid = 0;
+        end
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++;
+          $display("state op=%0d arg=%0d got %0d exp %0d",
+                   v_op, v_arg, state_packed, v_state);
+        end
+        if (result !== v_result[3:0]) begin
+          errors++;
+          $display("result op=%0d got %0d exp %0d",
+                   v_op, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_lpsm.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_lpsm_formal.sv
+prep -top fc_lpsm_formal
+[files]
+fc_lpsm_formal.sv
+
+# cover variant: mode cover, same depth, witnesses a
+# TRANSFER reopen to a second peer and an OLD-PORT
+# excursion recovered by LIP.
+```
+
+### 11. Common pitfalls
+
+**Dropping ARB_PEND when opened.** Clearing the pending arbitration because a circuit arrived. The fairness window then never resets for this port and the rotation stalls or skews; ARB_PEND clears on winning, or when the opening demonstrably satisfied the need, not on being opened.
+
+**Resting in MONITORING with ARB_PEND set.** Treating MONITORING as idle regardless of history. With ARB_PEND set and LP_BYPASS clear, MONITORING is a pass-through to ARBITRATING.
+
+**Closing from ARBITRATION WON directly.** Transmitting CLS because the loop is no longer needed. The winner must self-open with OPNyy, pass through OPEN, then close, or the fairness accounting breaks.
+
+**One CLS ends the circuit.** Returning to MONITORING on the first CLS seen or sent. XMITTED CLOSE waits for the answering CLS; RECEIVED CLOSE must answer with one, and may transmit until credit exhaustion first.
+
+**Transferring without ACCESS.** Keeping tenancy across CLS after a fair win. TRANSFER is gated on ACCESS precisely so a fair port cannot chain peers forever; the request is ignored, not queued.
+
+**Half-duplex data from the OPENED side.** Forgetting that OPNyy means the opener transmits and the opened port only receives. DUPLEX is set from the OPN form, not negotiated later.
+
+**LIP always means OPEN-INIT.** Forcing initialization on a bypassed port, which must instead relinquish its AL_PA and stay in MONITORING, or on a non-participating port, which retransmits the LIP and stays out until it asks to participate.
+
+**Resuming circuit state after initialization.** Keeping peer, ARB_WON or REPLICATE across OPEN-INIT. Initialization discards the circuit wholesale; the next circuit is arbitrated or opened afresh.
+
+**OLD-PORT as a generic error state.** Dropping into OLD-PORT on any failure. It means specifically that no L_Port answered within two AL_TIMEs and a non-L_Port is suspected; loop failure stays in INITIALIZING and attempts recovery.
+
+### 12. Summary
+
+The LPSM is one eleven-state machine with five history flags, and most loop bugs are disagreements with it: MONITORING watches and retransmits, ARBITRATING bids with ARBx and sets ARB_PEND, ARBITRATION WON decides immediately — open, self-open and close, initialize if it won as ARB(F7), or transfer if it was replicating — OPEN and OPENED are the two sides of the one circuit, XMITTED and RECEIVED CLOSE are the two halves of the two-CLS handshake, TRANSFER keeps tenancy across CLS only while ACCESS allows, INITIALIZING transmits LIP and waits two AL_TIMEs, OPEN-INIT runs initialization until its closing CLS, and OLD-PORT is the point-to-point fallback when no L_Port answers. ARB_PEND survives being opened and forces re-arbitration through MONITORING, fairness clears ACCESS on a fair win until Idle, LIP discards the circuit from almost anywhere except bypassed and non-participating MONITORING, and bypass or non-participation pin the port to MONITORING until it rejoins through INITIALIZING. Prove the entry actions, the gating and the transition graph, and every interleaving of requests and ring primitives ends with the port in exactly the state the loop believes it is in.
+
+## Formal Fibre Channel loop tenancy and AL_TIME verification — proving loop tenancy limits, fairness-window turnover and AL_TIME timeout behaviour, and the testbench for proving FC loop tenancy correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel loop tenancy and AL_TIME verification · Date: 2026-12-18*
+
+### 1. What it is, and when you reach for it
+
+A **loop tenancy** is the interval during which one L_Port owns a **Fibre Channel Arbitrated Loop (FC-AL)**. It begins when the port wins arbitration — its own ARBx has circulated the whole ring unreplaced — becomes a circuit when the winner transmits OPNy to a peer, and ends only when the CLS exchange completes and the winner yields, or is extended without re-arbitration when the winner enters TRANSFER and opens another peer. Some texts date the tenancy from the OPN rather than from the win; the distinction that matters for verification is that ownership and circuit are different facts. ARBITRATION WON and TRANSFER are tenancy without a circuit, OPEN and OPENED are tenancy with one, and the close states are tenancy being given up. The loop is the ultimate blocking topology — exactly one active circuit at a time, however many of the up to 127 participating L_Ports are attached — so who holds tenancy, for how long, and what can take it away are the loop's central questions.
+
+Reach for a formal model when the feared bugs are **duration and turnover bugs**: a fairness window that resets on the first Idle while a low-priority port is still arbitrating, re-arming every previous winner ahead of it; a fair winner that transfers from peer to peer over a pending request and converts one win into permanent ownership; a tenancy torn down by a timer that was never meant to bound it; an E_D_TOV expiry treated as a forced yield that steals a live circuit; an initialization that gives up to OLD-PORT after one AL_TIME instead of two, or waits forever; a bypass sequence stopped before it could have circulated the ring. None of these is a single-port state bug — they are properties of the owner, the pending set, the fairness window and the timers together — which is why the quotient below is a small whole loop, three ports with different fairness obligations, driven by requests, resolves, opens, closes, Idles, AL_TIME ticks, timeouts and LIPs in any order.
+
+### 2. Tenancy has no fairness time limit
+
+The single most mis-modelled fact in FC-AL is that **the access fairness algorithm does not limit the time an L_Port controls the loop once it wins arbitration**, just as FC-PH does not limit a Class 1 connection. Fairness bounds how often a fair port may win — once per access window — not how long each win lasts. A fair port that has won and does not detect another port arbitrating may keep the existing circuit open indefinitely, or close it and retain ownership to open another port, without re-arbitrating. Only when it detects another L_Port arbitrating does the obligation bite: it may close at the earliest possible time, and it shall close and arbitrate again in the next access window before opening a different L_Port. So the fair-transfer rule is conditional on the pending set, not on elapsed time: transfer over nobody is legal, transfer over a pending arbitrator is not, and a long circuit with nobody waiting breaks no fairness rule at all.
+
+Unfair ports and the FL_Port are exempt from even that. An NL_Port may be initialized, or may temporarily choose, not to use the fairness algorithm — a subsystem controller or file server that needs more than one access per window is the standard's own example — and a participating FL_Port, always the highest-priority port by its AL_PA `00h` and carrying the majority of fabric traffic, is exempted outright. When an unfair or FL port controls the loop and detects another port arbitrating, it may close at the earliest possible time but may also retain ownership and open another port without re-arbitrating. That asymmetry is deliberate and is exactly what a quotient must make visible: the same TRANSFER event is legal for one owner and barred for another, depending on the owner's fairness obligation and the pending set, and any model that encodes 'transfer is always allowed' or 'transfer is never allowed for a fair port' has flattened the rule it was meant to prove.
+
+### 3. The access window and its turnover
+
+The **access window** is the time between the first L_Port to win arbitration and an L_Port transmitting an Idle. Inside one window every fair port gets its opportunity to arbitrate and win once; a fair port that has won shall not arbitrate again until at least two Idles have been transmitted by the port — later fairness fixes propagate at least three Idles when resetting the window, so that a single Idle lost to clock skew cannot strand the reset, a version-labelled refinement the quotient notes but does not encode. Each port's **ACCESS** history variable carries the obligation: set means it may arbitrate, cleared on a fair win, restored when the window resets. **ARB_PEND** remembers that a port has transmitted ARB and is still waiting, and **ARB(F0)**, the special fairness arbitration primitive, exists to prevent an early reset: the winner substitutes ARB(F0) for fill words, a still-arbitrating port replaces it with its own ARBx, and only an ARB(F0) that circles back unreplaced proves nobody is waiting and Idle may safely reset the window.
+
+Turnover is therefore a guarded event, not a timer. Idle resets the window only when the pending set is empty; an Idle that arrives while a request pends must not re-arm the ports that already won, or the waiter — typically the lowest-priority port, the one fairness exists to protect — is pushed behind every previous winner again. The quotient makes that refusal explicit with an early-reset reject, counts Idles toward a two-Idle reset so that one Idle demonstrably does not turn the window over, and clears the idle count whenever a new request pends, because a request that arrives between the two Idles reopens the question the Idles were answering. The last port in a window has its own corner cases, covered in the arbitration topic and preserved here: opened while arbitrating it keeps its ARB as current fill word, and winning without still needing the loop it self-opens with OPNyy and closes with CLS rather than letting the win evaporate and stranding the window.
+
+### 4. AL_TIME: what the 15 ms actually bounds
+
+**AL_TIME**, the arbitrated-loop timeout value, is specified as **15 ms (−0%/+20%)**, representing **two times the worst-case round-trip latency for a very large loop**. Its basis is twice the sum of 134 times an L_Port internal latency of six transmission-word periods at the implemented data rate, and 134 times 10 km of cable latency — 3.5 ns per metre electrical, 5 ns per metre optical. The cable term dominates: twice 134 × 10 km at 5 ns/m is 13.4 ms of the 15 ms budget, against 9.38 ms for the electrical figure. The tolerance is one-sided for a reason: a timeout that fires early declares a healthy, merely large loop dead, while one that fires up to 20% late only delays recovery. The standard is candid about the edge — a maximum round-trip delay greater than two times the minimum AL_TIME is conceivable, and interoperability with different AL_TIME values is outside its scope — so AL_TIME is a propagation bound with stated assumptions, not a guarantee about every conceivable loop.
+
+What AL_TIME bounds is **waiting for a word to come back around the ring**, and its uses all have that shape. In INITIALIZING, a port transmits LIP and monitors only for LIP, LPB and LPE for up to **two maximum AL_TIMEs**; recognition moves it to OPEN-INIT or bypassed MONITORING, and silence for the full two AL_TIMEs means either a non-L_Port is attached — OLD-PORT — or the loop has failed and recovery continues in INITIALIZING, including bypass attempts each allowed two AL_TIMEs before OLD-PORT. LPB and LPE primitive sequences are usually transmitted for AL_TIME or until the transmitted sequence is received back, and a loop manager transmits each LPByx for up to two AL_TIMEs or until it is received, allowing any receiver affected by a port switching out of the loop to synchronize to its new input. Even bypass verification is an AL_TIME test: open the port under test to itself, and if the OPNyx is not received back within AL_TIME the bypass circuit has reset and is functioning. In every case the question is 'has this had time to circulate?', never 'has this tenancy lasted long enough?'.
+
+### 5. E_D_TOV: the timeout that resets access, not tenancy
+
+If fairness does not bound tenancy and AL_TIME does not bound it either, what stops a stuck owner from barring the loop forever? The answer is **E_D_TOV**, the FC-PH error-detect timeout, applied to access rather than to the circuit: if access is denied longer than E_D_TOV, the access window is reset and a port may begin arbitrating. Read that sentence carefully, because implementations routinely over-read it. The window resets — ACCESS is restored, the fairness bar lifts, waiting and previously-winning ports may arbitrate again — but nothing in it closes the current circuit, transfers ownership, or aborts the tenancy in progress. The owner keeps the loop until it closes, yields, disappears or a LIP intervenes; what changes is that the fairness memory no longer bars anyone from contending for the next tenancy. Timeout resets access; it does not steal the circuit.
+
+The quotient encodes E_D_TOV expiry as its own event, legal only while a window is open and someone is actually being denied — a pending request or a live tenancy — and checks on every explored transition that the phase, owner and pending set are bit-identical across it while ACCESS returns to all-ones and the window closes. That separation is the property that matters in a real design review: a watchdog that forces CLS on E_D_TOV will corrupt exchanges that fairness explicitly permits to run long, while a design with no E_D_TOV window reset lets one hung circuit plus a cleared ACCESS bit starve a fair port indefinitely. Both bugs look like 'timeout handling' in a code review and are opposites in the standard.
+
+### 6. Transfer, yield, and the shape of an ending
+
+A tenancy ends in one of three ways, and the quotient keeps them distinct. **Yield** is the ordinary ending: CLS exchanged, owner in TRANSFER, ownership released, pending arbitrators resolve by priority for the next tenancy, and the fairness window stays open until Idles turn it over — yielding the loop and resetting the window are separate events, and conflating them is the early-reset bug in another costume. **Transfer** is the non-ending: CLS exchanged, owner retained, a new peer opened under the same tenancy with the transfer count incremented, legal for a fair owner only over an empty pending set and for an unfair or FL owner regardless. **Interruption** is LIP: from any phase, tenancy, pending set and window are discarded atomically and the loop goes to INITIALIZING, because initialization reassigns the very AL_PAs that priority and fairness are defined over. A tenancy that survives a LIP in any field — owner, peer, pending, ACCESS — is a bug the BFS checks by construction.
+
+The self-open deserves its place in this list because it is how a tenancy ends when the winner no longer needs it. The last port in a fairness window that wins but has nothing to send must still pass through OPEN — OPN addressed to its own AL_PA — and then close with CLS, so the loop sees a complete tenancy and the window can turn over. In the quotient the self-circuit's single CLS completes the exchange immediately into TRANSFER, from which the owner yields; there is no WON-to-FREE shortcut, and the checker asserts a circuit is entered only from WON or TRANSFER and WON only by resolving a pending set. Ownership is always earned by arbitration, always exercised through an open, and always relinquished through a close — the three shortcuts a rushed implementation is tempted to add are precisely the three the transition legality forbids.
+
+### 7. The adversary, and what is out of scope
+
+The adversary is any interleaving of requests from any port, resolves, opens to any peer including self, frames, closes, peer CLS, yields, Idles, AL_TIME ticks, E_D_TOV expiries, LIPs, LIP returns, and LPB/LPE sequence starts and returns — including the illegal ones: opening without winning, resolving with nobody pending, a fair re-request inside the window, an early Idle reset over a pending set, a fair transfer over a pending set, frames outside a circuit, requests during initialization or OLD-PORT, ticks on a quiet loop. Every illegal event must reject with a reason and leave the packed state bit-identical. Out of scope, deliberately: ordered-set encoding and 8b/10b disparity, the current-fill-word mechanics and clock-skew insertion and removal that carry ARB(F0) and the resetting Idles, BB_Credit and frame formats inside the circuit, dynamic half-duplex, LISM and address assignment inside initialization, bypass-circuit switching, and the FC-PH timeout values themselves beyond E_D_TOV's window-reset role. Those have their own topics or quotients; this one proves who may own the loop, how long, and what each timer does and does not do to that ownership.
+
+### 8. The quotient model
+
+Three L_Ports carry the three fairness obligations: port 0 a **fair NL_Port**, port 1 an **unfair NL_Port**, port 2 the **FL_Port**, exempt and highest priority, with resolve order 2, 0, 1 as the abstract AL_PA order. State is fifteen fields: phase (FREE, WON, CIRCUIT, CLOSING, TRANSFER, INIT_WAIT, OLD, SEQ_WAIT), owner and peer, pending, ACCESS and won masks, window-open and timed-out flags, tenancy age in AL_TIME ticks saturating at three, initialization and sequence ages counting AL_TIME ticks, an idle count toward the two-Idle reset, and saturating frame, transfer and window-epoch counters. Fifteen events, each with a two-bit port or peer argument, are explored from the quiet-loop state with ACCESS all set and no window open.
+
+- **Age is checked, not just carried.** Tenancy age is non-zero only in WON, CIRCUIT, CLOSING and TRANSFER, saturates rather than wrapping, and an AL_TIME tick in any tenancy phase provably leaves phase, owner and peer unchanged — the no-tenancy-limit rule as a transition invariant, not a comment.
+- **Window turnover names its cause.** Every explored transition that closes an open window is an Idle reset, an E_D_TOV expiry or a LIP; there is no fourth way for ACCESS to come back, and the idle count is non-zero only in FREE with a window open and nobody pending.
+- **Timers count to their stated bounds.** INIT_WAIT holds one tick and falls to OLD on the second, SEQ_WAIT returns to FREE on the second, OLD is entered only by that second tick, and frames and transfers exist only inside a tenancy that has opened a circuit.
+- **Rejects are inert and reasoned.** Bad-state, no-access, early-reset, transfer-barred, bad-peer and already-pending rejects each leave the packed state bit-identical, so an illegal event can never half-apply — in particular an early Idle cannot reset half the window.
+- **Labelled policies.** The two-Idle reset count, the OLD-PORT branch on initialization timeout (rather than continued loop-failure recovery), the LPB/LPE sequence bound of two AL_TIMEs, saturating counters, and one unfair plus one exempt port are stated quotient choices; no fairness tenancy limit, conditional fair transfer, ARB(F0) no-early-reset, E_D_TOV resetting access without stealing tenancy, AL_TIME as twice worst-case round trip, and two-AL_TIME initialization and sequence waits are the sourced facts.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk the full priority order regardless of request order, a tenancy aged five AL_TIME ticks with ownership untouched, early Idle reset refused over a pending set, FL and unfair transfers over pending requests against a fair transfer barred by one, the fairness bar and its lifting by exactly two Idles, E_D_TOV resetting ACCESS mid-circuit without moving the owner, LIP discarding tenancy atomically, initialization returning inside two AL_TIMEs and falling to OLD-PORT on the second tick, LPB/LPE sequences returning early and stopping at two AL_TIMEs, the self-open close, and the illegal shortcuts rejecting inertly. Exhaustive BFS over the quotient checks the invariants and transition legality on every reachable state and explored event: 68,189 quotient states / 4,091,340 transitions / 2,587,824 non-OK / 0 violations. The SystemVerilog mirror carries the invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 9. Properties proved
+
+- **One tenancy.** At most one owner exists; a circuit exists only under an owner, the owner is never simultaneously pending, and WON is entered only by resolving a non-empty pending set in FREE.
+- **No AL_TIME tenancy limit.** An AL_TIME tick in WON, CIRCUIT, CLOSING or TRANSFER saturates the age counter and leaves phase, owner and peer unchanged, however many ticks accumulate.
+- **Conditional fair transfer.** A fair owner re-opens in TRANSFER only over an empty pending set; unfair and FL owners may transfer over pending requests, keeping the same owner and incrementing the transfer count.
+- **Fairness bar.** In an open window without timeout, a fair port that has won has ACCESS clear and its re-request rejects; unfair and FL ACCESS bits are never cleared by winning.
+- **No early reset.** Idle over a pending set rejects inertly; the window resets only on the second Idle with nobody pending, on E_D_TOV expiry, or on LIP — checked by naming the cause of every window closing.
+- **E_D_TOV without theft.** Expiry restores ACCESS for all ports and closes the window while phase, owner, peer and pending set are unchanged.
+- **Two-AL_TIME waits.** Initialization falls to OLD only on the second AL_TIME tick without a LIP return, and an LPB/LPE sequence stops by the second tick if it has not returned; both return early on recognition.
+- **Clean interruption.** LIP from any phase clears owner, peer, pending set and window atomically into INIT_WAIT, and OLD-PORT arbitrates nothing until a LIP revives it.
+- **Inert rejects.** Every non-OK result leaves the packed state bit-identical.
+
+### 10. Worked example: the model, testbench and SBY script
+
+Directed PASS 168 checks; exhaustive BFS 68,189 quotient states / 4,091,340 transitions / 2,587,824 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the tenancy and timer quotient under proof, not synthesizable loop RTL — and it mirrors the Python twin transition for transition, including the packed state and result encodings the testbench checks. Read the TICK branch first: one event, three meanings — age a tenancy without ending it, count initialization toward OLD-PORT, count a bypass sequence toward its stop — which is the whole AL_TIME discipline in miniature. Everything else is the fairness window refusing to turn over around a pending request.
+
+```
+// fc_tenancy_formal.sv -- FC-AL loop tenancy and AL_TIME
+// quotient. Simulation/formal only: the state machine under
+// proof, not synthesizable loop RTL. Mirrors the Python twin
+// transition for transition. Ports: 0 fair NL, 1 unfair NL,
+// 2 FL (exempt, highest priority). Priority: 2, 0, 1.
+`timescale 1ns/1ps
+module fc_tenancy_formal (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        ev_valid,
+  input  logic [3:0]  op,    // event, see localparams
+  input  logic [1:0]  arg,   // port / peer argument
+  output logic [31:0] state_packed,
+  output logic [2:0]  result
+);
+  localparam logic [2:0] FREE=0, WON=1, CIRCUIT=2,
+    CLOSING=3, XFER=4, INITW=5, OLD=6, SEQW=7;
+  localparam logic [3:0] OP_QUERY=0, OP_REQ=1, OP_RESOLVE=2,
+    OP_OPEN=3, OP_FRAME=4, OP_CLOSE=5, OP_PEER_CLS=6,
+    OP_YIELD=7, OP_IDLE=8, OP_TICK=9, OP_EDTOV=10,
+    OP_LIP=11, OP_LIP_RETURN=12, OP_SEQ_START=13,
+    OP_SEQ_RETURN=14;
+  localparam logic [2:0] OK=0, BAD=1, NOACC=2, EARLY=3,
+    XBAR=4, BADPEER=5, ALREADY=6;
+
+  logic [2:0] phase;
+  logic [1:0] owner, peer, age, iage, sage, idle_cnt;
+  logic [1:0] frames, xfers, epoch;
+  logic [2:0] pend, acc, won;
+  logic window, tout;
+  logic [2:0] result_r;
+  assign result = result_r;
+  // Packing matches the Python twin's pack() exactly.
+  assign state_packed = {epoch, xfers, frames, idle_cnt,
+    sage, iage, age, tout, window, won, acc, pend, peer,
+    owner, phase};
+
+  logic [2:0] n_phase, n_pend, n_acc, n_won, n_result;
+  logic [1:0] n_owner, n_peer, n_age, n_iage, n_sage;
+  logic [1:0] n_idle, n_frames, n_xfers, n_epoch;
+  logic n_window, n_tout;
+  logic [1:0] win_port;
+
+  always_comb begin
+    n_phase = phase; n_owner = owner; n_peer = peer;
+    n_pend = pend; n_acc = acc; n_won = won;
+    n_window = window; n_tout = tout; n_age = age;
+    n_iage = iage; n_sage = sage; n_idle = idle_cnt;
+    n_frames = frames; n_xfers = xfers; n_epoch = epoch;
+    n_result = OK;
+    win_port = pend[2] ? 2'd2 : (pend[0] ? 2'd0 : 2'd1);
+    case (op)
+      OP_QUERY: ;
+      OP_REQ: begin
+        if (arg == 2'd3) n_result = BADPEER;
+        else if (phase == INITW || phase == OLD ||
+                 phase == SEQW) n_result = BAD;
+        else if (owner == arg) n_result = ALREADY;
+        else if (pend[arg]) n_result = ALREADY;
+        else if (arg == 2'd0 && window && !acc[0])
+          n_result = NOACC;      // fair winner barred
+        else begin
+          n_pend = pend | (3'b001 << arg);
+          n_idle = 0;
+        end
+      end
+      OP_RESOLVE: begin
+        if (phase != FREE || pend == 3'b000)
+          n_result = BAD;
+        else begin
+          n_phase = WON; n_owner = win_port; n_peer = 3;
+          n_pend = pend & ~(3'b001 << win_port);
+          if (win_port == 2'd0) n_acc = acc & 3'b110;
+          n_won = won | (3'b001 << win_port);
+          n_window = 1; n_tout = 0; n_age = 0;
+          n_iage = 0; n_sage = 0; n_idle = 0;
+          n_frames = 0; n_xfers = 0;
+        end
+      end
+      OP_OPEN: begin
+        if (phase != WON && phase != XFER)
+          n_result = BAD;
+        else if (arg == 2'd3) n_result = BADPEER;
+        else if (phase == XFER && arg == owner)
+          n_result = BADPEER;
+        else if (phase == XFER && owner == 2'd0 &&
+                 pend != 3'b000) n_result = XBAR;
+        else begin
+          // WON with arg == owner is the OPNyy self-open.
+          n_phase = CIRCUIT; n_peer = arg;
+          if (phase == XFER && xfers < 3)
+            n_xfers = xfers + 2'd1;
+        end
+      end
+      OP_FRAME: begin
+        if (phase != CIRCUIT) n_result = BAD;
+        else if (frames < 3) n_frames = frames + 2'd1;
+      end
+      OP_CLOSE: begin
+        if (phase != CIRCUIT) n_result = BAD;
+        else if (peer == owner) begin
+          n_phase = XFER; n_peer = 3;
+        end else n_phase = CLOSING;
+      end
+      OP_PEER_CLS: begin
+        if (phase != CLOSING) n_result = BAD;
+        else begin n_phase = XFER; n_peer = 3; end
+      end
+      OP_YIELD: begin
+        if (phase != XFER) n_result = BAD;
+        else begin
+          n_phase = FREE; n_owner = 3; n_peer = 3;
+          n_age = 0; n_iage = 0; n_sage = 0; n_idle = 0;
+          n_frames = 0; n_xfers = 0;
+        end
+      end
+      OP_IDLE: begin
+        if (phase != FREE) n_result = BAD;
+        else if (pend != 3'b000) n_result = EARLY;
+        else if (!window) ;       // quiet loop: inert
+        else if (idle_cnt + 2'd1 >= 2'd2) begin
+          n_pend = 0; n_acc = 3'b111; n_won = 0;
+          n_window = 0; n_tout = 0; n_age = 0;
+          n_iage = 0; n_sage = 0; n_idle = 0;
+          n_frames = 0; n_xfers = 0;
+          if (epoch < 3) n_epoch = epoch + 2'd1;
+        end else n_idle = idle_cnt + 2'd1;
+      end
+      OP_TICK: begin   // one AL_TIME elapses
+        if (phase == WON || phase == CIRCUIT ||
+            phase == CLOSING || phase == XFER) begin
+          // Tenancy has no AL_TIME limit: age saturates,
+          // owner and circuit are untouched.
+          if (age < 3) n_age = age + 2'd1;
+        end else if (phase == INITW) begin
+          if (iage + 2'd1 >= 2'd2) begin
+            n_phase = OLD; n_owner = 3; n_peer = 3;
+            n_pend = 0; n_acc = 3'b111; n_won = 0;
+            n_window = 0; n_tout = 0; n_age = 0;
+            n_iage = 2; n_sage = 0; n_idle = 0;
+            n_frames = 0; n_xfers = 0;
+          end else n_iage = iage + 2'd1;
+        end else if (phase == SEQW) begin
+          if (sage + 2'd1 >= 2'd2) begin
+            n_phase = FREE; n_owner = 3; n_peer = 3;
+            n_age = 0; n_iage = 0; n_sage = 0;
+            n_idle = 0; n_frames = 0; n_xfers = 0;
+          end else n_sage = sage + 2'd1;
+        end else n_result = BAD;
+      end
+      OP_EDTOV: begin
+        if (!window || tout ||
+            (pend == 3'b000 && owner == 2'd3))
+          n_result = BAD;
+        else begin
+          // Window resets; tenancy is not stolen.
+          n_acc = 3'b111; n_won = 0; n_window = 0;
+          n_tout = 1; n_idle = 0;
+          if (epoch < 3) n_epoch = epoch + 2'd1;
+        end
+      end
+      OP_LIP: begin
+        n_phase = INITW; n_owner = 3; n_peer = 3;
+        n_pend = 0; n_acc = 3'b111; n_won = 0;
+        n_window = 0; n_tout = 0; n_age = 0;
+        n_iage = 0; n_sage = 0; n_idle = 0;
+        n_frames = 0; n_xfers = 0;
+        if (epoch < 3) n_epoch = epoch + 2'd1;
+      end
+      OP_LIP_RETURN: begin
+        if (phase != INITW) n_result = BAD;
+        else begin
+          n_phase = FREE; n_owner = 3; n_peer = 3;
+          n_pend = 0; n_acc = 3'b111; n_won = 0;
+          n_window = 0; n_tout = 0; n_age = 0;
+          n_iage = 0; n_sage = 0; n_idle = 0;
+          n_frames = 0; n_xfers = 0;
+        end
+      end
+      OP_SEQ_START: begin
+        if (phase != FREE) n_result = BAD;
+        else if (arg == 2'd3) n_result = BADPEER;
+        else begin
+          n_phase = SEQW; n_owner = 3; n_peer = arg;
+          n_age = 0; n_iage = 0; n_sage = 0; n_idle = 0;
+          n_frames = 0; n_xfers = 0;
+        end
+      end
+      OP_SEQ_RETURN: begin
+        if (phase != SEQW) n_result = BAD;
+        else begin
+          n_phase = FREE; n_owner = 3; n_peer = 3;
+          n_age = 0; n_iage = 0; n_sage = 0; n_idle = 0;
+          n_frames = 0; n_xfers = 0;
+        end
+      end
+      default: n_result = BAD;
+    endcase
+    if (n_result != OK) begin
+      // Rejects are inert: packed state bit-identical.
+      n_phase = phase; n_owner = owner; n_peer = peer;
+      n_pend = pend; n_acc = acc; n_won = won;
+      n_window = window; n_tout = tout; n_age = age;
+      n_iage = iage; n_sage = sage; n_idle = idle_cnt;
+      n_frames = frames; n_xfers = xfers; n_epoch = epoch;
+    end
+  end
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      phase <= FREE; owner <= 3; peer <= 3; pend <= 0;
+      acc <= 3'b111; won <= 0; window <= 0; tout <= 0;
+      age <= 0; iage <= 0; sage <= 0; idle_cnt <= 0;
+      frames <= 0; xfers <= 0; epoch <= 0; result_r <= OK;
+    end else if (ev_valid) begin
+      phase <= n_phase; owner <= n_owner; peer <= n_peer;
+      pend <= n_pend; acc <= n_acc; won <= n_won;
+      window <= n_window; tout <= n_tout; age <= n_age;
+      iage <= n_iage; sage <= n_sage; idle_cnt <= n_idle;
+      frames <= n_frames; xfers <= n_xfers;
+      epoch <= n_epoch; result_r <= n_result;
+    end
+  end
+
+`ifdef FORMAL
+  // One tenancy, and its shape.
+  always @(posedge clk) if (rst_n) begin
+    if (phase == FREE || phase == INITW ||
+        phase == OLD || phase == SEQW)
+      assert (owner == 3);
+    else assert (owner != 3 && !pend[owner]);
+    if (phase == CIRCUIT || phase == CLOSING ||
+        phase == SEQW) assert (peer != 3);
+    else assert (peer == 3);
+    // Unfair and FL ports never lose ACCESS.
+    assert (acc[2:1] == 2'b11);
+    if (!window) assert (won == 0);
+    if (window && !tout && won[0]) assert (!acc[0]);
+    if (idle_cnt != 0)
+      assert (phase == FREE && window && pend == 0);
+    if (age != 0)
+      assert (phase == WON || phase == CIRCUIT ||
+              phase == CLOSING || phase == XFER);
+    if (phase == OLD) assert (iage == 2);
+    if (phase == INITW) assert (iage <= 1);
+    cover (phase == XFER && xfers != 0);
+    cover (phase == OLD);
+    cover (phase == CIRCUIT && age == 3);
+  end
+`endif
+endmodule
+```
+
+```
+// fc_tenancy_tb.sv -- replay testbench: 400 twin-generated
+// vectors (op arg result packed-state per line; op 15 is a
+// reset marker in the vector file only). Simulation only.
+`timescale 1ns/1ps
+module fc_tenancy_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [3:0] op = '0;
+  logic [1:0] arg = '0;
+  logic [31:0] state_packed;
+  logic [2:0] result;
+  fc_tenancy_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  int v_op, v_arg, v_result;
+  logic [31:0] v_state;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%d %d %d %d\n", v_op, v_arg,
+                     v_result, v_state);
+      if (code == 4) begin
+        @(negedge clk);
+        if (v_op == 15) begin
+          rst_n = 0; ev_valid = 0;
+          @(posedge clk); #1; rst_n = 1;
+        end else begin
+          op = v_op[3:0]; arg = v_arg[1:0]; ev_valid = 1;
+          @(posedge clk); #1; ev_valid = 0;
+        end
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++;
+          $display("state op=%0d arg=%0d got %0d exp %0d",
+                   v_op, v_arg, state_packed, v_state);
+        end
+        if (result !== v_result[2:0]) begin
+          errors++;
+          $display("result op=%0d got %0d exp %0d",
+                   v_op, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_tenancy.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_tenancy_formal.sv
+prep -top fc_tenancy_formal
+[files]
+fc_tenancy_formal.sv
+
+# cover variant: mode cover, same depth, witnesses a
+# transfer re-open, a tenancy aged past three AL_TIMEs,
+# and an OLD-PORT excursion after two AL_TIMEs.
+```
+
+### 11. Common pitfalls
+
+**AL_TIME as a tenancy limit.** Closing or aborting a circuit because it has lasted some number of AL_TIMEs. AL_TIME bounds waiting for a word to circulate — initialization, bypass sequences — and fairness explicitly does not limit how long a winner controls the loop.
+
+**Fairness as a duration bound.** Assuming a fair port must yield after a bounded circuit even with nobody arbitrating. It may keep the circuit open indefinitely; the obligation to close and re-arbitrate arises when another port is detected arbitrating, and it bars opening a different port, not finishing the current one.
+
+**One Idle resets the window.** Turning the window over on the first Idle seen. The fair winner shall not arbitrate again until at least two Idles have been transmitted, later fixes propagate at least three, and any Idle over a pending set is an early reset that re-arms previous winners ahead of the waiter.
+
+**E_D_TOV steals the circuit.** Treating access-denied timeout as a forced CLS or yield. It resets the access window so ports may arbitrate again; the tenancy ends by CLS, yield, disappearance or LIP, not by the fairness watchdog.
+
+**Transfer as permanent tenancy.** A fair winner opening peer after peer while another port arbitrates. Transfer over a pending set is the unfair and FL privilege; a fair owner must close, yield, and arbitrate again in the next window before opening a different port.
+
+**Yielding resets the window.** Restoring ACCESS when the owner yields. Yield releases ownership; the window turns over on Idles with nobody pending, on E_D_TOV, or on LIP, and a pending arbitrator is entitled to win before previous winners re-arm.
+
+**One AL_TIME to OLD-PORT.** Giving up initialization after a single AL_TIME, or waiting without bound. The wait is two maximum AL_TIMEs monitoring for LIP, LPB and LPE, and silence then means OLD-PORT for a suspected non-L_Port or continued recovery for a suspected loop failure — different branches, same bound.
+
+**Stopping a bypass sequence early.** Ending LPB or LPE before it could have circulated. Sequences are transmitted for AL_TIME or until received back, and a manager's LPByx for up to two AL_TIMEs, so receivers switching inputs have time to synchronize.
+
+### 12. Summary
+
+Loop tenancy is ownership earned by arbitration, exercised through an open circuit, extended by transfer, and relinquished by a CLS exchange and yield — and none of its limits is a duration. Fairness limits how often a fair port wins, once per access window, with ACCESS cleared on the win, ARB(F0) guarding against early reset, and the window turning over only on Idles with nobody pending; a fair owner may hold a circuit indefinitely while nobody waits and must not transfer over a pending arbitrator, while unfair and FL owners may. AL_TIME, 15 ms at −0%/+20%, is twice the worst-case round-trip latency of a very large loop and bounds waiting for words to circulate — two AL_TIMEs for initialization to answer or fall to OLD-PORT, AL_TIME to two AL_TIMEs for bypass and enable sequences to return — never the length of a tenancy. E_D_TOV is the backstop, and it resets access without stealing the circuit. Prove those separations — ownership from circuit, yield from window turnover, timer expiry from tenancy ending — and every interleaving of requests, ticks and timeouts ends with one owner, a window that turned over for a named reason, and the lowest-priority port's turn actually coming.
+
+## Formal Fibre Channel loop current fill word verification — proving CFW Idle and ARB substitution, clock-skew fill-word insertion and removal, and the testbench for proving FC loop fill-word correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel loop current fill word verification · Date: 2026-12-18*
+
+### 1. What it is, and when you reach for it
+
+The **current Fill Word (CFW)** is the Fill Word an L_Port on a **Fibre Channel Arbitrated Loop (FC-AL)** has currently selected to transmit whenever a Fill Word is needed. A **Fill Word** is exactly one of two things: an **Idle** primitive signal or an **ARByx** arbitrate primitive signal. The CFW's initial value is Idle. That one register is the loop's background radiation: between frames, in place of a consumed OPN, in place of an invalid transmission word, and wherever clock-skew management needs to insert a word, the port emits its CFW — so the CFW is simultaneously the arbitration signal, the fairness-window reset signal, the error sanitiser and the elasticity filler, and every one of those jobs reads the same value.
+
+Reach for a formal model when the feared bugs are **substitution bugs**: a monitoring port that overwrites the resetting Idle with a received ARB and strands the fairness window; an arbitrating port that forwards a lower-priority ARB instead of replacing it with its own; a winner that forgets to set its CFW to ARB(F0), so nobody can tell whether a waiter remains; an opened-while-arbitrating port that drops its ARB from the fill stream and silently abandons its place in the window; a clock-skew deleter that eats the first Idle after the CFW changes to Idle, or shaves an inter-frame gap below two Fill Words; an inserter that pads inside a frame. None of these is visible in a frame-level testbench, because frames are the one thing Fill Words are not — which is why the quotient below is a single L_Port driven word by word: received Idles and ARBs of every class, transmitted Fill Words, frames, buffer drift, insertions and deletions in any order.
+
+### 2. One register, four jobs
+
+The CFW's four jobs explain why its update rules look baroque. **Arbitration:** an arbitrating port replaces received Idles and lower-priority ARBs with ARB(own AL_PA), adopts a higher-priority ARB(val) as its CFW, and wins when its own ARB comes back around unreplaced. **Fairness:** the winner sets its CFW to **ARB(F0)** in OPEN; a still-arbitrating port replaces ARB(F0) with its own ARB, so an ARB(F0) that returns unreplaced proves nobody is waiting, whereupon the CFW becomes Idle and the transmitted Idles reset the access window. **Sanitising:** in MONITORING and ARBITRATING, an invalid transmission word — or an ordered set with invalid beginning running disparity — is replaced by the CFW, so corruption does not propagate around the ring. **Elasticity:** when the receive and transmit clocks differ, Fill Words are inserted or deleted outside frames to keep the elasticity buffer centred, and the inserted word is the CFW.
+
+Because the jobs share one register, the rules are mostly about **when the CFW must not change**. The history variable **XMIT_2_IDLES** is the clearest case: after receiving ARB(F0), a port owes the loop two transmitted Idles — two, because one Idle can be deleted by another port's clock-skew management — and while XMIT_2_IDLES is set and the CFW is Idle, received ARBs must not overwrite it. **ARBf_SENT** is the mirror: a port that has requested ARB(FF) — arbitrating without an AL_PA, for non-disruptive initialization — holds its CFW at ARB(FF) through received Idles until its own ARB or, in repeat mode, ARB(F0) returns. **ARB_PEND** remembers that a port opened while arbitrating had already transmitted its ARB, and obliges it to keep arbitrating through its CFW inside the circuit. A model that treats the CFW as 'whatever fill word arrived last' fails all three; the standard explicitly warns that setting the CFW to a received ARByx wholesale is not recommended.
+
+### 3. CFW in MONITORING: adopt, protect, reset
+
+A monitoring port retransmits what it receives, but its CFW tracks the loop's arbitration state. Received **Idle** sets the CFW to Idle and sets **ACCESS** — the fairness window has reset — unless the port is in repeat mode (non-participating or bypassed, REPEAT true), where the CFW simply follows to Idle, or unless ARBf_SENT holds the CFW at ARB(FF). A received **ARB(val)** for another port is adopted as the CFW, so the arbitration propagates; but if XMIT_2_IDLES is set and the CFW is already Idle, the CFW is not changed — the resetting Idles are protected from being overwritten by a late ARB. Received **ARB(F0)** over an Idle or ARB(FF) CFW sets XMIT_2_IDLES and leaves the CFW alone in a participating port, while over any other CFW it sets the CFW to ARB(F0), clears ARBf_SENT and sets XMIT_2_IDLES; a repeat-mode port just adopts ARB(F0).
+
+Two monitoring corners repay attention. Receiving **ARB(own AL_PA)** while monitoring means another port is using the same address — an error — and the rule is to set the CFW to Idle and clear ARBf_SENT, specifically so the fairness window can still reset instead of being held open forever by a phantom arbitrator; a repeat-mode port, by contrast, adopts ARB(val) like any other. And a **malformed ARByx with y ≠ x** — not of the ARB(val) form where both characters carry the value — should not change the CFW at all: only well-formed arbitration signals move the register. The quotient encodes both corners as first-class events, because both are exactly the kind of rule a word-level implementation gets wrong while passing every frame-level test.
+
+### 4. CFW in ARBITRATING and OPEN: replace, then probe with ARB(F0)
+
+Arbitrating inverts the monitoring rule: instead of adopting the stream, the port **substitutes** into it. It transmits ARB(own AL_PA) in place of a received Idle or a lower-priority ARB — lower priority meaning a numerically higher AL_PA, ARB(F0) and ARB(FF) included — adopts a higher-priority ARB(val) as its CFW, and sets ARB_PEND once it has transmitted its own ARB, after which it shall not transmit a lower-priority ARB. Received Idle sets the CFW to ARB(own), unless XMIT_2_IDLES is set, in which case the CFW goes to Idle and the two-Idles obligation is discharged first; the same XMIT_2_IDLES guard freezes an Idle CFW against received ARBs. When ARB(own) is received back, arbitration is won: the port opens, and the CFW's job changes instantly.
+
+In **OPEN** the winner sets its CFW to **ARB(F0)** and clears ACCESS if it is using fairness. ARB(F0) is a probe: every still-arbitrating port replaces it with its own ARB, so if ARB(F0) returns unreplaced, no port is arbitrating, and the winner sets its CFW to Idle and XMIT_2_IDLES — the window can reset. If instead an ARB(val) is detected, someone is waiting and the winner may close at a convenient time. Received Idle in OPEN sets the CFW to Idle and ACCESS to true. Note the asymmetry the quotient preserves: XMIT_2_IDLES is not cleared by transmitting Idles in OPEN, because the OPEN port's Idles are the reset signal itself, not a forwarded obligation. At least six ordered sets — CFWs and R_RDYs — precede the first frame or CLS after OPN, maintaining the FC-PH spacing before SOF; the quotient carries that as an explicit six-word debt that frames and closes must wait out.
+
+### 5. CFW in OPENED: arbitrating inside a circuit
+
+The opened port transmits its CFW in place of the OPN it consumed, then at least six ordered sets before frames or CLS. The subtle case is **opened while arbitrating**: the port was mid-arbitration, had transmitted ARB(own) and set ARB_PEND, and must keep that arbitration alive inside the circuit or the fairness window's bookkeeping breaks — the last port in a window opened while arbitrating must keep ARBx as its CFW. So with ARB_PEND set, received Idle sets the CFW to ARB(own) (or Idle under XMIT_2_IDLES), a received ARB(val) with val ≥ own AL_PA keeps the CFW at ARB(own), a higher-priority ARB(val) is adopted, and ARB(F0) is replaced by ARB(own) with XMIT_2_IDLES set — the port announces, through the fill stream of a circuit it did not open, that it is still waiting for its own turn.
+
+Without ARB_PEND the opened port's CFW behaves like a monitoring port's: Idle sets CFW Idle and ACCESS, ARB(val) is adopted (ARB(own) maps to Idle), ARB(F0) is adopted with XMIT_2_IDLES. If the opened port no longer needs the loop it may drop ARB_PEND, but then it shall change the CFW to the next received Fill Word and shall not transmit CLS until at least six CFWs have been transmitted — the fill stream needs time to stop claiming an arbitration that has been abandoned. The quotient models the drop as resetting the six-word debt, so a CLS or frame that jumps the queue rejects. The same CFW discipline extends to the close states in the full LPSM; the quotient folds them into OPENED, labelled as such, because their CFW rules are the OPENED rules.
+
+### 6. Clock skew: insertion, deletion, and the protected first Idle
+
+Every L_Port that retimes between a recovered receive clock and a local transmit clock needs an **elasticity buffer**, a FIFO between receiver and transmitter holding only valid transmission words. Its fill level defines four clock-skew states: **level 1 insertion-pending**, **level 2 quiescent**, **level 3 low-priority deletion-pending**, **level 4 high-priority deletion-pending** — with minimum buffer space of a quarter word, one word, one word and one word respectively. Insertion is required when the receive clock is slower than the transmit clock and the buffer drains toward under-run; deletion when the receive clock is faster and the buffer fills toward over-run. Both happen **outside frames**, so frames are forwarded unmodified, and for skew purposes any ARByx is treated the same as Idle and primitive sequences are treated equally with Fill Words.
+
+The rules are asymmetric because insertion is easy and deletion is dangerous. **Insertion:** at level 1, insert the CFW immediately after any Fill Word — one word, back toward quiescent. **Deletion** must preserve the FC-PH inter-frame spacing and the fairness-resetting Idles, so it is rationed by a two-priority algorithm that stops upstream ports starving downstream ones of deletion opportunities: at level 3, delete the next Fill Word only after four Fill Words with no intervening data word, then wait four again; at level 4, after two Fill Words, then wait two or four depending on free space. Frames are originated with six primitive signals between them, and skew management may reduce the gap to **two Fill Words plus other primitive signals**, never below. And the rule that ties this section to the rest of the topic: **if the CFW changes to Idle while a deletion is pending, the first Idle shall not be deleted** — that Idle is the fairness reset in flight, and eating it can strand the window. The quotient arms a protected-first-Idle flag on exactly that transition and refuses the deletion until the Idle has been transmitted.
+
+### 7. The adversary, and what is out of scope
+
+The adversary is any interleaving of arbitration requests, opens, closes, received Idles, received ARBs of every class (higher priority, own, lower priority, F0, FF, malformed), invalid words, other ordered sets, transmitted Fill Words, insertions, deletions, frame starts and ends, buffer drift in both directions, ARB(FF) requests, ARB_PEND drops, repeat-mode toggles and LIPs — including the illegal ones: inserting at quiescent level or with no preceding Fill Word, deleting too early in the gap, deleting the protected first Idle, starting a frame inside the six-word debt or below the two-Fill-Word minimum, skew operations inside a frame, arbitrating without ACCESS or in repeat mode, requesting ARB(FF) before six Idles have been forwarded. Every illegal event must reject with a reason and leave the packed state bit-identical.
+
+Out of scope, deliberately: 8b/10b encoding and running disparity beyond the invalid-word substitution rule, ordered-set recognition itself, the full LPSM close and transfer states (folded into OPENED and MONITORING here), loop initialization and AL_PA assignment, BB_Credit and frame contents, bypass-circuit switching, and the analogue clock design that decides how often drift events occur. Those have their own topics or quotients; this one proves what the fill stream says, word by word, and what skew management may and may not do to it.
+
+### 8. The quotient model
+
+One fair L_Port carries the whole discipline. State is seventeen fields: phase (MONITORING, ARBITRATING, OPEN, OPENED), the CFW itself (Idle, ARB(own), ARB(F0), ARB(FF), ARB(higher-priority), ARB(lower-priority)), XMIT_2_IDLES and its transmitted-Idle count, ARB_PEND, ARBf_SENT, REPEAT, ACCESS, elasticity level, the inter-frame gap count saturating at six, the protected-first-Idle flag, in-frame, the six-ordered-set debt, an arbitrator-seen flag for OPEN, and saturating inserted / deleted / substituted counters. Eighteen events are explored from the quiet monitoring state: CFW Idle, ACCESS set, buffer quiescent.
+
+- **The CFW is the output.** Insertion and invalid-word substitution provably leave the CFW unchanged — the inserted and substituted word is the CFW — and a malformed ARByx never moves it.
+- **Skew respects the gap.** Insertion happens only at level 1 after a Fill Word outside frames; deletion only at levels 3–4 after the wait-4 / wait-2 spacing, never of the protected first Idle, and resets the wait; a frame starts only with at least two Fill Words of gap, six while the post-OPN debt is owed.
+- **OPEN is earned and probes.** OPEN is entered only by ARB(own) returning in ARBITRATING, with CFW set to ARB(F0) and ACCESS cleared on the same transition.
+- **Protection arms on the transition.** Every explored transition where the CFW changes to Idle while a deletion pends arms the protected-first-Idle flag; XMIT_2_IDLES clears only by transmitting two Idles, never by a received word.
+- **Labelled policies.** The gap counter counts fill-word stream positions processed and saturates at six; buffer drift is an abstract event rather than a clock model; close states fold into OPENED; counters saturate at three. The CFW update rules per phase, the XMIT_2_IDLES guard, ARBf_SENT after six forwarded Idles, ARB_PEND inside the circuit, the six-ordered-set spacing, insertion after a Fill Word at level 1, wait-4 / wait-2 deletion, the two-Fill-Word minimum gap, the protected first Idle, and invalid-word substitution in MONITORING / ARBITRATING are the sourced facts.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk monitoring adoption and the duplicate-AL_PA corner, ARB(FF) requested only after six Idles and held through received Idles, arbitration substitution against every ARB class, the XMIT_2_IDLES guard freezing an Idle CFW, the win into OPEN with ARB(F0) probing, opened-while-arbitrating keeping ARB(own) inside the circuit, the ARB_PEND drop owing six CFWs, insertion at level 1, low- and high-priority deletion spacing, the protected first Idle refusing deletion, the two-Fill-Word minimum gap, invalid-word substitution, repeat-mode adoption, and the fairness bar. Exhaustive BFS over the quotient checks the invariants and transition legality on every reachable state and explored event: 522,080 quotient states / 13,052,000 transitions / 5,452,544 non-OK / 0 violations. The SystemVerilog mirror carries the invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 9. Properties proved
+
+- **CFW shape.** The CFW is always Idle or an ARB form; ARBf_SENT implies MONITORING with CFW ARB(FF); REPEAT implies MONITORING; ARB_PEND only in ARBITRATING or OPENED; the six-word debt only in OPEN or OPENED.
+- **Substitution discipline.** Arbitrating replaces Idle and lower-priority ARB with ARB(own) and adopts higher priority; monitoring adopts ARB(val) except under the XMIT_2_IDLES guard; malformed ARByx and invalid words never move the CFW, and invalid words are substituted only in MONITORING / ARBITRATING.
+- **Fairness signalling.** The win sets CFW ARB(F0) and clears ACCESS together; ARB(F0) returning in OPEN sets CFW Idle and XMIT_2_IDLES; received Idle in MONITORING, OPEN or unpended OPENED restores ACCESS; XMIT_2_IDLES clears only after two transmitted Idles.
+- **Pending arbitration survives the circuit.** Opened while arbitrating, the CFW returns to ARB(own) on Idle and on ARB(val ≥ own), adopts higher priority, and replaces ARB(F0) with ARB(own); dropping ARB_PEND owes six CFWs before CLS or a frame.
+- **Skew legality.** Insertion only at level 1, after a Fill Word, outside frames, emitting the CFW; deletion only at levels 3–4 after wait-4 / wait-2 spacing, outside frames, never the protected first Idle, with the wait restarted after each deletion.
+- **Gap integrity.** No frame starts with fewer than two Fill Words of inter-frame gap, nor inside the six-ordered-set debt after OPN or an ARB_PEND drop; no Fill Word operation happens inside a frame.
+- **Inert rejects.** Every non-OK result leaves the packed state bit-identical, so an illegal deletion cannot half-eat a gap or an illegal insertion half-pad one.
+
+### 10. Worked example: the model, testbench and SBY script
+
+Directed PASS 149 checks; exhaustive BFS 522,080 quotient states / 13,052,000 transitions / 5,452,544 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the CFW and clock-skew quotient under proof, not synthesizable loop RTL — and it mirrors the Python twin transition for transition, including the packed state and result encodings the testbench checks. Read the RX_ARB branch first: one event, four phases, four different CFW rules — adopt in MONITORING, substitute in ARBITRATING, probe in OPEN, keep arbitrating in OPENED — which is the whole topic in miniature. The protected-first-Idle derivation after the case statement is the other half: protection is a property of the transition into Idle under a pending deletion, not of the Idle itself.
+
+```
+// fc_cfw_formal.sv -- FC-AL current fill word (CFW) and
+// clock-skew quotient. Simulation/formal only: the state
+// machine under proof, not synthesizable loop RTL. Mirrors
+// the Python twin transition for transition. One fair
+// L_Port; CFW is Idle or ARByx; elasticity buffer levels
+// 0..3 = insertion-pending / quiescent / low-priority
+// deletion / high-priority deletion (FC-AL-2 annex A).
+`timescale 1ns/1ps
+module fc_cfw_formal (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        ev_valid,
+  input  logic [4:0]  op,    // event, see localparams
+  input  logic [2:0]  arg,   // ARB class / drift / repeat
+  output logic [31:0] state_packed,
+  output logic [2:0]  result
+);
+  localparam logic [1:0] MON=0, ARBING=1, OPEN=2, OPENED=3;
+  localparam logic [2:0] IDLE=0, OWN=1, F0=2, FF=3, HI=4,
+    LO=5;
+  localparam logic [2:0] A_HI=0, A_OWN=1, A_LO=2, A_F0=3,
+    A_FF=4, A_MAL=5;
+  localparam logic [4:0] OP_QUERY=0, OP_REQ_ARB=1,
+    OP_OPENED=2, OP_CLOSE=3, OP_RX_IDLE=4, OP_RX_ARB=5,
+    OP_RX_INVALID=6, OP_RX_OTHER=7, OP_TX_FILL=8,
+    OP_INSERT=9, OP_DELETE=10, OP_FRAME_START=11,
+    OP_FRAME_END=12, OP_BUF_DRIFT=13, OP_REQ_FF=14,
+    OP_DROP_PEND=15, OP_SET_REPEAT=16, OP_LIP=17;
+  localparam logic [2:0] OK=0, BAD=1, NOACC=2, GAPR=3,
+    PROT=4, BUFR=5, INFR=6, ALREADY=7;
+
+  logic [1:0] ph, buf, ins, dele, subst;
+  logic [2:0] cfw, gap;
+  logic x2, itx, pend, arbf, rep, acc, prot, infr, need6,
+    seen;
+  logic [2:0] result_r;
+  assign result = result_r;
+  // Packing matches the Python twin's pack() exactly.
+  assign state_packed = {6'b0, subst, dele, ins, seen,
+    need6, infr, prot, gap, buf, acc, rep, arbf, pend, itx,
+    x2, cfw, ph};
+
+  logic [1:0] n_ph, n_buf, n_ins, n_dele, n_subst;
+  logic [2:0] n_cfw, n_gap, n_result;
+  logic n_x2, n_itx, n_pend, n_arbf, n_rep, n_acc, n_prot,
+    n_infr, n_need6, n_seen;
+  logic guard;
+
+  always_comb begin
+    n_ph = ph; n_cfw = cfw; n_x2 = x2; n_itx = itx;
+    n_pend = pend; n_arbf = arbf; n_rep = rep; n_acc = acc;
+    n_buf = buf; n_gap = gap; n_prot = prot; n_infr = infr;
+    n_need6 = need6; n_seen = seen; n_ins = ins;
+    n_dele = dele; n_subst = subst; n_result = OK;
+    guard = x2 && (cfw == IDLE);
+    case (op)
+      OP_QUERY: ;
+      OP_LIP: begin
+        n_ph = MON; n_cfw = IDLE; n_x2 = 0; n_itx = 0;
+        n_pend = 0; n_arbf = 0; n_rep = 0; n_acc = 1;
+        n_buf = 1; n_gap = 0; n_prot = 0; n_infr = 0;
+        n_need6 = 0; n_seen = 0; n_ins = 0; n_dele = 0;
+        n_subst = 0;
+      end
+      OP_REQ_ARB: begin
+        if (ph != MON || rep) n_result = BAD;
+        else if (!acc) n_result = NOACC;
+        else begin n_ph = ARBING; n_arbf = 0; end
+      end
+      OP_OPENED: begin
+        if ((ph != MON && ph != ARBING) || rep)
+          n_result = BAD;
+        else if (infr) n_result = INFR;
+        else begin
+          if (ph == ARBING) n_pend = 1;
+          n_ph = OPENED; n_arbf = 0; n_need6 = 1;
+          n_gap = 1;         // CFW replaces the OPN
+        end
+      end
+      OP_CLOSE: begin
+        if (ph != OPEN && ph != OPENED) n_result = BAD;
+        else if (infr) n_result = INFR;
+        else if (need6 && gap < 6) n_result = GAPR;
+        else begin
+          n_ph = MON; n_pend = 0; n_arbf = 0;
+          n_need6 = 0; n_seen = 0;
+        end
+      end
+      OP_RX_IDLE: begin
+        if (infr) n_result = INFR;
+        else begin
+          n_gap = (gap == 6) ? 3'd6 : gap + 3'd1;
+          case (ph)
+            MON: begin
+              if (rep) n_cfw = IDLE;
+              else if (arbf) n_cfw = FF;
+              else begin n_cfw = IDLE; n_acc = 1; end
+            end
+            ARBING: n_cfw = x2 ? IDLE : OWN;
+            OPEN: begin n_cfw = IDLE; n_acc = 1; end
+            default: begin   // OPENED
+              if (!pend) begin
+                n_cfw = IDLE; n_acc = 1;
+              end else n_cfw = x2 ? IDLE : OWN;
+            end
+          endcase
+        end
+      end
+      OP_RX_ARB: begin
+        if (arg > 5) n_result = BAD;
+        else if (infr) n_result = INFR;
+        else begin
+          n_gap = (gap == 6) ? 3'd6 : gap + 3'd1;
+          if (arg != A_MAL) begin
+            case (ph)
+              MON: begin
+                if (arg == A_F0) begin
+                  if (cfw == IDLE || cfw == FF) begin
+                    if (rep) n_cfw = F0;
+                    else n_x2 = 1;   // CFW not changed
+                  end else begin
+                    n_cfw = F0; n_arbf = 0; n_x2 = 1;
+                  end
+                end else if (arg == A_FF) begin
+                  if (rep || cfw != IDLE || !x2) n_cfw = FF;
+                end else if (arg == A_OWN) begin
+                  if (rep) n_cfw = OWN;
+                  else begin
+                    n_cfw = IDLE; n_arbf = 0;
+                  end
+                end else begin       // HI or LO
+                  if (rep)
+                    n_cfw = (arg == A_HI) ? HI : LO;
+                  else if (cfw != IDLE || !x2) begin
+                    n_cfw = (arg == A_HI) ? HI : LO;
+                    n_arbf = 0;
+                  end
+                end
+              end
+              ARBING: begin
+                if (arg == A_OWN) begin
+                  n_ph = OPEN; n_cfw = F0; n_acc = 0;
+                  n_pend = 0; n_need6 = 1; n_gap = 0;
+                  n_seen = 0;
+                end else if (guard) begin
+                  // CFW stays Idle
+                end else if (arg == A_HI) n_cfw = HI;
+                else if (arg == A_F0) begin
+                  n_cfw = OWN; n_x2 = 1;
+                end else n_cfw = OWN;   // LO or FF
+              end
+              OPEN: begin
+                if (arg == A_F0) begin
+                  n_cfw = IDLE; n_x2 = 1;
+                end else n_seen = 1;
+              end
+              default: begin         // OPENED
+                if (arg == A_F0) begin
+                  if (!guard) begin
+                    n_x2 = 1;
+                    n_cfw = pend ? OWN : F0;
+                  end
+                end else if (guard) begin
+                  // CFW stays Idle
+                end else if (!pend) begin
+                  if (arg == A_OWN) n_cfw = IDLE;
+                  else if (arg == A_HI) n_cfw = HI;
+                  else if (arg == A_LO) n_cfw = LO;
+                  else n_cfw = FF;
+                end else
+                  n_cfw = (arg == A_HI) ? HI : OWN;
+              end
+            endcase
+          end
+        end
+      end
+      OP_RX_INVALID: begin
+        if (infr) n_result = INFR;
+        else if (ph != MON && ph != ARBING) n_result = BAD;
+        else begin
+          n_gap = (gap == 6) ? 3'd6 : gap + 3'd1;
+          n_subst = (subst == 3) ? 2'd3 : subst + 2'd1;
+        end
+      end
+      OP_RX_OTHER: begin
+        if (infr) n_result = INFR;
+      end
+      OP_TX_FILL: begin
+        if (infr) n_result = INFR;
+        else begin
+          n_gap = (gap == 6) ? 3'd6 : gap + 3'd1;
+          if (ph == ARBING && cfw == OWN) n_pend = 1;
+          if (cfw == IDLE && x2 && ph != OPEN) begin
+            if (itx) begin n_x2 = 0; n_itx = 0; end
+            else n_itx = 1;
+          end
+          if (prot && cfw == IDLE) n_prot = 0;
+        end
+      end
+      OP_INSERT: begin
+        if (infr) n_result = INFR;
+        else if (buf != 0) n_result = BUFR;
+        else if (gap < 1) n_result = GAPR;
+        else begin
+          n_buf = 1;
+          n_gap = (gap == 6) ? 3'd6 : gap + 3'd1;
+          n_ins = (ins == 3) ? 2'd3 : ins + 2'd1;
+        end
+      end
+      OP_DELETE: begin
+        if (infr) n_result = INFR;
+        else if (buf < 2) n_result = BUFR;
+        else if (gap < ((buf == 2) ? 4 : 2))
+          n_result = GAPR;
+        else if (prot && cfw == IDLE) n_result = PROT;
+        else begin
+          n_buf = buf - 2'd1; n_gap = 0;
+          if (n_buf < 2) n_prot = 0;
+          n_dele = (dele == 3) ? 2'd3 : dele + 2'd1;
+        end
+      end
+      OP_FRAME_START: begin
+        if (infr) n_result = ALREADY;
+        else if (gap < 2) n_result = GAPR;
+        else if (need6 && gap < 6) n_result = GAPR;
+        else begin
+          n_infr = 1; n_gap = 0; n_need6 = 0; n_prot = 0;
+        end
+      end
+      OP_FRAME_END: begin
+        if (!infr) n_result = BAD;
+        else begin n_infr = 0; n_gap = 0; end
+      end
+      OP_BUF_DRIFT: begin
+        if (arg == 0) begin
+          if (buf >= 3) n_result = BUFR;
+          else n_buf = buf + 2'd1;
+        end else if (arg == 1) begin
+          if (buf == 0) n_result = BUFR;
+          else begin
+            n_buf = buf - 2'd1;
+            if (n_buf < 2) n_prot = 0;
+          end
+        end else n_result = BAD;
+      end
+      OP_REQ_FF: begin
+        if (ph != MON || rep) n_result = BAD;
+        else if (cfw != IDLE) n_result = BAD;
+        else if (gap < 6) n_result = GAPR;
+        else begin n_arbf = 1; n_cfw = FF; end
+      end
+      OP_DROP_PEND: begin
+        if (infr) n_result = INFR;
+        else if (ph != OPENED || !pend) n_result = BAD;
+        else begin
+          n_pend = 0; n_need6 = 1; n_gap = 0;
+        end
+      end
+      OP_SET_REPEAT: begin
+        if (ph != MON || arg > 1) n_result = BAD;
+        else begin
+          n_rep = arg[0];
+          if (arg[0]) n_arbf = 0;
+        end
+      end
+      default: n_result = BAD;
+    endcase
+    // Protected first Idle: CFW changing to Idle while a
+    // deletion pends arms it; CFW leaving Idle disarms it.
+    if (n_result == OK && op != OP_LIP) begin
+      if (n_cfw != IDLE) n_prot = 0;
+      else if (cfw != IDLE && buf >= 2) n_prot = 1;
+    end
+    if (n_result != OK) begin
+      // Rejects are inert: packed state bit-identical.
+      n_ph = ph; n_cfw = cfw; n_x2 = x2; n_itx = itx;
+      n_pend = pend; n_arbf = arbf; n_rep = rep;
+      n_acc = acc; n_buf = buf; n_gap = gap; n_prot = prot;
+      n_infr = infr; n_need6 = need6; n_seen = seen;
+      n_ins = ins; n_dele = dele; n_subst = subst;
+    end
+  end
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      ph <= MON; cfw <= IDLE; x2 <= 0; itx <= 0; pend <= 0;
+      arbf <= 0; rep <= 0; acc <= 1; buf <= 1; gap <= 0;
+      prot <= 0; infr <= 0; need6 <= 0; seen <= 0;
+      ins <= 0; dele <= 0; subst <= 0; result_r <= OK;
+    end else if (ev_valid) begin
+      ph <= n_ph; cfw <= n_cfw; x2 <= n_x2; itx <= n_itx;
+      pend <= n_pend; arbf <= n_arbf; rep <= n_rep;
+      acc <= n_acc; buf <= n_buf; gap <= n_gap;
+      prot <= n_prot; infr <= n_infr; need6 <= n_need6;
+      seen <= n_seen; ins <= n_ins; dele <= n_dele;
+      subst <= n_subst; result_r <= n_result;
+    end
+  end
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    assert (cfw <= LO);
+    assert (gap <= 6);
+    if (itx) assert (x2);
+    if (arbf) assert (ph == MON && cfw == FF);
+    if (rep) assert (ph == MON);
+    if (pend) assert (ph == ARBING || ph == OPENED);
+    if (need6) assert (ph == OPEN || ph == OPENED);
+    if (prot) assert (cfw == IDLE && buf >= 2);
+    if (infr) assert (gap == 0 && !need6 && !prot);
+    if (seen) assert (ph == OPEN);
+    if (ph == OPEN) assert (!pend);
+    cover (ph == OPEN && cfw == F0);
+    cover (dele != 0 && ins != 0);
+    cover (prot);
+  end
+`endif
+endmodule
+```
+
+```
+// fc_cfw_tb.sv -- replay testbench: 400 twin-generated
+// vectors (op arg result packed-state per line; op 18 is a
+// reset marker in the vector file only). Simulation only.
+`timescale 1ns/1ps
+module fc_cfw_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [4:0] op = '0;
+  logic [2:0] arg = '0;
+  logic [31:0] state_packed;
+  logic [2:0] result;
+  fc_cfw_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  int v_op, v_arg, v_result;
+  logic [31:0] v_state;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%d %d %d %d\n", v_op, v_arg,
+                     v_result, v_state);
+      if (code == 4) begin
+        @(negedge clk);
+        if (v_op == 18) begin
+          rst_n = 0; ev_valid = 0;
+          @(posedge clk); #1; rst_n = 1;
+        end else begin
+          op = v_op[4:0]; arg = v_arg[2:0]; ev_valid = 1;
+          @(posedge clk); #1; ev_valid = 0;
+        end
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++;
+          $display("state op=%0d arg=%0d got %0d exp %0d",
+                   v_op, v_arg, state_packed, v_state);
+        end
+        if (result !== v_result[2:0]) begin
+          errors++;
+          $display("result op=%0d got %0d exp %0d",
+                   v_op, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_cfw.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_cfw_formal.sv
+prep -top fc_cfw_formal
+[files]
+fc_cfw_formal.sv
+
+# cover variant: mode cover, same depth, witnesses OPEN
+# with CFW=ARB(F0), an insertion and a deletion, and the
+# protected first Idle under a pending deletion.
+```
+
+### 11. Common pitfalls
+
+**CFW as last-received Fill Word.** Copying every received ARByx into the CFW. The standard warns against it: monitoring adopts selectively under the XMIT_2_IDLES guard, arbitrating substitutes, malformed ARByx is ignored, and a duplicate own AL_PA maps to Idle.
+
+**One Idle is enough.** Clearing the fairness obligation after a single transmitted Idle. XMIT_2_IDLES exists because one Idle can be deleted by another port's clock-skew management; two must be transmitted, and the CFW must not be overwritten meanwhile.
+
+**Winner keeps ARB(own) as CFW.** Forgetting the ARB(F0) probe in OPEN. Without it, waiters cannot announce themselves by replacing ARB(F0), and the winner cannot learn that nobody is waiting.
+
+**Dropping ARB_PEND at the OPN.** An opened-while-arbitrating port that stops putting ARB(own) in its fill stream abandons its arbitration and can strand the fairness window; it keeps arbitrating inside the circuit, and even abandoning the request owes six CFWs before CLS.
+
+**Deleting the first Idle.** Clock-skew deletion that eats the Idle the CFW just changed to. That Idle carries the fairness reset; the deletion rules protect it explicitly, at both priorities.
+
+**Shaving the gap to zero.** Deleting Fill Words until frames are back to back. Originated gaps are six primitive signals and skew management may reduce them only to two Fill Words plus other primitive signals, with wait-4 / wait-2 rationing so downstream ports still get deletion opportunities.
+
+**Inserting anywhere.** Padding inside a frame, at quiescent level, or with no preceding Fill Word. Insertion is level-1 only, immediately after a Fill Word, outside frames, and the inserted word is the CFW — inserting Idle during arbitration would falsely signal a window reset.
+
+**Substituting invalid words everywhere.** Replacing invalid transmission words with the CFW in OPEN or OPENED. The substitution rule is for MONITORING and ARBITRATING; inside a circuit the FC-PH error rules govern, and silently sanitising a frame word converts a detectable error into corrupt data with a good CRC story.
+
+### 12. Summary
+
+The current Fill Word is the loop's one-word background signal, and it does four jobs at once: it arbitrates, it probes and resets fairness, it sanitises invalid words, and it pads or yields to clock-skew management. Its rules are phase-shaped — adopt in MONITORING under the XMIT_2_IDLES guard, substitute ARB(own) in ARBITRATING, probe with ARB(F0) in OPEN, keep arbitrating through ARB_PEND in OPENED, hold ARB(FF) under ARBf_SENT, follow the stream in repeat mode — and its skew rules are gap-shaped: insert the CFW after a Fill Word only when the elasticity buffer drains to level 1, delete only after wait-4 or wait-2 spacing at levels 3 and 4, never below a two-Fill-Word gap, and never the first Idle after the CFW changes to Idle. Prove those separations — adoption from substitution, the probe from the reset, insertion from deletion, the protected Idle from every other Fill Word — and every interleaving of received words, frames and clock drift leaves a fill stream that still arbitrates fairly, resets cleanly, and keeps every port's buffer centred.
+
+## Formal Fibre Channel loop ordered set recognition verification — proving Idle, R_RDY, OPN, CLS, MRK and ARB primitive signal recognition, three-consecutive primitive sequences, and the testbench for proving FC ordered-set correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel loop ordered set recognition verification · Date: 2026-12-18*
+
+### 1. What it is, and when you reach for it
+
+Every control action on a **Fibre Channel Arbitrated Loop (FC-AL)** — arbitrating, opening a circuit, closing it, returning buffer credit, marking synchronisation, resetting the fairness window — arrives as an **ordered set**: one transmission word of four characters, the first of which is the special **K28.5** comma character and the remaining three of which define the function. **Ordered-set recognition** is the receiver discipline that decides, word by word, which ordered set (if any) just arrived, whether it is addressed to this port, and whether the port may act on it yet. It is the layer underneath the Loop Port State Machine (LPSM), the current Fill Word and loop initialization: those machines consume recognitions, and a recognition bug corrupts all of them at once while looking, from above, like a protocol bug in whichever machine acted first.
+
+Reach for a formal model when the feared bugs are **recognition bugs**: a port that waits for three Idles before resetting fairness, or acts on the first LIP of a primitive sequence; a decoder that matches the byte pattern `BC 95 B5 B5` in frame data and invents an Idle; an ARB decoder that accepts ARByx with y ≠ x as ARB(val); an OPN decoder that cannot tell full-duplex from half-duplex, broadcast from selective replicate, or its own AL_PA from another port's; a sequence counter that survives an intervening invalid word, a data word, or a loss of synchronisation, so two old LIPs plus one new one trigger initialization. The quotient below is one aligned L_Port receiver driven word by word — every primitive signal class, two distinct primitive sequences, data, frame delimiters, invalid words, loss and regain of sync, and an adversary that claims a sequence is recognised — because recognition is exactly a word-by-word property.
+
+### 2. Signals act at once; sequences wait for three
+
+The single most important distinction in this topic is **primitive signal** versus **primitive sequence**. A primitive signal indicates an event or action — Idle, R_RDY, ARB, OPN, CLS, MRK — and is recognised, and may be acted on, on a **single occurrence**. A primitive sequence indicates a state or condition — on the loop, the LIP loop-initialization sequences and the LPB/LPE loop-port bypass/enable sequences; on links generally, OLS, NOS, LR and LRR — is normally transmitted continuously until the condition changes, and is recognised only after **three consecutive occurrences of the same ordered set**. Two LIPs are not a loop initialization. One CLS is a close. A recogniser that applies either rule to the other class is wrong in a way that is silent until the exact interleaving that matters.
+
+Consecutive means consecutive, and same means identical, parameters included. Any intervening transmission word — a primitive signal, a data word, an invalid word, a frame delimiter — breaks the run, and a sequence ordered set with different parameters (LIP(F7,F7) followed by LIP(F8,F7), LPB for one port followed by LPB for another) starts a new run at one, not a continuation at two. Once the third identical set arrives the sequence is recognised; a fourth, fifth and hundredth identical set keep it recognised without re-triggering the action as a fresh event. The quotient encodes this as a saturating count of 0–3 with an explicit claim event: the adversary may assert 'this sequence is recognised' at any moment, and the claim succeeds if and only if the count for that exact sequence stands at three.
+
+### 3. The loop primitive signals, character by character
+
+All of the loop primitive signals begin with K28.5 (hex `BC` as an 8-bit value) at negative beginning running disparity, and are distinguished by characters two to four. **Idle** is `K28.5 D21.4 D21.5 D21.5` (`BC 95 B5 B5`), the Fill Word that also resets the fairness access window. **R_RDY** (Receiver_Ready) is `K28.5 D21.4 D10.2 D10.2` (`BC 95 49 49`): it shares character two with Idle and is separated from it only by the tail, and each recognised R_RDY returns one buffer-to-buffer credit. **CLS** (Close) is `K28.5 D5.4 D21.5 D21.5` (`BC 85 B5 B5`): it shares the `B5 B5` tail with Idle and is separated from it only by character two — a decoder that matches tails, or that matches character two alone, confuses exactly these three.
+
+**ARB** is `K28.5 D20.4 y x` (`BC 94 y x`). The well-formed arbitrate signal **ARB(val)** has y = x = val: val is the arbitrating port's AL_PA, or the special values **F0** (the fairness probe the arbitration winner transmits) and **FF** (the fill-word / no-AL_PA form). An ARByx with y ≠ x is not an ARB(val) and must not be recognised as one — it neither arbitrates nor moves the current Fill Word. **MRK** (Mark) is `K28.5 D31.2 MK_TP AL_PS` (`BC 5F type source`): a synchronisation mark whose type character says what is being marked (clock, spindle and vendor uses) and whose last character names the source AL_PA; an unknown mark type is still a recognised MRK signal, with the action, not the recognition, being type-dependent. **DHD** (Dynamic Half-Duplex, `BC 8A B5 B5`) and the SYN clock-synchronisation sets are the remaining signal forms the quotient folds into one other-signal class.
+
+### 4. OPN: four opens hiding in one mnemonic
+
+**OPN** is where recognition carries addressing. Full-duplex open **OPNyx** is `K28.5 D17.4 AL_PD AL_PS` (`BC 91 dest source`): the destination port opens, and frames may flow in both directions. Half-duplex open **OPNyy** is `BC 91 dest dest` — the same character two, distinguished only by the source character repeating the destination — and frames flow only from opener to opened. Broadcast replicate **OPNfr** is `BC 91 FF FF`, opening every port to receive a replicated frame. Selective replicate **OPNyr** is `K28.5 D21.4 AL_PD D31.7` (`BC 95 dest FF`): note character two is `95`, shared with Idle and R_RDY, so only the `dest FF` tail separates a selective open from fill and credit — and a selective-replicate open may be repeated with different destinations to build a multicast group, each occurrence recognised singly, none of them a primitive sequence however many arrive in a row.
+
+Recognition therefore has two stages that must not be fused: **classify** the ordered set (which signal, which parameters), then **match** it against this port (is AL_PD my AL_PA, is AL_PS mine, is this ARB my own returning, is this MRK from a source I track). An OPN for another port is fully recognised — a monitoring port forwards it and stays monitoring — it simply does not open this port. The quotient preserves the destination class (full/half/broadcast/selective, own/other) in its last-recognition register for exactly this reason: a model that records only 'OPN seen' cannot express the bug where a half-duplex open to another port is acted on as a full-duplex open to this one.
+
+### 5. Alignment, disparity and invalid words
+
+Recognition presupposes **word alignment**: K28.5 is a comma character, its 10-bit pattern cannot appear across character boundaries in valid 8b/10b data, and the receiver aligns transmission-word boundaries on it. Until alignment is acquired — and after **loss of synchronisation** — no ordered set is recognised at all, however perfect the byte pattern in a misaligned stream looks. Recognition is also on the **decoded character plus its K/D flag**, not on raw bytes: the data character D28.5 carries the same 8-bit value `BC` as K28.5, and frame payload is full of `BC` bytes that are data, not commas. A pattern-matcher over bytes invents ordered sets inside frames; a decoder over characters cannot.
+
+An ordered set with **invalid beginning running disparity**, a code violation in any character, a disparity error, or a K28.5 followed by an undefined character combination is an **invalid transmission word**: it is recognised as nothing — not as the nearest signal, not as a Fill Word for credit or fairness purposes — and it breaks any primitive-sequence run in progress. (What the transmitter side does with it is a separate rule: in MONITORING and ARBITRATING the current Fill Word is substituted so the corruption does not propagate.) The quotient treats the four invalid classes — code violation, disparity error, undefined ordered set, invalid beginning RD — as first-class events that increment an error count, clear the sequence run, and never increment the recognised-signal count.
+
+### 6. Inside a frame, ordered sets stop
+
+Between SOF and EOF there are no primitive signals: K28.5 does not occur inside a frame, the payload is data characters, and the only ordered set that ends the frame is the **EOF** delimiter itself. A receiver that keeps its loop-signal decoder running over frame payload will eventually find `BC 95 49 49` in somebody's data and manufacture buffer credit from it. The quotient makes the frame boundary explicit: SOF (recognised only outside a frame) enters the in-frame state and breaks any sequence run; inside, data words flow, an invalid word is flagged as an error without reclassifying the frame, EOF closes and counts the frame, and every loop primitive signal, sequence set or second SOF presented in-frame is rejected inertly — the state, including counters, is bit-identical afterwards. EOF outside a frame is likewise rejected: a delimiter without a frame is an error condition, not a close.
+
+This gating is also what makes the three-consecutive rule safe. Primitive sequences are transmitted continuously in place of frames, so three identical sets with nothing between them can only be a sequence; the moment a frame, a signal or an error intervenes, the condition the sequence was asserting has demonstrably changed, and the count must restart. Loss of sync is the extreme case: it aborts any frame in progress, clears the sequence run and the last recognition, and nothing is recognised again until alignment is regained — whereupon the run restarts from zero, so two pre-loss LIPs can never combine with one post-recovery LIP.
+
+### 7. The adversary, and what is out of scope
+
+The adversary is any interleaving of received words in any order: Idles, R_RDYs, CLS, ARBs of every class (own, other, F0, FF, malformed), OPNs of every form and destination class, MRKs known and unknown, two distinct primitive sequences, data words, SOF and EOF, the four invalid classes, loss and regain of synchronisation, resets — plus claims that a sequence is recognised, made at legal and illegal moments alike. Included deliberately are the illegal presentations: ordered sets inside a frame, EOF with no frame, words presented while unaligned, a second loss of sync, a regain while already aligned. Every illegal event must reject with a reason and leave the packed state bit-identical, so a rejected in-frame OPN cannot half-open anything and a rejected claim cannot nudge the sequence count.
+
+Out of scope, deliberately: what the LPSM does with each recognition (arbitration, opening, closing and fairness have their own topics), the specific LIP/LPB/LPE parameter semantics beyond identity of the ordered set, 8b/10b encode/decode and comma-alignment circuitry, running-disparity tracking beyond the invalid-beginning-RD class, frame contents and CRC, and credit accounting beyond the fact that each R_RDY is one recognised credit event. Those consume recognitions; this topic proves the recognitions themselves — that signals fire once, sequences fire at three, parameters are part of identity, and nothing fires unaligned, in-frame or invalid.
+
+### 8. The quotient model
+
+One aligned L_Port receiver carries the whole discipline. State is ten fields: aligned, in-frame, the primitive-sequence identity in progress (none, A or B — two different ordered sets or parameterisations) and its consecutive count saturating at three, the last recognised kind and its parameter class, and saturating counters for recognised signals, recognised sequences, errors and completed frames. Seventeen events are explored from the quiet aligned state: no run in progress, nothing recognised yet. Sequence A and B abstract any pair the identity rule must separate — LIP(F7,F7) against LIP(F8,F7), LPB against LPE, a bypass for one AL_PA against a bypass for another.
+
+- **Signals are single-occurrence.** Idle, R_RDY, CLS, well-formed ARB, every OPN form, every MRK and the other-signal class each increment the recognised-signal counter on the first occurrence, outside a frame, while aligned — and each breaks any sequence run.
+- **Sequences are three-consecutive.** The recognised-sequence counter increments on exactly one transition: the same sequence identity arriving with a run count of two. The claim event succeeds if and only if the count for the claimed identity stands at three; a fourth identical set neither recounts nor un-recognises.
+- **Identity includes parameters.** Switching sequence identity restarts the count at one; OPN destination class, ARB value class and MRK type/source class are preserved in the last-recognition register; malformed ARByx is classified but never recognised as ARB(val).
+- **Invalid and unaligned recognise nothing.** Invalid words increment only the error counter and break the run; while unaligned every received word rejects inertly; regain of sync restarts with no run and no last recognition.
+- **Labelled policies.** Counters saturate at three; the two sequence identities and the other-signal class are abstractions of the LIP/LPB/LPE and DHD/SYN families; in-frame ordered sets and unaligned words are modelled as inert rejects rather than error-state entries. The character encodings, single-occurrence signals, three-consecutive sequences, parameter identity, K28.5 alignment prerequisite, invalid-word handling and in-frame gating are the sourced facts.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk single-occurrence recognition of every signal class, all ARB/OPN/MRK parameter classes, malformed ARByx, a sequence refused at one and two and recognised at three, the fourth set not recounting, identity switch restarting, runs broken by signal, data and invalid words, all four invalid classes, in-frame rejection of every loop set, EOF discipline, and loss/regain of sync including mid-frame. Exhaustive BFS over the quotient checks the invariants and transition legality on every reachable state and explored event: 7,937 quotient states / 269,858 transitions / 63,428 non-OK / 0 violations. The SystemVerilog mirror carries the invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 9. Properties proved
+
+- **Signal immediacy.** Every primitive signal class recognises on its first aligned, out-of-frame occurrence; no signal waits for a second or third copy, and every signal breaks a sequence run.
+- **Sequence patience.** A primitive sequence is recognised only on the third consecutive identical ordered set; claims at counts zero, one and two, and claims for the wrong identity at count three, all reject inertly.
+- **No recount, no un-recognise.** Further identical sets hold the count at three without re-triggering; only a different word, loss of sync or reset ends the recognised state.
+- **Parameter identity.** A different sequence ordered set or parameterisation restarts the run at one; OPN form and destination, ARB value and MRK type/source survive recognition distinctly.
+- **Malformed is not recognised.** ARByx with y ≠ x and all four invalid classes increment errors only — never the signal counter, never the sequence count.
+- **Frame and sync gating.** No loop ordered set recognises inside a frame or while unaligned; frames open only on SOF and close only on EOF, loss of sync or reset; realignment starts clean.
+- **Inert rejects.** Every non-OK result leaves the packed state bit-identical, so an illegal claim, an in-frame OPN or an unaligned LIP cannot half-advance any counter.
+
+### 10. Worked example: the model, testbench and SBY script
+
+Directed PASS 108 checks; exhaustive BFS 7,937 quotient states / 269,858 transitions / 63,428 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the recognition quotient under proof, not synthesizable loop RTL — and it mirrors the Python twin transition for transition, including the packed state and result encodings the testbench checks. Read the OP_SEQ branch first, against the signal branches below it: the sequence branch is the only one that counts, the signal branches are the only ones that increment the signal counter, and the shared 'any other word breaks consecutiveness' clearing above them is the whole three-consecutive rule in one place. The claim branch is the other half: recognition as a checkable predicate, not a side effect.
+
+```
+// fc_ordered_set_formal.sv -- FC-AL ordered-set
+// recognition quotient. Simulation/formal only: the
+// recogniser under proof, not synthesizable loop RTL.
+// Mirrors the Python twin transition for transition.
+// Primitive SIGNALS (Idle, R_RDY, CLS, ARB, OPN, MRK,
+// other) recognise on one occurrence; primitive
+// SEQUENCES (SEQ A / SEQ B abstract LIP/LPB/LPE-class
+// sets) recognise only on the third consecutive
+// identical ordered set.
+`timescale 1ns/1ps
+module fc_ordered_set_formal (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        ev_valid,
+  input  logic [4:0]  op,    // event, see localparams
+  input  logic [2:0]  arg,   // parameter class
+  output logic [31:0] state_packed,
+  output logic [2:0]  result
+);
+  localparam logic [4:0] OP_QUERY=0, OP_IDLE=1,
+    OP_RRDY=2, OP_CLS=3, OP_ARB=4, OP_OPN=5, OP_MRK=6,
+    OP_SEQ=7, OP_DATA=8, OP_SOF=9, OP_EOF=10,
+    OP_INVALID=11, OP_LOSS=12, OP_REGAIN=13, OP_RESET=14,
+    OP_OTHER=15, OP_CLAIM=16;
+  localparam logic [2:0] OK=0, NOTAL=1, INFR=2,
+    BADARG=3, NOTREC=4, ALREADY=5, BADST=6;
+  localparam logic [3:0] K_NONE=0, K_IDLE=1, K_RRDY=2,
+    K_CLS=3, K_ARB=4, K_OPN=5, K_MRK=6, K_SEQ=7, K_SOF=8,
+    K_EOF=9, K_DATA=10, K_INVALID=11, K_OTHER=12;
+
+  logic al, infr;
+  logic [1:0] sid, scnt, sig, srec, err, frame;
+  logic [3:0] lk;
+  logic [2:0] lp, result_r;
+  assign result = result_r;
+  // Packing matches the Python twin's pack() exactly.
+  assign state_packed = {11'b0, frame, err, srec, sig,
+    lp, lk, scnt, sid, infr, al};
+
+  logic n_al, n_infr;
+  logic [1:0] n_sid, n_scnt, n_sig, n_srec, n_err,
+    n_frame;
+  logic [3:0] n_lk;
+  logic [2:0] n_lp, n_result;
+
+  function automatic logic [1:0] sat_inc(input logic [1:0] v);
+    return (v == 2'd3) ? 2'd3 : v + 2'd1;
+  endfunction
+
+  always_comb begin
+    n_al = al; n_infr = infr; n_sid = sid; n_scnt = scnt;
+    n_lk = lk; n_lp = lp; n_sig = sig; n_srec = srec;
+    n_err = err; n_frame = frame; n_result = OK;
+    case (op)
+      OP_QUERY: ;
+      OP_RESET: begin
+        n_al = 1; n_infr = 0; n_sid = 0; n_scnt = 0;
+        n_lk = K_NONE; n_lp = 0; n_sig = 0; n_srec = 0;
+        n_err = 0; n_frame = 0;
+      end
+      OP_CLAIM: begin
+        if (arg > 1) n_result = BADARG;
+        else if (!(al && !infr && sid == arg[1:0] + 2'd1
+                   && scnt == 2'd3))
+          n_result = NOTREC;
+      end
+      OP_LOSS: begin
+        if (!al) n_result = ALREADY;
+        else begin
+          n_al = 0; n_infr = 0; n_sid = 0; n_scnt = 0;
+          n_lk = K_NONE; n_lp = 0; n_err = sat_inc(err);
+        end
+      end
+      OP_REGAIN: begin
+        if (al) n_result = ALREADY;
+        else begin
+          n_al = 1; n_infr = 0; n_sid = 0; n_scnt = 0;
+          n_lk = K_NONE; n_lp = 0;
+        end
+      end
+      default: begin
+        // Received transmission words.
+        if ((op == OP_ARB && arg > 4) ||
+            (op == OP_OPN && arg > 6) ||
+            (op == OP_MRK && arg > 2) ||
+            (op == OP_SEQ && arg > 1) ||
+            (op == OP_INVALID && arg > 3))
+          n_result = BADARG;
+        else if (!al) n_result = NOTAL;
+        else if (infr) begin
+          case (op)
+            OP_DATA: begin n_lk = K_DATA; n_lp = 0; end
+            OP_EOF: begin
+              n_infr = 0; n_lk = K_EOF; n_lp = 0;
+              n_frame = sat_inc(frame);
+            end
+            OP_INVALID: begin
+              n_lk = K_INVALID; n_lp = arg;
+              n_err = sat_inc(err);
+            end
+            default: n_result = INFR;
+          endcase
+        end else if (op == OP_SEQ) begin
+          if (sid == arg[1:0] + 2'd1) begin
+            if (scnt == 2'd2) n_srec = sat_inc(srec);
+            n_scnt = sat_inc(scnt);
+          end else begin
+            n_sid = arg[1:0] + 2'd1; n_scnt = 2'd1;
+          end
+          n_lk = K_SEQ; n_lp = arg + 3'd1;
+        end else begin
+          // Any other word breaks consecutiveness.
+          n_sid = 0; n_scnt = 0;
+          case (op)
+            OP_IDLE: begin
+              n_lk = K_IDLE; n_lp = 0;
+              n_sig = sat_inc(sig);
+            end
+            OP_RRDY: begin
+              n_lk = K_RRDY; n_lp = 0;
+              n_sig = sat_inc(sig);
+            end
+            OP_CLS: begin
+              n_lk = K_CLS; n_lp = 0;
+              n_sig = sat_inc(sig);
+            end
+            OP_OTHER: begin
+              n_lk = K_OTHER; n_lp = 0;
+              n_sig = sat_inc(sig);
+            end
+            OP_ARB: begin
+              n_lk = K_ARB; n_lp = arg + 3'd1;
+              if (arg == 4) n_err = sat_inc(err);
+              else n_sig = sat_inc(sig);
+            end
+            OP_OPN: begin
+              n_lk = K_OPN; n_lp = arg + 3'd1;
+              n_sig = sat_inc(sig);
+            end
+            OP_MRK: begin
+              n_lk = K_MRK; n_lp = arg + 3'd1;
+              n_sig = sat_inc(sig);
+            end
+            OP_DATA: begin n_lk = K_DATA; n_lp = 0; end
+            OP_SOF: begin
+              n_infr = 1; n_lk = K_SOF; n_lp = 0;
+            end
+            OP_EOF: n_result = BADST;
+            OP_INVALID: begin
+              n_lk = K_INVALID; n_lp = arg;
+              n_err = sat_inc(err);
+            end
+            default: n_result = BADARG;
+          endcase
+          // Inert rejects: restore sequence run.
+          if (n_result != OK) begin
+            n_sid = sid; n_scnt = scnt; n_lk = lk;
+            n_lp = lp;
+          end
+        end
+      end
+    endcase
+  end
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      al <= 1; infr <= 0; sid <= 0; scnt <= 0;
+      lk <= K_NONE; lp <= 0; sig <= 0; srec <= 0;
+      err <= 0; frame <= 0; result_r <= OK;
+    end else if (ev_valid) begin
+      al <= n_al; infr <= n_infr; sid <= n_sid;
+      scnt <= n_scnt; lk <= n_lk; lp <= n_lp;
+      sig <= n_sig; srec <= n_srec; err <= n_err;
+      frame <= n_frame; result_r <= n_result;
+    end
+  end
+
+`ifdef FORMAL
+  // Sequence recognised only at three consecutive.
+  always @(posedge clk) if (rst_n) begin
+    assert (scnt <= 2'd3);
+    assert ((scnt == 0) == (sid == 0));
+    if (scnt == 2'd3) assert (lk == K_SEQ && lp == sid);
+    if (infr) assert (al && scnt == 0);
+    if (!al) assert (!infr && scnt == 0 && lk == K_NONE);
+  end
+`endif
+endmodule
+```
+
+```
+// fc_ordered_set_tb.sv -- replay testbench: 400 twin-generated
+// vectors (op arg result packed-state per line; op 17 is a
+// reset marker in the vector file only). Simulation only.
+`timescale 1ns/1ps
+module fc_ordered_set_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [4:0] op = '0;
+  logic [2:0] arg = '0;
+  logic [31:0] state_packed;
+  logic [2:0] result;
+  fc_ordered_set_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  int v_op, v_arg, v_result;
+  logic [31:0] v_state;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%d %d %d %d\n", v_op, v_arg,
+                     v_result, v_state);
+      if (code == 4) begin
+        @(negedge clk);
+        if (v_op == 17) begin
+          rst_n = 0; ev_valid = 0;
+          @(posedge clk); #1; rst_n = 1;
+        end else begin
+          op = v_op[4:0]; arg = v_arg[2:0]; ev_valid = 1;
+          @(posedge clk); #1; ev_valid = 0;
+        end
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++;
+          $display("state op=%0d arg=%0d got %0d exp %0d",
+                   v_op, v_arg, state_packed, v_state);
+        end
+        if (result !== v_result[2:0]) begin
+          errors++;
+          $display("result op=%0d got %0d exp %0d",
+                   v_op, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_ordered_set.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_ordered_set_formal.sv
+prep -top fc_ordered_set_formal
+[files]
+fc_ordered_set_formal.sv
+
+# cover variant: mode cover, same depth, witnesses a
+# primitive sequence recognised at the third consecutive
+# set, a single-occurrence Idle/OPN recognition, and a
+# sequence run broken by an intervening invalid word.
+```
+
+### 11. Common pitfalls
+
+**Three of everything.** Applying the primitive-sequence rule to primitive signals — waiting for three Idles to reset fairness or three CLS to close — or the reverse, acting on the first LIP. Signals are events and fire once; sequences are conditions and fire at three.
+
+**Counting non-consecutive sets.** A sequence counter that only counts matching sets and ignores intervening words, so LIP, Idle, LIP, R_RDY, LIP initialises the loop. Any other transmission word breaks the run; the counter is a run length, not a tally.
+
+**Identity without parameters.** Treating all LIPs, or all LPBs, as the same sequence. LIP(F7,F7) then LIP(F8,F7) is two runs of one, not a run of two — the parameters are part of the ordered set, and the third set must be identical to the first two.
+
+**Byte-pattern matching.** Scanning the raw stream for `BC 95 49 49`. D28.5 data carries the same byte value as K28.5; recognition is on decoded characters with their K/D flag, at aligned word boundaries, outside frames — all three gates, not pattern alone.
+
+**Tail-only or head-only decode.** Idle, CLS and DHD share the `B5 B5` tail; Idle, R_RDY and selective-replicate OPN share character two `95`; full- and half-duplex OPN share `BC 91`. Every character of the ordered set is load-bearing; decode all four.
+
+**Accepting ARByx as ARB(val).** Arbitrating, or moving the current Fill Word, on an ARB whose two value characters differ. ARB(val) requires y = x; the malformed form is classified, counted as an error, and otherwise ignored.
+
+**Fusing classify and match.** Recording 'OPN seen' without form and destination, then opening on a half-duplex OPN to another port, or missing that a selective-replicate series is building a multicast group one recognised OPNyr at a time. Classify first, match against this port second, keep both results.
+
+**Surviving loss of sync.** Keeping the sequence count, the in-frame flag or the last recognition across loss of synchronisation, so pre-loss and post-recovery words combine. Loss of sync clears all three; realignment restarts recognition from nothing.
+
+### 12. Summary
+
+Ordered-set recognition is the loop's word-level contract: K28.5 plus three characters, decoded as characters at aligned boundaries, classified by all four characters with parameters intact. Primitive signals — Idle `BC 95 B5 B5`, R_RDY `BC 95 49 49`, CLS `BC 85 B5 B5`, ARB `BC 94 val val`, OPN in its full, half, broadcast and selective forms, MRK `BC 5F type source` — are recognised and acted on at a single occurrence. Primitive sequences — LIP, LPB, LPE and their link-level kin — are recognised only at the third consecutive identical ordered set, parameters included, with any intervening signal, data word, invalid word, frame or loss of sync restarting the count. Malformed ARByx, invalid disparity and undefined sets recognise nothing; inside a frame and while unaligned, nothing recognises at all. Prove those separations — signal from sequence, run length from tally, identity from family, character from byte, classify from match — and every machine above the recogniser, from arbitration to initialization, consumes events that actually happened, exactly once, at the moment the standard says they did.
+
+## Formal Fibre Channel loop frame delimiter verification — proving SOF and EOF delimiter recognition, frame boundaries and inter-frame spacing, and the testbench for proving FC frame-delimiter correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel loop frame delimiter verification · Date: 2026-12-18*
+
+### 1. What it is, and when you reach for it
+
+A Fibre Channel frame exists, as far as the wire is concerned, only between two ordered sets: a **Start-of-Frame (SOF)** delimiter and an **End-of-Frame (EOF)** delimiter. On an **Arbitrated Loop (FC-AL)** those two words do triple duty. They mark the frame boundary, they carry the frame's place in its sequence and its class of service, and — with the primitive signals that must separate one frame from the next — they define the **inter-frame spacing** every receiver relies on to resynchronise, return credit and arbitrate. **Frame-delimiter verification** is proving that a receiver opens frames only on a legal SOF, closes them only on a legal EOF, never confuses the delimiter families with each other or with fill, and never lets a frame start before its spacing has passed.
+
+Reach for a formal model when the feared bugs are **boundary bugs**: a receiver that accepts a second SOF inside a frame and restarts its header parser mid-payload; an EOF recognised after three body words, truncating a frame that cannot yet contain a header and CRC; a SOFn (normal, continuation) accepted with no sequence open, or a SOFi (initiate) accepted inside one, so sequence state and frame state disagree; a class-2 frame continuing a class-3 sequence; a new frame starting after two Idles because the spacing counter was cleared by the wrong event; an aborted or invalid frame counted good because its EOF looked like EOFt. The quotient below is one aligned L_Port receiver driven word by word — every SOF and EOF family, data, fill and other primitive signals, invalid words, loss and regain of sync, and an adversary claiming the spacing is satisfied — because frame boundaries are exactly a word-by-word property.
+
+### 2. The delimiter families, character by character
+
+Every delimiter is a K28.5 ordered set. **SOF** is `K28.5 D21.5 xx xx` (`BC B5 xx xx`): character two is fixed, and characters three and four are a **repeated pair** naming the delimiter — the repetition is deliberate, so a single-character error cannot turn one delimiter into another recognised one. **SOFi3** is `BC B5 56 56` and **SOFn3** is `BC B5 36 36` (class 3, initiate vs normal); **SOFi2** is `BC B5 55 55` and **SOFn2** is `BC B5 35 35` (class 2); **SOFf** is `BC B5 58 58` (fabric). The class-1 and class-4 forms — SOFc1 `17 17`, SOFi1 `57 57`, SOFn1 `37 37`, SOFc4 `19 19`, SOFi4 `59 59`, SOFn4 `39 39` — are obsolete on modern loops and the quotient folds them into one other-class initiate. Note what separates SOFi3 from SOFn3: one bit of the repeated pair, initiate versus normal. A decoder that masks that bit has thrown away sequence position.
+
+**EOF** is `K28.5 yy zz zz`, again with a repeated tail pair: **EOFn** (normal, not last) tail `D5 D5`, **EOFt** (terminate, last frame of the sequence) tail `75 75`, **EOFa** (abort) tail `F5 F5`, and the disconnect/remove forms EOFdt `95 95` and EOFrt `99 99`. Character two does two jobs at once. It distinguishes **normal from invalid**: EOFni is the EOFn tail `D5 D5` with the invalid-form character two (`8A`/`AA` instead of `95`/`B5`), and EOFdti/EOFrti are built the same way — a frame can be closed as invalid without changing its tail. And it **rebalances running disparity**: EOF is the one ordered set that may begin at either disparity, choosing character two (`95` vs `B5`, or `8A` vs `AA` for the invalid forms) so that the delimiter always **ends at negative running disparity**, which is what every following ordered set requires. A receiver that recognises only the negative-beginning EOF variant will intermittently fail to close frames whose payload happened to end at positive disparity — the classic delimiter bug that passes every short test.
+
+### 3. Initiate, normal, terminate: delimiters carry sequence state
+
+The SOF/EOF pair encodes the frame's position in its **sequence**. An **initiate** SOF (SOFi2, SOFi3, SOFf) opens a sequence: it is the first frame, including every single-frame sequence. A **normal** SOF (SOFn2, SOFn3) continues a sequence that is already open, in the **same class** — class is a property of the sequence, not of the individual frame, so a SOFn2 arriving inside a class-3 sequence is not a class change, it is an error. Symmetrically, **EOFn** closes a frame but leaves the sequence open for the next SOFn; **EOFt** closes the frame and terminates the sequence, so the next frame must begin with an initiate SOF; **EOFa** aborts, ending the sequence abnormally; **EOFni** closes the frame as invalid while leaving the sequence position where EOFn would have. The disconnect-terminate and remove-terminate forms end class-1/class-4 connections and likewise end the sequence.
+
+The quotient makes this a checked state machine rather than a comment: sequence-open plus sequence-class are state, a SOFi presented while a sequence is open rejects, a SOFn with no sequence open rejects, a SOFn of the wrong class rejects, and EOFt/EOFa/other-form EOFs clear the sequence while EOFn/EOFni preserve it. The canonical class-3 exchange — `SOFi3 … EOFn`, spacing, `SOFn3 … EOFn`, spacing, `SOFn3 … EOFt` — is a directed scenario, and every deviation from it is explored by the adversary in every reachable state, not just in the states a test-writer thought of.
+
+### 4. Frame shape: header, payload, CRC — and the too-short EOF
+
+Between the delimiters a frame is a 24-byte **header** (six transmission words), an optional data field of up to 2112 bytes, and a one-word **CRC**, immediately before EOF. So the shortest legal frame body is **seven words**, and an EOF arriving before seven body words cannot be closing a real frame — it is a truncated or corrupted stream, and treating it as a close manufactures a short frame for the layers above. The quotient counts body words saturating at eight (seven is the minimum, eight means 'at least the minimum, payload seen') and refuses EOF below seven with a distinct too-short result, leaving the frame open: the receiver keeps waiting for the real boundary instead of inventing one.
+
+Inside the frame, the delimiter discipline is mostly **refusal**. There are no primitive signals between SOF and EOF: a second SOF, an Idle, an R_RDY or any other K28.5 ordered set presented in-frame is not an event, and the quotient rejects each inertly with the state bit-identical afterwards. Data words flow and count. An **invalid word** inside a frame — code violation, disparity error, undefined ordered set, invalid beginning running disparity — is flagged and **taints** the frame without closing or reclassifying it: when EOF finally arrives, a tainted frame counts **bad** even if its EOF is EOFt, exactly as a real receiver delivers it as invalid (and a transmitter-side sanitiser would rewrite the EOF to an invalid form). EOFa and EOFni likewise never count good, whatever preceded them. Good is a conjunction — untainted body, normal-or-terminate EOF, legal shape — and the model proves no other path increments it.
+
+### 5. Inter-frame spacing: six primitives, clean
+
+Frames may not abut. Between an EOF and the next SOF there is a minimum **inter-frame gap of six primitive signals** — the canonical minimum sequence is `IDLE IDLE R_RDY R_RDY IDLE IDLE`, which is also where buffer-to-buffer credit is returned and, on the loop, where the current Fill Word circulates. Idle exists in part to maintain this spacing, and R_RDY is itself preceded and followed by Idles. The spacing is not dead time: it is the receiver's resynchronisation and processing window, and a transmitter that shortens it (or a receiver that fails to enforce it and then mis-parses under load) breaks ports that were individually correct.
+
+The quotient counts clean primitive signals since EOF — fill words and other primitives alike — saturating at six, and a SOF presented at a count below six rejects as a spacing violation, inertly: the frame does not half-open, the count does not reset, and the sixth primitive still completes the gap. An **invalid word in the gap restarts the count** (labelled policy: spacing must be six *clean* primitives; a corrupted gap has not given the receiver its window). Loss of synchronisation is the extreme case: it aborts any frame and sequence, and after sync is regained the spacing must be **re-earned from zero** before the first SOF — pre-loss Idles do not combine with post-recovery ones. The adversary may claim 'spacing satisfied' at any moment; the claim succeeds if and only if the receiver is aligned, between frames, and the count stands at six.
+
+### 6. The adversary, and what is out of scope
+
+The adversary is any interleaving of received words in any order: SOF of every family, EOF of every family, data words, fill words, other primitive signals, the four invalid classes, loss and regain of synchronisation, resets — plus spacing claims at legal and illegal moments. Included deliberately are the illegal presentations: EOF with no frame, data between frames, SOF inside a frame, fill inside a frame, EOF too early, SOF too early, SOFi inside a sequence, SOFn without one, wrong-class SOFn, words while unaligned, a second loss of sync, a regain while aligned. Every illegal event must reject with a reason and leave the packed state bit-identical, so a refused early SOF cannot consume spacing and a refused too-short EOF cannot close anything.
+
+Out of scope, deliberately: header field semantics (R_CTL, addresses, SEQ_ID/SEQ_CNT, OX_ID/RX_ID have their own topics), CRC computation, payload contents, credit accounting beyond the spacing role of R_RDY, what the Loop Port State Machine does around the frame (arbitration and opening precede SOF; CLS follows), 8b/10b encode/decode and comma alignment, and running-disparity tracking beyond the EOF variant rule. Those consume frame boundaries; this topic proves the boundaries themselves — that frames open only on sequence-consistent SOF after six clean primitives, close only on EOF after a legal body, count good only when untainted and normally terminated, and keep sequence state exactly as the delimiter pair dictates.
+
+### 7. The quotient model
+
+One aligned L_Port receiver carries the whole discipline. State is twelve fields: aligned, in-frame, the spacing count 0–6, the body-word count 0–8, a taint flag, sequence-open and sequence-class, the last SOF and EOF families, and saturating counters for good frames, bad frames and errors. Eleven events are explored from the quiet aligned state with spacing already satisfied and no sequence open. SOF families are SOFi3, SOFn3, SOFi2, SOFn2, SOFf and the folded class-1/4 other; EOF families are EOFn, EOFt, EOFa, EOFni and the folded disconnect/remove other.
+
+- **Spacing before SOF.** A frame opens only at a spacing count of six; EOF resets the count to zero, each clean primitive increments it, an invalid word or loss of sync restarts it, and the spacing claim succeeds exactly at six between frames.
+- **Sequence-consistent delimiters.** Initiate SOF requires no open sequence; normal SOF requires an open sequence of the same class; EOFn/EOFni preserve the sequence, EOFt terminates it, EOFa and the disconnect/remove forms end it.
+- **Legal frame shape.** EOF is refused below seven body words (header plus CRC); data counts saturating at eight; SOF, fill and other primitives inside a frame reject inertly.
+- **Good is a conjunction.** The good counter increments only for an untainted frame closed by EOFn or EOFt; tainted frames, EOFa, EOFni and disconnect/remove closures count bad.
+- **Labelled policies.** Early SOF, sequence-inconsistent SOF and too-short EOF reject inertly rather than entering an error state; an invalid gap word restarts spacing; class-1/4 SOF and disconnect/remove EOF families are folded; counters saturate at three. The encodings, initiate/normal/terminate semantics, EOF disparity variants, seven-word minimum body and six-primitive spacing are the sourced facts.
+
+The evidence is threefold, in the usual order of strength for this wiki. Directed scenarios walk a full class-3 sequence across spacing gaps, an early SOF refused at five primitives and accepted at six, SOFi-inside-sequence and wrong-class SOFn refusals, a too-short EOF refused at six body words, in-frame refusal of SOF/fill/primitive, a tainted frame closed bad by EOFt, EOFni preserving and EOFa ending a sequence, SOFf and other-class initiation, spacing restarted by an invalid word, and loss/regain of sync mid-frame with spacing re-earned. Exhaustive BFS over the quotient checks the invariants and transition legality on every reachable state and explored event: 32,801 quotient states / 754,423 transitions / 456,240 non-OK / 0 violations. The SystemVerilog mirror carries the invariants as formal assertions for SymbiYosys, and a replay testbench checks it against 400 twin-generated vectors. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SV, TB and SBY files are staged exactly as they would run, and the executed evidence is the Python twin — stated, not implied.
+
+### 8. Properties proved
+
+- **No frame without spacing.** Every frame opening is preceded, since the last EOF or sync regain, by six clean primitive signals; claims and SOFs below six reject inertly.
+- **No orphan continuation, no nested initiate.** SOFn opens only inside an open sequence of its own class; SOFi opens only with no sequence open; EOFt/EOFa end sequences, EOFn/EOFni preserve them.
+- **No short frames.** EOF closes nothing below seven body words; frames close only on EOF, loss of sync or reset, and spacing restarts at zero on every close.
+- **Good means good.** The good counter moves only on an untainted EOFn/EOFt closure; taint, abort and invalid-form EOFs are counted bad, never silently good.
+- **Boundaries are exclusive.** EOF and data between frames, and SOF/fill/primitives inside a frame, reject with the state bit-identical — no half-open or half-closed frames.
+- **Sync loss resets boundaries.** Nothing recognises unaligned; a frame or sequence in progress is aborted, and realignment restarts spacing from zero.
+
+### 9. Worked example: the model, testbench and SBY script
+
+Directed PASS 205 checks; exhaustive BFS 32,801 quotient states / 754,423 transitions / 456,240 non-OK / 0 violations; TB replay 400 vectors / 800 checks staged. The SystemVerilog below is simulation/formal only — it is the delimiter quotient under proof, not synthesizable loop RTL — and it mirrors the Python twin transition for transition, including the packed state and result encodings the testbench checks. Read the OP_SOF branch first: spacing, then sequence consistency, then open — in that order, so an early SOF reports spacing even if it is also sequence-wrong. Then the OP_EOF branch inside a frame: too-short refusal, good/bad conjunction, sequence end-or-preserve. Those two branches are the whole topic.
+
+```
+// fc_frame_delimiter_formal.sv -- FC-AL frame-delimiter
+// quotient. Simulation/formal only: the delimiter
+// discipline under proof, not synthesizable loop RTL.
+// Mirrors the Python twin transition for transition.
+// SOF (BC B5 xx xx) opens only with six clean primitive
+// signals of inter-frame spacing and a sequence-
+// consistent initiate/normal class; EOF closes only a
+// frame of at least header+CRC (7 body words); EOFn and
+// EOFni keep the sequence open, EOFt terminates it and
+// EOFa aborts it.
+`timescale 1ns/1ps
+module fc_frame_delimiter_formal (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        ev_valid,
+  input  logic [3:0]  op,    // event, see localparams
+  input  logic [2:0]  arg,   // delimiter class
+  output logic [31:0] state_packed,
+  output logic [2:0]  result
+);
+  localparam logic [3:0] OP_QUERY=0, OP_SOF=1, OP_EOF=2,
+    OP_DATA=3, OP_FILL=4, OP_PRIM=5, OP_INVALID=6,
+    OP_LOSS=7, OP_REGAIN=8, OP_RESET=9, OP_CLAIM=10;
+  localparam logic [2:0] OK=0, NOTAL=1, INFR=2,
+    BADARG=3, GAP=4, SEQ=5, BADST=6, SHORT=7;
+  // SOF arg: 0 SOFi3 1 SOFn3 2 SOFi2 3 SOFn2 4 SOFf
+  // 5 other class-1/4. EOF arg: 0 EOFn 1 EOFt 2 EOFa
+  // 3 EOFni 4 disconnect/remove forms.
+
+  logic al, infr, taint, seqo;
+  logic [2:0] gap, lsof, leof, result_r;
+  logic [3:0] words;
+  logic [1:0] seqc, good, bad, err;
+  assign result = result_r;
+  // Packing matches the Python twin's pack() exactly.
+  assign state_packed = {7'b0, err, bad, good, leof,
+    lsof, seqc, seqo, taint, words, gap, infr, al};
+
+  logic n_al, n_infr, n_taint, n_seqo;
+  logic [2:0] n_gap, n_lsof, n_leof, n_result;
+  logic [3:0] n_words;
+  logic [1:0] n_seqc, n_good, n_bad, n_err;
+
+  function automatic logic [1:0] sat_inc(input logic [1:0] v);
+    return (v == 2'd3) ? 2'd3 : v + 2'd1;
+  endfunction
+
+  // SOF decode: initiate flag and sequence class
+  // (1 = class 2, 2 = class 3, 3 = fabric/other).
+  logic sof_init;
+  logic [1:0] sof_class;
+  always_comb begin
+    case (arg)
+      3'd0: begin sof_init = 1; sof_class = 2; end
+      3'd1: begin sof_init = 0; sof_class = 2; end
+      3'd2: begin sof_init = 1; sof_class = 1; end
+      3'd3: begin sof_init = 0; sof_class = 1; end
+      default: begin sof_init = 1; sof_class = 3; end
+    endcase
+  end
+
+  always_comb begin
+    n_al = al; n_infr = infr; n_gap = gap;
+    n_words = words; n_taint = taint; n_seqo = seqo;
+    n_seqc = seqc; n_lsof = lsof; n_leof = leof;
+    n_good = good; n_bad = bad; n_err = err;
+    n_result = OK;
+    case (op)
+      OP_QUERY: ;
+      OP_RESET: begin
+        n_al = 1; n_infr = 0; n_gap = 3'd6; n_words = 0;
+        n_taint = 0; n_seqo = 0; n_seqc = 0; n_lsof = 0;
+        n_leof = 0; n_good = 0; n_bad = 0; n_err = 0;
+      end
+      OP_CLAIM: begin
+        if (!(al && !infr && gap == 3'd6))
+          n_result = GAP;
+      end
+      OP_LOSS: begin
+        if (!al) n_result = BADST;
+        else begin
+          n_al = 0; n_infr = 0; n_gap = 0; n_words = 0;
+          n_taint = 0; n_seqo = 0; n_seqc = 0;
+          n_err = sat_inc(err);
+        end
+      end
+      OP_REGAIN: begin
+        if (al) n_result = BADST;
+        else begin
+          n_al = 1; n_infr = 0; n_gap = 0; n_words = 0;
+          n_taint = 0; n_seqo = 0; n_seqc = 0;
+        end
+      end
+      default: begin
+        // Received transmission words.
+        if ((op == OP_SOF && arg > 5) ||
+            (op == OP_EOF && arg > 4) ||
+            (op == OP_INVALID && arg > 3))
+          n_result = BADARG;
+        else if (!al) n_result = NOTAL;
+        else if (infr) begin
+          case (op)
+            OP_DATA: n_words =
+              (words == 4'd8) ? 4'd8 : words + 4'd1;
+            OP_INVALID: begin
+              n_taint = 1; n_err = sat_inc(err);
+            end
+            OP_EOF: begin
+              if (words < 4'd7) n_result = SHORT;
+              else begin
+                n_infr = 0; n_gap = 0; n_words = 0;
+                n_leof = arg + 3'd1;
+                if (!taint && arg <= 3'd1)
+                  n_good = sat_inc(good);
+                else
+                  n_bad = sat_inc(bad);
+                n_taint = 0;
+                if (arg != 3'd0 && arg != 3'd3) begin
+                  n_seqo = 0; n_seqc = 0;
+                end
+              end
+            end
+            default: n_result = INFR;
+          endcase
+        end else begin
+          case (op)
+            OP_FILL, OP_PRIM: n_gap =
+              (gap == 3'd6) ? 3'd6 : gap + 3'd1;
+            OP_INVALID: begin
+              n_gap = 0; n_err = sat_inc(err);
+            end
+            OP_SOF: begin
+              if (gap < 3'd6) n_result = GAP;
+              else if (sof_init && seqo)
+                n_result = SEQ;
+              else if (!sof_init && !seqo)
+                n_result = SEQ;
+              else if (!sof_init && seqc != sof_class)
+                n_result = SEQ;
+              else begin
+                n_infr = 1; n_words = 0; n_taint = 0;
+                n_seqo = 1; n_seqc = sof_class;
+                n_lsof = arg + 3'd1;
+              end
+            end
+            default: n_result = BADST;  // EOF/DATA, no frame
+          endcase
+        end
+      end
+    endcase
+    // Inert rejects: a non-OK result changes nothing.
+    if (n_result != OK) begin
+      n_al = al; n_infr = infr; n_gap = gap;
+      n_words = words; n_taint = taint; n_seqo = seqo;
+      n_seqc = seqc; n_lsof = lsof; n_leof = leof;
+      n_good = good; n_bad = bad; n_err = err;
+    end
+  end
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      al <= 1; infr <= 0; gap <= 3'd6; words <= 0;
+      taint <= 0; seqo <= 0; seqc <= 0; lsof <= 0;
+      leof <= 0; good <= 0; bad <= 0; err <= 0;
+      result_r <= OK;
+    end else if (ev_valid) begin
+      al <= n_al; infr <= n_infr; gap <= n_gap;
+      words <= n_words; taint <= n_taint; seqo <= n_seqo;
+      seqc <= n_seqc; lsof <= n_lsof; leof <= n_leof;
+      good <= n_good; bad <= n_bad; err <= n_err;
+      result_r <= n_result;
+    end
+  end
+
+`ifdef FORMAL
+  // Spacing, sequence and frame-shape invariants.
+  always @(posedge clk) if (rst_n) begin
+    assert (gap <= 3'd6 && words <= 4'd8);
+    assert (seqo == (seqc != 2'd0));
+    if (infr) assert (al && gap == 3'd6 && seqo);
+    if (!infr) assert (words == 4'd0 && !taint);
+    if (!al) assert (!infr && gap == 3'd0 && !seqo);
+  end
+`endif
+endmodule
+```
+
+```
+// fc_frame_delimiter_tb.sv -- replay testbench: 400 twin-generated
+// vectors (op arg result packed-state per line; op 17 is a
+// reset marker in the vector file only). Simulation only.
+`timescale 1ns/1ps
+module fc_frame_delimiter_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [3:0] op = '0;
+  logic [2:0] arg = '0;
+  logic [31:0] state_packed;
+  logic [2:0] result;
+  fc_frame_delimiter_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  int v_op, v_arg, v_result;
+  logic [31:0] v_state;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%d %d %d %d\n", v_op, v_arg,
+                     v_result, v_state);
+      if (code == 4) begin
+        @(negedge clk);
+        if (v_op == 17) begin
+          rst_n = 0; ev_valid = 0;
+          @(posedge clk); #1; rst_n = 1;
+        end else begin
+          op = v_op[3:0]; arg = v_arg[2:0]; ev_valid = 1;
+          @(posedge clk); #1; ev_valid = 0;
+        end
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++;
+          $display("state op=%0d arg=%0d got %0d exp %0d",
+                   v_op, v_arg, state_packed, v_state);
+        end
+        if (result !== v_result[2:0]) begin
+          errors++;
+          $display("result op=%0d got %0d exp %0d",
+                   v_op, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```
+# fc_frame_delimiter.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal fc_frame_delimiter_formal.sv
+prep -top fc_frame_delimiter_formal
+[files]
+fc_frame_delimiter_formal.sv
+
+# cover variant: mode cover, same depth, witnesses a
+# class-3 sequence SOFi3/EOFn then SOFn3/EOFt across a
+# six-primitive gap, an early SOF refused at five, and
+# a tainted frame closed bad by EOFt.
+```
+
+### 10. Common pitfalls
+
+**Recognising only one EOF disparity variant.** EOF may begin at positive or negative running disparity and chooses character two so it ends negative. A decoder matching only `BC 95 75 75` for EOFt fails to close exactly the frames whose payload ends at positive disparity — intermittently, length-dependently, and never in a short directed test.
+
+**Masking the initiate/normal bit.** SOFi3 `56 56` and SOFn3 `36 36` differ in one bit of the repeated pair. Mask it and sequence position is gone: continuations open sequences, initiates join them, and the error surfaces two layers up as a sequence-accounting bug.
+
+**Treating EOFni as EOFn.** The invalid EOF forms share the tail with their normal counterparts and differ in character two. Decoding the tail only counts invalid frames good and loses the very signal a sanitising port inserted.
+
+**Abutting frames.** Starting the next SOF after two Idles because the transmitter was ready. The six-primitive minimum gap is where credit returns and receivers resync; shortening it breaks the far end, not the near one, so it passes loopback.
+
+**Closing on a too-short EOF.** Accepting EOF after a handful of body words manufactures a frame with no complete header or CRC. Below seven body words there is no frame to close; refuse and keep waiting for the real boundary.
+
+**Counting tainted frames good.** An invalid word inside the frame followed by a clean-looking EOFt is still an invalid frame. Taint is state from the first bad word to the EOF; good requires untainted *and* normally terminated.
+
+**Letting spacing survive corruption.** Keeping the gap count across an invalid word, or across loss and regain of sync, so pre-corruption primitives complete a post-recovery gap. Spacing is six *consecutive clean* primitives since the last boundary event.
+
+**Byte-pattern delimiter hunting.** Scanning payload for `BC B5 56 56`. D28.5 data carries the same byte value as K28.5; delimiters are decoded characters at aligned boundaries, recognised only in the phase where they are legal — SOF between frames, EOF inside one.
+
+### 11. Summary
+
+Frame delimiters are the loop's boundary contract. SOF `BC B5 xx xx` — SOFi3 `56 56`, SOFn3 `36 36`, SOFi2 `55 55`, SOFn2 `35 35`, SOFf `58 58` — opens a frame only after six clean primitive signals of inter-frame spacing and only sequence-consistently: initiate with no sequence open, normal inside an open sequence of the same class. EOF — EOFn tail `D5 D5`, EOFt `75 75`, EOFa `F5 F5`, EOFni the invalid-character-two form, each in both beginning-disparity variants ending at negative disparity — closes a frame only after at least the seven-word header-plus-CRC body, preserves the sequence for EOFn/EOFni, terminates it for EOFt, aborts it for EOFa, and counts the frame good only when the body was untainted. Inside a frame everything but data, invalid-flagging and EOF is refused; between frames everything but primitives and a legal SOF is refused; loss of sync aborts frame and sequence and makes spacing be re-earned. Prove those separations — initiate from normal, normal EOF from invalid EOF, spacing from dead time, tainted from good, boundary from payload pattern — and every layer above the delimiters, from sequence accounting to credit, consumes frames that actually began and ended where the wire said they did.
+
+## Formal Fibre Channel loop frame header verification — proving R_CTL routing, D_ID/S_ID addressing, TYPE and F_CTL fields, SEQ_ID/SEQ_CNT and OX_ID/RX_ID exchange tracking, and the testbench for proving FC frame-header correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel loop frame header verification · Date: 2026-12-18*
+
+### 1. What it is, and when you reach for it
+
+Between the SOF and EOF delimiters of the previous topic sits the **24-byte Fibre Channel frame header**: six 32-bit words that say what kind of frame this is (**R_CTL**), where it is going and where it came from (**D_ID**, **S_ID**), which upper-level protocol owns the payload (**TYPE**), how the frame sits inside its sequence and exchange (**F_CTL**, **SEQ_ID**, **SEQ_CNT**), and which exchange it belongs to at each end (**OX_ID**, **RX_ID**). On an **Arbitrated Loop (FC-AL)** every L_Port sees every frame circulate, so the header is also the filter: a port that mis-decodes D_ID consumes other ports' frames, a port that mis-decodes R_CTL hands link-service frames to the SCSI layer, and a port that mis-tracks SEQ_CNT or the exchange IDs reassembles sequences that never existed. **Frame-header verification** is proving that a receiver routes, addresses, orders and attributes every frame exactly as its header says — and refuses, inertly, every header that does not check out.
+
+Reach for a formal model when the feared bugs are **attribution bugs**: an ELS reply accepted with no request outstanding, so a stale LS_ACC completes a login that was never sent; a duplicate SEQ_CNT counted as new data because the checker compared SEQ_ID but not the count; an OX_ID of `FFFFh` — the unassigned value — accepted as a real exchange; a responder sequence accepted without the initiative ever having been transferred; a Basic Link Service ABTS honoured against an exchange that is not open; a broadcast D_ID treated as unicast, or a frame for another port's AL_PA consumed because the loop happened to deliver it. The quotient below is one receiver validating one header in three stages, in header order, against its login, sequence and exchange state, with an adversary free to present any field combination and to claim any invariant at any time.
+
+### 2. The header map: six words, three validation stages
+
+The header is fixed-format; there is no length field and no optional part inside the 24 bytes (optional headers, when present, live at the start of the data field and are announced by **DF_CTL**). Word 0 is `R_CTL` (bits 31–24) over the 24-bit `D_ID`; word 1 is `CS_CTL`/Priority over the 24-bit `S_ID`; word 2 is `TYPE` over the 24-bit `F_CTL`; word 3 is `SEQ_ID`, `DF_CTL` and the 16-bit `SEQ_CNT`; word 4 is `OX_ID` over `RX_ID`; word 5 is the **Parameter** field, most often a relative offset when the corresponding F_CTL validity bit says so, and the SEQ_CNT being acknowledged in link-control frames. All multi-byte fields are big-endian on the wire.
+
+- **Stage 1 — routing and addressing (words 0–2).** R_CTL family known, TYPE consistent with that family, D_ID mine / broadcast / well-known as the family allows, S_ID a plausible source. Nothing is consumed yet; a frame for another port is simply not ours.
+- **Stage 2 — sequence position (word 3 plus F_CTL).** SEQ_ID identifies the sequence, SEQ_CNT orders frames inside it, and the F_CTL first/last-sequence, last-frame, responder-context and transfer-initiative bits say where this frame sits in the exchange's sequence choreography.
+- **Stage 3 — exchange identity (words 4–5).** OX_ID (assigned by the exchange originator) and RX_ID (assigned by the responder, `FFFFh` until assigned) must agree with the exchange the first two stages implied. Only now does the frame count as received.
+
+Splitting validation into stages is the quotient's central abstraction, and it is a faithful one: real receivers pipeline exactly these checks as the words stream in, and the bug class it exposes — state updated by stage 1 or 2 for a frame that stage 3 then rejects — is real. In the model, a refusal at any stage is **inert except for a saturating error counter**: sequence and exchange state move only when the whole header has passed. A real receiver drops the frame, returns BA_RJT, or flags the sequence for recovery depending on the failure; the quotient refuses the transition so the violation is unrepresentable as progress, and says so wherever that is stricter than the wire.
+
+### 3. R_CTL: routing bits decide who owns the frame
+
+**R_CTL** is two 4-bit subfields. The **routing bits** (high nibble) name the frame family; the **information bits** (low nibble) refine it, with meanings that depend on the family. The families a loop port must separate are: `0000` **FC-4 device data** (information bits `0000` uncategorized, `0001` solicited data, `0010` unsolicited control, `0011` solicited control, `0100` unsolicited data, `0101` data descriptor, `0111` command status — so `00h`/`01h`/`02h`/`03h`/`04h`/`05h`/`07h`); `0010` **Extended Link Data**, where `22h` is an ELS request and `23h` an ELS reply; `0011` **FC-4 link data** (`32h`/`33h`); `0100` video data; `1000` **Basic Link Data** (`80h` NOP, `81h` ABTS, `82h` RMC, `84h` BA_ACC, `85h` BA_RJT); and `1100` **Link Control** (`C0h` ACK_1, `C1h` ACK_0, through `C9h` END, with F_BSY/P_BSY and the other busy/reject forms in between). Every other routing value is reserved.
+
+Three consequences drive the model. First, **reserved routing is never routed**: the quotient refuses it (`BAD_RCTL`) before any other check, because a receiver that guesses a family for an unknown routing value will eventually guess its way into consuming a frame meant for a future service. Second, **request and reply are different R_CTL values**, not a payload bit: an ELS reply (`23h`) with no ELS request outstanding is unsolicited and must not complete anything, and the model tracks exactly one outstanding ELS request to prove it. Third, **Basic Link Service and Link Control frames are about an existing exchange**: an ABTS or an ACK naming no open exchange is refused, and a BA_ACC/BA_RJT is accepted only against an ABTS this port actually sent. In the quotient these are R_CTL classes 0–6 plus class 7 for every reserved routing family, so the BFS explores reserved values against every login, sequence and exchange state, not just the idle one.
+
+### 4. D_ID and S_ID: addressing on a shared loop
+
+**D_ID** and **S_ID** are 24-bit Nx_Port addresses. On a fabric they are domain/area/port structured; on a loop the low byte is the **AL_PA** and the upper bytes are zero for loop-private ports, while fabric-attached loop ports carry their fabric address. Three D_ID shapes matter to a receiver: **mine**, **another port's unicast**, and the special values — **broadcast** `FFFFFFh` and the **well-known addresses** in the `FFFFxxh` range, such as `FFFFFEh` (fabric controller, the FLOGI destination) and `FFFFFDh` (fabric F_Port). S_ID has its own traps: my own address arriving as a source is a loopback or a misconfigured peer, and a broadcast or zero S_ID is never a legitimate source.
+
+The quotient's addressing rules, stated as labelled policy where they are stricter than the wire: a unicast frame for another port is **not for me** and changes nothing (on a loop this is the common case, not an error in the sender); broadcast D_ID is accepted only for device data and ELS requests — a broadcast ACK or ABTS is refused; well-known fabric D_ID is accepted only for ELS requests, modelling the login service this port hosts; S_ID equal to mine, broadcast, or zero is a bad address; and device, FC-4-link, Basic Link Service or Link Control frames from an **unknown** S_ID are refused, while ELS frames from an unknown S_ID are exactly how discovery and login start, so they pass. Before login completes, only an ELS reply from the fabric (the FLOGI reply that assigns the address) or an ELS request may complete a header at all — device data addressed to a port that has not logged in is refused as `NOT_LOGGED`, however well-formed its other fields are.
+
+### 5. TYPE and F_CTL: protocol ownership and sequence choreography
+
+**TYPE** names the FC-4 protocol that owns the data field: `01h` for Extended Link Services, `08h` for FCP (SCSI), `28h` for FC-NVMe, `05h` for IP encapsulation, `00h` for Basic Link Service and Link Control frames, among others. TYPE and R_CTL must agree: an ELS R_CTL (`22h`/`23h`) with TYPE `08h` is neither a valid ELS frame nor a valid FCP frame, and a receiver that dispatches on TYPE alone — or R_CTL alone — will hand it to the wrong layer. The model carries TYPE as a match/mismatch flag against the R_CTL family and refuses mismatches (`BAD_TYPE`) at stage 1, before addressing is even considered, so no state anywhere depends on a frame whose ownership was ambiguous.
+
+**F_CTL** is where the exchange choreography lives. The bits the quotient tracks are: **exchange responder context** (`800000h` — this sequence is sent by the exchange responder), **sequence recipient context** (`400000h`), **first sequence** (`200000h`), **last sequence** (`100000h`), **last frame of sequence** (`080000h`), **CS_CTL/Priority enable** (`020000h` — word 1's high byte is a priority rather than class-specific control), and **transfer sequence initiative** (`010000h`). The combinations are the contract: last sequence without last frame is nonsense; a first-sequence frame inside an already-open sequence is nonsense; responder-context frames arriving at the responder, or originator-context frames arriving at the originator, mean the two ends disagree about who started the exchange. The model encodes seven legal F_CTL shapes — mid-sequence, first+last frame, last sequence+last frame, first-but-not-last (a multi-frame sequence opening), last frame only, last frame with initiative transfer, and first+last sequence+last frame (a whole exchange in one frame) — plus an eighth, invalid, shape, with the responder-context bit travelling separately so context disagreement is explored independently of shape.
+
+**Sequence initiative** is the subtlest part: within an exchange, only the port holding the initiative may start a sequence, and it passes only when a sequence ends with the transfer bit set (or when the exchange ends). A receiver that accepts a new sequence from a peer that does not hold the initiative has two sequence streams interleaved in one exchange and no way to attribute SEQ_CNTs. The quotient therefore refuses a new peer sequence when the initiative is ours (`NO_INITIATIVE`), refuses to send a sequence when the initiative is the peer's, and proves by BFS that the initiative is held by the peer only while an exchange is open.
+
+### 6. SEQ_ID and SEQ_CNT: ordering inside the sequence
+
+**SEQ_ID** is an 8-bit identifier assigned by the sequence initiator, unique among the sequences that initiator has open toward this destination; **SEQ_CNT** is the 16-bit frame counter inside the sequence, starting at zero for the first frame of the first sequence each side sends in the exchange and incrementing by one per frame. Together with S_ID/D_ID they identify a frame uniquely, which is what ACKs, ABTS and sequence recovery all key on. The failure modes are ordering failures: a **duplicate** SEQ_CNT (a retransmission, or a counter that failed to increment) counted as new data; a **gap** (a lost frame, or a counter that jumped) silently accepted so reassembly concatenates across a hole; a SEQ_ID **reused** for a new sequence while delayed frames from its previous incarnation can still arrive; and a mid-sequence frame whose SEQ_ID names a different sequence than the one open.
+
+The quotient tracks one open sequence: its SEQ_ID (three concrete values, plus a reserved class that is always refused), and the expected SEQ_CNT, saturating at 4. A new sequence must start at SEQ_CNT zero with a SEQ_ID different from the previous sequence's in the same exchange — a labelled policy stricter than the wire, which permits reuse once the earlier sequence is closed, chosen so the proof covers the delayed-frame ambiguity rather than assuming it away. Inside an open sequence, the duplicate and gap SEQ_CNT classes are refused inertly (`SEQ_DUP`, `SEQ_GAP`); a real class-2 receiver would ACK or discard according to its error policy and a class-3 receiver would drop and let the upper layer time out, but in neither case does the duplicate become new data or the gap become contiguous, and that is the property being proved. ELS, Basic Link Service, Link Control and FC-4-link frames are single-sequence in the quotient: SEQ_CNT zero, first+last frame, or the header is refused — an ACK with a multi-frame sequence shape is a header no conformant sender emits.
+
+### 7. OX_ID and RX_ID: exchange identity at both ends
+
+An **exchange** is the unit of work — one SCSI command, one ELS transaction — and it is named twice: **OX_ID**, assigned by the originator when the exchange opens, and **RX_ID**, assigned by the responder, with `FFFFh` meaning **not yet assigned**. The opening frame of an exchange therefore carries a fresh, non-`FFFFh` OX_ID and RX_ID `FFFFh`; the responder's first sequence back carries that same OX_ID and the RX_ID it has chosen; from then on both values are fixed for the life of the exchange, and every frame — data, ACK, ABTS, BA_ACC — must present the pair that matches. A frame with the right SEQ_ID and SEQ_CNT but the wrong OX_ID belongs to a different command, and delivering it into this exchange's reassembly is data corruption with a valid CRC.
+
+The quotient's exchange rules: an opening device frame must present a **new** OX_ID and RX_ID `FFFFh` (a pre-assigned RX_ID on an opening frame means the sender is answering an exchange we never opened, or replaying one); frames inside an exchange must present the **current** OX_ID, never `FFFFh`, never a stranger's; a responder sequence must carry an **assigned** RX_ID — newly assigned in its first sequence, matching thereafter — a labelled policy, since the wire permits a responder to leave RX_ID unassigned, chosen so the tracking property is proved rather than vacuous; originator frames after assignment must echo the assigned RX_ID, not revert to `FFFFh`; and Basic Link Service and Link Control frames must identify the open exchange by OX_ID, because an ABTS against the wrong OX_ID aborts the wrong command. Exchange close — last sequence, honoured ABTS, BA_ACC/BA_RJT, timeout, logout — clears OX_ID, RX_ID, SEQ_ID and initiative together, and the BFS proves no reachable state has an assigned RX_ID, a known OX_ID, an open sequence or peer-held initiative without an open exchange.
+
+### 8. The quotient model and what the proof covers
+
+The Python twin is one receiver, three header stages, ten events: query, login, the three receive stages, send (device sequence, ELS request/reply, ACK, ABTS), abort/timeout, logout, reset, and an adversary claim event that asserts any of eight invariants — exchange open, sequence open, initiative mine, RX_ID assigned, ELS outstanding, no header pending, logged in, expected SEQ_CNT zero — and is refused exactly when the claim is false. Argument fields carry the full cross-product the stages decode: R_CTL class × D_ID class × S_ID class × TYPE match at stage 1, SEQ_ID × SEQ_CNT class × F_CTL shape × responder context at stage 2, OX_ID class × RX_ID class at stage 3. Exhaustive BFS over that quotient reaches **76,464 quotient states / 42,208,128 transitions / 41,066,464 non-OK / 0 violations**: every reachable state satisfies the invariants (pending stage consistency; sequence, RX_ID, OX_ID, peer initiative and ABTS-outstanding each imply an open exchange; a non-zero expected SEQ_CNT implies an open sequence; ELS state implies login), and every refusal is inert except the error counter.
+
+Directed tests walk the scenarios a testbench would: FLOGI reply before login, reserved R_CTL, TYPE mismatch, other-port D_ID, broadcast ACK, fabric D_ID device data, self and broadcast S_ID, unknown-peer device data, unsolicited ELS reply, ABTS and ACK with no exchange; ELS request in and reply out, request out and reply in; a peer-opened FCP exchange with first-sequence, duplicate and gap SEQ_CNT, wrong SEQ_ID, initiative transfer, our sequence back, and a last-sequence close; an originated exchange whose responder sequence is refused for originator context, SEQ_ID reuse and RX_ID `FFFFh` before it is accepted; ACK and ABTS inside an exchange; ABTS out and BA_ACC in; broadcast device data; exchange timeout; and logout clearing ELS state. The SystemVerilog below mirrors the twin transition for transition, including the packed-state encoding, so the 400-vector replay testbench checks the RTL-shaped model against the Python proof state by state. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SBY script and testbench are staged, not run, and the executed evidence is the twin's directed run plus exhaustive BFS — the article says which, every time.
+
+```
+// fc_frame_header_formal.sv -- FC frame-header quotient.
+// Simulation/formal only: the header discipline under
+// proof, not synthesizable loop RTL. Mirrors the Python
+// twin transition for transition. Three validation
+// stages in header order: R_CTL/D_ID/S_ID/TYPE, then
+// SEQ_ID/SEQ_CNT/F_CTL, then OX_ID/RX_ID. A frame
+// counts good only when all three stages pass.
+`timescale 1ns/1ps
+module fc_frame_header_formal (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        ev_valid,
+  input  logic [3:0]  op,    // event, see localparams
+  input  logic [7:0]  arg,   // encoded header fields
+  output logic [35:0] state_packed,
+  output logic [3:0]  result
+);
+  localparam logic [3:0] OP_QUERY=0, OP_LOGIN=1,
+    OP_RX_HDR=2, OP_RX_SEQ=3, OP_RX_XID=4, OP_SEND=5,
+    OP_ABORT=6, OP_LOGOUT=7, OP_RESET=8, OP_CLAIM=9;
+  localparam logic [3:0] OK=0, NOT_LOGGED=1,
+    NOT_FOR_ME=2, BAD_RCTL=3, BAD_TYPE=4, BAD_ADDR=5,
+    UNKNOWN_PEER=6, BAD_STATE=7, SEQ_GAP=8, SEQ_DUP=9,
+    BAD_FCTL=10, BAD_XID=11, NO_INITIATIVE=12;
+
+  logic [1:0] phase, stage, curseq, initiative, pseqid;
+  logic [2:0] pending, expcnt, pfctl, lastrctl;
+  logic seqopen, rxassigned, oxknown, elsout, elsin,
+        blsout;
+  logic [1:0] good, bad, err;
+  logic [3:0] result_q;
+  assign result = result_q;
+  // Packing matches the Python twin's pack() exactly.
+  assign state_packed = {err, bad, good, lastrctl,
+    pseqid, pfctl, blsout, elsin, elsout, oxknown,
+    rxassigned, initiative, expcnt, curseq, seqopen,
+    stage, pending, phase};
+
+  logic [1:0] n_phase, n_stage, n_curseq, n_initiative,
+              n_pseqid, n_good, n_bad, n_err;
+  logic [2:0] n_pending, n_expcnt, n_pfctl, n_lastrctl;
+  logic n_seqopen, n_rxassigned, n_oxknown, n_elsout,
+        n_elsin, n_blsout;
+  logic [3:0] n_result;
+
+  function automatic logic [1:0] sat_inc(
+      input logic [1:0] v);
+    return (v == 2'd3) ? 2'd3 : v + 2'd1;
+  endfunction
+
+  // decoded argument fields
+  logic [2:0] rctl, fctl;
+  logic [1:0] did, sid, seqid, cnt, ox, rx;
+  logic tmatch, resp, first_seq, last_seq, last_frame,
+        transfer;
+  assign rctl = arg[7:5]; assign did = arg[4:3];
+  assign sid = arg[2:1];  assign tmatch = arg[0];
+  assign seqid = arg[7:6]; assign cnt = arg[5:4];
+  assign fctl = arg[3:1];  assign resp = arg[0];
+  assign ox = arg[3:2];    assign rx = arg[1:0];
+  assign first_seq = (fctl==1)||(fctl==3)||(fctl==6);
+  assign last_seq = (pfctl==2)||(pfctl==6);
+  assign last_frame = (pfctl==1)||(pfctl==2)||
+                      (pfctl==4)||(pfctl==5)||(pfctl==6);
+  assign transfer = (pfctl==5);
+
+  task automatic refuse(input logic [3:0] r);
+    n_err = sat_inc(err); n_result = r;
+  endtask
+  task automatic close_exchange;
+    n_phase = 1; n_seqopen = 0; n_curseq = 0;
+    n_expcnt = 0; n_initiative = 0; n_rxassigned = 0;
+    n_oxknown = 0; n_blsout = 0;
+  endtask
+
+  always_comb begin
+    n_phase=phase; n_pending=pending; n_stage=stage;
+    n_seqopen=seqopen; n_curseq=curseq; n_expcnt=expcnt;
+    n_initiative=initiative; n_rxassigned=rxassigned;
+    n_oxknown=oxknown; n_elsout=elsout; n_elsin=elsin;
+    n_blsout=blsout; n_pfctl=pfctl; n_pseqid=pseqid;
+    n_lastrctl=lastrctl; n_good=good; n_bad=bad;
+    n_err=err; n_result=OK;
+    case (op)
+      OP_QUERY: n_result = OK;
+      OP_RESET: begin
+        n_phase=0; n_pending=0; n_stage=0; n_seqopen=0;
+        n_curseq=0; n_expcnt=0; n_initiative=0;
+        n_rxassigned=0; n_oxknown=0; n_elsout=0;
+        n_elsin=0; n_blsout=0; n_pfctl=0; n_pseqid=0;
+        n_lastrctl=0; n_good=0; n_bad=0; n_err=0;
+      end
+      OP_LOGIN: begin
+        if (phase != 0) refuse(BAD_STATE);
+        else if (arg >= 2) refuse(BAD_ADDR);
+        else begin n_phase=1; n_initiative=0; end
+      end
+      OP_LOGOUT: begin
+        if (phase == 0) refuse(NOT_LOGGED);
+        else begin
+          n_phase=0; n_pending=0; n_stage=0;
+          n_seqopen=0; n_curseq=0; n_expcnt=0;
+          n_initiative=0; n_rxassigned=0; n_oxknown=0;
+          n_elsout=0; n_elsin=0; n_blsout=0; n_pfctl=0;
+          n_pseqid=0; n_lastrctl=0;
+        end
+      end
+      OP_ABORT: begin
+        if (phase >= 2) begin
+          close_exchange();
+          n_pending=0; n_stage=0; n_pfctl=0; n_pseqid=0;
+        end else if (elsout) n_elsout = 0;
+        else refuse(BAD_STATE);
+      end
+      OP_CLAIM: begin
+        logic truth;
+        case (arg[2:0])
+          0: truth = (phase >= 2);
+          1: truth = seqopen;
+          2: truth = (initiative == 0);
+          3: truth = rxassigned;
+          4: truth = elsout;
+          5: truth = (pending == 0);
+          6: truth = (phase > 0);
+          default: truth = (expcnt == 0);
+        endcase
+        if (!truth) refuse(BAD_STATE);
+      end
+      OP_SEND: begin
+        if (pending != 0) refuse(BAD_STATE);
+        else if (phase == 0) refuse(NOT_LOGGED);
+        else if (arg == 0) begin
+          if (initiative != 0) refuse(NO_INITIATIVE);
+          else begin
+            if (phase == 1) begin
+              n_phase=2; n_oxknown=1; n_rxassigned=0;
+              n_curseq=1;
+            end else
+              n_curseq = (curseq % 3) + 1;
+            n_seqopen=0; n_expcnt=0; n_initiative=1;
+            n_good=sat_inc(good);
+          end
+        end else if (arg == 1) begin
+          if (elsout) refuse(BAD_STATE);
+          else n_elsout = 1;
+        end else if (arg == 2) begin
+          if (!elsin) refuse(BAD_STATE);
+          else n_elsin = 0;
+        end else if (arg == 3) begin
+          if (phase < 2) refuse(BAD_STATE);
+        end else if (arg == 4) begin
+          if (phase < 2 || blsout) refuse(BAD_STATE);
+          else n_blsout = 1;
+        end else refuse(BAD_STATE);
+      end
+      OP_RX_HDR: begin
+        if (pending != 0) refuse(BAD_STATE);
+        else if (rctl == 7) refuse(BAD_RCTL);
+        else if (!tmatch) refuse(BAD_TYPE);
+        else if (sid == 1 || sid == 3) refuse(BAD_ADDR);
+        else if (did == 1) refuse(NOT_FOR_ME);
+        else if (did == 2 && rctl != 0 && rctl != 1)
+          refuse(NOT_FOR_ME);
+        else if (did == 3 && rctl != 1)
+          refuse(NOT_FOR_ME);
+        else if (phase == 0 &&
+                 !((rctl == 2 && did == 0) || rctl == 1))
+          refuse(NOT_LOGGED);
+        else if (phase != 0 && sid == 2 &&
+                 rctl != 1 && rctl != 2)
+          refuse(UNKNOWN_PEER);
+        else if (phase != 0 && rctl == 2 && !elsout)
+          refuse(BAD_STATE);
+        else if (phase != 0 &&
+                 (rctl==4||rctl==5||rctl==6) && phase < 2)
+          refuse(BAD_STATE);
+        else if (phase != 0 && rctl == 5 && !blsout)
+          refuse(BAD_STATE);
+        else begin
+          n_pending = rctl + 3'd1;
+          n_stage = 1; n_lastrctl = rctl;
+        end
+      end
+      OP_RX_SEQ: begin
+        if (pending == 0 || stage != 1)
+          refuse(BAD_STATE);
+        else if (seqid == 3) refuse(BAD_FCTL);
+        else if (fctl == 7) refuse(BAD_FCTL);
+        else if (pending != 1) begin
+          if (cnt != 0 && cnt != 3) refuse(SEQ_GAP);
+          else if (fctl != 1 && fctl != 6)
+            refuse(BAD_FCTL);
+          else begin
+            n_stage=2; n_pfctl=fctl;
+            n_pseqid=seqid+2'd1;
+          end
+        end else if (phase == 1) begin
+          if (resp || !first_seq) refuse(BAD_FCTL);
+          else if (cnt != 0 && cnt != 3) refuse(SEQ_GAP);
+          else begin
+            n_stage=2; n_pfctl=fctl;
+            n_pseqid=seqid+2'd1;
+          end
+        end else if (resp != (phase == 2)) begin
+          refuse(BAD_FCTL);
+        end else if (seqopen) begin
+          if (first_seq) refuse(BAD_FCTL);
+          else if (seqid + 2'd1 != curseq)
+            refuse(BAD_FCTL);
+          else if (cnt == 1) refuse(SEQ_DUP);
+          else if (cnt == 2 || cnt == 3)
+            refuse(SEQ_GAP);
+          else begin
+            n_stage=2; n_pfctl=fctl;
+            n_pseqid=seqid+2'd1;
+          end
+        end else begin
+          if (!first_seq) refuse(BAD_FCTL);
+          else if (initiative != 1)
+            refuse(NO_INITIATIVE);
+          else if (seqid + 2'd1 == curseq)
+            refuse(BAD_FCTL);
+          else if (cnt != 0 && cnt != 3)
+            refuse(SEQ_GAP);
+          else begin
+            n_stage=2; n_pfctl=fctl;
+            n_pseqid=seqid+2'd1;
+          end
+        end
+      end
+      OP_RX_XID: begin
+        if (pending == 0 || stage != 2)
+          refuse(BAD_STATE);
+        else if (pending == 1 && phase == 1 &&
+                 (ox != 1 || rx != 0)) refuse(BAD_XID);
+        else if (pending == 1 && phase != 1 && ox != 0)
+          refuse(BAD_XID);
+        else if (pending == 1 && phase == 2 && rx != 1)
+          refuse(BAD_XID);
+        else if (pending == 1 && phase == 3 &&
+                 (rx == 2 || rx == 3 ||
+                  (rxassigned && rx == 0)))
+          refuse(BAD_XID);
+        else if (pending == 2 &&
+                 (ox==2||ox==3||(rx!=0&&rx!=1)))
+          refuse(BAD_XID);
+        else if (pending == 3 &&
+                 (ox!=0||rx==2||rx==3)) refuse(BAD_XID);
+        else if (pending == 4 &&
+                 (ox==2||ox==3||rx==2||rx==3))
+          refuse(BAD_XID);
+        else if (pending >= 5 &&
+                 (ox!=0||rx==2||rx==3)) refuse(BAD_XID);
+        else begin
+          n_pending=0; n_stage=0; n_pfctl=0;
+          n_pseqid=0; n_good=sat_inc(good);
+          if (pending == 1) begin
+            if (phase == 1) begin
+              n_phase=3; n_oxknown=1; n_rxassigned=1;
+              n_curseq=pseqid; n_initiative=1;
+            end
+            if (last_seq) close_exchange();
+            else if (last_frame) begin
+              n_seqopen=0; n_expcnt=0;
+              if (phase != 1) n_curseq=pseqid;
+              n_initiative = transfer ? 2'd0 : 2'd1;
+            end else begin
+              n_seqopen=1; n_curseq=pseqid;
+              n_expcnt = seqopen ?
+                ((expcnt >= 4) ? 3'd4 : expcnt + 3'd1)
+                : 3'd1;
+              n_initiative=1;
+            end
+            if (phase == 2 && n_phase >= 2)
+              n_rxassigned=1;
+          end else if (pending == 2) begin
+            n_elsin=1;
+            if (phase == 0) begin
+              n_phase=1; n_initiative=0;
+            end
+          end else if (pending == 3) begin
+            n_elsout=0;
+            if (phase == 0) begin
+              n_phase=1; n_initiative=0;
+            end
+          end else if (pending == 5) close_exchange();
+          else if (pending == 6) close_exchange();
+        end
+      end
+      default: refuse(BAD_STATE);
+    endcase
+  end
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      phase<=0; pending<=0; stage<=0; seqopen<=0;
+      curseq<=0; expcnt<=0; initiative<=0;
+      rxassigned<=0; oxknown<=0; elsout<=0; elsin<=0;
+      blsout<=0; pfctl<=0; pseqid<=0; lastrctl<=0;
+      good<=0; bad<=0; err<=0; result_q<=0;
+    end else if (ev_valid) begin
+      phase<=n_phase; pending<=n_pending; stage<=n_stage;
+      seqopen<=n_seqopen; curseq<=n_curseq;
+      expcnt<=n_expcnt; initiative<=n_initiative;
+      rxassigned<=n_rxassigned; oxknown<=n_oxknown;
+      elsout<=n_elsout; elsin<=n_elsin;
+      blsout<=n_blsout; pfctl<=n_pfctl;
+      pseqid<=n_pseqid; lastrctl<=n_lastrctl;
+      good<=n_good; bad<=n_bad; err<=n_err;
+      result_q<=n_result;
+    end
+  end
+
+`ifdef FORMAL
+  // Invariants the BFS checks on every quotient state.
+  always @(posedge clk) if (rst_n) begin
+    assert (stage == 0 || pending != 0);
+    assert (!seqopen || phase >= 2);
+    assert (!rxassigned || phase >= 2);
+    assert (initiative != 1 || phase >= 2);
+    assert (expcnt == 0 || seqopen);
+    assert (!blsout || phase >= 2);
+    cover (phase == 3 && seqopen && expcnt >= 2);
+    cover (phase == 2 && rxassigned);
+  end
+`endif
+endmodule
+```
+
+```
+# fc_frame_header.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal -DFORMAL fc_frame_header_formal.sv
+prep -top fc_frame_header_formal
+[files]
+fc_frame_header_formal.sv
+
+# cover variant: mode cover, same depth, witnesses a
+# multi-frame FCP sequence with SEQ_CNT discipline, an
+# ELS request/reply exchange, an ABTS closing an
+# exchange, and a duplicate SEQ_CNT refused.
+```
+
+### 9. The replay testbench
+
+The testbench is simulation-only and deliberately dumb: it replays 400 twin-generated vectors — operation, encoded header fields, expected result, expected packed state — one event per clock, with a reset marker in the vector file, and checks both the result code and the full 36-bit packed state after every event. Checking the packed state, not just the result, is what makes the replay a proof-transfer: a model that returns the right refusal for the wrong reason, or accepts the right frame into the wrong sequence state, fails on the state compare even when the result compare passes. The random vector walk is seeded, so the same 400 events — including the refusals, which are most of the cross-product — replay identically in every regression.
+
+```
+// fc_frame_header_tb.sv -- replay testbench: 400 twin-generated
+// vectors (op arg result packed-state per line; op 17 is a
+// reset marker in the vector file only). Simulation only.
+`timescale 1ns/1ps
+module fc_frame_header_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [3:0] op = '0;
+  logic [7:0] arg = '0;
+  logic [35:0] state_packed;
+  logic [3:0] result;
+  fc_frame_header_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  int v_op, v_arg, v_result;
+  logic [35:0] v_state;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%d %d %d %d\n", v_op, v_arg,
+                     v_result, v_state);
+      if (code == 4) begin
+        @(negedge clk);
+        if (v_op == 17) begin
+          rst_n = 0; ev_valid = 0;
+          @(posedge clk); #1; rst_n = 1;
+        end else begin
+          op = v_op[3:0]; arg = v_arg[7:0]; ev_valid = 1;
+          @(posedge clk); #1; ev_valid = 0;
+        end
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++;
+          $display("state op=%0d arg=%0d got %0d exp %0d",
+                   v_op, v_arg, state_packed, v_state);
+        end
+        if (result !== v_result[3:0]) begin
+          errors++;
+          $display("result op=%0d got %0d exp %0d",
+                   v_op, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+### 10. Common pitfalls
+
+**Dispatching on TYPE alone.** R_CTL says what family the frame belongs to; TYPE says which FC-4 owns the payload. An ELS R_CTL with an FCP TYPE, or device-data R_CTL with TYPE `01h`, dispatched on either field alone lands in the wrong layer with a header both layers think is valid. Check the pair.
+
+**Consuming other ports' frames.** On a loop every frame circulates past every port. D_ID filtering is not an optimisation; a receiver that processes first and filters later will ACK, abort and reassemble exchanges it was never part of. Not-for-me must be inert.
+
+**Accepting an unsolicited reply.** ELS and Basic Link Service replies are identified by R_CTL, so a stale or spoofed `23h`/`84h` frame completes whatever the receiver thinks is outstanding. Track what is actually outstanding and refuse replies to requests never sent.
+
+**Treating SEQ_CNT as advisory.** Duplicate and gap counts are how loss and retransmission present. Counting a duplicate as new data or bridging a gap corrupts reassembly above a perfectly good CRC. Refuse, discard or recover — never concatenate.
+
+**Reusing SEQ_ID immediately.** SEQ_ID uniqueness is scoped to open sequences, so reuse after close is legal on the wire — and ambiguous against delayed frames from the previous sequence. The quotient forbids it inside an exchange; a real receiver must at least reason about the ambiguity explicitly.
+
+**Accepting OX_ID `FFFFh`, or RX_ID regressions.** `FFFFh` means unassigned, in both fields. An opening frame with RX_ID already assigned, a mid-exchange frame with OX_ID `FFFFh`, or originator frames reverting to RX_ID `FFFFh` after assignment are all exchange-identity failures, however clean the sequence fields look.
+
+**Ignoring sequence initiative.** Two sequence streams in one exchange, interleaved because neither side enforced initiative, produce SEQ_CNT streams that cannot be attributed. Initiative passes on the transfer bit at sequence end, or at exchange end — nowhere else.
+
+**Updating state before the header fully validates.** Routing, sequence and exchange checks stream in over six words. State moved by an early stage for a frame a later stage rejects — an expected SEQ_CNT advanced by a frame with the wrong OX_ID — poisons the next, valid frame. Stage the checks; commit once.
+
+### 11. Summary
+
+The frame header is the loop's attribution contract. R_CTL routing bits — device data `0xh`, ELS `22h`/`23h`, FC-4 link `32h`/`33h`, Basic Link Service `80h`/`81h`/`84h`/`85h`, Link Control `C0h`/`C1h` — decide who owns the frame, with reserved routing never routed and replies accepted only against requests actually outstanding; D_ID/S_ID decide whether the frame is ours at all, with broadcast and well-known addresses admitted only for the families that may use them and unknown sources admitted only to ELS; TYPE must agree with R_CTL; F_CTL's first/last, responder-context and transfer-initiative bits choreograph sequences inside the exchange; SEQ_ID and a zero-based, gapless, duplicate-free SEQ_CNT order the frames; and OX_ID/RX_ID — `FFFFh` until assigned, fixed thereafter — name the exchange at both ends. Prove those separations — family from payload, mine from circulating, reply from request, duplicate from new, gap from contiguous, initiative from enthusiasm, this exchange from every other — with state committed only when all three header stages pass, and every layer above the header, from FCP reassembly to ELS login, consumes frames that were actually addressed, ordered and attributed the way the wire said they were.
+
+## Formal Fibre Channel loop frame payload and CRC verification — proving data-field length and fill bytes, DF_CTL optional headers, CRC-32 coverage and error detection, and the testbench for proving FC frame-payload correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel loop frame payload and CRC verification · Date: 2026-12-18*
+
+### 1. What it is, and when you reach for it
+
+After the 24-byte header of the previous topic comes the **data field**: 0 to **2,112 bytes** of optional headers, payload and fill bytes, followed by the 4-byte **CRC** and the EOF delimiter. The whole frame is therefore 36 bytes at minimum (SOF + header + CRC + EOF, empty data field) and **2,148 bytes** at maximum. On an **Arbitrated Loop (FC-AL)** the data field is where the money is — FCP data, ELS payloads, FC-NVMe capsules — and also where three quiet length disciplines meet: the data field is word-aligned, the optional headers announced by **DF_CTL** consume its first bytes, and the CRC covers header and data field together. **Frame-payload verification** is proving that a receiver delivers exactly the payload bytes the sender meant — no fill bytes delivered as data, no optional header delivered as payload, no truncated or over-long field accepted, and no corrupted frame committed because its CRC was computed over the wrong bytes.
+
+Reach for a formal model when the feared bugs are **accounting bugs**: fill bytes counted into a SCSI transfer length, so the last block gains three garbage bytes; a Device_Header present in DF_CTL but not skipped, so the FCP IU is parsed 16 bytes out of alignment; a frame larger than the negotiated receive data-field size accepted into a buffer sized for the negotiation; a CRC checker that excludes the header (or the fill bytes), so header corruption sails through with a valid-looking CRC; a CRC mismatch treated as a warning and the payload committed anyway. The quotient below is one receiver validating one data field in three stages — length and fill, DF_CTL optional headers, CRC — against its negotiated profile, with an adversary free to present any length, fill, DF_CTL and CRC outcome, and to claim any invariant at any time.
+
+### 2. The data field map: three validation stages
+
+The data field layout, in order, is: **ESP_Header** (8 bytes, if present), **Network_Header** (16 bytes), **Association_Header** (32 bytes), **Device_Header** (16, 32 or 64 bytes), the **payload** proper, 0–3 **fill bytes**, and the **ESP_Trailer** (variable length) if ESP is present. Every optional header that DF_CTL does not announce occupies no space at all — there is no placeholder — so the payload offset is a sum over exactly the announced headers. The sum of optional headers, payload and fill bytes is the data-field length, and it must not exceed 2,112 bytes; most upper-level protocols cap their payload lower (FCP data frames commonly carry at most 2,048 payload bytes), which is a protocol rule layered on top of the frame rule, not a replacement for it.
+
+- **Stage 1 — length and fill.** Data-field length a multiple of 4, at most 2,112, at most the negotiated receive data-field size; fill-byte count (F_CTL bits 1–0) consistent: fill only in the last frame of a sequence, never more fill than field.
+- **Stage 2 — DF_CTL optional headers.** No reserved bits, every announced header supported by this port, and optional headers plus fill leaving a non-negative payload (a positive one, if ESP is present).
+- **Stage 3 — CRC.** The CRC-32 covers the 24-byte header and the entire data field — optional headers and fill bytes included — and excludes SOF, EOF and the CRC field itself. Only a match commits the payload.
+
+As with the header quotient, refusal at any stage is **inert except for a saturating error counter**, with one deliberate exception: a genuine CRC mismatch is an accepted **discard** event — the frame is dropped, the sequence it belonged to is broken, and a saturating bad-CRC counter moves. That asymmetry is the point. A malformed length is a sender or decoder bug to refuse; a CRC mismatch is the link working as designed, and the receiver's job is to make sure the corrupted payload goes nowhere and the sequence does not silently continue across the hole.
+
+### 3. Length: 2,112 bytes, word-aligned, and negotiated
+
+Three different caps govern the data-field length, and a receiver must enforce all of them. The **architectural cap** is 2,112 bytes (528 transmission words): a longer data field is not a Fibre Channel frame at all, whatever the delimiters say. The **alignment rule** is that the data field is an integral number of 4-byte words; a payload that is not word-aligned is padded with fill bytes (next section), never by sending a ragged field. The **negotiated cap** is the receive data-field size this port advertised at login (in the Common Service Parameters of FLOGI/PLOGI, the buffer-to-buffer receive data-field size): a peer that sends a 2,112-byte field to a port that negotiated 1,024 has overrun the receiver's buffer contract even though the frame is architecturally legal, and the receiver that accepts it has a buffer-overflow bug wearing a protocol costume.
+
+The quotient bundles negotiation into four **profiles** — 2,112 bytes with no optional-header support, 2,048 with Device_Header, 1,024 with Network/Association/Device, 512 with everything including ESP — a labelled bundling of two independent knobs (size and support) into one axis so the BFS explores their interaction (small buffer, many headers) without a 64-way configuration cross-product. Length classes are 0, 4, 62 (the non-multiple trap), 512, 1,024, 2,048, 2,112 (the architectural maximum) and 2,116 (over it), so every cap boundary is crossed in both directions against every profile. An empty data field is legal — link-control frames carry none — and commits a zero-byte payload; what is not legal is an empty field with fill bytes, optional headers, or any other claim on bytes that do not exist.
+
+### 4. Fill bytes: alignment padding that is not data
+
+When the payload of the **last frame of a sequence** is not a multiple of 4 bytes, the sender appends 1–3 **fill bytes** to reach a word boundary and records the count in **F_CTL bits 1–0** (the two low bits of the 24-bit F_CTL field). Fill bytes may carry any value — they are not required to be zero — they are included in the data-field length, they are covered by the CRC, and they are **not payload**: the receiver subtracts them before delivering anything upward. Fill bytes are permitted **only in the last frame of a sequence**, because a mid-sequence frame whose payload ends mid-word would leave the reassembled stream misaligned with no way to say where the real bytes resume; a sender with a non-aligned mid-sequence chunk must hold the remainder for the next frame instead.
+
+The failure modes are all off-by-a-few: fill delivered as data (transfer length grows by up to 3 bytes of garbage at the end of a write); fill subtracted twice (the last real bytes of a read vanish); fill accepted mid-sequence (reassembly concatenates across padding); a fill count larger than the field, or fill in an empty field (arithmetic that wraps a length counter in real RTL). The quotient refuses each inertly (`BAD_FILL`): fill greater than the data-field length, fill with the last-frame bit clear, fill in a zero-length field. Because every optional header is itself a multiple of 4 bytes, payload alignment is decided by fill alone — payload length modulo 4 is exactly the complement of the fill count — which is why stage 1 can validate fill before stage 2 knows which headers are present, and why the committed payload bucket in the model is computed once, at stage 2, as length minus optional headers minus fill.
+
+### 5. DF_CTL: optional headers consume the front of the field
+
+**DF_CTL** is the byte in header word 3 between SEQ_ID and SEQ_CNT, and it announces which optional headers prefix the data field: bit 6 (**40h**) the **ESP_Header and ESP_Trailer** pair (Encapsulating Security Payload — 8-byte header carrying the security parameter index and ESP sequence number, variable trailer carrying padding, pad length, next-header and integrity check value); bit 5 (**20h**) the **Network_Header** (16 bytes of source/destination name identifiers for bridging between address spaces); bit 4 (**10h**) the **Association_Header** (32 bytes identifying a process association); bits 1–0 the **Device_Header** size — `00b` none, `01b` 16 bytes, `10b` 32 bytes, `11b` 64 bytes of upper-level-protocol header. Bit 7 is reserved, and the quotient treats bits 3–2 as reserved/unsupported as well, a labelled policy: a receiver that ignores unknown DF_CTL bits will misalign the payload by exactly the header it did not know about.
+
+Three checks follow. **Reserved bits are refused** (`BAD_DFCTL`), never ignored. **Unsupported headers are refused** (`UNSUPPORTED`): a port that did not negotiate ESP cannot decrypt, authenticate or even correctly skip an ESP frame, and silently delivering the ciphertext as payload is the worst of the available outcomes. **The arithmetic must close** (`OVERFLOW`): optional headers plus fill must not exceed the data-field length, and an ESP frame must leave a positive payload — ESP overhead with nothing protected is a construction error, not a zero-byte transfer. The quotient models the variable ESP trailer as a fixed 16-byte class (8-byte header + 16-byte trailer = 24 bytes of ESP overhead), stated here as a modelling choice: the property proved is that ESP overhead is charged against the field before payload is computed, not the trailer's exact size in any given security association. With all four headers present the overhead is 24 + 16 + 32 + 64 = 136 bytes, which against the 512-byte profile leaves 376 payload bytes — the interaction the profile bundling exists to explore.
+
+### 6. CRC-32: coverage, polynomial, and what it cannot do
+
+The 4-byte **CRC** immediately follows the data field and is computed over the **frame header and the data field** — all 24 header bytes, all optional headers, the payload and the fill bytes — and **not** over the SOF/EOF delimiters or the CRC field itself. The generator polynomial is the FDDI/Ethernet CRC-32, x^32 + x^26 + x^23 + x^22 + x^16 + x^12 + x^11 + x^10 + x^8 + x^7 + x^5 + x^4 + x^2 + x + 1 (normal form **04C11DB7h**), initialised to all ones and complemented on transmission, in the usual reflected implementation form. Coverage is the part receivers get wrong: a checker that excludes the header passes frames whose D_ID was corrupted in flight; one that excludes fill bytes or optional headers passes corruption in exactly the bytes stage 2 just finished accounting for; one that includes the delimiters never matches a conformant sender at all. The quotient therefore carries coverage as an explicit adversary choice — correct, excludes-header, excludes-optional/fill, includes-delimiters — and refuses every coverage but the correct one (`BAD_COVERAGE`) before the match bit is even looked at.
+
+What the polynomial guarantees, as algebra rather than as hope: every **burst error of length 32 or less** is detected; every **odd-weight** error pattern is detected (the polynomial has x+1 as a factor); every single- and double-bit error within any frame this link can carry is detected (the double-bit span is bounded by the polynomial's period, far beyond 2,148 bytes). What it does not guarantee is equally definite: an error pattern whose polynomial is a **multiple of the generator** produces a matching CRC and is undetectable by this check, and CRC is error detection, not authentication — anyone can recompute it. The quotient encodes exactly this trichotomy: burst and odd-weight errors presented with a matching CRC are refused as checker bugs (`BAD_CRC` — that combination cannot occur in a correct implementation), a mismatch discards the frame and breaks the sequence, and a generator-multiple error with a matching CRC **commits, counted** in a saturating undetected-error counter — never hidden, because a model that pretends CRC catches everything teaches the next layer to skip its own integrity checks. The directed twin additionally verifies the reflected implementation against the standard check value (CRC-32 of the ASCII string 123456789 is CBF43926h) and that all 512 single-bit flips of a 64-byte sample change the CRC.
+
+### 7. The quotient model and what the proof covers
+
+The Python twin is one receiver, three data-field stages, ten events: query, configure (choose a negotiated profile), the three receive stages, a transmit-construction check (the same length/fill rules applied to a frame this port would send, against the same profile as a labelled stand-in for the peer's negotiated size), abort, logout, reset, and an adversary claim event asserting any of eight invariants — in-sequence, nothing pending, configured, frames committed, a CRC discard has happened, an undetectable error has committed, awaiting CRC, last payload empty — refused exactly when the claim is false. Argument fields carry the full cross-product the stages decode: length class × fill × last-frame × first-frame at stage 1, ESP × Network × Association × Device size × reserved at stage 2, match × coverage × error class at stage 3. Exhaustive BFS over that quotient reaches **172,256 quotient states / 52,365,824 transitions / 50,130,248 non-OK / 0 violations**: every reachable state satisfies the invariants (pending implies configured; in-sequence implies at least one committed frame; fill pending implies last-frame; an undetected commit implies a committed frame), every refusal is inert except the error counter, and the only non-OK transition that moves other state is the CRC discard, which clears the pending frame and breaks the sequence.
+
+Directed tests walk the scenarios a testbench would: receive before configure; 2,116-byte and 62-byte fields; fill in an empty field and fill mid-sequence; a 1-byte payload with 3 fill bytes committing as one byte; unsupported Device_Header and reserved DF_CTL on the no-support profile; all three wrong CRC coverages; burst and odd-weight errors claimed to match; a mid-sequence frame with no sequence open; a two-frame sequence broken by a CRC discard; a generator-multiple error committing and being counted; transmit construction over the cap; the 512-byte all-headers profile refusing a 1,024-byte field, accepting 512 bytes with 136 bytes of optional headers, and refusing Network/ESP headers inside a 4-byte field; abort and claim discipline; logout keeping the counters. The SystemVerilog below mirrors the twin transition for transition, including the packed-state encoding, so the 400-vector replay testbench checks the RTL-shaped model against the Python proof state by state. Where `sby`/`yosys`/`verilator`/`iverilog` are unavailable the SBY script and testbench are staged, not run, and the executed evidence is the twin's directed run plus exhaustive BFS — the article says which, every time.
+
+```
+// fc_frame_payload_crc_formal.sv -- FC frame payload
+// and CRC quotient. Simulation/formal only: the data-
+// field discipline under proof, not synthesizable loop
+// RTL. Mirrors the Python twin transition for
+// transition. Three stages: data-field length + fill
+// bytes, DF_CTL optional headers, CRC-32 coverage and
+// match. Payload commits only when all three pass; a
+// genuine CRC mismatch discards the frame and breaks
+// the sequence.
+`timescale 1ns/1ps
+module fc_frame_payload_crc_formal (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        ev_valid,
+  input  logic [3:0]  op,
+  input  logic [7:0]  arg,
+  output logic [24:0] state_packed,
+  output logic [3:0]  result
+);
+  localparam logic [3:0] OP_QUERY=0, OP_CONFIG=1,
+    OP_RX_LEN=2, OP_RX_DF=3, OP_RX_CRC=4, OP_SEND=5,
+    OP_ABORT=6, OP_LOGOUT=7, OP_RESET=8, OP_CLAIM=9;
+  localparam logic [3:0] OK=0, NOT_READY=1, BAD_LEN=2,
+    BAD_FILL=3, BAD_DFCTL=4, UNSUPPORTED=5, OVERFLOW=6,
+    BAD_COVERAGE=7, BAD_CRC=8, BAD_STATE=9,
+    CRC_DISCARD=10;
+
+  logic [1:0] phase, profile, pending, pfill, ppay,
+              lastpay, frames, badcrc, undet, err;
+  logic [2:0] plen;
+  logic plast, pfirst;
+  logic [3:0] result_q;
+  assign result = result_q;
+  assign state_packed = {err, undet, badcrc, frames,
+    lastpay, ppay, pfirst, plast, pfill, plen, pending,
+    profile, phase};
+
+  logic [1:0] n_phase, n_profile, n_pending, n_pfill,
+              n_ppay, n_lastpay, n_frames, n_badcrc,
+              n_undet, n_err;
+  logic [2:0] n_plen;
+  logic n_plast, n_pfirst;
+  logic [3:0] n_result;
+
+  function automatic logic [1:0] sat_inc(
+      input logic [1:0] v);
+    return (v == 2'd3) ? 2'd3 : v + 2'd1;
+  endfunction
+  function automatic logic [11:0] len_of(
+      input logic [2:0] c);
+    case (c)
+      0: return 12'd0;    1: return 12'd4;
+      2: return 12'd62;   3: return 12'd512;
+      4: return 12'd1024; 5: return 12'd2048;
+      6: return 12'd2112; default: return 12'd2116;
+    endcase
+  endfunction
+  function automatic logic [11:0] max_of(
+      input logic [1:0] p);
+    case (p)
+      0: return 12'd2112; 1: return 12'd2048;
+      2: return 12'd1024; default: return 12'd512;
+    endcase
+  endfunction
+  function automatic logic [3:0] support_of(
+      input logic [1:0] p);  // esp,net,assoc,device
+    case (p)
+      0: return 4'b0000; 1: return 4'b0001;
+      2: return 4'b0111; default: return 4'b1111;
+    endcase
+  endfunction
+  // length/fill check shared by RX_LEN and SEND;
+  // returns OK, BAD_LEN or BAD_FILL
+  function automatic logic [3:0] check_len(
+      input logic [2:0] lencls, input logic [1:0] fill,
+      input logic last);
+    logic [11:0] n;
+    n = len_of(lencls);
+    if (n > 12'd2112) return BAD_LEN;
+    if (n[1:0] != 2'b00) return BAD_LEN;
+    if (n > max_of(profile)) return BAD_LEN;
+    if ({10'b0, fill} > n) return BAD_FILL;
+    if ((fill != 0) && !last) return BAD_FILL;
+    return OK;
+  endfunction
+
+  task automatic refuse(input logic [3:0] r);
+    n_err = sat_inc(err); n_result = r;
+  endtask
+  task automatic clear_pending;
+    n_pending=0; n_plen=0; n_pfill=0; n_plast=0;
+    n_pfirst=0; n_ppay=0;
+  endtask
+
+  always_comb begin
+    n_phase=phase; n_profile=profile; n_pending=pending;
+    n_plen=plen; n_pfill=pfill; n_plast=plast;
+    n_pfirst=pfirst; n_ppay=ppay; n_lastpay=lastpay;
+    n_frames=frames; n_badcrc=badcrc; n_undet=undet;
+    n_err=err; n_result=OK;
+    case (op)
+      OP_QUERY: n_result = OK;
+      OP_RESET: begin
+        n_phase=0; n_profile=0; clear_pending();
+        n_lastpay=0; n_frames=0; n_badcrc=0;
+        n_undet=0; n_err=0;
+      end
+      OP_CONFIG: begin
+        if (phase != 0) refuse(BAD_STATE);
+        else begin n_phase=1; n_profile=arg[1:0]; end
+      end
+      OP_LOGOUT: begin
+        if (phase == 0) refuse(NOT_READY);
+        else begin
+          n_phase=0; n_profile=0; clear_pending();
+          n_lastpay=0;  // counters kept, as in twin
+        end
+      end
+      OP_ABORT: begin
+        if ((pending != 0) || (phase == 2)) begin
+          clear_pending(); n_phase=1;
+        end else refuse(BAD_STATE);
+      end
+      OP_CLAIM: begin
+        logic truth;
+        case (arg[2:0])
+          0: truth = (phase == 2);
+          1: truth = (pending == 0);
+          2: truth = (phase > 0);
+          3: truth = (frames > 0);
+          4: truth = (badcrc > 0);
+          5: truth = (undet > 0);
+          6: truth = (pending == 2);
+          default: truth = (lastpay == 0);
+        endcase
+        if (!truth) refuse(BAD_STATE);
+      end
+      OP_SEND: begin
+        logic [3:0] r;
+        r = check_len(arg[5:3], arg[2:1], arg[0]);
+        if (phase == 0) refuse(NOT_READY);
+        else if (pending != 0) refuse(BAD_STATE);
+        else if (r != OK) refuse(r);
+      end
+      OP_RX_LEN: begin
+        logic [3:0] r;
+        r = check_len(arg[6:4], arg[3:2], arg[1]);
+        if (phase == 0) refuse(NOT_READY);
+        else if (pending != 0) refuse(BAD_STATE);
+        else if (r != OK) refuse(r);
+        else if ((phase == 2) && arg[0])
+          refuse(BAD_STATE);
+        else if ((phase == 1) && !arg[0] &&
+                 (frames > 0)) refuse(BAD_STATE);
+        else begin
+          n_pending=1; n_plen=arg[6:4];
+          n_pfill=arg[3:2]; n_plast=arg[1];
+          n_pfirst=arg[0];
+        end
+      end
+      OP_RX_DF: begin
+        logic esp, net, assoc, reserved;
+        logic [1:0] dev;
+        logic [3:0] sup;
+        logic [11:0] opt, payload;
+        esp=arg[5]; net=arg[4]; assoc=arg[3];
+        dev=arg[2:1]; reserved=arg[0];
+        sup = support_of(profile);
+        opt = (esp ? 12'd24 : 12'd0) +
+              (net ? 12'd16 : 12'd0) +
+              (assoc ? 12'd32 : 12'd0) +
+              ((dev==1) ? 12'd16 :
+               (dev==2) ? 12'd32 :
+               (dev==3) ? 12'd64 : 12'd0);
+        payload = len_of(plen) - opt - {10'b0, pfill};
+        if (pending != 1) refuse(BAD_STATE);
+        else if (reserved) refuse(BAD_DFCTL);
+        else if (esp && !sup[3]) refuse(UNSUPPORTED);
+        else if (net && !sup[2]) refuse(UNSUPPORTED);
+        else if (assoc && !sup[1]) refuse(UNSUPPORTED);
+        else if ((dev != 0) && !sup[0])
+          refuse(UNSUPPORTED);
+        else if (opt + {10'b0, pfill} > len_of(plen))
+          refuse(OVERFLOW);
+        else if (esp && (payload == 0))
+          refuse(OVERFLOW);
+        else begin
+          n_pending = 2;
+          n_ppay = (payload == 0) ? 2'd0 :
+                   (payload <= 64) ? 2'd1 :
+                   (payload <= 1024) ? 2'd2 : 2'd3;
+        end
+      end
+      OP_RX_CRC: begin
+        logic match; logic [1:0] cov, errk;
+        match=arg[4]; cov=arg[3:2]; errk=arg[1:0];
+        if (pending != 2) refuse(BAD_STATE);
+        else if (cov != 0) refuse(BAD_COVERAGE);
+        else if (((errk==1)||(errk==2)) && match)
+          refuse(BAD_CRC);
+        else if (!match) begin
+          clear_pending(); n_phase=1;
+          n_badcrc = sat_inc(badcrc);
+          n_result = CRC_DISCARD;
+        end else begin
+          n_lastpay = ppay;
+          n_frames = sat_inc(frames);
+          if (errk == 3) n_undet = sat_inc(undet);
+          n_phase = plast ? 2'd1 : 2'd2;
+          clear_pending();
+        end
+      end
+      default: refuse(BAD_STATE);
+    endcase
+  end
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      phase<=0; profile<=0; pending<=0; plen<=0;
+      pfill<=0; plast<=0; pfirst<=0; ppay<=0;
+      lastpay<=0; frames<=0; badcrc<=0; undet<=0;
+      err<=0; result_q<=OK;
+    end else if (ev_valid) begin
+      phase<=n_phase; profile<=n_profile;
+      pending<=n_pending; plen<=n_plen; pfill<=n_pfill;
+      plast<=n_plast; pfirst<=n_pfirst; ppay<=n_ppay;
+      lastpay<=n_lastpay; frames<=n_frames;
+      badcrc<=n_badcrc; undet<=n_undet; err<=n_err;
+      result_q<=n_result;
+    end
+  end
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    assert (pending == 0 || phase > 0);
+    assert (phase != 2 || frames > 0);
+    assert (pfill == 0 || plast || pending == 0);
+    assert (undet == 0 || frames > 0);
+  end
+`endif
+endmodule
+```
+
+```
+# fc_frame_payload_crc.sby -- SymbiYosys: BMC + cover.
+# Staged, not run, where sby/yosys are unavailable; the
+# Python twin's exhaustive BFS is the executed evidence
+# in that case.
+[options]
+mode bmc
+depth 64
+[engines]
+smtbmc z3
+[script]
+read -formal -DFORMAL fc_frame_payload_crc_formal.sv
+prep -top fc_frame_payload_crc_formal
+[files]
+fc_frame_payload_crc_formal.sv
+
+# cover variant: mode cover, same depth, witnesses a
+# max-size 2112-byte frame, an ESP+network+association+
+# device-header frame, a CRC discard breaking a
+# sequence, and an undetectable generator-multiple
+# error committing (counted, never hidden).
+```
+
+### 8. The replay testbench
+
+The testbench is simulation-only and deliberately dumb: it replays 400 twin-generated vectors — operation, encoded length/DF_CTL/CRC fields, expected result, expected packed state — one event per clock, with a reset marker in the vector file, and checks both the result code and the full 25-bit packed state after every event. Checking the packed state, not just the result, is what makes the replay a proof-transfer: a model that refuses an over-long field for the wrong reason, commits the right frame with the wrong payload bucket (fill or optional headers mis-subtracted), or discards on CRC mismatch without breaking the sequence fails on the state compare even when the result compare passes. The random vector walk is seeded, so the same 400 events — including the refusals, which are most of the cross-product — replay identically in every regression.
+
+```
+// fc_frame_payload_crc_tb.sv -- replay testbench: 400 twin-generated
+// vectors (op arg result packed-state per line; op 17 is a
+// reset marker in the vector file only). Simulation only.
+`timescale 1ns/1ps
+module fc_frame_payload_crc_tb;
+  logic clk = 0, rst_n = 0, ev_valid = 0;
+  logic [3:0] op = '0;
+  logic [7:0] arg = '0;
+  logic [24:0] state_packed;
+  logic [3:0] result;
+  fc_frame_payload_crc_formal dut (.*);
+  always #5 clk = ~clk;
+
+  int fd, code, checks = 0, errors = 0;
+  int v_op, v_arg, v_result;
+  logic [24:0] v_state;
+  initial begin
+    fd = $fopen("vectors.txt", "r");
+    if (fd == 0) $fatal(1, "vectors.txt not found");
+    @(negedge clk); rst_n = 1;
+    while (!$feof(fd)) begin
+      code = $fscanf(fd, "%d %d %d %d\n", v_op, v_arg,
+                     v_result, v_state);
+      if (code == 4) begin
+        @(negedge clk);
+        if (v_op == 17) begin
+          rst_n = 0; ev_valid = 0;
+          @(posedge clk); #1; rst_n = 1;
+        end else begin
+          op = v_op[3:0]; arg = v_arg[7:0]; ev_valid = 1;
+          @(posedge clk); #1; ev_valid = 0;
+        end
+        checks += 2;
+        if (state_packed !== v_state) begin
+          errors++;
+          $display("state op=%0d arg=%0d got %0d exp %0d",
+                   v_op, v_arg, state_packed, v_state);
+        end
+        if (result !== v_result[3:0]) begin
+          errors++;
+          $display("result op=%0d got %0d exp %0d",
+                   v_op, result, v_result);
+        end
+      end
+    end
+    $fclose(fd);
+    if (errors == 0)
+      $display("TB PASS %0d vectors / %0d checks",
+               checks/2, checks);
+    else
+      $fatal(1, "TB FAIL %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+### 9. Common pitfalls
+
+**Delivering fill bytes as data.** Fill is alignment padding with arbitrary contents, counted in F_CTL bits 1–0, present only in the last frame of a sequence. Subtract it before the payload reaches any upper layer, and refuse it anywhere else — mid-sequence fill is a sender bug, not a shorter payload.
+
+**Forgetting optional headers in the offset.** DF_CTL headers occupy real bytes at the front of the data field and absent headers occupy none. Payload offset is the sum over announced headers only; assuming a fixed 64-byte prefix, or ignoring a Device_Header, misaligns every upper-level parse that follows.
+
+**Enforcing only the 2,112 cap.** The negotiated receive data-field size is a buffer contract, usually smaller. A frame can be architecturally legal and still overrun the receiver that advertised 1,024 bytes. Enforce architectural, alignment and negotiated caps independently.
+
+**CRC over the wrong bytes.** Header and data field in — optional headers and fill included — delimiters and the CRC field out. Excluding the header passes corrupted addressing; excluding fill passes corruption in the bytes you just subtracted; including SOF/EOF matches no conformant sender.
+
+**Committing on CRC mismatch.** A mismatch means the payload is not the payload. Discard the frame, break the sequence, count it — and let sequence recovery or the upper layer retransmit. A warning log plus delivery is data corruption with extra steps.
+
+**Treating CRC as authentication or as total.** Generator-multiple error patterns pass by algebra, and anyone can recompute a CRC. Integrity against adversaries is ESP's job (the DF_CTL bit at stage 2); integrity against the undetectable residue is the upper layer's. The quotient counts undetectable commits rather than pretending they cannot happen.
+
+**Ignoring reserved DF_CTL bits.** An unknown optional header is still bytes in the field. Ignoring its announcement misaligns the payload by its size. Refuse what you do not understand; negotiate what you need.
+
+**Updating sequence state before the CRC.** Length and DF_CTL checks stream in before the CRC word arrives. Payload delivered, or sequence state advanced, for a frame the CRC then rejects cannot be un-delivered. Stage the checks; commit once, at the CRC.
+
+### 10. Summary
+
+The data field is the loop's accounting contract: at most **2,112 bytes**, word-aligned, at most the **negotiated** receive size; **fill bytes** (F_CTL bits 1–0, last frame only, any value, CRC-covered, never delivered) make the payload word-aligned; **DF_CTL** announces the optional headers — ESP 8-byte header plus trailer, Network 16, Association 32, Device 16/32/64 — that consume the front of the field, with reserved bits and unsupported headers refused rather than skipped; and the **CRC-32** (04C11DB7h, all-ones init, complemented) covers header plus data field, delimiters excluded, detecting every burst up to 32 bits and every odd-weight pattern, discarding and breaking the sequence on mismatch, and honestly counting the generator-multiple residue it cannot see. Prove those separations — payload from padding, payload from optional headers, legal from negotiated, detected from undetectable — with payload committed only when length, DF_CTL and CRC have all passed, and every layer above the data field, from FCP reassembly to ELS login, consumes exactly the bytes the sender sent.

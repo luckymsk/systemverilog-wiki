@@ -20,4 +20,4 @@ The wiki grows continuously: one new training-grade topic at a time (async
 FIFO/CDC, advanced SVA, UVM virtual sequences and RAL, cocotb BFMs, DPI-C, AXI,
 formal basics, debugging, and more). This repo is a snapshot — refreshed daily.
 
-Snapshot: Dec 17, 2026 — 682 articles (654 topics added since the Nov 21, 2026 launch edition).
+Snapshot: Dec 18, 2026 — 706 articles (678 topics added since the Nov 21, 2026 launch edition).
