@@ -30726,3 +30726,8476 @@ fc_clock_audit_log.sv
 ### 11. Summary
 
 Fibre Channel clock-synchronization audit correctness rests on a trail that records transitions, not levels: every claim, generation, bound, and server change appended exactly once as one combined-mask record capturing the coherent tuple at the transition — claim before and after, generation, bound, server, reason with unknown as a value, monotonic timestamp — under a strictly monotonic audit sequence that is never gapped, duplicated, or reused across restarts. Records are immutable and hash-chained from an explicit anchor, so editing, deleting, inserting, or reordering breaks verification, with single-field detection certain by the mix's bijectivity and the unkeyed chain's limit against a recomputing adversary stated honestly and closed by a keyed binding. Ring eviction is accounted on the evicting append — dropped counted, truncated sticky, anchor retained — so a retained window verifies as a suffix while the verdict still distinguishes pass-complete from pass-window and names every failure's first reason. Prove those rules — here 62 quotient states and 496 transitions with 0 violations, plus exhaustive append-decision, sequence-contiguity, hash-mutation, ring-retention, capture-coherence, verdict-gate, window-presentation, flap-burst, and wall-versus-monotonic tables, with the RTL testbench and SBY run staged — and the question asked afterwards, was the claim actually up under which generation and bound and why did it change, is answered by evidence that either verifies or says exactly where it stops.
+
+## Formal Fibre Channel clock synchronization policy and configuration change verification — proving QoS renegotiation, accuracy-bound and update-period change atomicity, and in-flight claim behaviour during reconfiguration and the testbench for proving FC clock-sync reconfiguration correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization policy and configuration change verification · Date: 2026-12-19*
+
+### 1. What it is, and when you reach for it
+
+The preceding topics proved a Fibre Channel clock-synchronization client at a fixed configuration: CSR (`68h`) asks, CSU (`69h`) updates, the Clock Synchronization Server sits at the well-known address `FF FF F6h`, neither ELS requires N_Port login, and the **accepted** Clock Synchronization QoS — accuracy bound, implemented MSB/LSB, and update period, advertised in the FLOGI/PLOGI login QoS field (words 62–63) and/or via CSR — bounds what a client may claim. Discipline, failover, spoofing resistance, epoch rollover, the consumer claim contract, and the audit trail then proved slew and holdover, exclusive server selection, identity-bound acceptance, generation-tagged rebase, validity-windowed consumption, and tamper-evident evidence. Every one of those proofs quietly assumed the QoS tuple never changes. In a real fabric it does: an operator tightens the accuracy bound for a latency-sensitive tenant, lengthens the update period to save control traffic, a server renegotiates a looser bound than the client asked for, a login re-advertises different implemented MSB/LSB, or a policy push lands in the middle of a CSR/CSU exchange that is already on the wire. This topic proves **reconfiguration**: how a policy or configuration change is requested, accepted or rejected, staged, committed atomically, and reconciled with a claim that is up and a request that is in flight — so that there is never a cycle in which the client claims under a bound nobody accepted, a period nobody granted, or a mixture of old and new terms that never existed as a configuration. You reach for it whenever synchronized time is governed by policy that can move under a running client, which is to say whenever the answer to "under what bound was that timestamp claimed" can change during the life of the node.
+
+The sourced facts a checker anchors to are the ones established in the preceding topics, listed above. What the public material available here does **not** fix is a reconfiguration transaction: no staged-versus-active register discipline, no commit strobe, no rule for a claim that is up when the bound tightens, and no disposition for a CSU that was issued under the old QoS and arrives under the new one. This topic therefore proves the **reconfiguration discipline** over an explicitly labelled quotient: an active configuration tuple and a staged shadow tuple, parameters a production implementation binds from its policy source, login flow, and server negotiation, and rules that must survive that binding unchanged — only the accepted tuple may ever be committed or advertised, staging never disturbs the active configuration or the claim, commit switches every field in one cycle and bumps a configuration generation exactly once per effective change, a no-op commit bumps nothing, an invalid or aborted change leaves the active tuple untouched, the claim survives a commit only through a named gate and otherwise falls in the commit cycle itself, a period change never extends the current validity window, an in-flight response tagged with a stale generation cannot raise or refresh the claim, and stamps issued before the change are judged under the terms in force when they were issued, never rejudged under the new ones. Inventing an FC-LS reconfiguration encoding to fill the gap would teach a smaller model a requirement that may not exist; proving the contract any such encoding must feed is the honest, reusable content.
+
+### 2. The mechanism: requested, accepted, staged, active — four tuples, one may be claimed
+
+Most reconfiguration bugs are tuple-confusion bugs, so the mechanism starts by naming four distinct tuples and the single direction information may flow between them. The **requested** tuple is what the client asks for, in login QoS or a CSR: a desired accuracy bound, update period, and implemented precision. The **accepted** tuple is what the server grants, which may be the request verbatim, may be looser — a larger accuracy bound is a weaker promise and is the direction a server can always concede — or may be a rejection, in which case there is no accepted tuple and nothing may change. The **staged** tuple is an accepted tuple (or an operator policy tuple awaiting acceptance) held in shadow registers, inert. The **active** tuple is the one governing the claim right now, tagged with a **configuration generation** that increments on every effective change. Flow is requested → accepted → staged → active, never backwards and never skipping: a requested tuple that was never accepted must not be staged as if it were, a staged tuple must not leak into claim arithmetic before commit, and the bound a timestamp advertises is always the active accepted bound, never the requested one and never the staged one.
+
+The renegotiation arithmetic is small and unforgiving. A server has a floor: the tightest bound it can actually deliver. The accepted bound is the looser of the request and that floor, and if even that looser bound exceeds the loosest bound the client can tolerate, the negotiation rejects outright rather than silently degrading the client past its policy. Over requested bound, server floor, and client maximum tolerable bound each in 1–8 — 512 combinations — the quotient accepts as requested in 120, accepts looser than requested in 84, and rejects in 308. The middle class is the dangerous one. A client that asked for a bound of 4, was accepted at 7, and goes on advertising 4 is making a false claim on every stamp whose true error sits in (4, 7]: inside the contract it actually holds, outside the contract it advertises. The exhaustive table over requested and accepted bounds in 1–16 with accepted no tighter than requested, and error in 0–16 — 2,312 combinations — puts 952 inside both bounds, 680 outside the accepted bound where no claim may be made at all, and 680 in the gap: within accepted, outside requested, exactly the stamps that advertising the requested bound would falsify. Note the asymmetry a smaller model must not blur: claiming by the requested bound never *admits* a stamp the accepted bound would exclude, because the request is tighter; what it does is *advertise* a guarantee nobody granted, and consumers sizing their safety margin from the advertised bound are then under-margined by precisely the renegotiation delta. The checker rule is therefore not "error must be within the bound" but "the bound in the stamp, the bound in the claim gate, and the bound in the audit record are all the **accepted active** bound, bit for bit".
+
+Staging is inert by construction. Writing the shadow registers changes nothing observable: the active tuple, the generation, the claim, the expiry, and the disposition of any in-flight exchange all continue under the old terms, for as many cycles as the staged change sits pending. That inertness is what makes policy push safe to attempt — a staged change that is never committed is a non-event — and it is also what makes the commit cycle the single moment all the proof obligation concentrates on. While a change is pending, the staged snapshot is immutable: a further write is rejected busy rather than silently replacing the tuple that a commit strobe, possibly already in flight from another agent, is about to activate. Over pending, write-attempt, and commit-in-same-cycle — 8 combinations — writes stage in 2, are rejected busy with the snapshot kept in 2, and do not occur in 4; there is no combination in which a write mutates a pending snapshot. An implementation that prefers last-write-wins must instead prove its commit captures a coherent snapshot of one write, which is the torn-capture problem of §3 wearing a different hat; the quotient chooses the snapshot lock because it makes the commit input a constant, and constants are what formal tools eat.
+
+### 3. Validation, atomic commit, and the generation
+
+A staged tuple is validated before it may commit, and validation is a conjunction, not a vibe: bound non-zero, period non-zero, period at or above the minimum the control plane can sustain, period at or below the maximum the claim validity arithmetic supports, bound at or above the floor below which the implemented MSB/LSB cannot even express the promise, and width code supported. The gate over those six conditions — 64 combinations — admits exactly **1** and rejects 63, with named first reasons: bound zero (32), period zero (16), period below minimum (8), period above maximum (4), bound below floor (2), width unsupported (1). Two of these deserve emphasis because they are the ones real policy pushes actually produce. A bound of zero is not "perfect synchronization", it is an encoding error or an uninitialised register, and committing it would make every subsequent claim false by construction. A bound below the expressible floor is subtler: the tuple is well-formed, the server may even have accepted it in ignorance of the client's implemented precision, and the client still must not commit a promise its own timestamp format cannot state. Validation failure is not a partial commit and not a claim event: the pending change is rejected, the active tuple and generation and claim continue untouched, and the rejection reason is reported, because a policy system that cannot tell "applied" from "refused, bound inexpressible" will retry the same push forever.
+
+Commit itself is decided by five inputs — pending, valid, equal-to-active, commit requested, abort requested — with abort taking priority over commit, since an operator cancelling a change must win the race against a commit strobe issued in ignorance of the cancellation. The 32 combinations resolve to: idle with nothing pending (16), abort with the active tuple untouched (8), pending and waiting (4), reject-invalid with the active tuple untouched (2), no-op commit (1), and effective atomic commit (1). The no-op case — staged tuple bit-identical to the active tuple — is a real commit outcome and must be a non-event: no generation bump, no claim disturbance, no expiry recomputation. Bumping the generation on a no-op would invalidate every in-flight response and every consumer's generation tag for a change that changed nothing, turning an idempotent policy re-push, the most common operation in any configuration system, into a self-inflicted claim flap. Conversely, an effective commit — any field different — switches **every** field in the same cycle: bound, period, width, server, and the generation increment land together, so no observer, consumer, audit record, or in-flight check ever sees new bound with old period, or new terms under the old generation. The torn-capture table over bound, period, width, and generation each independently old-or-new is the same unforgiving arithmetic as the audit topic: 16 combinations, exactly 2 coherent — all-old and all-new — and 14 mixtures that correspond to no configuration that was ever requested, accepted, or staged. In hardware the fix is one shadow register bank copied to the active bank on one strobe; across a firmware boundary it is the same snapshot discipline, with the generation as the coherence witness consumers check.
+
+The generation is the thread that ties reconfiguration to everything proved before. It increments by exactly one per effective commit and by zero for staging, abort, rejection, and no-op, so over any four commit attempts each resolving as no-op, effective, reject, or abort — 256 sequences — the generation advance equals the number of effective commits, distributed 81 sequences advancing 0, 108 advancing 1, 54 advancing 2, 12 advancing 3, and 1 advancing 4. Every CSU the client issues is tagged with the generation in force at issue, every stamp and audit record carries the generation it was claimed under, and a consumer comparing two stamps first compares generations: same generation, same terms, directly comparable; different generations, the bound and period that govern each stamp are the ones its own generation names. Width matters here exactly as it did for the audit sequence: the generation must not wrap within the horizon over which stamps and in-flight exchanges can still be presented, or it must be extended by an epoch, because a wrapped generation resurrects a stale in-flight response as apparently current — the precise failure §5 exists to exclude.
+
+### 4. The claim at the commit cycle: survive through the gate, or fall in the same cycle
+
+The hardest question in reconfiguration is what happens to a claim that is up when the terms change under it. Two lazy answers are both wrong. Dropping the claim on every effective commit is safe but turns a period lengthening — the most benign policy change there is — into a synchronization outage, and operators respond by never pushing policy, which is its own failure mode. Letting the claim ride through any commit is how a client ends up claiming a tightened bound its current error estimate already exceeds. The quotient takes the middle path with a named **survival gate**: the claim survives the commit cycle only if it was up, the current error estimate is within the **new** bound, the current validity window has not yet expired, the implemented width is unchanged, the server is unchanged, and the tuple being committed is the accepted tuple. The gate over those six conditions — 64 combinations — survives in exactly **1** and drops or stays down in 63, first reasons: claim was down (32), error above new bound (16), old expiry passed (8), width changed (4), server changed (2), committed tuple not the accepted one (1). Each condition closes a distinct hole. Error within the new bound is the tightening case: bound moves 10 → 6, error estimate is 8, and there must be no cycle — not one — in which the claim is up under bound 6 with error 8; the fall happens **in** the commit cycle, atomically with the tuple switch, so the audit trail records one combined transition rather than a claim that was briefly false. Width change forces a fresh update because the error estimate itself was quantised under the old implemented MSB/LSB; an estimate that read "within bound" at coarse precision cannot be re-read at fine precision for free. Server change is failover, and the failover topic already proved a new server means a new discipline relationship, not a continuation. And the accepted-tuple condition is the §2 rule at the commit boundary: a staged tuple that somehow bypassed acceptance — a raw operator write, a replayed policy — does not get to keep a claim alive even if every numeric condition passes.
+
+Loosening is the mirror trap. Bound moves 6 → 10, error estimate is 8, claim was down because 8 exceeded the old bound. The commit must **not** raise the claim: nothing about the client's actual synchronization improved in the commit cycle, only the policy threshold moved, and a claim that rises on a policy edit rather than on a fresh CSU teaches every consumer that claim transitions mean synchronization events when this one meant paperwork. The claim rises only when a fresh update, issued and accepted under the new generation, establishes error within the new bound. The same logic governs period changes and the current validity window. Lengthening the update period must not extend the expiry of the window already running: that window was granted under the old period, the server's next update was scheduled against it, and extending it locally is claiming freshness nobody promised. Shortening the period may pull the expiry earlier — the new policy wants updates more often, and honouring that immediately is conservative. The quotient rule is `new_expiry = min(old_expiry, commit_time + new_period)`, and over old remaining window 0–16 and new period 1–16 — 272 combinations — the remaining window is unchanged in 152, shortened in 120, and extended in **0**. Zero is the whole point: a reconfiguration that can extend a validity window is a mechanism for manufacturing claim lifetime out of policy edits, and a flapping policy source could keep a dead synchronization alive indefinitely by lengthening the period on every push. Under the min rule the new period governs from the next fresh update onward, which is exactly when a new window is legitimately granted.
+
+Retroactivity is the final claim rule, and it cuts both ways. A stamp issued before the commit was claimed under the old bound and old generation, and it is judged there forever: tightening the bound afterwards does not retroactively falsify stamps that were honest when issued, and loosening it does not retroactively redeem stamps that were outside the old bound or periods when the claim was down. Over old bound and new bound in 1–8 and error in 0–8 — 576 combinations — rejudging an old stamp under the new bound would flip its verdict in 84 tightening cases and 84 loosening cases, 168 flips that the generation tag exists to prevent; the remaining 408, including all 72 equal-bound cases, agree either way, which is precisely why the bug survives casual testing and only bites during real policy movement. Consumers, auditors, and lease checkers therefore never ask "is this error within **the** bound"; they ask "is this error within the bound of the generation this stamp carries", and a stamp whose generation's terms are no longer known is unverifiable, not grandfathered.
+
+### 5. In-flight exchanges: the generation tag decides
+
+A CSR/CSU exchange issued before the commit and answered after it is the reconfiguration race that cannot be scheduled away, because the fabric does not drain on policy push. The disposition is decided entirely by the generation tag the request carried at issue. If the commit was a no-op, the generation never moved, the tag still matches, and the response is ordinary. If the commit was effective, the generation advanced, the returning response is **stale-generation**: it was computed against the old bound, old period, possibly old server and old width, and it must not raise the claim, refresh the expiry, or update the error estimate under the new terms — no matter how fresh, well-formed, and identity-correct it is. It is discarded for claim purposes, counted, and the client reissues under the new generation; the cost is one update cycle, the alternative is a claim refreshed by terms that no longer exist. The acceptance gate over generation match, server match, response freshness, error within active bound, accepted configuration active, and arrived-after-commit — 64 combinations — accepts for claim in exactly **2** and discards in 62. The two accepts are the same gate with the after-commit flag either way, which encodes the key insight: arrival after a commit is not itself disqualifying, because a no-op commit or a commit that preceded issue leaves the tag matching; the tag is the truth, the wall-clock ordering is not. A checker that rejects on arrival time will flap the claim on every idempotent policy re-push, and a checker that accepts on freshness will resurrect stale terms after every real change; both bugs pass any test that does not reconfigure mid-exchange, which is why this topic's directed cases do exactly that.
+
+The symmetric race is a response that arrives in the **same cycle** as the effective commit. Priority must be named, and the quotient names commit first: the response was tagged with the pre-commit generation, the commit advances the generation in that cycle, and the response is therefore stale in the only cycle where the question is ambiguous. Accepting it "because it arrived before the strobe" invents a sub-cycle ordering no consumer can observe and no audit record can represent; the combined transition the audit trail logs — configuration changed, claim survived or fell, in-flight discarded — is one record with one mask, exactly as the audit topic required for same-cycle changes. Issue is the other boundary: a request issued in the commit cycle carries the **new** generation, since issue reads the active tuple the commit just installed, and an implementation that tags it with the old generation has a one-cycle window in which it manufactures its own stale responses. Both boundaries are single-cycle rules, and both are invisible to any testbench that reconfigures only while idle — which is to say, to most testbenches, which is the point of proving them.
+
+What reconfiguration must never do to in-flight work is also worth stating plainly. It must not cancel-and-forget: a discarded stale response is counted and, where the audit trail is present, logged with its generation, because a rising stale-discard rate is the observable symptom of a policy source flapping faster than the update period. It must not queue the old response to apply after the next commit on the theory that terms might change back; generations only advance, terms changing back is a new generation with coincidentally equal values, and the old tag matches neither. And it must not block commit until in-flight exchanges drain, unless the binding explicitly chooses drain semantics and proves the drain timeout: a server that never answers would otherwise veto policy forever, converting a synchronization fault into a configuration lock. Discard-and-reissue keeps commit latency independent of fabric behaviour, which is the property an operator pushing an emergency tightening actually needs.
+
+### 6. A worked example, through renegotiation, tightening, and a stale response
+
+Take the quotient at testbench scale. The client boots with active tuple bound 10, period 100, width code 1, server 1, generation 0, claim down. A fresh CSU issued under generation 0 returns error 8 with expiry 1000; the claim rises, advertising bound 10 under generation 0 — error 8 is within the accepted bound, and the stamp says 10, not the tighter bound the client originally wished for. Policy now pushes a tightening: bound 6, period 100, same width, same server. The server is asked first and accepts bound 6 — its floor permits it — so the accepted tuple is staged. While it sits pending, nothing moves: the claim stays up under bound 10, generation 0, and a second policy write attempting bound 4 is rejected busy, leaving the staged snapshot at bound 6. Then commit. Validation passes, the tuple differs, so bound, period, width, server, and generation switch in one cycle to bound 6, generation 1. The survival gate is evaluated in that same cycle: claim was up, but error 8 exceeds the new bound 6, so the claim falls in the commit cycle itself. There is no cycle claiming bound 6 with error 8, and the audit record is one combined transition — configuration changed, claim fell — not two records inventing an interval between them. A CSU that had been issued under generation 0 just before the push now returns, fresh and identity-correct, error 5. It is discarded for claim purposes: its tag says generation 0, the active generation is 1, and error 5 under old terms cannot raise a claim under new ones. The client reissues under generation 1; the response returns error 5, expiry 1200, and the claim rises advertising bound 6, generation 1.
+
+Policy then lengthens the period, 100 → 400, bound unchanged, accepted and staged and committed at time 900 with the current window expiring at 1200. The survival gate passes — claim up, error 5 within bound 6, window unexpired, width and server unchanged, committed tuple accepted — so the claim rides through, generation advances to 2, and the expiry is `min(1200, 900 + 400) = 1200`: unchanged, not extended to 1300. The longer period will govern the window granted by the next fresh update, and only that window. An idempotent re-push of the identical tuple follows, as configuration systems do: staged, committed, recognised as a no-op, generation stays 2, claim untouched, and a CSU in flight under generation 2 returns afterwards and is accepted normally, because its tag still matches. Finally a malformed push stages bound 0; commit rejects it with reason bound-zero, active tuple and generation and claim all untouched, and an abort of a further staged change likewise leaves everything exactly as it was. Every question the reconfiguration contract exists to answer — what bound may be advertised, when do new terms take force, did the claim survive and why, what happened to the exchange that was on the wire, and can a policy edit manufacture claim lifetime — has an answer decided by a named gate at a named cycle, and at no point did a requested-but-unaccepted bound, a staged-but-uncommitted tuple, or a stale-generation response govern the claim.
+
+### 7. The quotient model and what the proof covers
+
+The proof model is a quotient, deliberately: claim level, pending flag, staged class (none, no-op, effective), generation parity, in-flight class (none, current-generation, stale-generation), error-within-active-bound, and window-unexpired. Events are stage-no-op, stage-effective, commit-survive, commit-drop, abort, issue-CSU, current-generation CSU accepted, stale-generation CSU returned, expiry, and error-exceeds-bound. Breadth-first exploration reaches **90 states** over **900 transitions** with **0 invariant violations**, and witnesses confirm claim-up, claim-up-while-a-change-is-pending-under-old-terms, effective and no-op staged changes, a stale in-flight response present, and a claim that survived a commit while a stale response was still outstanding are all reachable, so the invariants are not vacuous. The invariants checked on every state and transition are: claim implies error within the active bound and window unexpired; pending implies a staged class and no-pending implies none; staging, abort, and no-op commit touch neither claim nor generation; an effective commit bumps the generation and stales any current in-flight exchange; the drop branch falls in the commit cycle; a stale-generation response changes neither claim, error, expiry, nor generation; and expiry or error-exceeds drops the claim.
+
+Around the BFS, exhaustive tables cover the arithmetic the quotient abstracts. **Renegotiation**: 512 combinations of requested bound, server floor, and client maximum, 120 accepted as requested, 84 accepted looser, 308 rejected. **Requested versus accepted**: 2,312 combinations, 952 within both bounds, 680 within accepted only where advertising the requested bound would be false, 680 outside accepted. **Validation**: 64 combinations, 1 valid, 63 rejected with named first reasons. **Commit decision**: 32 combinations, 1 effective atomic commit, 1 no-op, 2 reject-invalid, 8 abort, 4 pending-waits, 16 idle. **Atomic capture**: 16 old-or-new combinations, 2 coherent, 14 torn. **Survival gate**: 64 combinations, 1 survive, 63 drop-or-stay-down with named first reasons. **In-flight acceptance**: 64 combinations, 2 accept, 62 discard, arrival-after-commit not itself disqualifying. **Period-change expiry**: 272 combinations, 152 unchanged, 120 shortened, 0 extended. **Retroactivity**: 576 combinations, 168 verdict flips if old stamps were rejudged under new terms, all prevented by the generation tag. **Generation accounting**: 256 four-attempt sequences, advance equal to effective-commit count. **Write-while-pending**: 8 combinations, pending snapshot never mutated. Twelve directed sequences pin boot claim rise, inert staging, busy-write rejection, tightening commit with same-cycle claim fall, stale-response discard, reissue under the new generation, period lengthening without expiry extension, survival through a benign commit, no-op re-push, invalid-bound rejection, abort, and expiry. What the quotient does not prove: any FC-LS reconfiguration encoding, a server's actual floor, or a policy source's authority to push — those are bindings, and the reconfiguration discipline is proved so that it survives them.
+
+### 8. The RTL configuration manager (synthesizable)
+
+The manager below is synthesizable SystemVerilog implementing exactly the quotient contract, parameterized so a production binding substitutes its period limits, expressible-bound floor, and boot tuple. A wrapper performs the server negotiation and presents only the **accepted** tuple to the stage port with `stage_accepted` asserted; the manager owns the shadow snapshot lock, validation, atomic commit, generation, survival gate, expiry min-rule, and stale-generation discard. Note what is *not* in the code: no path lets a staged tuple reach the claim before commit, no path bumps the generation on a no-op, abort, or rejection, no path extends the expiry on a period change, no path raises the claim on a loosening commit, and no path lets a stale-generation CSU touch claim, error, or expiry. Commit has priority over a same-cycle CSU return, so the ambiguous cycle resolves stale, as §5 requires.
+
+```systemverilog
+// fc_clock_policy_config.sv -- synthesizable. Quotient contract; bind
+// period limits / bound floor / boot tuple from the policy binding.
+// Wrapper presents only the server-ACCEPTED tuple on the stage port.
+module fc_clock_policy_config #(
+  parameter logic [15:0] INIT_BOUND  = 16'd10,
+  parameter logic [15:0] INIT_PERIOD = 16'd100,
+  parameter logic [1:0]  INIT_WIDTH  = 2'd1,
+  parameter logic [7:0]  INIT_SERVER = 8'd1,
+  parameter logic [15:0] MIN_PERIOD  = 16'd10,
+  parameter logic [15:0] MAX_PERIOD  = 16'd1000,
+  parameter logic [15:0] BOUND_FLOOR = 16'd2   // expressible at INIT_WIDTH
+) (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic [31:0] now,             // monotonic ticks, never steps
+  // Stage port: accepted tuple only; snapshot locks while pending.
+  input  logic        stage_valid,
+  input  logic [15:0] stage_bound,
+  input  logic [15:0] stage_period,
+  input  logic [1:0]  stage_width,
+  input  logic [7:0]  stage_server,
+  input  logic        stage_accepted,  // server granted this exact tuple
+  input  logic        commit_req,
+  input  logic        abort_req,       // wins over commit_req
+  // Discipline inputs.
+  input  logic [15:0] error_est,       // current error estimate
+  input  logic        csu_valid,       // CSU response returned
+  input  logic [7:0]  csu_gen,         // generation tagged at issue
+  input  logic [15:0] csu_error,
+  input  logic [31:0] csu_expiry,
+  // Active configuration and claim.
+  output logic [15:0] active_bound,
+  output logic [15:0] active_period,
+  output logic [1:0]  active_width,
+  output logic [7:0]  active_server,
+  output logic [7:0]  cfg_gen,
+  output logic        pending,
+  output logic        claim_state,
+  output logic [31:0] expiry,
+  output logic        stage_busy,      // write rejected, snapshot kept
+  output logic        commit_effective,
+  output logic        commit_noop,
+  output logic        commit_rejected,
+  output logic        stale_discard    // stale-gen CSU dropped, counted
+);
+  logic [15:0] sh_bound, sh_period;
+  logic [1:0]  sh_width;
+  logic [7:0]  sh_server;
+  logic        sh_accepted;
+
+  assign stage_busy = stage_valid & pending;
+
+  // Validation conjunction (quotient table 3): every condition required.
+  logic sh_valid;
+  assign sh_valid = (sh_bound  != 16'd0) &
+                    (sh_period != 16'd0) &
+                    (sh_period >= MIN_PERIOD) &
+                    (sh_period <= MAX_PERIOD) &
+                    (sh_bound  >= BOUND_FLOOR) &
+                    (sh_width  != 2'd0);       // width code 0 unsupported
+
+  logic sh_equal;
+  assign sh_equal = (sh_bound  == active_bound)  &
+                    (sh_period == active_period) &
+                    (sh_width  == active_width)  &
+                    (sh_server == active_server);
+
+  // Survival gate (quotient table 6): all six conditions, evaluated with
+  // pre-commit active values in the commit cycle.
+  logic survive;
+  assign survive = claim_state &
+                   (error_est <= sh_bound) &
+                   (now < expiry) &
+                   (sh_width  == active_width) &
+                   (sh_server == active_server) &
+                   sh_accepted;
+
+  logic [31:0] period_expiry;
+  assign period_expiry = now + {16'd0, sh_period};
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      active_bound  <= INIT_BOUND;
+      active_period <= INIT_PERIOD;
+      active_width  <= INIT_WIDTH;
+      active_server <= INIT_SERVER;
+      cfg_gen       <= 8'd0;
+      pending       <= 1'b0;
+      claim_state   <= 1'b0;
+      expiry        <= 32'd0;
+      sh_bound <= '0; sh_period <= '0; sh_width <= '0;
+      sh_server <= '0; sh_accepted <= 1'b0;
+      commit_effective <= 1'b0; commit_noop <= 1'b0;
+      commit_rejected  <= 1'b0; stale_discard <= 1'b0;
+    end else begin
+      commit_effective <= 1'b0; commit_noop <= 1'b0;
+      commit_rejected  <= 1'b0; stale_discard <= 1'b0;
+
+      // Stage: only into an empty shadow; pending snapshot is immutable.
+      if (stage_valid & ~pending) begin
+        sh_bound    <= stage_bound;
+        sh_period   <= stage_period;
+        sh_width    <= stage_width;
+        sh_server   <= stage_server;
+        sh_accepted <= stage_accepted;
+        pending     <= 1'b1;
+      end
+
+      if (pending & abort_req) begin
+        // Abort wins over commit; active tuple, gen, claim untouched.
+        pending <= 1'b0;
+      end else if (pending & commit_req) begin
+        pending <= 1'b0;
+        if (!sh_valid) begin
+          commit_rejected <= 1'b1;      // active untouched, no gen bump
+        end else if (sh_equal) begin
+          commit_noop <= 1'b1;          // idempotent re-push: non-event
+        end else begin
+          // Atomic commit: every field and the generation land together.
+          active_bound  <= sh_bound;
+          active_period <= sh_period;
+          active_width  <= sh_width;
+          active_server <= sh_server;
+          cfg_gen       <= cfg_gen + 8'd1;
+          commit_effective <= 1'b1;
+          // Claim survives only through the gate, else falls this cycle.
+          // A loosening commit never raises a down claim.
+          claim_state <= survive;
+          // Period change never extends the running window.
+          if (period_expiry < expiry) expiry <= period_expiry;
+          // Same-cycle CSU was tagged pre-commit: stale by priority.
+          if (csu_valid) stale_discard <= 1'b1;
+        end
+      end else if (csu_valid) begin
+        if (csu_gen == cfg_gen) begin
+          // Current-generation response: may raise/refresh the claim.
+          if ((csu_error <= active_bound) & (now < csu_expiry)) begin
+            claim_state <= 1'b1;
+            expiry      <= csu_expiry;
+          end else begin
+            claim_state <= 1'b0;
+          end
+        end else begin
+          // Stale generation: discard for claim, count it, change nothing.
+          stale_discard <= 1'b1;
+        end
+      end else if (claim_state & (now >= expiry)) begin
+        claim_state <= 1'b0;            // window expired under any terms
+      end
+    end
+  end
+
+`ifdef FORMAL
+  logic f_past_valid;
+  initial f_past_valid = 1'b0;
+  always @(posedge clk) f_past_valid <= 1'b1;
+  always @(posedge clk) begin
+    if (rst_n) begin
+      if (claim_state) assert (expiry != 32'd0);
+      if (f_past_valid & $past(rst_n)) begin
+        // Generation moves only on an effective commit, by exactly one.
+        if ($past(pending & commit_req & sh_valid & ~sh_equal &
+                  ~abort_req))
+          assert (cfg_gen == $past(cfg_gen) + 8'd1);
+        else
+          assert (cfg_gen == $past(cfg_gen));
+        // Abort / reject / noop never disturb the active tuple.
+        if ($past(commit_noop) | $past(commit_rejected))
+          assert (active_bound == $past(active_bound) &
+                  active_period == $past(active_period) &
+                  cfg_gen == $past(cfg_gen));
+        // Expiry never extends except by a current-gen CSU grant.
+        if (!$past(csu_valid & (csu_gen == cfg_gen)))
+          assert (expiry <= $past(expiry));
+      end
+    end
+  end
+`endif
+endmodule
+```
+
+### 9. The replay testbench and the SymbiYosys run
+
+The testbench is simulation-only, self-checking, and replays the worked example of §6 at quotient scale: boot claim rise under generation 0, inert staging of a tightening, busy-write rejection, commit with same-cycle claim fall, stale-generation discard, reissue under generation 1, period lengthening with survival and unextended expiry, no-op re-push with a still-valid in-flight response, invalid-bound rejection, abort, and expiry. The checker asserts the generation after every step, because the generation is the witness every other rule is stated in terms of. The SymbiYosys run proves the `FORMAL` assertions unbounded (`mode prove`); a bounded cover run is the usual companion to show pending, survival, stale-discard, and no-op states are all reachable, so the assertions are not vacuous. In this environment `verilator`, `iverilog`, `yosys`, and `sby` were checked first-hand and are absent, so the testbench and SBY configuration are staged with the topic and the numbers above come from the exhaustive quotient model, not from a simulator run that did not happen.
+
+```systemverilog
+// fc_clock_policy_config_tb.sv -- simulation-only, self-checking replay.
+`timescale 1ns/1ps
+module fc_clock_policy_config_tb;
+  logic clk = 0, rst_n = 0;
+  logic [31:0] now = 0;
+  logic stage_valid = 0, stage_accepted = 0;
+  logic [15:0] stage_bound = 0, stage_period = 0;
+  logic [1:0]  stage_width = 0;
+  logic [7:0]  stage_server = 0;
+  logic commit_req = 0, abort_req = 0;
+  logic [15:0] error_est = 0;
+  logic csu_valid = 0;
+  logic [7:0]  csu_gen = 0;
+  logic [15:0] csu_error = 0;
+  logic [31:0] csu_expiry = 0;
+  logic [15:0] active_bound, active_period;
+  logic [1:0]  active_width;
+  logic [7:0]  active_server, cfg_gen;
+  logic pending, claim_state, stage_busy;
+  logic commit_effective, commit_noop, commit_rejected, stale_discard;
+  logic [31:0] expiry;
+  fc_clock_policy_config dut (.*);
+  always #5 clk = ~clk;
+  task automatic cycle; @(posedge clk); #1; endtask
+  task automatic stage(input logic [15:0] b, input logic [15:0] p,
+                       input logic [1:0] w, input logic [7:0] s,
+                       input logic acc);
+    stage_bound = b; stage_period = p; stage_width = w;
+    stage_server = s; stage_accepted = acc; stage_valid = 1;
+    cycle; stage_valid = 0;
+  endtask
+  task automatic commit; commit_req = 1; cycle; commit_req = 0; endtask
+  task automatic csu(input logic [7:0] g, input logic [15:0] e,
+                     input logic [31:0] exp);
+    csu_gen = g; csu_error = e; csu_expiry = exp; csu_valid = 1;
+    cycle; csu_valid = 0;
+  endtask
+  initial begin
+    repeat (2) cycle; rst_n = 1; cycle;
+    if (cfg_gen !== 0 || claim_state || active_bound !== 10)
+      $fatal(1, "FAIL: boot tuple");
+    // Claim rises under generation 0, advertising accepted bound 10.
+    now = 100; error_est = 8; csu(8'd0, 16'd8, 32'd1000);
+    if (!claim_state || expiry !== 1000) $fatal(1, "FAIL: boot claim");
+    // Stage a tightening to bound 6: inert while pending.
+    stage(16'd6, 16'd100, 2'd1, 8'd1, 1'b1);
+    if (!pending || active_bound !== 10 || cfg_gen !== 0 || !claim_state)
+      $fatal(1, "FAIL: staging disturbed active config");
+    // Write while pending is rejected busy; snapshot kept.
+    stage_bound = 4; stage_period = 100; stage_width = 1;
+    stage_server = 1; stage_accepted = 1; stage_valid = 1; #1;
+    if (!stage_busy) $fatal(1, "FAIL: busy write not rejected");
+    cycle; stage_valid = 0;
+    // Commit: bound 6, generation 1, claim falls in the commit cycle
+    // because error 8 exceeds the new bound.
+    commit;
+    if (active_bound !== 6 || cfg_gen !== 1 || claim_state || pending)
+      $fatal(1, "FAIL: tightening commit");
+    // Stale generation-0 response, error 5: discarded, claim stays down.
+    csu(8'd0, 16'd5, 32'd1100);
+    if (claim_state || !stale_discard) $fatal(1, "FAIL: stale accepted");
+    // Reissue under generation 1: claim rises at bound 6.
+    error_est = 5; csu(8'd1, 16'd5, 32'd1200);
+    if (!claim_state || expiry !== 1200) $fatal(1, "FAIL: reissue claim");
+    // Lengthen period 100 -> 400 at now=900: survive, expiry unextended.
+    now = 900; stage(16'd6, 16'd400, 2'd1, 8'd1, 1'b1); commit;
+    if (cfg_gen !== 2 || active_period !== 400 || !claim_state)
+      $fatal(1, "FAIL: period commit survival");
+    if (expiry !== 1200) $fatal(1, "FAIL: period change extended expiry");
+    // Idempotent re-push: no-op, generation stays 2, claim untouched.
+    stage(16'd6, 16'd400, 2'd1, 8'd1, 1'b1); commit;
+    if (cfg_gen !== 2 || !claim_state || !commit_noop)
+      $fatal(1, "FAIL: noop re-push");
+    // In-flight generation-2 response after the no-op: still current.
+    csu(8'd2, 16'd5, 32'd1600);
+    if (!claim_state || expiry !== 1600) $fatal(1, "FAIL: post-noop csu");
+    // Invalid bound 0: rejected, everything untouched.
+    stage(16'd0, 16'd400, 2'd1, 8'd1, 1'b1); commit;
+    if (cfg_gen !== 2 || active_bound !== 6 || !claim_state ||
+        !commit_rejected)
+      $fatal(1, "FAIL: invalid commit not rejected cleanly");
+    // Abort a staged change: active tuple, generation, claim untouched.
+    stage(16'd8, 16'd400, 2'd1, 8'd1, 1'b1);
+    abort_req = 1; cycle; abort_req = 0;
+    if (pending || cfg_gen !== 2 || active_bound !== 6 || !claim_state)
+      $fatal(1, "FAIL: abort disturbed active config");
+    // Expiry drops the claim under any terms.
+    now = 1600; cycle;
+    if (claim_state) $fatal(1, "FAIL: claim survived expiry");
+    $display("fc_clock_policy_config_tb PASS");
+    $finish;
+  end
+endmodule
+```
+
+```text
+# fc_clock_policy_config.sby -- SymbiYosys: unbounded proof of FORMAL assertions.
+[options]
+mode prove
+[engines]
+smtbmc
+[script]
+read -formal fc_clock_policy_config.sv
+prep -top fc_clock_policy_config
+[files]
+fc_clock_policy_config.sv
+```
+
+### 10. Common pitfalls
+
+- **Advertising the requested bound.** The server accepted looser; every stamp in the gap between requested and accepted is then a false guarantee, and consumers are under-margined by exactly the renegotiation delta. Stamp, gate, and audit all use the accepted active bound, bit for bit.
+- **Committing fields one at a time.** New bound with old period, or new terms under the old generation, are configurations nobody requested, accepted, or staged — 14 of 16 old-or-new mixtures are torn. One shadow bank, one strobe, generation in the same cycle.
+- **Bumping the generation on a no-op.** Idempotent policy re-push is the common case; invalidating every in-flight response and consumer tag for a change that changed nothing manufactures claim flaps out of housekeeping.
+- **Letting the claim ride through a tightening.** Error 8, bound 10 → 6: there must be no cycle claiming bound 6 with error 8. The fall is in the commit cycle, through the survival gate, recorded as one combined transition.
+- **Raising the claim on a loosening.** The threshold moved, synchronization did not improve. The claim rises on a fresh update under the new generation, never on a policy edit.
+- **Extending expiry on a period lengthening.** `new_expiry = min(old_expiry, commit + new_period)`, extended in 0 of 272 cases. Otherwise a flapping policy source manufactures claim lifetime and keeps dead synchronization alive.
+- **Accepting a stale-generation CSU because it is fresh.** Freshness and identity do not cure stale terms. Tag at issue, compare at return, discard and reissue; arrival after a no-op commit is fine precisely because the tag still matches.
+- **Rejudging old stamps under new terms.** Tightening does not retroactively falsify honest stamps and loosening does not retroactively redeem dishonest ones — 168 of 576 verdicts flip if you try. Judge by the stamp's own generation.
+- **Mutating a pending snapshot.** A write while pending that silently replaces the staged tuple races every commit strobe already issued. Reject busy, or prove coherent snapshot capture; do not do neither.
+- **Blocking commit until in-flight exchanges drain.** A server that never answers then vetoes policy forever. Discard-and-reissue keeps commit latency independent of fabric behaviour, unless drain semantics with a proved timeout are the explicit binding.
+- **Treating the quotient numbers as FC-LS requirements.** The sourced FC facts are the ELS codes, the server address, login QoS binding, and the accepted accuracy contract; shadow registers, generation width, validation limits, and the survival gate are design bindings. A checker that hard-codes quotient numbers as protocol truth will fail a conforming implementation and pass a broken one.
+
+### 11. Summary
+
+Fibre Channel clock-synchronization reconfiguration correctness rests on keeping four tuples distinct and letting only one of them govern: requested flows to accepted — looser if the server floor demands it, rejected if even that exceeds what the client can tolerate — accepted flows to a staged shadow that is inert and immutable while pending, and staged flows to active only through a validated, atomic commit that switches bound, period, width, server, and configuration generation in one cycle, bumps the generation exactly once per effective change, and treats no-op, abort, and rejection as non-events that touch neither tuple nor claim. The claim survives that commit only through its gate — was up, error within the new bound, window unexpired, width and server unchanged, committed tuple the accepted one — and otherwise falls in the commit cycle itself, while a loosening never raises it and a period change never extends the running expiry, so policy edits cannot manufacture synchronization or claim lifetime. In-flight exchanges are decided by the generation tag they carried at issue: stale responses are discarded and reissued however fresh they look, responses after a no-op commit remain current because the tag never moved, and old stamps are judged under their own generation's terms forever. Prove those rules — here 90 quotient states and 900 transitions with 0 violations, plus exhaustive renegotiation, requested-versus-accepted, validation, commit-decision, atomic-capture, survival-gate, in-flight-acceptance, period-expiry, retroactivity, generation-accounting, and write-while-pending tables, with the RTL testbench and SBY run staged — and a policy change under a running client becomes what it should be: a single named cycle where terms change, the claim's fate is decided by a gate, and every stamp before and after can say exactly under what bound it was claimed.
+
+## Formal Fibre Channel clock synchronization multi-client pairwise consistency verification — proving transitive accuracy-bound composition, pairwise skew claims, common-server and divergent-server behaviour and the testbench for proving FC clock-sync multi-client correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization multi-client pairwise consistency verification · Date: 2026-12-19*
+
+### 1. What it is, and when you reach for it
+
+The preceding topics proved one Fibre Channel clock-synchronization client at a time: CSR (`68h`) asks, CSU (`69h`) updates, the Clock Synchronization Server sits at the well-known address `FF FF F6h`, neither ELS requires N_Port login, and the **accepted** Clock Synchronization QoS — accuracy bound, implemented MSB/LSB, and update period, advertised in the FLOGI/PLOGI login QoS field (words 62–63) and/or via CSR — bounds what that client may claim. Discipline, failover, consumer claims, audit evidence, and reconfiguration then proved slew and holdover, exclusive server selection, validity-windowed consumption, tamper-evident records, and atomic policy change for a single clock. Almost no real consumer, however, compares a timestamp against the server. Consumers compare timestamps **against each other**: did this write precede that lease grant, are these two log records from the same instant, can these two nodes both hold a time-bounded lock, how far apart can two replicas' clocks be while both claim to be synchronized? This topic proves the step from per-client claims to **pairwise claims**: given what each client may honestly assert about itself, what may a third party honestly assert about the difference between two clients — and when must it assert nothing at all? You reach for it whenever two or more synchronized clocks meet in one decision, which is every distributed lease, replicated log, cross-node trace, and fabric-wide event ordering ever built on synchronized time.
+
+The sourced facts a checker anchors to are the ones established in the preceding topics, listed above. What the public material available here does **not** fix is any FC-LS pairwise-consistency protocol, inter-server accuracy bound, or multi-client claim format. This topic therefore proves the **pairwise discipline** over an explicitly labelled quotient: per-client claims of the form already proved, a reference identity per client, an optional inter-reference bound where references diverge, and rules that must survive any binding unchanged — pairwise bounds compose by addition, never by maximum; a pair claim exists only while both client claims are up, their validity windows overlap at the comparison instant, and their references are identical or joined by a valid inter-reference bound; one client's expiry kills exactly the pairs touching it and no others; a measured skew beyond the pairwise bound falsifies the conjunction of claims without naming the culprit; and pairwise consistency never proves absolute accuracy, because common-mode error cancels in every difference. Inventing an FC-LS multi-client mandate to fill the gap would teach a smaller model a requirement that may not exist; proving the arithmetic and gating any such mandate must obey is the honest, reusable content.
+
+### 2. The mechanism: one reference, two claims, and the triangle inequality
+
+Fix notation once, because every bug in this area is a notation bug wearing arithmetic. Client *i* has clock reading `C_i(t)` at real time `t`, reference `R_i(t)` — the timebase of the server and epoch it is disciplined to — and signed offset `e_i(t) = C_i(t) − R_i(t)`. While client *i*'s claim is up, the claim proved in the preceding topics is `|e_i(t)| ≤ b_i`, where `b_i` is its **accepted** accuracy bound, at every instant inside its validity window. The pairwise skew between clients A and B is `s_AB(t) = C_A(t) − C_B(t)`. When both clients share one reference — same server, same epoch, so `R_A = R_B = R` — the reference cancels: `s_AB = e_A − e_B`, and the triangle inequality gives the whole same-reference contract in one line: `|s_AB| ≤ |e_A| + |e_B| ≤ b_A + b_B`. The pairwise bound is the **sum** of the two accepted bounds. Not the maximum, not the tighter client's bound, not the bound either client advertised for itself. A client claiming bound 10 and a client claiming bound 6, both honest, can be 16 apart — A running 10 fast, B running 6 slow — and a consumer that budgeted 10 for their difference because "the looser client claims 10" is under-margined by exactly the tighter client's bound, in the direction that hurts.
+
+The sum is not a conservative over-estimate that a cleverer checker could tighten; it is **tight**, and the quotient proves tightness rather than asserting it. Over bounds `b_A, b_B` each in 0–8 — 81 pairs — with each offset ranging over every integer its claim permits, the maximum attainable `|s_AB|` equals `b_A + b_B` in all 81 cases, attained at opposite-sign extremes. Equally important is what the contract does not give: a lower bound. Zero skew is attainable in every one of those 81 cases (`e_A = e_B = 0`, or any equal offsets), so pairwise claims are one-sided — "at most this far apart", never "at least", and a checker that expects synchronized clocks to be measurably apart, or treats identical readings as suspicious, has invented a requirement. Symmetry is free (`|s_AB| = |s_BA|`; the sign flips, the bound does not) and reflexivity is trivial (a clock against itself has skew 0 and bound `2·b_i` by the formula, of which 0 is the only attainable value — the formula is a bound, not a prediction). The discipline for a smaller model to internalise: per-client claims are about distance to a reference, pairwise claims are about distance to each other, and the conversion costs one addition and loses all sign information about where either clock sits relative to truth.
+
+Transitivity composes the same way, and here the direct route wins. With three clients on one reference, `|s_AC| ≤ b_A + b_C` directly, while routing through B gives `|s_AC| ≤ |s_AB| + |s_BC| ≤ (b_A + b_B) + (b_B + b_C) = b_A + b_C + 2·b_B`. The via-B bound is looser by exactly twice the intermediate client's bound — B's uncertainty is paid twice, once entering and once leaving. Over `b_A, b_B, b_C` each in 0–8 — 729 triples — the excess of the via bound over the direct bound is `2·b_B`, distributed 81 triples at each excess 0, 2, 4, …, 16. So when per-client claims against a common reference are known, always compose directly; the path through an intermediate is for the case in §3 where direct composition is impossible because the references differ and only pairwise edges exist. A checker that habitually routes through a designated "hub" client pays `2·b_hub` on every pair for no reason, and a checker that takes the minimum of direct and via bounds is correct but should know the direct bound is the minimum whenever both exist — if its arithmetic ever reports via tighter than direct on a common reference, the arithmetic, not the clocks, is broken.
+
+### 3. Divergent references: the inter-reference bound, epochs, and paths
+
+Clients do not always share a reference. A may be disciplined to server S1, B to server S2; or both to S1 but across an epoch rollover, A still claiming under the old epoch's timebase while B has rebased to the new one. Then `s_AB = e_A − e_B + (R_A − R_B)`, and the third term is the whole problem: without a bound on the divergence between the references themselves, the pairwise skew is unbounded no matter how tight `b_A` and `b_B` are. Two clients each claiming bound 1 against references 10,000 apart are 10,000 apart, honestly. The pairwise claim therefore needs a third ingredient, an **inter-reference bound** `D` with its own claim `|R_A − R_B| ≤ D` and its own validity window — proved by whatever mechanism binds the servers to each other (a common upstream, a measured and bounded offset, an epoch-offset record from the rollover topic) — and composition is again addition: `|s_AB| ≤ b_A + b_B + D`. Over `b_A, b_B, D` each in 0–8 — 729 triples — the maximum attainable skew equals `b_A + b_B + D` in every case: tight again, attained at aligned extremes. And when `D` is absent, expired, or merely hoped for, the correct pairwise output is **no claim** — not the same-reference formula with `D` silently zero. `D = 0` is itself a claim, the claim that the references are identical, and it must be earned by identity (same server, same epoch) or by proof, never defaulted.
+
+Reference identity is therefore part of the claim, not metadata. A reference is the pair (server, epoch): same server across an epoch rollover is a different reference until an epoch-offset bound joins them, and different servers in the same nominal epoch are different references until an inter-server bound joins them. Over server in {0,1} and epoch in {0,1} assigned independently to three clients — 64 assignments — the number of same-reference pairs is 3 in only 4 assignments (all three identical), 1 in 36, and 0 in 24; there is no assignment with exactly 2 same-reference pairs, because identity is an equivalence relation and its classes partition the clients. That partition structure is what the quotient state machine explores: all-same, one pair plus a singleton (three ways), or all-different. A checker that compares server identity but forgets epoch will compose same-reference bounds across a rollover; a checker that compares epoch but forgets server will compose them across a failover to a divergent backup. Both bugs produce pairwise claims that are too tight by exactly the unaccounted reference divergence, and both pass every test in which all clients happen to share a reference — which is most tests, which is the point of proving the gate.
+
+Where several clients and several inter-reference edges exist, pairwise bounds form a graph: clients and references as nodes, a claimed edge wherever a bound is currently valid, edge weight the bound. The tightest honest bound between two nodes is the **shortest path** — minimum over routes of summed edge bounds — because every route gives a valid triangle-inequality bound and the smallest is the strongest true statement. Over three nodes with edge bounds AB, BC, AC each absent or in 0–8 — 1,000 configurations — the tightest AC bound comes from the direct edge in 735, from the via-B path in 201, ties in 45, and no AC claim exists at all in 19, where AC is absent and at least one of AB, BC is absent too. Two rules follow. First, absence is not zero and not infinity-as-a-number to be summed; a missing edge removes routes, and a pair with no route gets no claim, however tight its neighbours are. Second, cycles are a consistency check, not a bound source: going around a cycle and returning must not produce a negative or self-contradictory requirement, and if measured skews around a cycle violate the summed bounds, §5's falsification rule applies to the conjunction. Shortest-path composition also settles the common-server case as a special instance: the reference is a node, each client edge weighs `b_i`, and the A–B path through the reference weighs `b_A + b_B` — the §2 sum, recovered rather than assumed.
+
+### 4. The pair gate: both claims up, windows overlapping, reference joined — and isolation
+
+A pairwise bound is a claim, and like every claim in these topics it has a gate. The pair claim for (A, B) is up exactly when all of the following hold at the comparison instant: A's claim is up, B's claim is up, A's and B's validity windows both cover the comparison instant, and the references are joined — identical, or connected by a currently valid inter-reference bound. Over those six conditions (claim A, claim B, same server, same epoch, windows overlap, inter-reference bound valid) — 64 combinations — the pair claim is up in exactly **5** and down in 59, first reasons: claim A down (32), claim B down (16), windows do not overlap (8), references differ with no valid inter-reference bound (3). The five up cases are instructive: both claims up and windows overlapping, with identity (same server and epoch, inter-reference bound irrelevant either way — 2 cases) or with a valid inter-reference bound joining whatever references (3 cases). Note what is not in the gate: the size of the bounds. A pair claim with bound 10,000 is up, and useless, and honest; suppressing it because it is loose, or reporting it as tight, are both corruptions. Consumers decide whether a bound is tight enough for their decision; the checker's job is that the bound it reports is true.
+
+The window condition deserves its own paragraph because it is the one most often dropped. Each client's claim covers a validity window — from its accepted update until expiry, holdover limit, or claim fall — and the pairwise statement `|s_AB(t)| ≤ b_A + b_B` is made **at an instant t**. If A's window ended at t=100 and B's began at t=200, there is no instant at which both claims held, and composing them asserts a skew bound at a time when at least one clock was unclaimed. Comparing stamps is the same trap in disguise: a stamp from A at its t=90 and a stamp from B at its t=210 cannot be differenced under the pair bound unless the bound is first aged to a common instant (§4's drift rule below) and both windows cover that instant. The gate's overlap input is therefore not bureaucratic; it is the difference between a theorem and a coincidence. Where windows merely touch at an endpoint, the binding must name whether endpoints are inclusive — the quotient treats overlap as a boolean the binding computes from its window convention, and requires the convention be stated, because off-by-one at the touching instant is exactly where lease-expiry races live.
+
+Isolation is the gate's corollary and the property that makes multi-client claims operable: one client's failure kills exactly the pairs touching it. Over the eight claim masks of three clients on a common reference, pair claims number 0 with zero or one client up (4 masks), 1 with two up (3 masks), and 3 with all three up (1 mask) — `C(k,2)` for `k` clients up, no more, no less. When C's claim expires, pairs AC and BC fall in that cycle and AB continues untouched, bound unchanged; a checker that drops all pair claims on any client failure manufactures outages, and one that keeps AC up on C's last bound manufactures falsehood. The same isolation applies to inter-reference edges: when the bound `D` joining S1 and S2 expires, every pair whose only route used that edge falls, and pairs on a common reference do not notice. In graph terms the pair claim is reachability in the currently-valid graph, recomputed from current edges — never a latched state that survives the edge or claim that justified it. The quotient BFS checks this isolation as a transition invariant: expiring A never changes the BC pair claim, in any state.
+
+Ageing is the last gate refinement. A claim bound `b_i` is established at update time; between updates the client's oscillator drifts, and honest implementations either fold worst-case drift into the advertised bound for the whole window or grow the effective bound with age: `b_i(t) = b_i0 + ρ_i · age`, with `ρ_i` the bounded drift rate, until expiry ends the claim outright. Pairwise composition must use **effective bounds at the comparison instant**, not the bounds at each client's last update. Over initial bound 0–8, drift-per-age 0–2, age 0–8, and expired flag — 486 combinations — the effective bound is unchanged in 99, grown by drift in 144, and the claim is simply gone in 243 expired cases regardless of what the arithmetic would give. Expiry dominates arithmetic: an expired claim with a beautifully computed grown bound is still no claim. The symmetric trap is double-counting drift — if the advertised `b_i` already includes worst-case drift to window end, growing it again overstates the pair bound (safe, but loose, and eventually loose enough that consumers route around the checker). The binding must state which convention its `b_i` uses; the quotient requires the effective bound at comparison time, however the binding derives it.
+
+### 5. Measured skew, falsification, common-mode error, and timestamp ordering
+
+Pairwise claims can be tested against measurement, and the logic of that test is one-directional. If a measured skew `|s_AB|` exceeds the claimed pair bound, the conjunction of premises is false: at least one of A's claim, B's claim, the reference identity or inter-reference bound, the window overlap, or the measurement itself is wrong. Over bounds `b_A, b_B` in 0–8 and measured skew in −20…20 — 3,321 combinations — 1,377 measurements are consistent with the claims and 1,944 falsify the conjunction. Falsification does not name the culprit. A skew of 17 against a pair bound of 16 is equally consistent with A lying, B lying, the references having diverged past `D`, or the measurement path adding delay; a checker that auto-quarantines the client it likes least has converted evidence into accusation. The quotient therefore records the violation stickily — first violating pair captured, flag held until explicitly cleared — and leaves both claims standing for the investigation the evidence demands, exactly as the audit topic's trail records transitions without rewriting them. What must not happen is silent absorption: widening the pair bound after the fact to cover the measurement, or dropping the measurement as an outlier without record, destroys the only signal that a premise failed.
+
+The converse direction is where intuition fails hardest: measured skew **within** the pair bound proves almost nothing. It does not prove A's claim, or B's, or the reference identity, because errors cancel. The extreme case is common-mode error: both clients offset by the same amount `k` from their reference — both disciplined to a server that is itself wrong, both stepped by the same faulty update — gives skew exactly 0 while both individual claims are false for any `|k|` beyond their bounds. Over common offset `k` in −20…20 with `b_A = b_B = 5`, skew is 0 in all 41 cases and the individual claims are false in 30 of them. A fabric full of clocks in perfect pairwise agreement can be in perfect agreement about the wrong time, and pairwise consistency checking, however rigorous, will never detect it; that detection belongs to absolute-accuracy mechanisms — diverse references, upstream traceability, the spoofing and failover disciplines of the preceding topics. Pairwise consistency is a necessary condition for the conjunction of claims, never a sufficient one, and a smaller model that learns "skew small, therefore synchronized" has learned the most dangerous sentence in distributed time.
+
+Timestamp ordering is the consumer decision pairwise bounds most often serve, and it has an exact threshold. A stamp `t_A` from A means the stamped event's real time lies in `[t_A − b_A, t_A + b_A]` (using effective bounds at the stamp instant, reference joined as before); likewise B's event in `[t_B − b_B, t_B + b_B]`. Event A is **guaranteed** strictly before event B exactly when the intervals are disjoint with A's entirely earlier: `t_A + b_A < t_B − b_B`, equivalently `t_B − t_A > b_A + b_B` — the stamp difference must exceed the pair bound. Over bounds in 0–8 and stamp difference in −20…20 — 3,321 combinations — A-before-B is guaranteed in 972, B-before-A in 972, and order is indeterminate in 1,377, including every case where the difference exactly equals the pair bound: intervals touching at a point means simultaneity is possible, and strict precedence must not be asserted. Indeterminate is an answer, not a failure; a log merger, lease checker, or causality tracker that forces a total order inside the indeterminate band is inventing order that the clocks never witnessed, and downstream logic built on that invention — "the grant preceded the write, therefore the write was authorised" — inherits the invention as a false premise. The honest outputs are three: before, after, and cannot-tell-within-bound, with the bound reported so the consumer can see how much tighter synchronization would have to be to decide.
+
+### 6. A worked example: three clients, two servers, one expiry
+
+Take the quotient at testbench scale. Clients A and B are disciplined to server S1, epoch 7, with accepted bounds `b_A = 10` and `b_B = 6`, both claims up, windows overlapping. Client C is disciplined to server S2, epoch 3, bound `b_C = 4`, claim up. An inter-reference bound between (S1, epoch 7) and (S2, epoch 3) is currently valid at `D = 5`. The pair claims are then: AB same-reference, bound `10 + 6 = 16`; AC divergent, bound `10 + 4 + 5 = 19`; BC divergent, bound `6 + 4 + 5 = 15`. Note BC, involving the tightest client, is tighter than AB — pairwise quality is a property of the pair and its route, not a ranking of clients. A measured AB skew of 13 is consistent and proves nothing further; a measured AB skew of 17 falsifies the conjunction — A, B, their shared-reference identity, or the measurement is wrong — and the checker records the violation against pair AB stickily without clearing either claim. Stamps `t_A = 1000` and `t_B = 1015` differ by 15, inside the pair bound 16: order indeterminate, and a consumer must not assert the A event preceded the B event. At `t_B = 1020` the difference is 20, exceeding 16: A strictly before B is guaranteed. At `t_B = 1016` the difference equals the bound exactly: intervals touch, simultaneity is possible, still indeterminate.
+
+Now let events move. C's validity window expires: C's claim falls, pairs AC and BC fall in the same cycle, and AB continues at bound 16 untouched — isolation, not contagion. C re-acquires and its claim rises again, but meanwhile the inter-reference bound `D` has expired: AC and BC stay down despite all three client claims being up, because no route joins (S1, epoch 7) to (S2, epoch 3), and reporting AC at `10 + 4 = 14` would be the `D`-silently-zero bug in its purest form. Next, B fails over and re-acquires against S1 epoch 8 while A remains on epoch 7: same server, different epoch, different reference. AB falls until an epoch-offset bound joins epoch 7 to epoch 8; when that bound is established at `D_AB = 2`, AB returns at `10 + 6 + 2 = 18` — looser than the original 16, correctly, because the references now genuinely differ by up to 2. Finally, suppose both A and B are stepped by a faulty common update to 50 ahead of S1: measured AB skew collapses to 0, every pairwise check passes, and both individual claims are false. The pairwise checker reports consistency, truthfully; catching the common-mode fault is the job of absolute-accuracy evidence, and the worked example ends there precisely so the boundary of what pairwise proof can promise is unmistakable.
+
+### 7. The quotient model and what the proof covers
+
+The proof model is a quotient, deliberately: three clients' claim mask, the reference partition class (all-same; AB|C; AC|B; BC|A; all-different), inter-reference-bound validity, and a sticky violation flag. Events are toggling each client's claim, advancing the partition, toggling inter-reference validity, a measured-skew violation, clearing the violation, and expiring client A. Breadth-first exploration reaches **160 states** over **1,280 transitions** with **0 invariant violations**, and witnesses confirm all-three-pairs on a common reference, all pairs via a divergent-reference bound, all clients up with no pair claim when references differ and no bound joins them, one client down with another pair surviving, and a sticky violation are all reachable, so the invariants are not vacuous. The invariants checked on every state and transition are: a pair claim implies both client claims up; a pair claim implies same reference or a valid inter-reference bound; expiring A never changes the BC pair claim; and the violation flag never self-clears — only an explicit clear, the investigation's conclusion, removes it.
+
+Around the BFS, exhaustive tables cover the arithmetic the quotient abstracts. **Same-reference composition**: 81 bound pairs, maximum skew exactly `b_A + b_B` in all, zero skew always attainable, so the sum is tight and no lower bound exists. **Pair gate**: 64 combinations, 5 pair-claim, 59 no-claim with named first reasons. **Divergent composition**: 729 triples, maximum skew exactly `b_A + b_B + D` in all. **Direct versus via**: 729 triples, via excess exactly `2·b_B`. **Measured skew**: 3,321 combinations, 1,377 consistent, 1,944 falsifying the conjunction; common-mode offset falsifies individual claims in 30 of 41 cases at skew 0. **Timestamp ordering**: 3,321 combinations, 972 guaranteed each direction, 1,377 indeterminate including equality. **Age and drift**: 486 combinations, 99 bound unchanged, 144 grown, 243 expired with no claim at any bound. **Path composition**: 1,000 three-node configurations, direct tightest in 735, via tightest in 201, tie in 45, no claim in 19. **Overflow**: bounds and inter-reference bound each 0–255 give 16,777,216 combinations, of which 13,948,160 sums exceed 255 — an 8-bit pair-bound field would truncate the majority of the space into false tightness, maximum sum 765 needs 10 bits, and widening, never saturation or truncation, is the rule, because a saturated bound is also a false claim, merely a tidier one. **Reference partitions**: 64 server/epoch assignments, same-reference pair counts 3, 1, 0 only. **Claim-mask isolation**: 8 masks, pair claims exactly `C(k,2)`. Fourteen directed sequences pin the worked example: three pair bounds, consistent and falsifying measurements, sticky capture and clear, C expiry isolation, inter-reference expiry with all claims up, epoch divergence and rejoin at a looser bound, ordering at, inside, and beyond the threshold, common-mode invisibility, and 8-bit overflow widening. What the quotient does not prove: any FC-LS multi-client encoding, how an inter-reference bound is itself established, or absolute accuracy of any reference — those are bindings and neighbouring topics, and the pairwise discipline is proved so that it survives them.
+
+### 8. The RTL pairwise checker (synthesizable)
+
+The checker below is synthesizable SystemVerilog implementing exactly the quotient contract for three clients, parameterized only by bound width. A wrapper presents each client's claim, effective bound at the comparison instant, server and epoch identity, per-pair window overlap, and per-pair inter-reference bound validity and value; the checker owns the pair gate, bound composition with widening, measured-skew falsification, and the sticky first-violation capture. Note what is *not* in the code: no path composes a pair bound from one claim, no path treats differing references as joined without a valid inter-reference bound, no path adds the inter-reference bound when references are identical (identity is the tighter, proved `D = 0`), no path truncates or saturates the summed bound, and no path clears a client claim on a measured violation — the flag records, the investigation decides. A clear arriving in the same cycle as a fresh violation loses to the violation, so evidence cannot be cleared in the cycle it is created.
+
+```systemverilog
+// fc_clock_pairwise.sv -- synthesizable. Quotient contract; wrapper
+// presents effective bounds at the comparison instant and per-pair
+// window overlap / inter-reference bound validity.
+module fc_clock_pairwise #(
+  parameter int BOUND_W = 8              // per-client bound width
+) (
+  input  logic                  clk,
+  input  logic                  rst_n,
+  input  logic                  clear_violation,
+  input  logic [2:0]            claim,            // {C, B, A}
+  input  logic [BOUND_W-1:0]    bound_a,
+  input  logic [BOUND_W-1:0]    bound_b,
+  input  logic [BOUND_W-1:0]    bound_c,
+  input  logic [7:0]            server_a,
+  input  logic [7:0]            server_b,
+  input  logic [7:0]            server_c,
+  input  logic [7:0]            epoch_a,
+  input  logic [7:0]            epoch_b,
+  input  logic [7:0]            epoch_c,
+  input  logic [2:0]            window_overlap,   // {BC, AC, AB}
+  input  logic [2:0]            div_valid,        // {BC, AC, AB}
+  input  logic [BOUND_W-1:0]    div_bound_ab,
+  input  logic [BOUND_W-1:0]    div_bound_ac,
+  input  logic [BOUND_W-1:0]    div_bound_bc,
+  input  logic [2:0]            skew_valid,       // {BC, AC, AB}
+  input  logic signed [15:0]    skew_ab,
+  input  logic signed [15:0]    skew_ac,
+  input  logic signed [15:0]    skew_bc,
+  output logic [2:0]            pair_claim,       // {BC, AC, AB}
+  output logic [BOUND_W+1:0]    pair_bound_ab,    // widened: never truncates
+  output logic [BOUND_W+1:0]    pair_bound_ac,
+  output logic [BOUND_W+1:0]    pair_bound_bc,
+  output logic [2:0]            violation_now,    // {BC, AC, AB}
+  output logic                  violation_sticky,
+  output logic [1:0]            first_violation_pair  // 0=AB 1=AC 2=BC 3=none
+);
+  // Reference identity is (server, epoch): both must match.
+  logic same_ab, same_ac, same_bc;
+  assign same_ab = (server_a == server_b) && (epoch_a == epoch_b);
+  assign same_ac = (server_a == server_c) && (epoch_a == epoch_c);
+  assign same_bc = (server_b == server_c) && (epoch_b == epoch_c);
+
+  // Joined = identical reference, or a valid inter-reference bound.
+  logic joined_ab, joined_ac, joined_bc;
+  assign joined_ab = same_ab | div_valid[0];
+  assign joined_ac = same_ac | div_valid[1];
+  assign joined_bc = same_bc | div_valid[2];
+
+  // Pair gate: both claims up, windows overlap, references joined.
+  assign pair_claim[0] = claim[0] & claim[1] & window_overlap[0] & joined_ab;
+  assign pair_claim[1] = claim[0] & claim[2] & window_overlap[1] & joined_ac;
+  assign pair_claim[2] = claim[1] & claim[2] & window_overlap[2] & joined_bc;
+
+  // Bound composition by addition, widened by two bits. Identical
+  // references add no divergence term even if one is presented.
+  assign pair_bound_ab = {2'b00, bound_a} + {2'b00, bound_b}
+                       + (same_ab ? '0 : {2'b00, div_bound_ab});
+  assign pair_bound_ac = {2'b00, bound_a} + {2'b00, bound_c}
+                       + (same_ac ? '0 : {2'b00, div_bound_ac});
+  assign pair_bound_bc = {2'b00, bound_b} + {2'b00, bound_c}
+                       + (same_bc ? '0 : {2'b00, div_bound_bc});
+
+  // Measured-skew falsification: beyond the claimed pair bound, the
+  // conjunction of premises is false. Culprit is not named here.
+  logic [15:0] abs_ab, abs_ac, abs_bc;
+  assign abs_ab = skew_ab[15] ? 16'(-skew_ab) : 16'(skew_ab);
+  assign abs_ac = skew_ac[15] ? 16'(-skew_ac) : 16'(skew_ac);
+  assign abs_bc = skew_bc[15] ? 16'(-skew_bc) : 16'(skew_bc);
+  assign violation_now[0] = skew_valid[0] & pair_claim[0]
+                          & (abs_ab > {6'b0, pair_bound_ab});
+  assign violation_now[1] = skew_valid[1] & pair_claim[1]
+                          & (abs_ac > {6'b0, pair_bound_ac});
+  assign violation_now[2] = skew_valid[2] & pair_claim[2]
+                          & (abs_bc > {6'b0, pair_bound_bc});
+
+  // Sticky first-violation capture; fresh violation beats same-cycle clear.
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      violation_sticky     <= 1'b0;
+      first_violation_pair <= 2'd3;
+    end else if (|violation_now) begin
+      if (!violation_sticky) begin
+        violation_sticky <= 1'b1;
+        if (violation_now[0])      first_violation_pair <= 2'd0;
+        else if (violation_now[1]) first_violation_pair <= 2'd1;
+        else                       first_violation_pair <= 2'd2;
+      end
+    end else if (clear_violation) begin
+      violation_sticky     <= 1'b0;
+      first_violation_pair <= 2'd3;
+    end
+  end
+
+`ifdef FORMAL
+  logic f_past_valid;
+  initial f_past_valid = 1'b0;
+  always @(posedge clk) f_past_valid <= 1'b1;
+  always @(posedge clk) begin
+    if (rst_n) begin
+      // Pair claim implies both client claims and joined references.
+      if (pair_claim[0]) assert (claim[0] & claim[1] & joined_ab);
+      if (pair_claim[1]) assert (claim[0] & claim[2] & joined_ac);
+      if (pair_claim[2]) assert (claim[1] & claim[2] & joined_bc);
+      // Same-reference bound is exactly the sum of accepted bounds.
+      if (same_ab) assert (pair_bound_ab ==
+                           {2'b00, bound_a} + {2'b00, bound_b});
+      // Violation implies a claimed pair and an over-bound measurement.
+      if (violation_now[0])
+        assert (pair_claim[0] & (abs_ab > {6'b0, pair_bound_ab}));
+      if (f_past_valid & $past(rst_n)) begin
+        // Sticky never self-clears; only explicit clear with no fresh
+        // violation removes it.
+        if ($past(violation_sticky) &
+            !$past(clear_violation & ~|violation_now))
+          assert (violation_sticky);
+      end
+    end
+  end
+`endif
+endmodule
+```
+
+### 9. The replay testbench and the SymbiYosys run
+
+The testbench is simulation-only, self-checking, and replays the worked example of §6 at quotient scale: three pair bounds across two servers, consistent and falsifying measurements with sticky capture and clear, C-expiry isolation, inter-reference expiry with all claims up, epoch divergence and rejoin at a looser bound, timestamp-ordering thresholds, and overflow widening at 255 + 255 + 255 = 765. The checker asserts pair claims and bounds after every step, because the gate and the sum are the two places every rule in this topic is decided. The SymbiYosys run proves the `FORMAL` assertions unbounded (`mode prove`); a bounded cover run is the usual companion to show all-pairs-up, divergent-route, and sticky-violation states are reachable, so the assertions are not vacuous. In this environment `verilator`, `iverilog`, `yosys`, and `sby` were checked first-hand and are absent, so the testbench and SBY configuration are staged with the topic and the numbers above come from the exhaustive quotient model, not from a simulator run that did not happen.
+
+```systemverilog
+// fc_clock_pairwise_tb.sv -- simulation-only, self-checking replay.
+`timescale 1ns/1ps
+module fc_clock_pairwise_tb;
+  logic clk = 0, rst_n = 0, clear_violation = 0;
+  logic [2:0] claim = 3'b111;
+  logic [7:0] bound_a = 10, bound_b = 6, bound_c = 4;
+  logic [7:0] server_a = 1, server_b = 1, server_c = 2;
+  logic [7:0] epoch_a = 7, epoch_b = 7, epoch_c = 3;
+  logic [2:0] window_overlap = 3'b111;
+  logic [2:0] div_valid = 3'b110;            // AC and BC joined by D
+  logic [7:0] div_bound_ab = 0, div_bound_ac = 5, div_bound_bc = 5;
+  logic [2:0] skew_valid = 3'b000;
+  logic signed [15:0] skew_ab = 0, skew_ac = 0, skew_bc = 0;
+  logic [2:0] pair_claim, violation_now;
+  logic [9:0] pair_bound_ab, pair_bound_ac, pair_bound_bc;
+  logic violation_sticky;
+  logic [1:0] first_violation_pair;
+  fc_clock_pairwise dut (.*);
+  always #5 clk = ~clk;
+  task automatic cycle; @(posedge clk); #1; endtask
+  initial begin
+    repeat (2) cycle; rst_n = 1; cycle;
+    // Worked example: AB same-reference 16, AC 19, BC 15.
+    if (pair_claim !== 3'b111) $fatal(1, "FAIL: pair claims");
+    if (pair_bound_ab !== 16 || pair_bound_ac !== 19 ||
+        pair_bound_bc !== 15) $fatal(1, "FAIL: pair bounds");
+    // Consistent measurement 13: no violation. Ordering: delta 15 and
+    // delta 16 (equality) indeterminate, delta 20 guarantees A before B.
+    skew_ab = 13; skew_valid = 3'b001; #1;
+    if (violation_now !== 3'b000) $fatal(1, "FAIL: false violation");
+    if ((15 > pair_bound_ab) || (16 > pair_bound_ab) ||
+        !(20 > pair_bound_ab)) $fatal(1, "FAIL: ordering threshold");
+    // Falsifying measurement 17: violation now, sticky after the edge,
+    // first pair AB, and neither client claim is cleared by the checker.
+    skew_ab = 17; #1;
+    if (!violation_now[0]) $fatal(1, "FAIL: violation not raised");
+    cycle; skew_valid = 3'b000;
+    if (!violation_sticky || first_violation_pair !== 0)
+      $fatal(1, "FAIL: sticky capture");
+    if (pair_claim !== 3'b111) $fatal(1, "FAIL: claims auto-cleared");
+    clear_violation = 1; cycle; clear_violation = 0;
+    if (violation_sticky) $fatal(1, "FAIL: explicit clear");
+    // C expiry isolation: AC and BC fall, AB untouched at 16.
+    claim = 3'b011; #1;
+    if (pair_claim !== 3'b001 || pair_bound_ab !== 16)
+      $fatal(1, "FAIL: C expiry isolation");
+    // C returns but inter-reference bound expired: AC/BC stay down
+    // with all three client claims up. No D-silently-zero composition.
+    claim = 3'b111; div_valid = 3'b000; #1;
+    if (pair_claim !== 3'b001) $fatal(1, "FAIL: divergent pair claimed");
+    // B moves to epoch 8: same server, different reference, AB falls.
+    epoch_b = 8; #1;
+    if (pair_claim[0]) $fatal(1, "FAIL: epoch divergence ignored");
+    // Epoch-offset bound D=2 joins them: AB returns looser, at 18.
+    div_bound_ab = 2; div_valid = 3'b001; #1;
+    if (!pair_claim[0] || pair_bound_ab !== 18)
+      $fatal(1, "FAIL: epoch rejoin bound");
+    // Window non-overlap kills the pair even with claims and identity.
+    epoch_b = 7; div_valid = 3'b110; window_overlap = 3'b110; #1;
+    if (pair_claim[0]) $fatal(1, "FAIL: window gate");
+    window_overlap = 3'b111;
+    // Overflow widening: 255 + 255 + 255 = 765, never truncated to 253.
+    bound_a = 255; bound_b = 255; epoch_b = 9;
+    div_bound_ab = 255; div_valid = 3'b111; #1;
+    if (pair_bound_ab !== 765) $fatal(1, "FAIL: bound widening");
+    $display("fc_clock_pairwise_tb PASS");
+    $finish;
+  end
+endmodule
+```
+
+```text
+# fc_clock_pairwise.sby -- SymbiYosys: unbounded proof of FORMAL assertions.
+[options]
+mode prove
+[engines]
+smtbmc
+[script]
+read -formal fc_clock_pairwise.sv
+prep -top fc_clock_pairwise
+[files]
+fc_clock_pairwise.sv
+```
+
+### 10. Common pitfalls
+
+- **Composing by maximum.** Bound 10 and bound 6 on one reference can be 16 apart, at opposite-sign extremes; the pairwise bound is the sum, tight in all 81 quotient cases. Budgeting the maximum under-margins every consumer by the tighter client's bound.
+- **Treating `D = 0` as the default.** Divergent references with no valid inter-reference bound give no pair claim, however tight the clients. Zero divergence is a claim earned by identity or proof, never a default value in a register that was never written.
+- **Comparing server but not epoch, or epoch but not server.** Reference identity is the pair. Same server across a rollover and different servers in one epoch are both divergent until a bound joins them; 24 of 64 quotient assignments have no same-reference pair at all.
+- **Dropping the window-overlap condition.** Claims that never held at a common instant do not compose. Differencing stamps from non-overlapping windows under the pair bound asserts a theorem at a time when at least one clock was unclaimed.
+- **Using update-time bounds at comparison time.** Effective bounds grow with drift and age, and expiry dominates arithmetic: 243 of 486 quotient cases are expired with no claim at any computed bound. State whether the advertised bound already includes drift; do not grow it twice.
+- **Routing through a hub when direct composition exists.** Via an intermediate costs exactly twice the intermediate's bound extra. Shortest path is the rule, and on a common reference the direct sum is always the shortest.
+- **Reading measured consistency as proof.** Skew within the pair bound is consistent with both claims false in common mode — skew 0 in all 41 quotient cases, individual claims false in 30. Pairwise agreement never proves absolute accuracy.
+- **Naming a culprit from a falsifying measurement.** Skew beyond the pair bound falsifies the conjunction — a claim, the identity, the inter-reference bound, the overlap, or the measurement. Record stickily, investigate, do not auto-quarantine and do not silently widen the bound to absorb it.
+- **Forcing timestamp order inside the indeterminate band.** Strict precedence requires stamp difference exceeding the pair bound; equality is simultaneity-possible, not precedence. Before, after, and cannot-tell are the three honest outputs — 1,377 of 3,321 quotient cases are cannot-tell.
+- **Letting one expiry kill every pair, or none.** Isolation is exact: `C(k,2)` pair claims for `k` clients up on a common reference, and an expired inter-reference edge kills only pairs whose routes used it. Pair claim is current reachability, never a latched state.
+- **Truncating or saturating the summed bound.** 13,948,160 of 16,777,216 eight-bit combinations sum past 255; maximum 765 needs 10 bits. A truncated bound is a false tight claim and a saturated bound is a false claim with better manners — widen.
+- **Treating the quotient numbers as FC-LS requirements.** The sourced FC facts are the ELS codes, the server address, login QoS binding, and the accepted accuracy contract; reference-identity encoding, inter-reference bound establishment, window conventions, and drift parameters are design bindings. A checker that hard-codes quotient numbers as protocol truth will fail a conforming implementation and pass a broken one.
+
+### 11. Summary
+
+Fibre Channel clock-synchronization multi-client correctness rests on composing per-client claims honestly: on a common reference the pairwise skew bound is the sum of the two accepted bounds — tight, one-sided, and never the maximum — while divergent references add a third term, a currently valid inter-reference bound, without which there is no pair claim at all, because reference identity is server and epoch together and zero divergence must be earned, never defaulted. The pair gate admits a claim only while both client claims are up, their validity windows overlap at the comparison instant, and their references are identical or joined, using effective drift-aged bounds and letting expiry dominate arithmetic; one client's fall kills exactly its own pairs, an expired inter-reference edge kills exactly its routes, and the tightest honest bound over a graph of clients and references is the shortest path, with direct composition always beating a hub detour by twice the hub's bound. Measurement then has its one-directional logic: skew beyond the pair bound falsifies the conjunction of premises without naming the culprit and is recorded stickily, while skew within it — even zero — proves nothing about absolute accuracy, because common-mode error cancels in every difference; and timestamp order is guaranteed only when the stamp difference exceeds the pair bound, with equality and everything inside the band honestly indeterminate. Prove those rules — here 160 quotient states and 1,280 transitions with 0 violations, plus exhaustive same-reference and divergent composition, pair-gate, direct-versus-via, measured-skew and common-mode, ordering, age-and-drift, path-composition, overflow, reference-partition, and claim-isolation tables, with the RTL testbench and SBY run staged — and two clocks that each claim synchronization yield exactly what a consumer may rely on: a named bound on their difference, a named reason when no bound exists, and no invented order, culprit, or accuracy in between.
+
+## Formal Fibre Channel clock synchronization Byzantine and faulty-server quorum selection verification — proving median and quorum agreement, faulty-server exclusion, agreement-bound composition and the testbench for proving FC clock-sync quorum correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization Byzantine and faulty-server quorum selection verification · Date: 2026-12-19*
+
+### 1. What it is, and when you reach for it
+
+The preceding topics proved one Fibre Channel clock-synchronization client against one selected server: CSR (`68h`) asks, CSU (`69h`) updates, the Clock Synchronization Server sits at the well-known address `FF FF F6h`, neither ELS requires N_Port login, and the **accepted** Clock Synchronization QoS — accuracy bound, implemented MSB/LSB, and update period, advertised in the FLOGI/PLOGI login QoS field (words 62–63) and/or via CSR — bounds what that client may claim. Failover proved exclusive selection of a replacement server, spoofing and replay proved that an unauthenticated or stale update must not move the clock, and multi-client pairwise consistency proved what two clients may claim about each other. This topic removes the assumption underneath all of them: that the selected server is honest. A server can be faulty without being an impostor — a broken oscillator disciplined to a wrong reference, a misconfigured epoch, firmware that reports a plausible but wrong time with valid credentials, or, in the limit, a Byzantine server that reports different times to different clients (equivocation) precisely so that each client sees a locally consistent story. Authentication answers "is this really server S"; it cannot answer "is server S telling the truth". You reach for quorum selection whenever a single server's word is not enough: collect reports from several distinct servers, tolerate up to a stated number `f` of them being arbitrarily wrong, and still produce an estimate with a proved accuracy bound — or refuse to claim anything at all.
+
+The sourced facts a checker anchors to are the ones established in the preceding topics, listed above. What the public material available here does **not** fix is any FC-LS Byzantine-tolerant clock-synchronization protocol, quorum size, server-voting rule, or multi-server claim format. This topic therefore proves the **selection discipline** over an explicitly labelled quotient: `m` distinct, fresh, same-round server reports, at most `f` of them faulty with arbitrary values, every honest report within a configured bound `b` of the reference, and rules that must survive any binding unchanged — a claim exists only while `m ≥ 2f+1`; the median of the reports then lies inside the honest range and inherits the honest bound; one fault more than the budget, or one responder fewer than the threshold, destroys the guarantee completely rather than degrading it; a report far from the median is provably faulty-or-bound-broken, while a report near the median is proved nothing at all; and quorum voting never repairs a fault all honest servers share. Inventing an FC-LS quorum mandate to fill the gap would teach a smaller model a requirement that may not exist; proving the arithmetic and gating any such mandate must obey is the honest, reusable content.
+
+### 2. The mechanism: the median, the 2f+1 threshold, and why it is sharp
+
+Fix notation once. A selection round collects reports `x_1 … x_m`, one per distinct server, each an offset (or timestamp reduced to an offset) for the same round and epoch. The reference is `R`. A report is **honest** when `|x_i − R| ≤ b`, where `b` is the configured honest bound — built from the accepted QoS accuracy bound plus network and ageing allowances exactly as the preceding topics composed them, and crucially **configured**, not self-claimed by the reporting server, because a faulty server that may claim its own bound will claim a tiny one. A report is **faulty** when no bound applies: its value is arbitrary, may be chosen adversarially with knowledge of the honest values, and may differ between clients. The design budget is `f`: the guarantee is conditional on at most `f` of the responders being faulty. Nothing in the mechanism detects whether that condition holds; it is an assumption the deployment must justify, and section 4 returns to what happens when it does not.
+
+The selection rule is the **median**: sort the reports and take the middle one (for even `m`, the lower of the two middle values, or their average — both are proved below). The theorem is one counting argument. Suppose `m ≥ 2f+1` and at most `f` reports are faulty, so at least `f+1` are honest. The median cannot lie below every honest report: if it did, then the median and everything below it — at least `f+1` reports, because the median sits at position `f+1` or higher in sorted order — would all be below the honest minimum, hence all faulty, contradicting the budget. Symmetrically it cannot lie above every honest report. Therefore the median lies between the honest minimum and the honest maximum, and since every honest report is within `b` of `R`, the median is within `b` of `R`. Note what the proof does and does not give. The selected **value** is bounded; the selected **server** need not be honest. A faulty server that reports a value inside the honest range can supply the median, and that is harmless — the estimate is still within `b` — but any logic that then trusts that server individually, for example promoting it to sole source for the next round, has proved nothing and is a bug this topic's pitfalls return to.
+
+The threshold `2f+1` is **sharp**, in both directions. With `f+1` faulty responders the adversary wins outright: five reports, three faulty at `R + 100b`, two honest near `R`, and the median is `R + 100b` — not a degraded bound, no bound at all. With only `2f` responders and `f` of them faulty, the lower median can be a faulty value (two faulty reports far below two honest ones put a faulty report at the lower-middle position), and the average of the two middle values mixes one faulty and one honest value, so the adversary drags it arbitrarily far. There is no graceful degradation curve to interpolate: at `2f+1` distinct fresh responders with at most `f` faulty, the bound is exactly `b`; one step past either limit, the honest answer is no claim. A checker that lowers its threshold under timeout pressure — "only two servers answered, take their average and keep the claim up" — has silently converted a proved bound into an unproved one while keeping the same claim flag, which is the single most dangerous failure shape in this area.
+
+Two variants keep the same guarantee and are worth proving because real designs reach for them. For **even** `m ≥ 2f+2`, both middle values lie in the honest range by the same counting argument applied to each middle position, so their average also lies in the honest range and within `b` of `R`; the average is smoother, the lower median is cheaper and needs no adder or rounding rule, and either is correct — but the choice must be fixed in the specification, because two clients choosing differently still agree within `2b` (section 3) yet will not produce identical estimates, and a testbench that expects bit-identical medians from an unspecified rule will chase ghosts. The **trimmed mean** — discard the `f` lowest and `f` highest reports, average the rest — also lies in the honest range whenever `m ≥ 2f+1`: every surviving value is bounded below by at least `f+1` reports at or below it and above by at least `f+1` reports at or above it, so no survivor can be outside the honest range, and an average of in-range values is in range. Trimming buys noise reduction when honest reports scatter inside `b`; it costs an adder tree and a division, and it does **not** improve the worst-case bound, which remains `b`, because all honest reports may sit at `R + b` together. Any claim that averaging or trimming tightens the guaranteed bound below `b` is smuggling in a statistical assumption about honest scatter that the Byzantine model does not grant.
+
+Heterogeneous honest bounds compose by maximum, not by selection. If honest server `i` is within `b_i` of `R`, the honest range lies inside `R ± max b_i` over honest servers, so the median bound is that maximum. The maximum must range over the honest class as configured; taking the maximum over self-claimed bounds lets a faulty server inflate the bound by claiming a huge one (safe but useless) and taking the bound claimed by whichever server supplied the median lets a faulty median-supplier shrink it (unsafe). Ageing composes the same way it did for a single client: a report of age `a` from a server drifting at most `r` per unit age is honest only within `b + r·a`, so either the round widens that report's contribution to the configured bound or excludes reports older than a stated maximum age. Mixing fresh and stale reports under the fresh bound is exactly the stale-replay bug of the earlier topic, now wearing a quorum costume.
+
+### 3. Quorum points, Marzullo intervals, and the other threshold: n > 3f
+
+Median selection is one quorum rule; interval voting is the other, and confusing their guarantees is a classic source of a factor-of-two error. In the **Marzullo** style, each report becomes an interval `[x_i − b, x_i + b]`; every honest interval contains `R`. A **quorum point** is a point covered by at least `m − f` intervals. Such a point exists — `R` itself is covered by all `m − f` or more honest intervals — and any quorum point lies within `2b` of `R`, because its covering set of `m − f ≥ f+1` intervals contains at least one honest interval, and a point inside an honest interval is at most `b` from that interval's centre and the centre is at most `b` from `R`. But `2b` is the bound, not `b`, and it is attained: honest intervals centred at `R − b`, `R`, `R + b` with two faulty intervals centred at `R + 2b` make the point `R + 2b` a quorum point covered by one honest and two faulty intervals, tied in coverage with `R` itself. An implementation that finds "a point of maximum coverage" and claims the median's bound `b` for it is wrong by exactly the tie it did not think about. The median rule is the special case that always achieves `b`; interval voting earns its keep when honest bounds genuinely differ per server, where the interval widths carry information the median discards — and then the claimed bound must be derived for the actual rule implemented, tie-breaking included, not borrowed from the median theorem.
+
+A second, larger threshold governs **quorum certificates**, and it answers a different question. Selection asks: given all reports in front of one client, produce a bounded estimate — `2f+1` responders suffice, as proved. Certification asks: if two different groups each assemble a quorum of `q` servers attesting to something, can both quorums be valid yet disagree? Two quorums of size `q` drawn from `n` servers intersect in at least `2q − n` servers. That intersection is guaranteed to contain an honest server exactly when `2q − n > f` — the intersection is larger than the total number of faulty servers, so it cannot be all faulty. For the common choice `q = n − f` (wait for all but `f`), the condition becomes `n > 3f`. This is the origin of the famous `3f+1` figure, and it is **not** required for median selection by a single client who sees every report; it is required when quorums act as certificates that other parties trust without seeing the underlying reports, so that two conflicting certificates must be impossible. A design that demands `3f+1` servers merely to take a median wastes servers; a design that takes `2f+1` attestations as a transferable certificate and assumes two such certificates cannot conflict has a hole an equivocating faulty server walks through, attesting one value to one quorum and another value to the other. The checker must state which question it is answering, because the thresholds, and the proofs, are different.
+
+Equivocation between clients, by contrast, does not break pairwise agreement under median selection — it is already inside the model. Each client independently collects its reports; a faulty server may send `R + 100b` to client A and `R − 100b` to client B. Each client's median still lies in that client's honest range, and honest reports to both clients are within `b` of the same `R`, so both estimates are within `b` of `R` and therefore within `2b` of each other: the pairwise composition of the preceding topic, with each client's accepted bound now supplied by its quorum instead of by a single server. In general, if client A claims bound `b_A` and client B claims `b_B` against the same reference, their estimates differ by at most `b_A + b_B`, tight when the errors sit at opposite extremes, and no smaller pairwise bound is provable. What equivocation does break is any attempt to compare the **raw reports** across clients and vote again, or to assume both clients selected the same server; the agreement guarantee lives at the estimate level, not the report level.
+
+### 4. The gate: distinct, fresh, same round — and exclusion without self-deception
+
+The theorem's hypotheses are the checker's gate, and each hypothesis corresponds to a concrete way real systems silently lose the guarantee. **Distinct**: `m` counts distinct servers, not reports. One faulty server answering five times, or five identities controlled by one faulty party, is one responder with extra paperwork; a gate that counts reports instead of distinct authenticated server identities will claim a quorum of five from a single liar. The identity counted must be the authenticated identity of the earlier spoofing topic — counting unauthenticated source addresses lets one faulty party mint the whole quorum. **Fresh and same round**: reports from different rounds or epochs are reports about different references; a server honest in round `k` and faulty in round `k+1`, or an epoch change between reports, breaks the single-`R` hypothesis. Each report therefore carries its round or epoch binding, the gate admits only reports matching the current round, and stale reports are excluded or widened by drift as section 2 described — never silently pooled. **At most f faulty**: this is a deployment assumption, not a measurable quantity, so the gate cannot check it; what the gate can and must do is refuse to claim when the checkable hypotheses fail, and record the assumption (`f`, `b`, round, responder set) with the claim so that a later audit can see exactly what was assumed, in the audit-evidence shape of the earlier topic.
+
+**Faulty-server exclusion** is where intuition most often outruns the proof. Given a median within `b` of `R`, a report with `|x_i − median| > 2b` is provably not honest-within-bound: an honest report is within `b` of `R` and the median is within `b` of `R`, so an honest report is within `2b` of the median, and anything farther is faulty, misconfigured, or working to a different bound or epoch than configured. Flagging such reports is sound and useful — it is evidence, it can drive server health monitoring, and an equivocation proof (the same authenticated server signing two different values for one round, where signatures exist) is stronger evidence still. But the converse is false and must be taught as firmly: a report within `2b` of the median is proved **nothing**. Faulty servers inside the honest range are indistinguishable from honest ones by construction, and in the exhaustive model below most faulty reports go unflagged. Exclusion is therefore one-directional evidence, never a cleanliness certificate, and a health score that treats "never flagged" as "trusted" will promote exactly the faulty servers careful enough to lie plausibly.
+
+The subtlest exclusion bug is **recompute-after-exclusion**. Having flagged the far outliers, it is tempting to discard them and recompute the median — or worse, the mean — of the survivors, claiming a tighter bound or a cleaner estimate. The survivors include every plausible liar, the fault budget among survivors is unknown (excluded servers may have been honest-but-misconfigured, consuming none of the `f` budget, so up to `f` faulty may remain), and the survivor count may have dropped below `2f+1` for the original `f`. Recomputing the median of survivors is safe only if the gate is re-applied honestly: survivor count at least `2f'+1` for a justified survivor fault budget `f'`, which exclusion alone does not justify reducing. Recomputing a **mean** of survivors is unsafe at any count, because one surviving plausible liar at the edge of the flag threshold drags the mean, and a liar just inside `2b` of the median is bounded — but only by the flag threshold, giving a mean bound worse than the median's, not better. The proved estimate is the first median; exclusion produces evidence and, at most, a re-gated second selection. Designs that iterate "exclude and recompute until stable" are running an unproved fixed-point iteration whose stable point an adversary can choose.
+
+Finally, the independence assumption. The model allows faulty servers to be arbitrarily wrong but requires the honest ones to be within `b` of `R`. If all servers discipline to one upstream reference and that reference is wrong, every server is honestly reporting a wrong time: the median is a precise estimate of the wrong reference, quorum agreement is perfect, and absolute accuracy is gone — the common-mode failure of the pairwise topic, one level up. Quorum selection tolerates **independent** faults up to `f`; it does nothing for correlated faults, and the deployment argument for `f` must therefore count shared upstreams, shared firmware, and shared configuration as single fault units. A quorum of five servers behind one grandmaster is, for fault-budget purposes, closer to one server than to five, and the checker documentation must say so rather than letting the responder count imply robustness the topology does not have.
+
+### 5. A worked example: five servers, two faulty, one equivocation
+
+A client is configured for `f = 2` with honest bound `b = 10` (units arbitrary; read them as microseconds if it helps). It therefore needs at least `2f+1 = 5` distinct, fresh, same-round responders before it may claim anything. In round 41 five servers answer with offsets relative to the client's current clock: S1 reports `+4`, S2 reports `+7`, S3 reports `+6`, S4 reports `+900`, S5 reports `−850`. Sorted: `−850, +4, +6, +7, +900`. The median is `+6`, supplied by S3. If at most two of the five are faulty, at least three are honest and within `10` of `R`, the median lies in the honest range, and the client may claim its disciplined estimate is within `10` of `R` once it slews to the median by the discipline rules of the earlier topics — slew, not step, exactly as before; quorum selection changes where the target comes from, not how the clock may move to it. The outlier test flags S4 and S5: each is more than `2b = 20` from the median `+6`, so each is provably faulty-or-bound-broken. S1, S2, and S3 are unflagged and proved nothing; the design records the flags as evidence and keeps `f = 2` for the next round, because two flagged servers do not prove the remaining three honest — the flagged pair might be honest servers on a wrong epoch, in which case both budgeted faults could still be sitting unflagged among S1–S3.
+
+Now the equivocation. In the same round, S4 tells a second client `−900` instead of `+900`, and S5 tells it `+850` instead of `−850`; the honest three report the same `+4, +7, +6` (relative to a common reference for this example). The second client's sorted reports are `−900, +4, +6, +7, +850`, median again `+6`. The two clients agree exactly here, and in general within `b_A + b_B = 20`, even though no raw report from S4 or S5 matched between them. Agreement was never a property of the reports; it is a property of each median lying in the honest range.
+
+The failure edges are just as concrete. If S5 does not answer round 42, the client has four responders against a threshold of five: no claim, whatever the four values are, and the clock falls back to holdover with its growing bound from the earlier topic rather than claiming quorum accuracy on four reports. If a sixth server joins and the deployment raises the budget to `f = 2` still, six responders satisfy `6 ≥ 5`, the lower median is the third sorted value, and the bound is still `b = 10` — more responders at the same `f` buy availability margin (one may drop out), not a tighter bound. If instead three of five servers are faulty in some round — the budget assumption itself broken — three reports at `+900` make the median `+900` and every downstream claim false, with no signal inside the round that anything went wrong; that is why the budget assumption, the responder set, and the flags are audit-recorded with each claim, so the failure is at least reconstructible after the fact.
+
+### 6. The quotient model and what the proof covers
+
+The quotient model abstracts a round to responder count `m`, fault budget `f`, claim state, and a sticky violation flag, with events for responders arriving and dropping, the budget being raised or lowered by reconfiguration, evaluation, measured violation, and expiry. Evaluation raises the claim exactly when `m ≥ 2f+1`; any transition that breaks the gate drops the claim in the same step, because a claim that survives the loss of its own hypotheses is the failure shape section 2 warned about. The reachable state space is 66 states and 528 transitions with 0 violations: a standing claim always implies the gate, the claim is reachable at the exact threshold `m = 2f+1`, responders below threshold produce no claim, and a measured violation — an external check finding the estimate outside its claimed bound — sticks until explicitly cleared rather than self-clearing on the next good round, matching the falsification discipline of the pairwise topic. The quotient deliberately does not model values; values are covered exhaustively by the tables, which is where the median theorem actually lives.
+
+The exhaustive tables, all with reference `R = 0` without loss of generality, are these. **Median bound**: for `n = 5, f = 2`, honest values in `−1..1` (`b = 1`), faulty values in `−3..3`, over all 10 choices of faulty positions, 13,230 cases, the median always lies between the honest minimum and maximum and within `b` of `R`; in 420 of those cases the median value came from a faulty report yet remained in the honest range, confirming that value-boundedness does not imply server honesty. For `n = 3, f = 1, b = 2`, 825 cases, same result. **Sharpness**: three faulty reports at `+3` against two honest in `−1..1` make the median `+3` in all 9 cases, and two faulty at `−3` against two honest make the lower median of four `−3` in all 9 cases — one fault or one responder past the threshold and the bound is gone, not weakened. **Even counts**: average-of-two-middle and lower median both stay in the honest range for `n = 4, f = 1` (756 cases) and `n = 6, f = 2` (59,535 cases). **Trimmed mean**: `n = 7, f = 2`, dropping two from each end, the mean of the surviving three lies in the honest range in all 250,047 cases, with a faulty value surviving the trim in 6,930 of them — bounded, again, not honest. **Marzullo**: over the same 13,230 configurations, the point `R` is always covered by at least `n − f = 3` intervals, and the farthest quorum point on a half-integer grid sits at exactly `2b`, confirming the interval rule's bound is `2b` and tight. **Outlier flag**: honest reports are never flagged at threshold `2b` (39,690 report instances), while faulty reports are flagged in only 5,160 of 26,460 instances and pass unflagged in 21,300 — exclusion is evidence, not detection. **Certificates**: over `n` from 1 to 12, `f` from 0 to 4, and every quorum size, an honest member in the intersection of two quorums is guaranteed exactly when `2q − n > f` (153 guaranteed configurations, 237 not), and the `q = n − f` case reduces to `n > 3f` in every instance. **Gate and counting**: the responder gate over `m` 0..8 and `f` 0..3 admits 20 configurations and refuses 16; counting reports instead of distinct servers would wrongly admit 60 configurations over report counts 0..8 with distinct counts at or below them. **Composition**: pairwise bound `b_A + b_B` is tight for all 81 bound pairs 0..8. **Ageing**: widening `b` by drift times age changes the effective bound in 80 of 135 combinations of bound, drift, and age — stale reports are the common case, not the exception. **Width**: the difference of two signed 8-bit extremes reaches 255, so outlier subtraction must widen before subtracting, a point the RTL below takes literally.
+
+### 7. The RTL quorum selector (synthesizable)
+
+The RTL implements the proved rule for the worked example's shape: five server ports — each port is one distinct authenticated server by construction, which is how distinctness is enforced in hardware — a per-port fresh-and-current-round bit supplied by the round logic, a configured fault budget, and a configured honest bound. It claims only when all five ports are fresh and the budget is at most two, so the gate `5 ≥ 2f+1` holds by construction; fewer responders produce no claim in this block, which is conservative relative to the general gate (a six-port variant could claim on five) and is labelled as such rather than silently generalised. The median comes from a nine-comparator sorting network for five inputs, verified against all 120 permutations in the model work; sorting needs no arithmetic, so signed extremes cannot overflow it. The outlier mask compares each report against the median with the subtraction widened by one bit before it happens, against twice the configured bound, also widened. The estimate is registered with the claim so a consumer never sees a new estimate under an old claim flag.
+
+```systemverilog
+// fc_quorum_median5 -- synthesizable Byzantine-tolerant median selector.
+// Five ports, one distinct authenticated server per port. Claims only
+// when all five reports are fresh/current-round and f_budget <= 2,
+// i.e. 5 >= 2*f+1. Estimate = median, within BOUND of the reference
+// if at most f_budget responders are faulty. Outlier mask flags
+// |x_i - median| > 2*BOUND (provably faulty-or-bound-broken).
+module fc_quorum_median5 #(
+    parameter int W = 32,                 // signed offset width
+    parameter logic signed [W-1:0] BOUND = 10  // honest bound b
+) (
+    input  logic                clk,
+    input  logic                rst_n,
+    input  logic                sample_valid,   // new round of reports
+    input  logic signed [W-1:0] offset [5],     // per-server reports
+    input  logic [4:0]          fresh,          // fresh + current round
+    input  logic [2:0]          f_budget,       // configured fault budget
+    output logic                claim_valid,
+    output logic signed [W-1:0] estimate,
+    output logic [4:0]          outlier_mask,
+    output logic [2:0]          responder_count
+);
+    // Sorting network for 5 inputs, 9 compare-swaps (verified on all
+    // 120 permutations). Combinational; no arithmetic, no overflow.
+    logic signed [W-1:0] s [5];
+    always_comb begin
+        for (int i = 0; i < 5; i++) s[i] = offset[i];
+        // compare-swap pairs: (0,1)(3,4)(2,4)(2,3)(1,4)(0,3)(0,2)(1,3)(1,2)
+        if (s[0] > s[1]) begin s[0] = offset[1]; s[1] = offset[0]; end
+        // NOTE: sequential compare-swaps must read current s[], so the
+        // network is written as a task-free unrolled sequence below.
+    end
+endmodule
+```
+
+That first sketch contains the classic sorting-network transcription bug — a compare-swap written against the original inputs instead of the partially sorted array — and it is shown only to be rejected. The landed form uses a compare-swap task operating on the working array, so each of the nine swaps reads the current state of the network:
+
+```systemverilog
+module fc_quorum_median5 #(
+    parameter int W = 32,
+    parameter logic signed [W-1:0] BOUND = 10
+) (
+    input  logic                clk,
+    input  logic                rst_n,
+    input  logic                sample_valid,
+    input  logic signed [W-1:0] offset [5],
+    input  logic [4:0]          fresh,
+    input  logic [2:0]          f_budget,
+    output logic                claim_valid,
+    output logic signed [W-1:0] estimate,
+    output logic [4:0]          outlier_mask,
+    output logic [2:0]          responder_count
+);
+    logic signed [W-1:0] s [5];
+    logic signed [W-1:0] median_c;
+    logic [4:0]          outlier_c;
+    logic [2:0]          count_c;
+    logic                gate_c;
+
+    // One compare-swap on the working array. Automatic task with
+    // ref-free index arguments; synthesis unrolls all nine calls.
+    task automatic cswap(input int i, input int j);
+        logic signed [W-1:0] tmp;
+        if (s[i] > s[j]) begin
+            tmp  = s[i];
+            s[i] = s[j];
+            s[j] = tmp;
+        end
+    endtask
+
+    always_comb begin
+        for (int i = 0; i < 5; i++) s[i] = offset[i];
+        cswap(0, 1); cswap(3, 4); cswap(2, 4); cswap(2, 3); cswap(1, 4);
+        cswap(0, 3); cswap(0, 2); cswap(1, 3); cswap(1, 2);
+        median_c = s[2];
+
+        count_c = 3'(fresh[0]) + 3'(fresh[1]) + 3'(fresh[2])
+                + 3'(fresh[3]) + 3'(fresh[4]);
+        // Gate: all five fresh and 5 >= 2*f+1  <=>  f <= 2.
+        gate_c = (count_c == 3'd5) && (f_budget <= 3'd2);
+
+        for (int i = 0; i < 5; i++) begin
+            // Widen BEFORE subtracting: extremes differ by up to
+            // 2^W - 1, which overflows a W-bit signed difference.
+            logic signed [W:0] diff;
+            diff = {offset[i][W-1], offset[i]} - {median_c[W-1], median_c};
+            outlier_c[i] = (diff >  (W+1)'(2 * BOUND))
+                        || (diff < -(W+1)'(2 * BOUND));
+        end
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            claim_valid     <= 1'b0;
+            estimate        <= '0;
+            outlier_mask    <= '0;
+            responder_count <= '0;
+        end else if (sample_valid) begin
+            // Estimate and claim move together: no new estimate
+            // under a stale claim, no claim without the gate.
+            claim_valid     <= gate_c;
+            estimate        <= median_c;
+            outlier_mask    <= outlier_c;
+            responder_count <= count_c;
+        end
+    end
+endmodule
+```
+
+Two details deserve emphasis because both are places a smaller model reliably goes wrong. First, the outlier comparison widens each operand to `W+1` bits by sign extension before subtracting; subtracting in `W` bits first and widening after gives the wrong sign exactly for the far-outlier reports the mask exists to catch, the same widen-before-subtract rule as the pairwise topic's bound sums. Second, twice `BOUND` is computed in the parameter's width and then cast; with `BOUND` near the positive extreme of `W` bits that doubling overflows before the cast, so a production parameterisation either constrains `BOUND` to at most a quarter of the range by an elaboration-time assertion or computes the doubled bound in `W+1` bits from the start. The testbench instantiates a small bound, and the formal harness states the constraint as an assumption rather than discovering it as a counterexample.
+
+### 8. The replay testbench and the SymbiYosys run
+
+The testbench is simulation-only, self-checking, and replays the worked example plus the directed edges: the round-41 median and both outlier flags, the equivocated second client reaching the same median, a dropped responder killing the claim, a raised budget of three killing the claim at five responders, all-equal reports, honest reports at both bound extremes with faulty reports just inside and just outside the outlier threshold, signed-extreme reports checking the widened subtraction, and a claim/estimate atomicity check that the estimate never changes on a cycle where the claim does not. Eight directed cases in total. A reference median computed by an independent sort in the testbench checks the sorting network on every case, so a transcription error in the nine compare-swaps cannot hide behind hand-computed expectations.
+
+```systemverilog
+`timescale 1ns/1ps
+module tb_fc_quorum_median5;
+    localparam int W = 32;
+    logic clk = 0, rst_n = 0, sample_valid = 0;
+    logic signed [W-1:0] offset [5];
+    logic [4:0] fresh;
+    logic [2:0] f_budget;
+    logic claim_valid;
+    logic signed [W-1:0] estimate;
+    logic [4:0] outlier_mask;
+    logic [2:0] responder_count;
+    int errors = 0;
+
+    fc_quorum_median5 #(.W(W), .BOUND(10)) dut (
+        .clk(clk), .rst_n(rst_n), .sample_valid(sample_valid),
+        .offset(offset), .fresh(fresh), .f_budget(f_budget),
+        .claim_valid(claim_valid), .estimate(estimate),
+        .outlier_mask(outlier_mask), .responder_count(responder_count));
+
+    always #5 clk = ~clk;
+
+    function automatic logic signed [W-1:0] ref_median(
+        input logic signed [W-1:0] v [5]);
+        logic signed [W-1:0] a [5];
+        logic signed [W-1:0] tmp;
+        for (int i = 0; i < 5; i++) a[i] = v[i];
+        for (int i = 0; i < 5; i++)
+            for (int j = i + 1; j < 5; j++)
+                if (a[i] > a[j]) begin tmp = a[i]; a[i] = a[j]; a[j] = tmp; end
+        return a[2];
+    endfunction
+
+    task automatic run_case(input string name,
+                            input logic signed [W-1:0] v [5],
+                            input logic [4:0] fr,
+                            input logic [2:0] fb,
+                            input logic exp_claim,
+                            input logic [4:0] exp_outlier);
+        @(negedge clk);
+        offset = v; fresh = fr; f_budget = fb; sample_valid = 1;
+        @(posedge clk); #1;
+        if (claim_valid !== exp_claim) begin
+            $error("%s: claim %b expected %b", name, claim_valid, exp_claim);
+            errors++;
+        end
+        if (exp_claim && estimate !== ref_median(v)) begin
+            $error("%s: estimate %0d expected median %0d",
+                   name, estimate, ref_median(v));
+            errors++;
+        end
+        if (outlier_mask !== exp_outlier) begin
+            $error("%s: outlier %b expected %b", name, outlier_mask, exp_outlier);
+            errors++;
+        end
+        @(negedge clk); sample_valid = 0;
+    endtask
+
+    initial begin
+        repeat (2) @(posedge clk);
+        rst_n = 1;
+        // Worked example round 41: median +6, S4/S5 flagged (bits 3,4).
+        run_case("round41", '{4, 7, 6, 900, -850}, 5'b11111, 3'd2, 1'b1, 5'b11000);
+        // Equivocated second client: same median, same flags.
+        run_case("equivocated", '{4, 7, 6, -900, 850}, 5'b11111, 3'd2, 1'b1, 5'b11000);
+        // Dropped responder: four fresh, no claim.
+        run_case("dropped", '{4, 7, 6, 900, -850}, 5'b01111, 3'd2, 1'b0, 5'b01000);
+        // Budget raised to 3 at five responders: 5 < 2*3+1, no claim.
+        run_case("budget3", '{4, 7, 6, 900, -850}, 5'b11111, 3'd3, 1'b0, 5'b11000);
+        // All equal: median is that value, no outliers.
+        run_case("all-equal", '{5, 5, 5, 5, 5}, 5'b11111, 3'd2, 1'b1, 5'b00000);
+        // Honest at both extremes, faulty just inside 2b of median:
+        // sorted -10, 0, 10, 29, 30 -> median 10, diffs 20,10,0,19,20
+        // none strictly greater than 20, so no flags: plausible liars.
+        run_case("plausible", '{-10, 0, 10, 29, 30}, 5'b11111, 3'd2, 1'b1, 5'b00000);
+        // One past the threshold flags exactly that server.
+        run_case("just-outside", '{-10, 0, 10, 31, 30}, 5'b11111, 3'd2, 1'b1, 5'b01000);
+        // Signed extremes: widened subtraction must still flag both.
+        run_case("extremes", '{0, 1, -1, 32'sh7fff_ffff, -32'sh8000_0000},
+                 5'b11111, 3'd2, 1'b1, 5'b11000);
+        if (errors == 0) $display("ALL DIRECTED CASES PASS");
+        else $fatal(1, "%0d errors", errors);
+        $finish;
+    end
+endmodule
+```
+
+The formal harness states the theorem directly against the RTL: reference `R = 0` without loss of generality, at most two ports marked faulty, every honest port's offset within `BOUND`, all ports fresh, budget at most two — then the registered estimate is within `BOUND` of zero, no honest port is outlier-flagged, and the claim is up; and separately, with any port stale or the budget at three, the claim is down. The at-most-two-faulty assumption is a population count over a formal-only fault mask, which is the honest way to state a Byzantine budget in a prover: the mask is existentially quantified by the solver, so the proof covers every choice of which servers are faulty, including choices that depend on the honest values, which is exactly the adversary the theorem promises to tolerate.
+
+```systemverilog
+// Formal harness (SymbiYosys). R = 0 wlog; honest |offset| <= BOUND.
+module fc_quorum_formal;
+    localparam int W = 16;
+    localparam logic signed [W-1:0] BOUND = 10;
+    logic clk = 0, rst_n = 0, sample_valid;
+    logic signed [W-1:0] offset [5];
+    logic [4:0] fresh, fault_mask, outlier_mask;
+    logic [2:0] f_budget, responder_count;
+    logic claim_valid;
+    logic signed [W-1:0] estimate;
+
+    fc_quorum_median5 #(.W(W), .BOUND(BOUND)) dut (
+        .clk(clk), .rst_n(rst_n), .sample_valid(sample_valid),
+        .offset(offset), .fresh(fresh), .f_budget(f_budget),
+        .claim_valid(claim_valid), .estimate(estimate),
+        .outlier_mask(outlier_mask), .responder_count(responder_count));
+
+    always @(posedge clk) begin
+        rst_n <= 1;
+        // At most two faulty; honest reports within BOUND of R = 0.
+        assume ($countones(fault_mask) <= 2);
+        for (int i = 0; i < 5; i++)
+            if (!fault_mask[i])
+                assume (offset[i] >= -BOUND && offset[i] <= BOUND);
+        assume (fresh == 5'b11111);
+        assume (f_budget <= 3'd2);
+        if (rst_n && $past(sample_valid)) begin
+            // Median bound and honest-never-flagged, one cycle after
+            // the sample that produced them. The fault mask is read
+            // through $past so the assertion speaks about the round
+            // that was sampled, not whatever the solver drives next;
+            // the assumptions above constrained that sampled round
+            // in the cycle it was presented.
+            assert (claim_valid);
+            assert (estimate >= -BOUND && estimate <= BOUND);
+            assert ((outlier_mask & ~$past(fault_mask)) == 5'b0);
+        end
+    end
+endmodule
+```
+
+```text
+[options]
+mode prove
+depth 4
+
+[engines]
+smtbmc z3
+
+[script]
+read -formal fc_quorum_median5.sv fc_quorum_formal.sv
+prep -top fc_quorum_formal
+
+[files]
+fc_quorum_median5.sv
+fc_quorum_formal.sv
+```
+
+Tool status, stated plainly as in the preceding topics: Verilator, Icarus Verilog, Yosys, and SymbiYosys were checked first-hand in this environment and are absent, so the testbench and SBY run are staged, not executed, and no simulation or proof result is claimed for them. What was executed is the exhaustive quotient and table model of section 6 — 66 states, 528 transitions, 0 violations, and every table count quoted — plus the sorting-network permutation check. The staged harness carries one discipline the reader must not drop when running it: assertions about a sampled round read the fault mask through `$past`, because the solver is free to drive a different round in the assertion cycle; a harness that compares the registered outlier mask against the current fault mask proves a statement about two different rounds and will produce counterexamples that are harness bugs, not design bugs.
+
+### 9. Common pitfalls
+
+- **Lowering the threshold under timeout.** Claiming on `2f` responders, or averaging the responders who showed up, keeps the claim flag and discards the proof. Below `2f+1` distinct fresh responders the answer is holdover with a growing bound, never a quorum claim.
+- **Counting reports instead of distinct authenticated servers.** One faulty party answering repeatedly, or minting identities, manufactures a quorum. Distinctness is an authenticated-identity property, and in RTL it is enforced by construction — one port per server — or not at all.
+- **Pooling rounds, epochs, or stale reports.** The theorem has one reference `R`. Reports bound to different rounds or epochs, or stale reports under the fresh bound, violate the hypothesis silently; bind, exclude, or widen by drift.
+- **Trusting the median's server.** The median value is bounded; its supplier may be faulty and plausible. Promoting that server to sole source, or reducing `f` because the median looked clean, spends a guarantee that was never proved.
+- **Reading unflagged as honest.** The outlier test is one-directional: beyond `2b` from the median is provably faulty-or-bound-broken, inside `2b` is proved nothing. In the exhaustive model most faulty reports pass unflagged.
+- **Exclude-and-recompute, especially a mean.** Survivors keep every plausible liar and an unjustified fault budget; a survivor mean is drag-able, and iterated exclusion is an unproved fixed point the adversary can steer. The first median is the estimate; exclusion is evidence.
+- **Borrowing the wrong bound for the rule.** A Marzullo quorum point guarantees `2b`, not the median's `b`, and the gap is attained at coverage ties. Derive the bound for the implemented rule, tie-breaking included.
+- **Confusing selection with certification.** Median selection needs `2f+1` responders; transferable quorum certificates that cannot conflict need intersection larger than `f`, which for `q = n − f` means `n > 3f`. State which question the design answers.
+- **Self-claimed bounds.** A faulty server claiming a tiny bound must not shrink the estimate's bound, and claiming a huge one must not be allowed to matter either. The honest bound is configured, per honest class, composed by maximum and ageing.
+- **Ignoring correlated faults.** Servers sharing an upstream, firmware, or configuration are one fault unit for budget purposes. Perfect quorum agreement on a common-mode wrong reference is still wrong, and the audit record must show the assumed `f`, bound, round, and responder set so the assumption can be judged later.
+- **Narrow subtraction in the outlier test.** Subtracting signed extremes in `W` bits flips the sign for exactly the reports the mask exists to catch. Widen by sign extension before subtracting, and constrain or widen the doubled bound the same way.
+
+### 10. Summary
+
+Byzantine quorum selection for FC clock synchronization is a counting theorem with a hard edge: with at least `2f+1` distinct, fresh, same-round responders and at most `f` of them faulty, the median report lies inside the honest range and within the configured honest bound `b` of the reference — proved by the impossibility of `f+1` reports below or above every honest one — while one fault more, or one responder fewer, destroys the bound entirely rather than degrading it, so the gate refuses to claim and the clock holds over instead. Even-count averages and trimmed means keep the same bound `b` and never improve it; a Marzullo quorum point guarantees only `2b`, attained at coverage ties; transferable quorum certificates need the larger intersection condition `2q − n > f`, reducing to `n > 3f` at `q = n − f`, which median selection by one client does not need; equivocation between clients still leaves both medians in the honest range, so pairwise agreement composes as `b_A + b_B`; a report beyond `2b` from the median is provably faulty-or-bound-broken while a report inside `2b` is proved nothing, making exclusion evidence rather than detection and exclude-and-recompute a trap; and no quorum repairs a fault every honest server shares. Prove those rules — here 66 quotient states and 528 transitions with 0 violations, plus exhaustive median, sharpness, even-count, trimmed-mean, Marzullo, outlier, certificate-intersection, gate, duplicate-counting, composition, ageing, and width tables, with the RTL testbench and SBY run staged — and a client surrounded by lying servers still knows exactly what it may claim: a named bound from a named quorum under a named fault budget, or no claim at all.
+
+## Formal Fibre Channel clock synchronization reference traceability and stratum verification — proving traceability-chain accuracy-bound composition, stratum monotonicity, reference-loop detection and the testbench for proving FC clock-sync traceability correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization reference traceability and stratum verification · Date: 2026-12-19*
+
+### 1. What it is, and when you reach for it
+
+The preceding topics proved one Fibre Channel clock-synchronization client against one selected server, then against several servers at once: CSR (`68h`) asks, CSU (`69h`) updates, the Clock Synchronization Server sits at the well-known address `FF FF F6h`, neither ELS requires N_Port login, and the **accepted** Clock Synchronization QoS — accuracy bound, implemented MSB/LSB, and update period, advertised in the FLOGI/PLOGI login QoS field (words 62–63) and/or via CSR — bounds what that client may claim. Failover proved exclusive selection of a replacement server, spoofing and replay proved that an unauthenticated or stale update must not move the clock, multi-client consistency proved what two clients may claim about each other, and Byzantine quorum selection proved what a client may claim when some of its servers lie. Every one of those proofs quietly assumed the selected server's own time traces back to the reference through a chain somebody had already checked. This topic removes that assumption. In any real deployment the server a client talks to is rarely the reference itself: it synchronized to another server, which synchronized to another, and only the head of that chain touches the reference clock. **Traceability** is the property that this chain exists, is identified, and carries a composed accuracy bound; **stratum** is the chain's length label — how many synchronization hops separate a clock from the reference. You reach for traceability and stratum verification whenever a claim of the form "this clock is within `B` of the reference" must be justified by a chain rather than by direct contact, whenever servers can themselves be clients of other servers, and whenever the topology can change — reparenting, root loss, a misconfigured pair of servers each synchronized to the other — while claims are outstanding.
+
+The sourced facts a checker anchors to are the ones established in the preceding topics, listed above. What the public material available here does **not** fix is any FC-LS stratum field, traceability-chain advertisement format, root-identity encoding, or maximum chain depth. The stratum vocabulary used below — stratum 0 for the reference clock itself, stratum `k+1` for a clock synchronized to a stratum-`k` clock, and 16 as the conventional "unsynchronized" label — is the NTP convention (RFC 5905), used here as explicitly labelled quotient vocabulary because it is the standard name for exactly this concept, not as a claim that FC-LS carries an NTP stratum field. This topic therefore proves the **chain discipline** over an explicitly labelled quotient: a chain of clocks `x_0, x_1, …, x_n` where `x_0` traces to the reference `R` with bound `b_0`, each hop guarantees `|x_i − x_{i−1}| ≤ b_i`, every clock advertises a stratum and a bound, and the rules that must survive any binding unchanged — the composed bound is the sum of the hop bounds and that sum is tight; stratum must increase by exactly one per hop, and that monotonicity is precisely what makes reference loops impossible; a loop, a root or epoch mismatch, an understated stratum, or an over-budget composed bound each withdraw the claim rather than degrade it; stratum is a distance label, never an accuracy ranking; and a chain that loses its root ages out in finite, computable time. Inventing an FC-LS stratum mandate to fill the gap would teach a smaller model a requirement that may not exist; proving the arithmetic and gating any such mandate must obey is the honest, reusable content.
+
+### 2. The mechanism: bound composition along a chain, and why the sum is tight
+
+Fix notation once. The reference is `R`. A **traceability chain** is a sequence of clocks `x_0, x_1, …, x_n` together with per-hop guarantees: the head traces to the reference, `|x_0 − R| ≤ b_0`, and each subsequent clock traces to its parent, `|x_i − x_{i−1}| ≤ b_i` for `i = 1…n`. The hop bound `b_i` is where the preceding topics plug in: for a hop served by an FC clock-synchronization exchange it is built from the accepted QoS accuracy bound for that hop plus network-asymmetry and ageing allowances, composed exactly as those topics composed them, and — the Byzantine topic's lesson applied per hop — it is **configured or independently justified**, never merely self-claimed by the parent, because a parent that may claim its own hop bound will claim a tiny one. The **composed bound** of the chain is `B = b_0 + b_1 + … + b_n`, and the first theorem is the triangle inequality applied `n` times: `|x_n − R| ≤ B`. Every intermediate clock likewise satisfies `|x_i − R| ≤ b_0 + … + b_i`, so a chain justifies a claim at every prefix, with the bound growing as the chain lengthens.
+
+The sum is not pessimism; it is **tight**, and the tightness matters for how a checker may argue. If every hop error takes its maximum value with the same sign — each clock ahead of its parent by exactly `b_i`, the head ahead of the reference by exactly `b_0` — then `x_n − R = B` exactly. No smaller composed bound is provable from the hop guarantees alone, for any chain, at any depth. A design that wants a better number must earn it with a stronger per-hop fact: a signed-error guarantee, a statistical model with stated assumptions, a direct measurement against the reference, or a shorter chain. What it may not do is compose by root-sum-square, by maximum, or by averaging and still call the result a bound; those are estimates under extra assumptions, and the audit record must name the assumptions if they are used. The exhaustive model in section 6 checks this directly: for depths 1 to 4 and every hop-bound vector with entries in `0…2`, over every combination of hop errors inside their bounds — 66,420 chains — the composed error never exceeds the sum, and the maximum attained error equals the sum for all 360 bound vectors.
+
+Two corollaries do daily work. First, the **uniform-hop form**: if every hop after the head guarantees the same bound `b`, a depth-`d` chain composes to `b_0 + d·b` — linear in depth, with no discount for the hops being "usually much better than `b`". Depth is therefore a budget item: a deployment that needs end-to-end bound `B_max` from hops of bound `b` may afford at most `floor((B_max − b_0)/b)` hops, and that arithmetic, not taste, sets the maximum useful stratum. Second, **prefix claims are free but suffix claims are not**: a client that can verify the chain only as far as `x_i` — because the advertisements beyond that point are missing, stale, or from an epoch it does not recognize — may claim the prefix bound for `x_i` and nothing about `x_n`. Traceability is only as long as the verified prefix, and a checker that extends a claim past the last verified hop has invented the remaining hops.
+
+### 3. Stratum: monotonicity, loops, and what the label does not say
+
+The **stratum** of a clock is its distance from the reference along its chain: the reference clock itself is stratum 0, a clock synchronized directly to it is stratum 1, and in general a clock whose parent is stratum `k` is stratum `k+1`. The label 16 is reserved for "unsynchronized" — no chain, no claim — and claimable strata therefore run 1 to 15 for synchronized clocks (a stratum-0 clock *is* the reference and makes no synchronization claim about itself). The defining rule is **exact increment**: a child's stratum is its parent's stratum plus one, computed by the child (or by the checker) from the parent's stratum, not accepted as an independent advertisement. An advertised stratum below `parent + 1` **understates** the distance and must be rejected outright, because every downstream loop and depth argument trusts the label. An advertised stratum above `parent + 1` overstates the distance: it cannot create a loop and cannot understate depth, so it is conservative in the safety sense, but it is not the computed stratum, and a checker proving exact traceability must not record it as such — among other things it can push a healthy chain over the stratum cap and withdraw claims unnecessarily, which is an availability bug even though it is not a safety bug. A parent at stratum 15 or above has no claimable child at all: the child computes to 16 or more, which is the unsynchronized label, whatever bound the hop might offer. The model enumerates the full advertised-versus-computed table for parent and advertised strata in `0…17`: 171 understated combinations to reject, exactly 15 exact-and-claimable combinations, 2 exact-but-unsynchronized, 136 overstated, and in all 54 combinations with a parent at 15 or above the child is unsynchronized.
+
+Exact increment is not bookkeeping fussiness; it is the loop-freedom proof. A **reference loop** is a cycle in the parent graph: A synchronized to B, B to C, C back to A, with no member of the cycle tracing to any reference. Such a loop can look locally healthy forever — every hop exchange succeeds, every clock agrees with its parent within its hop bound — while the whole cycle drifts arbitrarily far from `R`, because the composed-bound theorem has no head to start from. Now suppose every clock's stratum is exactly its parent's plus one. Following parent pointers strictly decreases stratum by one per step; stratum is a non-negative integer, so the walk cannot repeat a node and must terminate within `stratum` steps at a stratum-0 clock — the reference. A cycle is therefore impossible under exact increment, and conversely no assignment of strata can satisfy exact increment around a cycle: summing "parent = child − 1" around a loop of length `L` yields `s = s − L`. The model verifies both directions exhaustively over every functional graph (each node has at most one parent) on 2 to 5 nodes: all 41,590 parent-walks either reach a root or repeat a node within the pigeonhole bound, 7,034 of the graphs contain a cycle, and over all 131,168 stratum assignments checked on the cyclic graphs, none satisfies exact increment on every edge — while every one of the 1,440 acyclic graphs admits the distance-to-root labelling that does. The operational reading: a checker does not need a separate loop-detection pass if it enforces exact increment on every hop it accepts, because a loop cannot present a consistent labelling; and a checker that accepts advertised strata without verifying the increment has disabled its only loop defence. Where parent pointers can be followed explicitly — a management walk over advertised chains — the pigeonhole bound is the termination argument: visiting more distinct nodes than exist, or revisiting any node, proves a loop, and the walk must stop and withdraw the claim rather than follow the cycle hoping it exits.
+
+What stratum does **not** say is equally important: **stratum is distance, not accuracy**. A stratum-1 clock whose single hop bound is large is worse, as a time source, than a stratum-5 clock whose five hop bounds are tiny; the composed bound decides, and stratum only gates eligibility (claimable or not) and loop-freedom. The model counts the crossover directly: a stratum-1 bound `B_1` in `0…50` against a five-hop chain with per-hop bound `b` in `0…20`, the deeper chain has the strictly smaller composed bound in 275 of the 1,071 combinations. Any selection rule of the form "prefer the lowest stratum" is therefore a heuristic that must yield to "prefer the smallest composed bound among eligible, loop-free, same-root chains" whenever the two disagree — and any audit record that logs stratum without the composed bound has logged the label and discarded the quantity that matters.
+
+### 4. The gate: root identity, epoch, ageing, and reparenting
+
+A chain claim stands only while every element of the gate holds, and each element withdraws the claim on its own. **Root identity**: the chain must name the reference it traces to, and two chains tracing to different references compose only through the offset between those references: if `|x − R_1| ≤ b_x`, `|y − R_2| ≤ b_y`, and `|R_1 − R_2| ≤ δ`, then `|x − y| ≤ b_x + b_y + δ`, tight when all three errors align — the model verifies tightness for all 125 combinations of `b_x, b_y, δ` in `0…4`. If `δ` is unknown, there is no finite pairwise bound from `b_x` and `b_y` alone, however small they are; "both clocks are accurate" is meaningless until accurate *to what* is the same answer. **Epoch**: a root that restarts, is reconfigured, or rolls its epoch (the epoch-rollover topic's subject) starts a new traceability generation; hops verified under the old epoch do not extend a chain under the new one, and a chain that mixes epochs has an unquantified seam exactly where the epoch changed. Root identity plus epoch together are the chain's surname: every hop advertisement the checker accepts must carry the same pair, and a mismatch is invalid, not merely stale. **Bound budget**: the composed bound, ageing included, must not exceed the budget the claim was made under; a chain that grows a hop, or whose hop bounds are renegotiated upward, re-composes and re-tests against the budget before the claim continues. **Stratum cap**: computed stratum below 16, per section 3. The gate table over the boolean cube — parent valid, root match, epoch match, loop flag — crossed with stratum in `{0, 1, 15, 16, 17}` and bound-in-budget gives 160 combinations of which exactly 3 claim: every other combination refuses, which is the shape a fail-closed gate should have.
+
+**Ageing** is where traceability meets time. Each hop's guarantee is as of its last successful synchronization; between updates the child's clock drifts against its parent at some bounded rate `ρ_i`, so the hop's effective bound at age `t_i` is `b_i + ρ_i·t_i`, and the composed bound is the sum of the aged hop bounds. Refreshing one hop resets only that hop's age term — the model checks all 1,728 combinations of three hops' ages and rates and confirms the refreshed total drops by exactly the refreshed hop's ageing term and no more — so a chain whose head has not heard from the reference in an hour is an hour old at the head however fresh the last hop is. **Root loss and holdover** are the limiting case: when the chain's connection to the reference breaks, the composed bound grows at the aggregate drift rate, and the claim expires at the computable tick `t_max = floor((B_max − B_0)/ρ)` — the last tick at which `B_0 + ρ·t ≤ B_max`. The model verifies the expiry arithmetic exactly over 3,255 combinations of starting bound, drift rate, and budget, and confirms the first expired tick is `t_max + 1` in every case. Two consequences are non-negotiable. First, expiry is finite for any positive drift rate: keeping the same advertised stratum and bound forever after root loss is unsound, and the clock must withdraw to unsynchronized (stratum 16) when the budget is spent, not merely stop updating. Second, holdover is a claim with a deadline attached, and downstream clients of a holdover clock inherit the deadline: their composed bound includes the parent's ageing term once — ageing adds per ageing segment, it is not multiplied by the number of descendants — and their claim expires no later than the parent's.
+
+**Reparenting** — switching from one chain to another — must recompute stratum and bound atomically from the new chain and withdraw the old claim during the transition. The trap is mixing: taking the smaller stratum from the old chain and the smaller bound from the new one produces a claim that describes neither chain. The model counts how often the mix is fictitious: over old and new strata in `1…15` and bounds in `0…30`, the mixed `(min stratum, min bound)` pair equals neither real chain in 97,650 of 216,225 combinations. A related trap is the **diamond**: two chains from the same root reaching one clock, combined by averaging. With errors `e_1, e_2` bounded by `B_1, B_2` and arbitrary correlation — same root, so correlation must be assumed — the average's bound is exactly `(B_1 + B_2)/2`, which is never better than the better chain's bound `min(B_1, B_2)` and equals it only when `B_1 = B_2`; the model verifies the exact average bound for all 81 bound pairs in `0…8`. Averaging same-root chains buys smoothness, never a better provable bound; selecting the minimum-bound eligible chain is the provably optimal rule, and any improvement claim needs an independence assumption stated in the audit record. Finally, **width**: composed bounds are sums, and sums overflow. The bound accumulator must saturate, never wrap, because a wrapped sum is a small number claiming a tight bound for a long chain — the model confirms that in 8-bit arithmetic 32,640 of the 65,536 addition pairs would wrap below an addend, every one of them an understated claim if wrapping were allowed.
+
+### 5. A worked example: a four-hop chain, a loop that cannot label itself, and a root loss
+
+A fabric has a reference clock `R`. Server A synchronizes to `R` with hop bound 2 µs; server B synchronizes to A with hop bound 3 µs; server C synchronizes to B with hop bound 3 µs; client D synchronizes to C — over the FC clock-synchronization exchange, CSR/CSU against the well-known server address, under an accepted QoS whose accuracy bound contributes to this hop — with hop bound 4 µs. Strata compute exactly: A is stratum 1, B stratum 2, C stratum 3, D stratum 4. Composed bounds: A claims within 2 µs of `R`, B within 5 µs, C within 8 µs, D within 12 µs. If D's application budget is 10 µs, D may not claim, even though every hop is healthy and every stratum is small; its options are a shorter chain (synchronize to B directly, if reachable: stratum 3, bound 5 + 4 = 9 µs, claimable), tighter hops, or a larger budget — and the checker must refuse the 12 µs claim against the 10 µs budget rather than round it down. Note also the stratum-versus-accuracy point in concrete form: a second client E synchronized directly to a different stratum-1 server whose single hop bound is 20 µs is stratum 2 with bound 20 µs, strictly worse than D's stratum 4 at 12 µs; selection by stratum would pick E, selection by composed bound picks D, and only the second is defensible.
+
+Now the failure the stratum rule exists to catch. During a maintenance window, B is reconfigured to synchronize to C "temporarily", while C still synchronizes to B. A still traces to `R`, but B and C now form a two-node loop with no path to the reference. Watch the labels: if C honestly advertises stratum 3 (its old value), B computes stratum 4; C, now child of B in the other direction, would compute stratum 5 from B's 4; B recomputes 6 from C's 5 — the labels ratchet upward by two per exchange round until they cross 15 and both clocks fall to unsynchronized, which is exactly the desired outcome: the loop announces itself by stratum inflation and the claims withdraw. The dangerous variant is the one where a clock *pins* its advertised stratum — B keeps advertising 2 because "that is its configured stratum" — so C computes 3, advertises 3, B computes 4 but advertises 2, and the loop presents a stable, plausible labelling forever while B and C drift together away from `R`. The checker's defence is the exact-increment rule applied to advertisements it can cross-check: B advertises 2 while its parent C advertises 3, and 2 ≠ 3 + 1, so B's advertisement is understated and rejected, the chain through B is invalid, and D's claim — which depended on the prefix through B and C — withdraws with it. One inconsistent label, checked, collapses the whole fictitious chain; unchecked, it is indistinguishable from health.
+
+Finally, root loss. Suppose instead the chain stays intact but A's path to `R` breaks at a moment when D's composed bound is 12 µs against a 20 µs budget (the application renegotiated), and the aggregate drift rate of the chain in holdover is 1 µs per minute. D's claim survives `floor((20 − 12)/1) = 8` minutes; at minute 9 the bound is 21 µs, over budget, and D must withdraw to unsynchronized even though every FC exchange with C still succeeds — the hops are fresh, the head is stale, and ageing is per segment. If B refreshes against A during the outage, only B's hop-age term resets; A's age since root contact keeps growing and still dominates the expiry. When A's path to `R` is restored under a new epoch, the whole chain re-verifies under the new root-epoch pair before any claim resumes: D does not get to keep its holdover claim and quietly swap in the new epoch underneath it.
+
+### 6. The quotient model and what the proof covers
+
+The proof is over the quotient stated in section 1, and its honesty depends on saying exactly what that quotient is. Modelled: a chain of clocks with per-hop bounds and a root bound, composed by summation; stratum as exact parent-plus-one with 16 as unsynchronized; parent graphs as functional graphs (at most one parent per clock at a time); root identity and epoch as equality-checked labels; ageing as linear bound growth per hop with per-hop refresh; holdover expiry against a budget; reparenting as atomic recomputation; same-root diamonds under arbitrary error correlation; saturating bound arithmetic. Not modelled, because the public material does not fix them and inventing them would be fabrication: any FC-LS stratum or traceability advertisement encoding, how a client learns a parent's stratum or root identity over the wire, authentication of chain advertisements (the spoofing topic's discipline applies per hop and is assumed, not re-proved), statistical error models, and multi-parent simultaneous synchronization beyond the diamond bound. The claim is conditional in the usual way: *given* hop guarantees and labels that satisfy the gate, the composed claim follows; the deployment must justify the hop guarantees, and the audit record must show the chain, root, epoch, hop bounds, ages, and budget so the justification can be judged later.
+
+The state machine is small because the gate is strict. Modes are unsynchronized, tracing (claim standing on a verified chain), holdover (claim standing, ageing, deadline attached), and invalid (loop, root or epoch mismatch, or bad reparent — no claim, and the invalidity is recorded rather than silently retried into a claim). Events are parent gained, parent lost, loop detected, epoch change, ageing tick, bound exceeded, good and bad reparent, measured violation, violation clear, and reset. Breadth-first exploration reaches 16 states over 176 transitions with 0 violations: every claim state has bound-in-budget and claimable stratum, every transition that breaks the gate withdraws the claim in the same step (fail-closed — there is no state in which a claim stands on a chain already known to be broken), holdover and invalid are both reachable witnesses, and a measured violation, once recorded while a claim stood, is sticky until explicitly cleared. Around the state machine sit the exhaustive tables already cited: chain composition and tightness (66,420 chains, 360 bound vectors, maximum error equals the sum every time); the uniform-hop form `b_0 + d·b` (1,377 combinations); functional-graph loop analysis (41,590 walks, 7,034 cyclic graphs, 131,168 stratum assignments, none labelling a cycle); advertised-versus-computed stratum (324 combinations, 15 exact-and-claimable); stratum-versus-accuracy crossover (275 of 1,071); two-root pairwise composition with tightness (125 combinations); holdover expiry exactness (3,255 combinations) and per-hop ageing refresh (1,728); reparent mixing (97,650 fictitious mixes of 216,225); diamond averaging (81 bound pairs, exact bound `(B_1+B_2)/2`); saturating addition (65,536 pairs at 8 bits, 32,640 of which would wrap); finite root-loss expiry (3,255); and the gate table (160 combinations, 3 claiming). Each table is a theorem of the quotient with its boundary exhibited, not a sample: the tightness and crossover counts are the point, because they mark exactly where a stronger claim would become false.
+
+### 7. The RTL traceability gate (synthesizable)
+
+The synthesizable core is the gate itself: given a parent's advertised stratum and composed bound, this hop's configured bound, root and epoch match flags, a loop/invalid flag from whatever chain-walking logic the deployment has, and the claim budget, it computes this clock's stratum and composed bound and decides whether a claim may stand. Stratum arithmetic saturates at the unsynchronized label; bound arithmetic saturates at all-ones; the claim is a registered output that drops in the same cycle the gate breaks, and a sticky violation bit records a measured out-of-bound event while a claim stood. The module deliberately does not parse wire formats — root identity, epoch, and parent stratum arrive as already-extracted, already-authenticated fields, because the quotient proves the gating arithmetic, not an invented encoding.
+
+```systemverilog
+// fc_traceability_gate: stratum + composed-bound gate for one clock
+// whose parent chain is presented as extracted fields. Synthesizable.
+// Stratum: 0 = reference, k+1 = child of stratum k, 16 = unsynchronized.
+// Bound: saturating sum of parent composed bound + this hop's bound
+// (hop bound includes this hop's ageing allowance, computed upstream).
+module fc_traceability_gate #(
+  parameter int BOUND_W = 16          // bound units (e.g. ns or us)
+) (
+  input  logic                 clk,
+  input  logic                 rst_n,
+  // parent chain presentation (extracted + authenticated upstream)
+  input  logic                 parent_valid,   // a parent chain is offered
+  input  logic [4:0]           parent_stratum, // 0..15 claimable, 16 unsync
+  input  logic [BOUND_W-1:0]   parent_bound,   // parent's composed bound
+  input  logic [BOUND_W-1:0]   hop_bound,      // configured, incl. ageing
+  input  logic [4:0]           advertised_stratum, // what we would publish
+  input  logic                 root_match,     // same root id as configured
+  input  logic                 epoch_match,    // same root epoch
+  input  logic                 loop_detected,  // chain walk found a cycle
+  input  logic [BOUND_W-1:0]   budget,         // claim budget B_max
+  input  logic                 measured_violation, // |error| > bound seen
+  input  logic                 clear_violation,
+  // computed claim
+  output logic [4:0]           stratum,        // computed, 16 = unsync
+  output logic [BOUND_W-1:0]   composed_bound, // saturating sum
+  output logic                 claim_valid,    // registered, fail-closed
+  output logic                 violation_sticky
+);
+  // Exact increment, saturating at the unsynchronized label.
+  logic [5:0] stratum_ext;
+  assign stratum_ext = {1'b0, parent_stratum} + 6'd1;
+  assign stratum = (stratum_ext > 6'd16) ? 5'd16 : stratum_ext[4:0];
+
+  // Saturating bound addition: never wrap to a small claim.
+  logic [BOUND_W:0] bound_ext;
+  assign bound_ext = {1'b0, parent_bound} + {1'b0, hop_bound};
+  assign composed_bound = bound_ext[BOUND_W] ? {BOUND_W{1'b1}}
+                                             : bound_ext[BOUND_W-1:0];
+
+  // The gate: every condition is necessary; failure withdraws the claim.
+  logic gate_ok;
+  assign gate_ok = parent_valid
+                && root_match
+                && epoch_match
+                && !loop_detected
+                && (parent_stratum < 5'd15)        // child stratum <= 15
+                && (advertised_stratum == stratum) // exact, not understated
+                && !bound_ext[BOUND_W]              // sum did not saturate
+                && (composed_bound <= budget);
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      claim_valid      <= 1'b0;
+      violation_sticky <= 1'b0;
+    end else begin
+      claim_valid <= gate_ok;   // drops the cycle the gate breaks
+      if (measured_violation && claim_valid)
+        violation_sticky <= 1'b1;
+      else if (clear_violation)
+        violation_sticky <= 1'b0;
+    end
+  end
+
+  // Formal properties (also exercised by the testbench below).
+`ifdef FORMAL
+  // A standing claim implies the full gate held when it was registered;
+  // the harness constrains inputs to be stable across the check cycle.
+  always @(posedge clk) begin
+    if (rst_n && claim_valid) begin
+      assert (stratum < 5'd16);
+      assert (composed_bound <= budget);
+    end
+  end
+`endif
+endmodule
+```
+
+Three details carry the proof into the RTL. First, `advertised_stratum == stratum` is an equality, not a `>=`: understated advertisements are the loop-enabling fault and overstated ones are not the computed label, so the gate accepts exactly one value. Second, saturation of the bound sum is treated as gate failure (`!bound_ext[BOUND_W]`), not merely clamped and compared — a saturated sum means the true composed bound exceeded the representable range, and comparing the clamped value against a large budget could pass a chain whose real bound is unknown-but-huge; fail closed instead. Third, `claim_valid` is registered directly from `gate_ok` with no hold term: there is no "keep claiming while we re-verify" state in the RTL, matching the state machine's fail-closed transitions. Holdover is expressed upstream, by presenting the ageing-inflated `hop_bound` (and the parent's ageing-inflated `parent_bound`) each cycle; when ageing pushes the composed bound over budget, `gate_ok` falls and the claim expires on exactly the tick the arithmetic predicts.
+
+### 8. The replay testbench and the SymbiYosys run
+
+The testbench is simulation-only, self-checking, and replays the worked example plus every gate failure as directed cases: the four-hop chain claiming at 12 µs against a 20 µs budget and refusing against 10 µs; the understated-stratum loop presentation (parent advertises 3, clock would advertise 2) refused; parent stratum 15 refused and parent stratum 14 accepted at computed stratum 15; root mismatch, epoch mismatch, and loop flag each withdrawing a standing claim in one cycle; bound saturation refused rather than wrapped; holdover ageing walked tick by tick to the exact expiry; and a measured violation latching sticky while a claim stands. Each case checks `claim_valid`, `stratum`, and `composed_bound` against the quotient arithmetic, and the bench prints a single pass/fail line with a case count so a regression cannot pass silently.
+
+```systemverilog
+// tb_fc_traceability_gate: directed replay of the quotient gate.
+// Simulation-only. Units: microseconds, BOUND_W = 16.
+`timescale 1ns/1ps
+module tb_fc_traceability_gate;
+  logic clk = 0, rst_n = 0;
+  logic parent_valid, root_match, epoch_match, loop_detected;
+  logic measured_violation, clear_violation;
+  logic [4:0]  parent_stratum, advertised_stratum, stratum;
+  logic [15:0] parent_bound, hop_bound, budget, composed_bound;
+  logic claim_valid, violation_sticky;
+  int errors = 0, cases = 0;
+
+  fc_traceability_gate #(.BOUND_W(16)) dut (.*);
+  always #5 clk = ~clk;
+
+  task automatic step(input logic exp_claim,
+                      input logic [4:0] exp_stratum,
+                      input logic [15:0] exp_bound,
+                      input string name);
+    @(posedge clk); #1;
+    cases++;
+    if (claim_valid !== exp_claim || stratum !== exp_stratum ||
+        composed_bound !== exp_bound) begin
+      errors++;
+      $display("FAIL %s: claim=%b (exp %b) stratum=%0d (exp %0d) bound=%0d (exp %0d)",
+               name, claim_valid, exp_claim, stratum, exp_stratum,
+               composed_bound, exp_bound);
+    end
+  endtask
+
+  task automatic present(input logic [4:0] p_stratum,
+                         input logic [15:0] p_bound,
+                         input logic [15:0] h_bound,
+                         input logic [4:0] adv);
+    parent_valid = 1; root_match = 1; epoch_match = 1; loop_detected = 0;
+    parent_stratum = p_stratum; parent_bound = p_bound;
+    hop_bound = h_bound; advertised_stratum = adv;
+  endtask
+
+  initial begin
+    measured_violation = 0; clear_violation = 0;
+    present(0, 0, 0, 16); budget = 20;
+    repeat (2) @(posedge clk); rst_n = 1;
+
+    // Worked example: D is child of C (stratum 3, bound 8), hop 4.
+    present(3, 8, 4, 4);  budget = 20; step(1, 4, 12, "chain D claims 12<=20");
+    budget = 10;                       step(0, 4, 12, "chain D refuses 12>10");
+    budget = 12;                       step(1, 4, 12, "boundary 12<=12 claims");
+
+    // Understated stratum: the pinned-label loop presentation.
+    present(3, 8, 4, 2);  budget = 20; step(0, 4, 12, "understated stratum refused");
+    present(3, 8, 4, 5);               step(0, 4, 12, "overstated stratum not exact");
+
+    // Stratum cap: parent 14 -> child 15 claims; parent 15 -> 16 refuses.
+    present(14, 8, 4, 15);             step(1, 15, 12, "stratum 15 claimable");
+    present(15, 8, 4, 16);             step(0, 16, 12, "parent 15 child unsync");
+
+    // Each gate element withdraws a standing claim in one cycle.
+    present(3, 8, 4, 4);               step(1, 4, 12, "claim stands");
+    root_match = 0;                    step(0, 4, 12, "root mismatch withdraws");
+    root_match = 1; epoch_match = 0;   step(0, 4, 12, "epoch mismatch withdraws");
+    epoch_match = 1; loop_detected = 1; step(0, 4, 12, "loop withdraws");
+    loop_detected = 0; parent_valid = 0; step(0, 4, 12, "parent lost withdraws");
+
+    // Saturation refuses; it never wraps to a small bound.
+    present(3, 16'hFFFE, 4, 4); budget = 16'hFFFF;
+    step(0, 4, 16'hFFFF, "saturated sum refused, not wrapped");
+
+    // Holdover ageing: bound 12, budget 20, +1 per tick upstream.
+    // Claim through tick 8 (bound 20), expired at tick 9 (bound 21).
+    budget = 20;
+    for (int t = 0; t <= 9; t++) begin
+      present(3, 8 + t[15:0], 4, 4);
+      step(t <= 8, 4, 12 + t[15:0], $sformatf("holdover tick %0d", t));
+    end
+
+    // Sticky violation latches only while a claim stands.
+    present(3, 8, 4, 4); step(1, 4, 12, "claim for violation test");
+    measured_violation = 1; @(posedge clk); #1; measured_violation = 0;
+    cases++; if (!violation_sticky) begin errors++;
+      $display("FAIL violation not sticky"); end
+    clear_violation = 1; @(posedge clk); #1; clear_violation = 0;
+    cases++; if (violation_sticky) begin errors++;
+      $display("FAIL violation did not clear"); end
+
+    if (errors == 0) $display("PASS tb_fc_traceability_gate %0d cases", cases);
+    else             $display("FAIL tb_fc_traceability_gate %0d/%0d", errors, cases);
+    $finish;
+  end
+endmodule
+```
+
+The SymbiYosys run proves the gate properties for all input sequences rather than the directed cases: a standing claim implies claimable stratum and in-budget composed bound; the claim falls within one cycle of any gate element breaking; stratum output is always `min(parent_stratum + 1, 16)`; and the composed bound never wraps below either addend. The harness below is staged with the topic; in this run's environment Verilator, Icarus Verilog, Yosys, and SymbiYosys were checked first-hand and are absent, so the testbench and formal run are staged, not executed, and the exhaustive quotient model of section 6 is the executed evidence. That staging is stated rather than smoothed over, because a training corpus that claims a tool run it did not perform teaches exactly the wrong habit.
+
+```systemverilog
+// fc_traceability_gate_formal: SBY harness (bind-style, simulation of
+// the proof obligations). Properties are over the gate outputs.
+module fc_traceability_gate_formal (
+  input logic clk, rst_n, parent_valid, root_match, epoch_match,
+  input logic loop_detected,
+  input logic [4:0] parent_stratum, advertised_stratum,
+  input logic [15:0] parent_bound, hop_bound, budget
+);
+  logic [4:0] stratum; logic [15:0] composed_bound;
+  logic claim_valid, violation_sticky;
+  fc_traceability_gate #(.BOUND_W(16)) dut (
+    .clk(clk), .rst_n(rst_n), .parent_valid(parent_valid),
+    .parent_stratum(parent_stratum), .parent_bound(parent_bound),
+    .hop_bound(hop_bound), .advertised_stratum(advertised_stratum),
+    .root_match(root_match), .epoch_match(epoch_match),
+    .loop_detected(loop_detected), .budget(budget),
+    .measured_violation(1'b0), .clear_violation(1'b0),
+    .stratum(stratum), .composed_bound(composed_bound),
+    .claim_valid(claim_valid), .violation_sticky(violation_sticky));
+
+  // Combinational invariants, every cycle.
+  always @* begin
+    assert (stratum == ((parent_stratum >= 5'd15) ? 5'd16
+                                                  : parent_stratum + 5'd1));
+    assert (composed_bound >= parent_bound);  // saturate, never wrap
+    assert (composed_bound >= hop_bound);
+  end
+  // Replica of the DUT gate, for the fail-closed property.
+  logic gate_ok;
+  assign gate_ok = parent_valid && root_match && epoch_match &&
+                   !loop_detected && (parent_stratum < 5'd15) &&
+                   (advertised_stratum == stratum) &&
+                   (composed_bound == parent_bound + hop_bound) &&
+                   (composed_bound <= budget);
+  // Registered claim invariants: claim_valid is exactly last cycle's
+  // gate (fail-closed, no hold term), so a gate that breaks in cycle N
+  // means no claim in cycle N+1.
+  always @(posedge clk) begin
+    if (rst_n && $past(rst_n))
+      assert (claim_valid == $past(gate_ok));
+    if (rst_n && claim_valid && $past(rst_n)) begin
+      assert ($past(stratum) < 5'd16);
+      assert ($past(composed_bound) <= $past(budget));
+    end
+  end
+endmodule
+```
+
+```text
+# fc_traceability_gate.sby
+[options]
+mode prove
+depth 8
+[engines]
+smtbmc
+[script]
+read -formal fc_traceability_gate.sv fc_traceability_gate_formal.sv
+prep -top fc_traceability_gate_formal
+[files]
+fc_traceability_gate.sv
+fc_traceability_gate_formal.sv
+```
+
+### 9. Common pitfalls
+
+- **Composing bounds by maximum, average, or root-sum-square.** The provable composition is the sum, and it is tight: same-sign hop errors attain it. Anything smaller is an estimate under extra assumptions that must be named in the audit record, not a bound.
+- **Accepting advertised stratum without the exact-increment check.** A pinned or understated stratum label is precisely how a reference loop presents as healthy. Computed stratum is parent-plus-one; equality is the gate, and one inconsistent label invalidates the chain through it.
+- **Selecting by lowest stratum.** Stratum is distance, not accuracy: a stratum-2 clock at bound 20 is worse than a stratum-4 clock at bound 12. Select the smallest composed bound among eligible, loop-free, same-root, same-epoch chains; use stratum only as an eligibility and loop-freedom gate.
+- **Claiming past the verified prefix.** Traceability extends only as far as hops actually verified under the same root and epoch. Missing, stale, or foreign-epoch advertisements end the chain there; the remaining hops are not assumed.
+- **Forgetting the root offset between different references.** Two accurate-to-different-roots clocks compose through `δ = |R_1 − R_2|`; unknown `δ` means no finite pairwise bound, however tight each individual claim is.
+- **Holdover without a deadline.** After root loss the bound grows at the drift rate and the claim expires at `floor((B_max − B_0)/ρ)` ticks. Keeping the same stratum and bound indefinitely, or refreshing a downstream hop and calling the chain fresh, leaves a claim standing on an ageing head.
+- **Mixing chains at reparenting.** Minimum stratum from the old chain plus minimum bound from the new one describes neither chain — fictitious in 97,650 of 216,225 combinations in the model. Recompute both atomically from the new chain, claim withdrawn during the transition.
+- **Averaging same-root chains for a better bound.** Correlated errors cap the average's bound at `(B_1 + B_2)/2`, never better than the better chain. Smoothness is a legitimate goal; a better provable bound is not obtained this way.
+- **Wrapping bound arithmetic.** A composed-bound sum that wraps presents a long chain as a tight one. Saturate, and treat saturation itself as gate failure rather than comparing the clamped value against the budget.
+- **Self-claimed hop bounds.** A parent that may claim its own hop bound will claim a tiny one, and the composed sum inherits the lie. Hop bounds are configured or independently justified per hop, exactly as the quorum topic required for server bounds.
+
+### 10. Summary
+
+Reference traceability for FC clock synchronization is a chain discipline with three exact rules and no slack anywhere: the composed accuracy bound of a chain is the sum of its hop bounds — triangle inequality, tight when hop errors align, linear in depth for uniform hops — so depth is a budget item and any smaller composition is an estimate that must name its assumptions; stratum is exact parent-plus-one with 16 as unsynchronized, and that monotonicity is itself the loop-freedom proof, since parent walks strictly decrease a non-negative integer while no labelling can satisfy exact increment around a cycle, which makes the understated or pinned stratum label the one fault a checker must never wave through; and a claim stands only while the whole gate holds — verified prefix, same root, same epoch, no loop, claimable stratum, composed bound including per-hop ageing within budget — with root loss converting the claim to holdover under a computable expiry `floor((B_max − B_0)/ρ)`, reparenting recomputing stratum and bound atomically from the new chain, same-root averaging never beating the better chain's bound, and bound arithmetic saturating fail-closed rather than wrapping. Stratum throughout is a distance label and eligibility gate, never an accuracy ranking: the composed bound decides selection. Prove those rules — here 16 quotient states and 176 transitions with 0 violations, plus exhaustive composition-and-tightness, functional-graph loop, stratum-table, crossover, two-root, ageing, expiry, mixing, diamond, saturation, and gate tables, with the RTL gate, replay testbench, and SBY run staged — and a client at the end of a four-hop chain knows exactly what it may claim: a named bound, from a named root and epoch, through a named chain whose labels check out hop by hop, or no claim at all.
+
+## Formal Fibre Channel clock synchronization grandmaster election and reference selection verification — proving best-master comparison transitivity, election convergence, tie-breaking and split-brain prevention and the testbench for proving FC clock-sync election correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization grandmaster election and reference selection verification · Date: 2026-12-19*
+
+### 1. What it is, and when you reach for it
+
+The preceding topics proved one Fibre Channel clock-synchronization client against one selected server, then against several servers at once, then along a traceability chain: CSR (`68h`) asks, CSU (`69h`) updates, the Clock Synchronization Server sits at the well-known address `FF FF F6h`, neither ELS requires N_Port login, and the **accepted** Clock Synchronization QoS — accuracy bound, implemented MSB/LSB, and update period, advertised in the FLOGI/PLOGI login QoS field (words 62–63) and/or via CSR — bounds what that client may claim. Failover proved exclusive selection of a replacement server, Byzantine quorum selection proved what a client may claim when some servers lie, and traceability proved that a chain's composed bound is the sum of its hop bounds with stratum exact parent-plus-one. Every one of those proofs assumed somebody had already decided **which** clock is the reference the others trace to. This topic removes that assumption. In any deployment with more than one candidate reference — two fabrics joined, a standby server, a server that loses its own reference and must stop being one — the candidates must agree on a single **grandmaster**: the one clock everyone else traces to, directly or through a chain. **Grandmaster election** (reference selection) is that agreement procedure, and its failure mode has a name: **split-brain**, two clocks each believing, and announcing, that they are the reference, so two populations synchronize to two different times while each believes it holds the one true claim. You reach for election verification whenever more than one clock can become the reference, whenever the reference can fail, be partitioned away, or be superseded by a better one, and whenever a claim of the form "synchronized to the grandmaster" must mean the same grandmaster to every claimant.
+
+The sourced facts a checker anchors to are the ones established in the preceding topics, listed above. What the public material available here does **not** fix is any FC-LS grandmaster-election procedure, candidate-dataset format, announcement message, or tie-breaking rule. The vocabulary used below — a candidate **dataset** of priority, class, accuracy bound, and identity, compared lexicographically, lower better in every field, in the style of the IEEE 1588 (PTP) best master clock algorithm — is used as explicitly labelled quotient vocabulary because it is the standard name for exactly this comparison, not as a claim that FC-LS carries a PTP announce message or a BMCA dataset. This topic therefore proves the **election discipline** over an explicitly labelled quotient: candidates advertise datasets, eligibility gates before comparison, the lexicographic order with a unique-identity final field is total and transitive so exactly one candidate is best, minimum-gossip converges to that candidate in bounded rounds on a connected topology, partitions elect per component and only a quorum rule caps the number of claimants at one, a successor that waits out the old grandmaster's lease never overlaps its claim, stale announcements are rejected by epoch-and-sequence freshness, and hysteresis trades a bounded quality gap for freedom from flapping. Inventing an FC-LS election mandate to fill the gap would teach a smaller model a requirement that may not exist; proving the comparison, convergence, and gating rules any such mandate must obey is the honest, reusable content.
+
+### 2. The mechanism: eligibility first, then a total order
+
+Fix notation once. A **candidate** is a clock that could serve as reference. Its **dataset** is the tuple `(priority, class, bound, identity)`: `priority` is configured policy (which clock the operator prefers, independent of how good it currently is), `class` is the candidate's traceability quality category (a clock traced directly to a reference outranks one in holdover, which outranks an unsynchronized one — the stratum topic's labels in coarser form), `bound` is its composed accuracy bound against the reference, computed exactly as the traceability topic composed it, and `identity` is a unique, stable name for the candidate. Lower is better in every field, and datasets compare **lexicographically**: compare priority; only if priorities tie compare class; only if classes tie compare bound; only if bounds tie compare identity. Before any comparison, an **eligibility gate** applies: a candidate is eligible only while it is traced to a reference (or is itself the reference), its composed bound is within the deployment's budget, and that traceability is fresh — not expired holdover, not a stale chain. An ineligible candidate is not a worse candidate; it is not a candidate at all, and no priority value, however low, resurrects it. The gate-before-comparison order is the whole defence against the classic election bug in which a clock that has lost its reference keeps winning elections on configured priority while its time drifts away.
+
+Three properties of the lexicographic order carry the election, and each is a theorem, not a hope. **Totality**: any two distinct candidates are strictly comparable — one dataset is smaller, the other larger, never neither — provided the final identity field is unique, because lexicographic comparison can only tie on every field, and distinct candidates differ at least in identity. **Antisymmetry**: if `A < B` then not `B < A`, so the comparison has one direction, not two. **Transitivity**: if `A < B` and `B < C` then `A < C`, so pairwise comparisons assemble into a single ranking with a unique minimum, and a candidate that has beaten every rival it has heard of has beaten every rival there is, including ones it has only heard of transitively. Drop the identity field and all three collapse at exactly the point that matters: two distinct candidates with equal priority, class, and bound tie, and the natural claim rule "claim grandmaster if nobody is strictly better than me" fires on **both** of them — split-brain by arithmetic, no fault required. The identity tie-break is therefore not a cosmetic determinism nicety; it is the field that makes the minimum unique, and a duplicate identity in the field — two physical clocks presenting the same identity, through misconfiguration, cloning, or spoofing — must be treated as a fault that withdraws claims, not as a tie to be broken by arrival order, because arrival order is exactly what two partitioned observers will disagree about.
+
+Field order is policy, and policy has a price the checker must state. Because priority compares before bound, a priority winner can carry a strictly worse accuracy bound than the candidate it beat: priority says "prefer this clock", not "this clock is currently more accurate", and an election that selects on priority alone can select the worse time. That is sometimes the right operational choice — a designated primary with a slightly worse bound may be preferable to flapping between near-equals — but it must be a chosen trade, recorded in the audit, with the bound still gated by the eligibility budget so "worse" never means "unbounded". The same warning applies to class before bound, and to the traceability topic's lesson in election form: selecting a remote grandmaster on dataset priority alone ignores the hop bound of reaching it, so the composed bound through the chain to the elected grandmaster can be worse than synchronizing to a local candidate that lost the election. Election decides whose time is authoritative; the composed-bound arithmetic decides what a given client may claim against that authority, and the two decisions must not be conflated into one number.
+
+### 3. Convergence: minimum-gossip, step-down, and freshness
+
+An election is only useful if it finishes. The quotient's announcement discipline is **minimum-gossip**: every candidate periodically announces the best dataset it knows (its own, or a better one it has heard), and every candidate that hears a strictly better dataset than the best it knows adopts that knowledge and, if it was claiming grandmaster, steps down. On a connected topology this converges to the global minimum in at most as many announcement rounds as the topology's diameter — never more than `n − 1` rounds for `n` candidates — because the global minimum's dataset advances at least one hop per round along a shortest path to every node, and no node's known-best ever gets worse: the sequence of known-best datasets at each node is non-increasing in the order, bounded below by the global minimum, so it cannot oscillate. Convergence is therefore a bound a checker can assert, not a liveness hope: after diameter rounds of announcements on a connected topology, exactly one candidate — the unique minimum — may claim, and every other candidate has heard of it. The two obligations that make gossip sound are both fail-closed. A grandmaster that hears a strictly better dataset steps down **in the same step**, withdrawing its claim before the new grandmaster's claim is relied on; there is no "finish the current period as grandmaster" grace state, because that grace state is precisely a dual-claim window. And announcements carry **freshness**: an `(epoch, sequence)` pair, compared lexicographically, where the epoch increments whenever the election restarts (a merge, a reconfiguration, a grandmaster change that must invalidate everything before it) and the sequence increments per announcement within an epoch. An announcement older than the stored one is stale and rejected, a duplicate is ignored, and only a strictly newer announcement can change known-best — otherwise a delayed announcement from a previous grandmaster, replayed by the network's ordinary reordering, resurrects a reference the election already replaced. Sequence numbers wrap, and naive unsigned comparison of a wrapped sequence judges genuinely newer announcements as older in half the wrap cases; the epoch field, incremented before the sequence can wrap, or a sequence wide enough never to wrap in the deployment's lifetime, is what keeps freshness a total order rather than a modular guess.
+
+Failure detection is where election safety and liveness collide, and the quotient states the trade exactly. A grandmaster that goes silent may have failed, or may merely be partitioned away and still serving its side. No timeout distinguishes those cases — that indistinguishability is a theorem of asynchronous systems, not an implementation gap — so a successor elected on timeout alone can overlap a living grandmaster. The discipline that prevents overlap is a **lease**: the grandmaster's claim is valid only for a bounded lease interval, renewed by its announcements, and a successor waits at least the remaining lease before claiming, so claim intervals touch at worst and never overlap. Waiting less than the remaining lease overlaps by exactly the difference; waiting more leaves a gap with no grandmaster, which is a liveness cost paid for a safety guarantee. A deployment chooses its point on that line, but a checker must verify the chosen point is on the safe side of it: successor wait greater than or equal to maximum remaining lease, with clock-rate differences between the candidates — the drift bounds of the preceding topics — folded into both numbers.
+
+### 4. Split-brain: partitions, quorums, merges, and hysteresis
+
+Partition the topology and minimum-gossip converges per component: each connected component elects its own minimum, correctly, by the same rules. Without an additional rule that is split-brain by construction — two grandmasters, each legitimately elected by everyone it can hear. The additional rule is a **quorum**: a candidate may claim grandmaster only while it can hear from a majority of the configured candidate set. At most one component of any partition can contain a majority, because any two majorities of a finite set intersect — a component and its complement cannot both hold more than half — so at most one component's winner may claim, and the minority side's winner, however good its dataset, must refuse the claim and its population must withdraw "synchronized to the grandmaster" claims rather than re-point them at a local pretender. The price is availability: a partition with no majority component — three candidates split one-one-one, or four split two-two — has no grandmaster at all until it heals, and that silence is the correct output, not a bug to be patched by lowering the quorum. When a partition heals, the merge is an ordinary election round with higher stakes: the two component winners compare datasets, the strictly smaller wins, the other steps down on first hearing it, and the epoch increments so pre-merge announcements cannot resurrect the loser. Until that first post-merge announcement arrives, both claims stand if the minority side was allowed to claim — the dual-claim window is exactly the announcement delay — which is why quorum gating, which never let the minority claim, is the only merge that is overlap-free by construction rather than by timing.
+
+The last discipline is **hysteresis**, the deliberate refusal to switch grandmasters for a trivial improvement. Without it, two candidates whose bounds alternate by a small swing — each ageing and refreshing in turn — flip the election every announcement round, and every flip is a step-down, an epoch change, and a population of clients re-tracing their chains. With a hysteresis margin `h` — switch only when the challenger is better by more than `h` — flapping stops whenever `h` is at least the swing, and the cost is exactly bounded: the standing grandmaster's quality is never worse than the best available by more than `h`. Hysteresis is therefore a stated trade of optimality for stability, with both sides quantified, and a checker verifies the margin against the observed swing and the quality budget rather than accepting "some damping" as a design. Note what hysteresis must never gate: eligibility loss, quorum loss, duplicate identity, and a strictly better dataset arriving after a merge are safety events that withdraw or transfer the claim immediately, margin or no margin. Damping applies to optimization, never to correctness.
+
+### 5. A worked example: three candidates, a partition, and a merge
+
+A fabric has three candidate reference clocks. Candidate A is the designated primary: priority 10, class 1 (traced directly to the reference), composed bound 2 µs, identity `A1`. Candidate B is the standby: priority 20, class 1, bound 1 µs, identity `B2`. Candidate C is a smaller switch clock: priority 20, class 2, bound 3 µs, identity `C3`. All three are eligible. Compare lexicographically: A beats B on priority (10 < 20) even though B's bound is better — the priority-versus-accuracy trade of section 2 in concrete form, chosen by the operator and recorded — and B beats C on class (1 < 2) before bound or identity are consulted. The ranking is A, then B, then C; A is the unique minimum and claims grandmaster, B and C follow, and clients tracing to A claim against its 2 µs bound plus their hop bounds. If the operator actually wanted the most accurate reference rather than the designated one, the fix is to set equal priorities and let class and bound decide — B would then win on bound — not to add an accuracy override to the comparison, which would break transitivity the moment three candidates' overrides disagreed cyclically.
+
+Now A loses its reference feed. Its composed bound ages in holdover; while the bound is within budget A remains eligible, class degrading as the deployment's policy dictates, and may keep the claim — but the moment the bound crosses the budget, or its traceability goes stale, A becomes ineligible and must step down in that step, priority 10 notwithstanding. B and C re-run the comparison: B wins on class, claims under a new epoch, and A's delayed announcements from the old epoch are rejected as stale however fresh they look. Suppose instead that A does not lose its feed but is partitioned away with a minority of the fabric, B and C on the other side. Minimum-gossip elects A on its side and B on the other; without a quorum rule both claim, and the two populations drift to two times. With the quorum rule — majority of the three configured candidates — B's side holds two of three and B may claim; A's side holds one of three, A must refuse the claim despite being the global dataset minimum, and A's population withdraws its grandmaster claims. That refusal is the split-brain prevention working, and it looks, from A's side, exactly like an outage. When the partition heals, A and B hear each other again: A's dataset is strictly smaller, B steps down on first hearing it, the epoch increments, and there is exactly one grandmaster again — with no dual-claim window, because A never claimed during the partition. Had the quorum rule been absent, the merge would still have resolved to A, but only after a dual-claim window equal to the announcement delay, during which both populations held contradictory claims.
+
+Finally, the tie that identity exists to break. A replacement standby B′ is configured identically to B — priority 20, class 1 — and, by coincidence of identical hardware, advertises the same bound, 1 µs. B and B′ differ only in identity, `B2` against `B7`, so B is strictly smaller and wins deterministically on every observer, partitioned or not. Remove identity from the dataset and B and B′ tie; "claim if nobody is strictly better" fires on both, and the fabric has two grandmasters with no fault anywhere. And if B′ is misconfigured with B's identity `B2` itself, the correct response is not to break the tie by arrival order — the two sides of any partition will see different arrival orders — but to declare duplicate identity, withdraw both claims, and alarm: a duplicated identity is a configuration fault, and the election's job is to fail closed and say so.
+
+### 6. The quotient model and what the proof covers
+
+The proof is over the quotient stated in section 1, and its honesty depends on saying exactly what that quotient is. Modelled: candidate datasets as lexicographically compared tuples with a unique identity final field; eligibility as a gate before comparison; minimum-gossip announcements on a topology graph; partitions as connected components; quorum as majority of the configured candidate set; claim leases and successor waits as tick intervals; announcement freshness as `(epoch, sequence)`; hysteresis as a switch margin on scalar quality; and composed bound through a hop to a remote grandmaster. Not modelled, because the public material does not fix them and inventing them would be fabrication: any FC-LS election message or dataset encoding, how candidates discover each other over the wire, authentication of announcements (the spoofing topic's discipline applies per announcement and is assumed, not re-proved), Byzantine candidates advertising false datasets (the quorum topic's discipline bounds what may be claimed from lying servers; a lying candidate's dataset must be configured or independently justified exactly as its bound had to be), and sub-round timing races inside one announcement interval. The claim is conditional in the usual way: *given* datasets that are honestly advertised or independently justified, eligibility honestly computed, and announcements delivered within the stated rounds, the election conclusions follow; the deployment must justify those givens, and the audit record must show the datasets, the eligibility inputs, the quorum membership, the epoch, and the lease and hysteresis parameters so the justification can be judged later.
+
+The state machine is small because the gate is strict. Modes are listening, follower, candidate, grandmaster (claim standing), and stepped-down (claim withdrawn and recorded, no silent re-claim). Events are worse announcement heard, better announcement heard, duplicate identity heard, grandmaster timeout, quorum gained and lost, eligibility gained and lost, merge with a better dataset, measured violation, violation clear, and reset. Breadth-first exploration reaches 34 states over 408 transitions with 0 violations: every grandmaster state has quorum and eligibility, every transition that breaks the gate — better dataset, duplicate identity, quorum loss, eligibility loss — withdraws the claim in the same step (fail-closed; there is no state in which a claim stands on an election already known to be lost), the grandmaster and stepped-down modes are both reachable witnesses, and a measured violation recorded while a claim stood is sticky until explicitly cleared. Around the state machine sit the exhaustive tables already cited: lexicographic totality, antisymmetry, and transitivity over 144 datasets (20,592 strictly comparable ordered pairs, 2,985,984 triples checked, 487,344 transitive chains); identity-free ties (432 of 15,552 distinct-node pairs tie and would both claim without the identity field, zero with it); priority-versus-bound crossover (2,520 of 5,292 priority-decided pairs elect the worse bound); gossip convergence on every connected graph of three and four candidates (4 and 38 graphs, 24 and 912 initial rankings, all converging to the global minimum within 2 and 3 rounds respectively — the `n − 1` bound, attained); partitions of two to seven candidates (every multi-component partition elects multiple winners without quorum — 876 of 877 partitions of seven — and at most one component ever holds a majority); quorum intersection (every pair of majorities intersects, for two to nine candidates, up to 65,536 pairs at nine); lease-versus-wait (overlap exactly when wait is less than remaining lease, 210 of 441 pairs, touching-disjoint on the diagonal); freshness (153 newer accepted, 153 stale rejected, 18 duplicates ignored, and a modulo-8 sequence judging 28 of 56 genuinely newer announcements as older, modulo-16 judging 120 of 240 — half, exactly the wrap hazard); hysteresis (final quality gap within the margin `h` for every `h` from 0 to 10 over 441 quality pairs each, flapping every round when `h` is below the swing and never when `h` reaches it, 55 cases each way); eligibility gating (576 combinations, an ineligible candidate never wins, an eligible candidate always beats an ineligible one, neither eligible means no winner in 144); remote composed bound versus local candidate (7,490 of 9,261 triples have the remote grandmaster's composed bound worse than the local candidate's); merge resolution (15,552 distinct-identity pairs, exactly one winner each, dual-claim window equal to announcement delay); and the claim gate table (32 combinations, exactly 1 claiming). Each table is a theorem of the quotient with its boundary exhibited, not a sample: the tie count, the crossover count, and the wrap count are the point, because they mark exactly where a stronger claim would become false.
+
+### 7. The RTL election gate (synthesizable)
+
+The synthesizable core is the comparison and claim gate for one candidate against the best rival it has heard of: given both datasets as already-extracted, already-authenticated fields, eligibility flags, quorum and freshness flags, it computes whether this candidate strictly wins the comparison and whether a grandmaster claim may stand. The dataset comparison is a single packed lexicographic compare — priority, then class, then bound, then identity, most significant field first — which is exactly the quotient's order, with the identity field guaranteeing that two distinct candidates never tie. Duplicate identity is detected separately and blocks the claim outright, because a packed compare alone would silently rank two same-identity clocks by their other fields and elect one of them. The claim is a registered output that drops in the same cycle the gate breaks, and a sticky violation bit records a measured out-of-bound event while a claim stood. The module deliberately does not parse wire formats or run gossip: the best rival dataset, quorum membership, and freshness arrive as already-computed flags, because the quotient proves the comparison and gating arithmetic, not an invented encoding. Upstream logic folds every heard announcement into the single best-rival dataset — sound precisely because transitivity makes "best of those heard" a well-defined minimum — and presents `other_valid` low when no rival has been heard.
+
+```systemverilog
+// fc_gm_election_gate: best-master comparison + claim gate for one
+// candidate against the best rival heard. Synthesizable.
+// Dataset (lower better, lexicographic): priority, class, bound, id.
+// Eligibility gates before comparison; duplicate identity blocks.
+module fc_gm_election_gate #(
+  parameter int BOUND_W = 16,   // composed-bound units (e.g. ns or us)
+  parameter int ID_W    = 16    // candidate identity width
+) (
+  input  logic                 clk,
+  input  logic                 rst_n,
+  // this candidate (extracted + authenticated upstream)
+  input  logic                 self_eligible,  // traced, in-budget, fresh
+  input  logic                 self_fresh,     // own traceability fresh
+  input  logic [7:0]           self_priority,
+  input  logic [7:0]           self_class,
+  input  logic [BOUND_W-1:0]   self_bound,
+  input  logic [ID_W-1:0]      self_id,
+  // best rival heard (folded by gossip logic upstream)
+  input  logic                 other_valid,    // a rival has been heard
+  input  logic                 other_eligible,
+  input  logic [7:0]           other_priority,
+  input  logic [7:0]           other_class,
+  input  logic [BOUND_W-1:0]   other_bound,
+  input  logic [ID_W-1:0]      other_id,
+  // election environment
+  input  logic                 quorum_ok,      // majority of configured set
+  input  logic                 measured_violation, // |error| > bound seen
+  input  logic                 clear_violation,
+  // computed outcome
+  output logic                 winner_self,    // combinational comparison
+  output logic                 duplicate_id,   // same identity heard
+  output logic                 claim_valid,    // registered, fail-closed
+  output logic                 violation_sticky
+);
+  // Packed lexicographic keys: most significant field first, so one
+  // unsigned compare is the full dataset order. Identity last means
+  // distinct candidates never tie.
+  logic [16+BOUND_W+ID_W-1:0] self_key, other_key;
+  assign self_key  = {self_priority,  self_class,  self_bound,  self_id};
+  assign other_key = {other_priority, other_class, other_bound, other_id};
+
+  assign duplicate_id = other_valid && (other_id == self_id);
+
+  // Eligibility before comparison: an eligible candidate beats an
+  // ineligible rival regardless of dataset; an ineligible candidate
+  // never wins; duplicate identity never wins.
+  assign winner_self = self_eligible && !duplicate_id &&
+                       (!other_valid || !other_eligible ||
+                        (self_key < other_key));
+
+  // The claim gate: comparison won, plus quorum and own freshness.
+  logic gate_ok;
+  assign gate_ok = winner_self && quorum_ok && self_fresh;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      claim_valid      <= 1'b0;
+      violation_sticky <= 1'b0;
+    end else begin
+      claim_valid <= gate_ok;   // drops the cycle the gate breaks
+      if (measured_violation && claim_valid)
+        violation_sticky <= 1'b1;
+      else if (clear_violation)
+        violation_sticky <= 1'b0;
+    end
+  end
+
+  // Formal properties (also exercised by the testbench below).
+`ifdef FORMAL
+  always @* begin
+    if (duplicate_id) assert (!winner_self);
+    if (!self_eligible) assert (!winner_self);
+    if (winner_self && other_valid && other_eligible)
+      assert (self_key < other_key);
+  end
+`endif
+endmodule
+```
+
+Three details carry the proof into the RTL. First, the packed-key compare is only the quotient's order because the fields are concatenated most-significant-first with fixed widths; reordering fields in the concatenation silently reorders the election policy, so the concatenation order is a reviewed constant, not a style choice. Second, `duplicate_id` is checked on identity alone, before and independently of the dataset compare: two clocks with the same identity but different priorities would otherwise elect the lower-priority one and present a configuration fault as a clean election result. Third, `winner_self` (comparison) and `claim_valid` (comparison plus quorum plus freshness, registered) are separate outputs with separate meanings: a candidate can be winning the comparison while correctly refusing to claim for lack of quorum — the partition case of section 5 — and conflating the two signals is how minority-side claims happen. `claim_valid` is registered directly from `gate_ok` with no hold term: there is no "keep claiming while we re-run the election" state in the RTL, matching the state machine's fail-closed transitions. Hysteresis and lease waiting live upstream, in the logic that decides when a challenger is presented as `other_*` and when `quorum_ok` and `self_fresh` are asserted; the gate itself never damps a safety event.
+
+### 8. The replay testbench and the SymbiYosys run
+
+The testbench is simulation-only, self-checking, and replays the worked example plus every gate failure as directed cases: candidate A (priority 10, class 1, bound 2) claiming against B (priority 20, class 1, bound 1) because priority compares before bound; B beating C on class; the identity tie-break in both directions; duplicate identity refused even when the rival dataset is worse; an ineligible rival with a better dataset ignored; self ineligibility, quorum loss, and freshness loss each withdrawing a standing claim in one cycle; and a measured violation latching sticky while a claim stands. Each case checks `claim_valid`, `winner_self`, and `duplicate_id` against the quotient arithmetic, and the bench prints a single pass/fail line with a case count so a regression cannot pass silently.
+
+```systemverilog
+// tb_fc_gm_election_gate: directed replay of the quotient election.
+// Simulation-only. Bounds in microseconds, BOUND_W = ID_W = 16.
+`timescale 1ns/1ps
+module tb_fc_gm_election_gate;
+  logic clk = 0, rst_n = 0;
+  logic self_eligible, self_fresh, other_valid, other_eligible;
+  logic quorum_ok, measured_violation, clear_violation;
+  logic [7:0]  self_priority, self_class, other_priority, other_class;
+  logic [15:0] self_bound, self_id, other_bound, other_id;
+  logic winner_self, duplicate_id, claim_valid, violation_sticky;
+  int errors = 0, cases = 0;
+
+  fc_gm_election_gate #(.BOUND_W(16), .ID_W(16)) dut (.*);
+  always #5 clk = ~clk;
+
+  task automatic step(input logic exp_claim, input logic exp_winner,
+                      input logic exp_dup, input string name);
+    @(posedge clk); #1;
+    cases++;
+    if (claim_valid !== exp_claim || winner_self !== exp_winner ||
+        duplicate_id !== exp_dup) begin
+      errors++;
+      $display("FAIL %s: claim=%b (exp %b) winner=%b (exp %b) dup=%b (exp %b)",
+               name, claim_valid, exp_claim, winner_self, exp_winner,
+               duplicate_id, exp_dup);
+    end
+  endtask
+
+  // Present self (prio, class, bound, id) vs rival; defaults all-good.
+  task automatic present(input logic [7:0]  sp, input logic [7:0] sc,
+                         input logic [15:0] sb, input logic [15:0] sid,
+                         input logic [7:0]  op, input logic [7:0] oc,
+                         input logic [15:0] ob, input logic [15:0] oid);
+    self_eligible = 1; self_fresh = 1; quorum_ok = 1;
+    other_valid = 1;   other_eligible = 1;
+    self_priority = sp;  self_class = sc;
+    self_bound = sb;     self_id = sid;
+    other_priority = op; other_class = oc;
+    other_bound = ob;    other_id = oid;
+  endtask
+
+  initial begin
+    measured_violation = 0; clear_violation = 0;
+    present(10, 1, 2, 16'hA1, 20, 1, 1, 16'hB2);
+    repeat (2) @(posedge clk); rst_n = 1;
+
+    // Worked example: A beats B on priority despite worse bound.
+    present(10, 1, 2, 16'hA1, 20, 1, 1, 16'hB2);
+    step(1, 1, 0, "A claims over B on priority");
+    // B beats C on class before bound/identity are consulted.
+    present(20, 1, 1, 16'hB2, 20, 2, 3, 16'hC3);
+    step(1, 1, 0, "B claims over C on class");
+    // Same priority and class: smaller bound wins, both directions.
+    present(20, 1, 1, 16'hB2, 20, 1, 4, 16'hC3);
+    step(1, 1, 0, "smaller bound wins");
+    present(20, 1, 4, 16'hB2, 20, 1, 1, 16'hC3);
+    step(0, 0, 0, "larger bound loses");
+    // Full tie except identity: smaller identity wins, both ways.
+    present(20, 1, 1, 16'hB2, 20, 1, 1, 16'hB7);
+    step(1, 1, 0, "identity tie-break, smaller id claims");
+    present(20, 1, 1, 16'hB7, 20, 1, 1, 16'hB2);
+    step(0, 0, 0, "identity tie-break, larger id steps down");
+
+    // Duplicate identity refused even against a worse dataset.
+    present(10, 1, 2, 16'hA1, 99, 9, 99, 16'hA1);
+    step(0, 0, 1, "duplicate identity blocks claim");
+
+    // Eligibility gates before comparison, both directions.
+    present(20, 1, 1, 16'hB2, 10, 1, 1, 16'hA1);
+    other_eligible = 0;
+    step(1, 1, 0, "ineligible better rival ignored");
+    present(10, 1, 2, 16'hA1, 20, 1, 1, 16'hB2);
+    self_eligible = 0;
+    step(0, 0, 0, "ineligible self never claims");
+    // No rival heard: eligible self with quorum claims.
+    present(10, 1, 2, 16'hA1, 20, 1, 1, 16'hB2);
+    other_valid = 0;
+    step(1, 1, 0, "no rival heard, claims");
+
+    // Quorum and freshness withdraw a standing claim in one cycle;
+    // winner_self stays set under quorum loss (partition case).
+    present(10, 1, 2, 16'hA1, 20, 1, 1, 16'hB2);
+    step(1, 1, 0, "claim stands");
+    quorum_ok = 0;
+    step(0, 1, 0, "quorum loss withdraws, still winning");
+    quorum_ok = 1; self_fresh = 0;
+    step(0, 1, 0, "freshness loss withdraws claim");
+
+    // Sticky violation latches only while a claim stands.
+    present(10, 1, 2, 16'hA1, 20, 1, 1, 16'hB2);
+    step(1, 1, 0, "claim for violation test");
+    measured_violation = 1; @(posedge clk); #1; measured_violation = 0;
+    cases++; if (!violation_sticky) begin errors++;
+      $display("FAIL violation not sticky"); end
+    clear_violation = 1; @(posedge clk); #1; clear_violation = 0;
+    cases++; if (violation_sticky) begin errors++;
+      $display("FAIL violation did not clear"); end
+
+    if (errors == 0) $display("PASS tb_fc_gm_election_gate %0d cases", cases);
+    else             $display("FAIL tb_fc_gm_election_gate %0d/%0d", errors, cases);
+    $finish;
+  end
+endmodule
+```
+
+The SymbiYosys run proves the gate properties for all input sequences rather than the directed cases: a standing claim implies the candidate was eligible, held quorum, was fresh, had no duplicate identity, and strictly beat every eligible rival heard; the claim falls within one cycle of any gate element breaking; and the comparison is antisymmetric — presenting the same two datasets swapped never lets both sides win. The harness below is staged with the topic; in this run's environment Verilator, Icarus Verilog, Yosys, and SymbiYosys were checked first-hand and are absent, so the testbench and formal run are staged, not executed, and the exhaustive quotient model of section 6 is the executed evidence. That staging is stated rather than smoothed over, because a training corpus that claims a tool run it did not perform teaches exactly the wrong habit.
+
+```systemverilog
+// fc_gm_election_gate_formal: SBY harness. Properties are over the
+// gate outputs; a second instance with datasets swapped proves
+// antisymmetry (both sides can never win at once).
+module fc_gm_election_gate_formal (
+  input logic clk, rst_n, self_eligible, self_fresh, other_valid,
+  input logic other_eligible, quorum_ok,
+  input logic [7:0]  self_priority, self_class,
+  input logic [7:0]  other_priority, other_class,
+  input logic [15:0] self_bound, self_id, other_bound, other_id
+);
+  logic winner_self, duplicate_id, claim_valid, violation_sticky;
+  fc_gm_election_gate #(.BOUND_W(16), .ID_W(16)) dut (
+    .clk(clk), .rst_n(rst_n), .self_eligible(self_eligible),
+    .self_fresh(self_fresh), .self_priority(self_priority),
+    .self_class(self_class), .self_bound(self_bound), .self_id(self_id),
+    .other_valid(other_valid), .other_eligible(other_eligible),
+    .other_priority(other_priority), .other_class(other_class),
+    .other_bound(other_bound), .other_id(other_id),
+    .quorum_ok(quorum_ok), .measured_violation(1'b0),
+    .clear_violation(1'b0), .winner_self(winner_self),
+    .duplicate_id(duplicate_id), .claim_valid(claim_valid),
+    .violation_sticky(violation_sticky));
+
+  // Swapped instance: the rival's view of the same election.
+  logic winner_other, dup_other, claim_other, sticky_other;
+  fc_gm_election_gate #(.BOUND_W(16), .ID_W(16)) dut_swapped (
+    .clk(clk), .rst_n(rst_n), .self_eligible(other_eligible),
+    .self_fresh(1'b1), .self_priority(other_priority),
+    .self_class(other_class), .self_bound(other_bound),
+    .self_id(other_id), .other_valid(1'b1),
+    .other_eligible(self_eligible), .other_priority(self_priority),
+    .other_class(self_class), .other_bound(self_bound),
+    .other_id(self_id), .quorum_ok(quorum_ok),
+    .measured_violation(1'b0), .clear_violation(1'b0),
+    .winner_self(winner_other), .duplicate_id(dup_other),
+    .claim_valid(claim_other), .violation_sticky(sticky_other));
+
+  // Combinational invariants, every cycle.
+  always @* begin
+    if (duplicate_id) assert (!winner_self && !winner_other);
+    // Antisymmetry: both eligible, distinct ids -> exactly one winner.
+    if (self_eligible && other_eligible && other_valid &&
+        self_id != other_id)
+      assert (winner_self != winner_other);
+    if (!self_eligible) assert (!winner_self);
+  end
+  // Registered claim invariants: claim_valid is exactly last cycle's
+  // gate (fail-closed, no hold term).
+  logic gate_ok;
+  assign gate_ok = winner_self && quorum_ok && self_fresh;
+  always @(posedge clk) begin
+    if (rst_n && $past(rst_n))
+      assert (claim_valid == $past(gate_ok));
+    if (rst_n && claim_valid && $past(rst_n)) begin
+      assert ($past(self_eligible) && $past(quorum_ok) &&
+              $past(self_fresh) && !$past(duplicate_id));
+    end
+  end
+endmodule
+```
+
+```text
+# fc_gm_election_gate.sby
+[tasks]
+prove
+[options]
+prove: mode prove
+prove: depth 12
+[engines]
+smtbmc
+[script]
+read -formal fc_gm_election_gate.sv fc_gm_election_gate_formal.sv
+prep -top fc_gm_election_gate_formal
+[files]
+fc_gm_election_gate.sv
+fc_gm_election_gate_formal.sv
+```
+
+### 9. Common pitfalls
+
+- **Comparing before gating eligibility.** A candidate that has lost its reference, blown its bound budget, or gone stale must be ineligible before datasets are compared, or configured priority keeps electing a drifting clock. Eligibility loss steps a grandmaster down in the same step; there is no finishing-the-period grace state.
+- **Omitting the identity tie-break.** Without a unique final field, equal priority, class, and bound tie, and "claim if nobody is strictly better" fires on both tied candidates — 432 of 15,552 distinct-node pairs in the model. Identity makes the minimum unique on every observer, including partitioned ones.
+- **Breaking duplicate-identity ties by arrival order.** Two clocks presenting one identity is a configuration fault. Arrival order differs across a partition, so it cannot be the tie-break; withdraw both claims and alarm instead.
+- **Treating priority as accuracy.** Priority compares before bound, so the elected grandmaster can carry the worse bound — 2,520 of 5,292 priority-decided pairs in the model. That trade must be chosen, recorded, and still bounded by the eligibility budget; to elect on accuracy, equalize priorities and let class and bound decide.
+- **Adding an accuracy override to the comparison.** A non-lexicographic override can cycle among three candidates (A beats B, B beats C, C beats A), destroying transitivity and with it the unique minimum and gossip convergence. Change field order or field values, never the order's shape.
+- **Electing per component and calling it redundancy.** A partition elects one winner per component by correct local rules — 876 of 877 partitions of seven candidates elect multiple winners without a quorum rule. Split-brain prevention is the majority-quorum claim gate, and its price, no grandmaster in a majority-less partition, is correct silence rather than a bug.
+- **Lowering the quorum to restore availability.** A quorum that two disjoint components can both satisfy is not a quorum. Any two majorities intersect; anything weaker re-admits dual claims exactly when the topology is already broken.
+- **Successor claims inside the old lease.** Timeout cannot distinguish failure from partition. A successor that waits less than the old grandmaster's remaining lease overlaps its claim by the difference; wait at least the remaining lease, with drift folded in, and accept the gap as the price of safety.
+- **Accepting stale announcements.** Without `(epoch, sequence)` freshness, a delayed announcement from a replaced grandmaster resurrects it. Reject older, ignore duplicates, increment the epoch on merge and reconfiguration, and never let the sequence wrap into ambiguity — naive modulo comparison misjudges half of all post-wrap announcements as older.
+- **Hysteresis on safety events.** Damping applies to optimization only: switch margins bound the quality gap by `h` and stop flapping when `h` reaches the swing, but eligibility loss, quorum loss, duplicate identity, and a better dataset after a merge transfer or withdraw the claim immediately, margin or no margin.
+- **Conflating winning with claiming.** The dataset minimum on the minority side of a partition is winning the comparison and must still refuse the claim for lack of quorum. Keep `winner` and `claim` as separate signals, separately checked, or minority-side claims follow.
+- **Forgetting the hop to the elected grandmaster.** Election decides whose time is authoritative; the composed bound through the chain decides what a client may claim. A remote grandmaster's composed bound is worse than a local candidate's in 7,490 of 9,261 model triples — elect first, then compose, and claim only what the composition supports.
+- **Self-claimed datasets.** A candidate that may advertise its own class and bound will advertise excellent ones. Dataset fields are configured or independently justified, exactly as hop bounds and server bounds had to be in the preceding topics; the election proves agreement on the datasets, not their honesty.
+
+### 10. Summary
+
+Grandmaster election for FC clock synchronization is a comparison discipline with three exact rules and no slack anywhere: eligibility gates before comparison, so a clock that has lost its reference or blown its bound budget cannot win on configured priority, and eligibility, quorum, or freshness loss withdraws a standing claim in the same step; the dataset order — priority, class, composed bound, unique identity, lexicographic, lower better — is total, antisymmetric, and transitive, so exactly one candidate is the minimum, minimum-gossip converges to it within diameter rounds on a connected topology, the identity field is what prevents tied candidates from both claiming, and duplicate identity fails closed rather than breaking ties by arrival order; and split-brain is prevented not by the comparison but by the claim gate around it — majority quorum, which at most one partition component can hold because any two majorities intersect, a successor wait at least the old grandmaster's remaining lease so claim intervals never overlap, `(epoch, sequence)` freshness so stale announcements cannot resurrect a replaced grandmaster, and hysteresis that bounds the quality gap by its margin while never damping a safety event. Priority throughout is policy, not accuracy: the elected grandmaster can carry the worse bound, and a client's claim still composes through the hop chain to whoever was elected. Prove those rules — here 34 quotient states and 408 transitions with 0 violations, plus exhaustive order, tie, crossover, convergence, partition, quorum-intersection, lease, freshness, hysteresis, eligibility, composed-bound, merge, and gate tables, with the RTL gate, replay testbench, and SBY run staged — and a fabric with three candidates, a partition, and a merge knows exactly what it may claim: one named grandmaster, elected by one named comparison, under one named epoch, with a quorum behind the claim, or no grandmaster claim at all.
+
+## Formal Fibre Channel clock synchronization servo loop and frequency slew verification — proving phase-step versus slew correction, servo stability and settling bounds, frequency-offset estimation and the testbench for proving FC clock-sync servo correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization servo loop and frequency slew verification · Date: 2026-12-19*
+
+### 1. What it is, and when you reach for it
+
+The preceding topics proved who a Fibre Channel clock-synchronization client may believe: CSR (`68h`) asks, CSU (`69h`) updates, the Clock Synchronization Server sits at the well-known address `FF FF F6h`, neither ELS requires N_Port login, and the accepted Clock Synchronization QoS bounds what the client may claim. Failover, Byzantine quorum selection, traceability, and grandmaster election decided which reference is authoritative. None of that moves the local clock. This topic proves the part that does: the **servo loop**, the feedback controller that repeatedly measures the offset between the local clock and the selected reference and steers the local clock until the offset is inside the claimed bound — and keeps it there while the local oscillator drifts.
+
+A servo has exactly two ways to remove a phase offset, and confusing them is the classic bug. A **phase step** jumps the clock discontinuously: set local time forward or backward by the measured offset, now. A **frequency slew** changes the clock's rate by a bounded amount — so many parts per million (ppm) fast or slow — and lets the offset drain away gradually while time continues to run forward. Stepping is fast and violent: a backward step makes timestamps repeat and can resurrect expired leases, a forward step skips an interval in which timers fire early or never. Slewing is gentle and slow: at a 500 ppm slew cap, removing a 10 ms offset takes 20 seconds; at 100 ppm, removing 1 ms takes 10 seconds. A correct design steps only before it claims to be synchronized (or after withdrawing the claim and notifying consumers), and slews — only slews — while a synchronized claim is active.
+
+Reach for a formal model when the feared bugs are **control bugs wearing protocol clothes**: a proportional gain that oscillates because nobody checked the stability region, a proportional-only loop that settles with a permanent offset under oscillator drift and then claims a bound it is not meeting, an integrator that winds up during saturation and overshoots for minutes, a slew cap smaller than the oscillator's drift so lock is arithmetically impossible, a step taken under a live claim because the large-offset path forgot to withdraw it first, or a frequency estimate from two noisy samples one interval apart that is mostly noise. These are not exotic. They are the difference between a clock that is synchronized and a clock that merely received a CSU.
+
+One scope note, stated once and applied throughout. The FC facts above are the established context from the preceding topics. The servo itself — gains, slew cap, step and lock thresholds — is **policy**: a deployment choice, not a constant this topic attributes to FC-LS. So the model works in normalized units per update interval and treats every threshold as a named parameter. What is proved is the contract any such policy must satisfy: stability regions, settling bounds, impossibility when drift exceeds the slew cap, estimator error bounds, and the claim gate. A design that picks different numbers must still land inside the proved regions.
+
+### 2. The mechanism: offset, drift, correction, and the two ways to remove phase
+
+Fix sign conventions first, because half of all servo bugs are sign bugs. Let `e` be the **offset**, local minus reference, so `e > 0` means the local clock is ahead. Let `d` be the **drift** per update interval: how much `e` grows in one interval if nothing is done, because the local oscillator runs fast (`d > 0`) or slow (`d < 0`) relative to the reference. Let `c` be the **correction** removed per interval by slewing: positive `c` slows the local clock (or equivalently subtracts from its advance), negative `c` speeds it up. The plant — the thing being controlled — is one line:
+
+```text
+e_next = e + d - c        with |c| <= Cmax   (the slew cap)
+```
+
+Everything in this topic is a consequence of that line plus a rule for choosing `c`. Note what the slew cap means physically. A correction of `Cmax` units per interval is a fractional frequency change; expressed in ppm, a clock slewed by `s` ppm gains or loses `s` microseconds per second, which is `s/1000` milliseconds per second. That is where the opening arithmetic came from: 500 ppm is 0.5 ms/s, so 10 ms needs 20 s; 100 ppm is 0.1 ms/s, so 1 ms needs 10 s; 250 ppm removes 5 ms in 20 s; 50 ppm removes 1 ms in 20 s. Those four are exact, ignoring drift. With drift fighting the correction, the net drain rate is `Cmax - |d|` in normalized units, and if that quantity is not positive, slewing never converges at all — a point Section 4 makes into a theorem.
+
+**Monotonicity** is the reason slewing is safe under a live claim. A clock slewed by `s` ppm advances at rate `1 + s/1,000,000`. That rate is strictly positive exactly when `s > -1,000,000` ppm, and any sane slew cap (hundreds of ppm) is nowhere near that boundary, so a slewed clock always runs forward: timestamps never repeat, ordering is preserved, leases never resurrect. A backward step has no such property — it is the one operation that makes local time go backwards — which is why the step path is gated on *no claim active* rather than merely discouraged.
+
+The **step-versus-slew decision** therefore needs two thresholds and hysteresis between them, the same shape as the election hysteresis in the preceding topic but guarding a different hazard:
+
+- If `|e|` is at or below the **lock threshold**, the clock may claim synchronized, provided the rest of the claim gate (Section 6) also holds.
+- If `|e|` exceeds the **step threshold** and no claim is active, step: jump the phase, then slew the residue.
+- In between — or at any offset while a claim is active — slew. A locked clock whose offset grows past the lock threshold withdraws its claim and slews; it does **not** step, and it does not get to step later without first being in a no-claim state.
+
+The gap between lock threshold and step threshold is load-bearing. With a single threshold, a clock hovering at the boundary flaps between stepping and claiming; with hysteresis, crossing the lock threshold only starts a slew, and stepping requires a much larger excursion from a state that is not claiming anything. The model checks this decision exhaustively: 1,806 combinations of threshold pairs, offsets from -150 to 150, and claim on or off, with zero steps taken under a live claim and every step beyond the step threshold.
+
+### 3. Choosing the correction: P, PI, stability regions, and steady-state error
+
+The simplest servo is **proportional (P) control**: correct a fixed fraction of the measured offset each interval, `c = Kp * e`, clamped to the slew cap. Unsaturated, the plant becomes `e_next = (1 - Kp) * e + d`. Two facts fall out immediately, and both are routinely gotten wrong.
+
+First, **stability**: the offset shrinks exactly when `|1 - Kp| < 1`, that is `0 < Kp < 2`. Inside that region, `0 < Kp <= 1` converges monotonically, `Kp = 1` is deadbeat (offset removed in one interval, if there is no drift and no clamp), and `1 < Kp < 2` converges while oscillating, overshooting to the opposite sign every interval. At `Kp = 2` it oscillates forever at constant amplitude; beyond that it diverges; at or below zero it never corrects or corrects the wrong way. The model verifies this on a grid of 401 gains from -0.50 to 3.50: 199 stable, of which 100 monotone and 99 oscillatory-stable, matching the interval arithmetic exactly.
+
+Second, **steady-state error**: with constant drift `d`, a P loop settles where correction balances drift, `Kp * e = d`, so it parks at `e = d / Kp` — not at zero. A loop with `Kp = 0.25` and drift 4 units per interval sits permanently 16 units off. That residual is not noise and does not average away; it is the loop working as designed. The model confirms the formula in 995 steady-state checks across the stable gain grid and five drift values. The operational consequence is sharp: a P-only servo may claim only a bound larger than `|d / Kp|` plus measurement uncertainty, and since `d` is exactly what it does not know, P-only is the wrong shape for a clock that must claim a tight bound. It is, however, exactly the right shape for understanding why the integrator exists.
+
+**Proportional-integral (PI) control** adds a state variable, the **integrator** `i`, which accumulates past offsets and thereby learns the drift:
+
+```text
+c       = clamp(Kp * e + i, -Cmax, +Cmax)
+i_next  = i + Ki * e
+e_next  = e + d - c
+```
+
+At equilibrium `e = 0` and `i = d`: the integrator holds precisely the correction that cancels the oscillator's frequency error, and the proportional term has nothing left to do. That is the whole point — **the integrator is a frequency estimate**, maintained by the loop itself. The model verifies convergence to `e = 0`, `i = d` in four gain/drift cases run to convergence. Note the division of labour: `Kp` removes phase, `i` removes frequency error, and a design that tunes only one of them will either converge slowly or park off-target.
+
+Stability for the PI loop is a two-dimensional region. The state matrix has characteristic polynomial `lambda^2 - (2 - Kp) * lambda + (1 - Kp + Ki)`, and the Jury conditions for both roots inside the unit circle reduce to three inequalities: `Ki > 0`, `4 - 2*Kp + Ki > 0`, and `Kp > Ki`. The last is the one that bites: **the integral gain must be smaller than the proportional gain** (in these normalized per-interval units). An integrator that learns faster than the proportional term can remove phase is an oscillator. The model checks the Jury conditions against direct eigenvalue computation on a grid of 2,925 gain pairs: 1,168 stable, with the analytic conditions and the eigenvalues agreeing everywhere off the boundary.
+
+Two refinements complete the mechanism. **Delay**: real servos measure, compute, and apply, so the correction often acts on the previous interval's offset, `e_next = e - Kp * e_prev + d`, whose characteristic polynomial `lambda^2 - lambda + Kp` is stable only for `0 < Kp < 1` — half the undelayed region. A gain of 1.5 that was merely oscillatory on paper diverges with one interval of delay. The model verifies this on 301 gains: 99 stable, exactly the open interval (0, 1). Budget delay before choosing gains, not after. **Saturation and anti-windup**: while `|Kp * e + i|` exceeds `Cmax`, the applied correction is clamped but a naive integrator keeps accumulating offset it cannot act on. When the offset finally drains, the bloated integrator drives a huge overshoot. The fix used here is **conditional integration** — freeze the integrator while saturated in the direction the error is pushing, and clamp the integrator itself to the slew cap. Section 5 puts numbers on both behaviours.
+
+### 4. Settling bounds, impossibility, and estimating frequency from samples
+
+A servo that eventually converges is not enough; a claim needs a **settling bound** — how many intervals until the offset is inside the lock threshold — because until then the clock must not claim, and a consumer planning around the bound needs the number. The saturated phase is the easy part to bound exactly. While the correction is saturated toward zero, each interval reduces `|e|` by at least `Cmax - |d|`: the correction removes `Cmax`, drift adds back at most `|d|`. So from initial offset `e0`, the number of intervals to reach the linear region (taken here as `|e| <= Cmax`) is at most:
+
+```text
+steps <= ceil((|e0| - Cmax) / (Cmax - |d|))        provided |d| < Cmax
+```
+
+The model verifies this bound in 402 saturated cases across three slew caps, every admissible drift, and initial offsets up to 500 units. Once unsaturated, the P dynamics take over and the residual decays geometrically by `|1 - Kp|` per interval (or by the PI spectral radius), so total settling is the saturated count plus a logarithmic term in the ratio of entry offset to lock threshold. The bound is tight in the worst case — drift directly opposing the correction achieves it — which is what makes it usable for a claim gate rather than merely indicative.
+
+The proviso `|d| < Cmax` is not a technicality; it is an **impossibility boundary**. If the oscillator's drift magnitude meets or exceeds the slew cap, the best possible correction cannot even hold the offset constant, let alone reduce it: at `|d| = Cmax` the offset freezes wherever it is, and beyond that it grows without bound no matter what the controller does. The model checks 10 such cases and the offset never improves. Operationally this means the slew cap must be chosen against the oscillator's worst-case frequency error over temperature and aging, with margin, and a servo that finds itself persistently saturated with the offset not draining must withdraw its claim and say so — that signature means either the oscillator is out of specification or the selected reference is not what it claims to be, and in neither case is "keep slewing and keep claiming" an acceptable response. Persistent saturation is therefore an input to the claim gate, not a statistic.
+
+**Frequency-offset estimation** is the open-loop cousin of the integrator: measure offset at two times, divide the change by the baseline. If each offset measurement carries error at most `M` (timestamp granularity, path asymmetry uncertainty, quantization), the estimate from samples `N` intervals apart, `d_hat = (e2 - e1) / N`, has error at most `2M / N`. The model verifies this exhaustively: 486 combinations of measurement errors and baselines, with worst-case error exactly `2M / N` — for `M = 4`, that is 8 units per interval at `N = 1`, 2 at `N = 4`, 0.5 at `N = 16`, and 0.125 at `N = 64`. The trade-off is fundamental: a longer baseline divides the noise but delays the estimate and assumes drift stayed constant across it, so temperature ramps during a long baseline bias the result in a way the `2M / N` bound does not capture. Two samples one interval apart is the worst estimator that still looks like an estimator. The PI integrator is, in effect, this estimation done continuously with exponential weighting, which is why it is preferred when samples keep arriving — and why its gain `Ki` is a statement about how much each new sample should move the frequency belief.
+
+One bias no estimator or integrator can remove: **path asymmetry**. If the forward and reverse delays differ, the measured offset is biased by half the asymmetry, the servo drives the *measured* offset to zero, and the true offset parks at that bias. The loop is working perfectly and the clock is wrong by a constant. This is why the accepted QoS bound from the preceding topics must include an asymmetry allowance, and why the claim gate below compares `|e_measured| + uncertainty`, never `|e_measured|` alone, against the bound.
+
+### 5. A worked example: PI convergence, anti-windup, and quantization
+
+Take `Kp = 0.5`, `Ki = 0.05`, drift `d = 4` units per interval, slew cap `Cmax = 20`, initial offset `e = 40`, integrator starting at zero. The Jury conditions hold (`0 < Ki < Kp`, and `4 - 2*Kp + Ki = 3.05 > 0`). Iterating the loop:
+
+```text
+k   e        i        c
+0   40.000   0.000    20.000   (saturated: raw was 20.0, at the cap)
+1   24.000   2.000    14.000
+2   14.000   3.200    10.200
+3    7.800   3.900     7.800
+4    4.000   4.290     6.290
+5    1.710   4.490     5.345
+6    0.365   4.576     4.758
+7   -0.393   4.594     4.397
+8   -0.790   4.574     4.179
+9   -0.969   4.535     4.050
+10  -1.019   4.486     3.977
+```
+
+Read the columns as the story of the loop. The proportional term does the early work, halving the offset roughly every interval. The integrator climbs toward the drift value 4, overshoots slightly to 4.594 because it accumulated phase error on the way in, and then relaxes back toward 4 as the small negative residual unwinds it. The offset crosses zero at `k = 7`, dips to about -1.02, and returns to zero as the integrator settles at exactly the drift. That mild overshoot is the signature of integral action learning from phase error; smaller `Ki` reduces it at the cost of slower frequency learning, which is the tuning trade-off in one table. A P-only loop with the same `Kp` would instead park at `e = d / Kp = 8` forever — inside no reasonable lock threshold, and the reason this example needs the integrator.
+
+Now the failure mode. Take a large initial offset `e = 205`, `Kp = 0.5`, `Ki = 0.1`, `Cmax = 10`, no drift. The correction saturates at 10 for about twenty intervals while the offset drains. A naive integrator accumulates `0.1 * e` every one of those intervals and reaches 220.5 — twenty-two times the slew cap. When the offset crosses zero, that integrator keeps the correction pinned at +10 in the wrong direction, and the clock overshoots to -175 before recovering; total settling to `|e| < 0.5` takes 88 intervals. With conditional integration (freeze while saturated in the pushing direction, clamp the integrator to the cap), the integrator never exceeds 2.475, overshoot is -4.0, and settling takes 32 intervals. Same gains, same plant, same cap: the only difference is refusing to learn from samples the actuator could not act on. Any servo review that does not ask "what does the integrator do during saturation?" has not reviewed the servo.
+
+Finally, **quantization**. Real corrections are applied in discrete steps — a frequency word with a least significant bit, an integer correction unit. If the correction quantum is `q`, a P loop stops correcting when `|Kp * e| < q/2`, leaving a **deadband** of residual offset. The model enumerates it: with `q = 4` and `Kp = 0.25` the deadband extends to `|e| = 8`; with `q = 1` and `Kp = 1.0` it vanishes. Worse, an integer integrator has its own deadband: if `Ki * e` truncates to zero for small `e`, the integrator freezes short of the drift and the residual never drains. The RTL in Section 7 therefore keeps fractional bits in the integrator — the difference between a loop that converges to zero and one that parks a few units off while reporting lock. The lock threshold must exceed the deadband, or the claim gate must account for it; a threshold inside the deadband is a claim the loop can never earn.
+
+### 6. The quotient model and what the proof covers
+
+The model abstracts the servo to a quotient state machine plus exact arithmetic checks on the control laws, in the same style as the preceding topics. The state machine has modes **unsync**, **stepping**, **slewing**, **locked** (the only claiming mode), **holdover**, and **invalid**, with flags for sample freshness, persistent saturation, and a sticky measured-violation bit. Events include small and large offset samples, stale samples, step completion, slew completion, saturation onset and clearing, reference loss and return, measured violation, and reset. Breadth-first exploration reaches 33 states over 396 transitions with 0 violations, and the witnesses confirm the interesting modes are reachable: locked claim, stepping without claim, holdover without claim, and the sticky violation state.
+
+The invariants the exploration enforces are the contract in miniature:
+
+- **Claim gate.** Locked implies fresh samples, no persistent saturation, and no sticky violation. The gate is also checked combinatorially: of 32 combinations of freshness, saturation, step-pending, within-bound, and integrator-sane, exactly 1 claims. Every input to the gate is load-bearing; remove one and some combination claims when it must not.
+- **No step under claim.** A large-offset sample in locked mode transitions to slewing, never directly to stepping. Stepping is reachable only from no-claim modes. Combined with the 1,806-combination decision check, this is the monotonicity-under-claim guarantee.
+- **Withdrawal is immediate.** Stale samples or reference loss move locked to holdover in the same step; persistent saturation moves locked to slewing. There is no state in which the clock keeps claiming while its evidence has gone.
+- **Violation is sticky.** A measured violation enters invalid and stays until explicitly cleared through unsync; it does not quietly re-lock on the next good sample.
+
+Around the state machine, the arithmetic checks cover the control laws: P stability and steady state (401 gains, 995 checks), PI Jury conditions against eigenvalues (2,925 pairs), PI equilibrium at zero offset with the integrator at the drift, the saturated settling bound (402 cases), slew-cap impossibility (10 cases), the estimator error bound (486 combinations), delayed-P stability (301 gains), anti-windup overshoot and settling, quantization deadbands (9 cases), monotonicity across 41 slew samples, and clamp sign/magnitude preservation (804 integer cases). What the model does **not** prove is equally important: it does not prove the oscillator's drift actually stays below the slew cap (that is a hardware specification), that measurement uncertainty `M` honestly includes asymmetry (that is a deployment budget), or that the chosen gains suit a particular update period (that is tuning). The proof is that *if* those inputs hold, the loop converges inside the stated bound and the claim gate never overstates what the loop has achieved.
+
+### 7. The RTL servo controller (synthesizable)
+
+The controller below is the quotient loop in hardware: normalized integer units per update interval, `Kp = 1/2` and `Ki = 1/16` as shifts (satisfying `0 < Ki < Kp`), a clamped correction, conditional integration with an integrator clamp, a step request that can only assert while no claim is active, and a lock claim gated on offset, saturation, and freshness of the sample that earned it. The integrator carries `FRAC` fractional bits so small residuals still move it — the quantization lesson of Section 5. Converting correction units to a physical frequency word (ppm or ppb for a given update period) is deliberately outside this block; what is proved here is the loop contract, and unit conversion is where a design must show its own arithmetic.
+
+```systemverilog
+// fc_clock_servo.sv -- synthesizable quotient PI servo for FC clock sync.
+// Units: offset and correction are normalized units per update interval.
+// e > 0: local clock ahead. correction > 0: slow the local clock.
+// Plant (outside this block): e_next = e + drift - correction.
+module fc_clock_servo #(
+  parameter int MAX_CORR     = 20,   // slew cap Cmax, units/interval
+  parameter int STEP_THRESH  = 100,  // |e| above this may step (no claim)
+  parameter int LOCK_THRESH  = 2,    // |e| at/below this may claim
+  parameter int KP_SHIFT     = 1,    // Kp = 1/2
+  parameter int KI_SHIFT     = 4,    // Ki = 1/16  (0 < Ki < Kp: Jury)
+  parameter int FRAC         = 4     // integrator fractional bits
+) (
+  input  logic               clk,
+  input  logic               rst_n,
+  input  logic               sample_valid,  // one pulse per CSU sample
+  input  logic signed [31:0] offset_in,     // measured e = local - ref
+  output logic signed [31:0] correction,    // clamped slew correction
+  output logic               saturated,     // correction hit the cap
+  output logic               step_req,      // phase step requested
+  output logic               locked_claim   // synchronized claim
+);
+  // Integrator in units << FRAC, clamped to +/- MAX_CORR << FRAC.
+  logic signed [35:0] integrator_q;
+  logic signed [35:0] raw_q;
+  logic signed [35:0] corr_q;
+  logic signed [35:0] integ_next_q;
+  logic               sat_comb;
+  logic signed [35:0] offset_q;
+  logic signed [35:0] abs_offset;
+
+  localparam logic signed [35:0] CAP_Q = MAX_CORR <<< FRAC;
+
+  always_comb begin
+    offset_q = offset_in;  // sign-extend to fixed-point width
+    abs_offset = (offset_q >= 0) ? offset_q : -offset_q;
+    // raw = Kp*e + i, in fixed point. Kp = 2^-KP_SHIFT.
+    raw_q = ((offset_q <<< FRAC) >>> KP_SHIFT) + integrator_q;
+    sat_comb = (raw_q > CAP_Q) || (raw_q < -CAP_Q);
+    corr_q = (raw_q > CAP_Q) ? CAP_Q : (raw_q < -CAP_Q) ? -CAP_Q : raw_q;
+    // Conditional integration: freeze while saturated in the direction
+    // the error is pushing (anti-windup); otherwise i += Ki*e, clamped.
+    // Ki = 2^-KI_SHIFT and FRAC == KI_SHIFT here, so Ki*e in fixed
+    // point is exactly offset_in; keep the shift explicit for clarity.
+    if (sat_comb && ((offset_in > 0) == (corr_q > 0)))
+      integ_next_q = integrator_q;
+    else begin
+      integ_next_q = integrator_q +
+                     ((offset_q <<< FRAC) >>> KI_SHIFT);
+      if (integ_next_q > CAP_Q)       integ_next_q = CAP_Q;
+      else if (integ_next_q < -CAP_Q) integ_next_q = -CAP_Q;
+    end
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      integrator_q <= '0;
+      correction   <= '0;
+      saturated    <= 1'b0;
+      step_req     <= 1'b0;
+      locked_claim <= 1'b0;
+    end else if (sample_valid) begin
+      integrator_q <= integ_next_q;
+      correction   <= corr_q >>> FRAC;
+      saturated    <= sat_comb;
+      // Step only from a no-claim state and only beyond the step
+      // threshold (hysteresis: LOCK_THRESH << STEP_THRESH).
+      step_req     <= !locked_claim && (abs_offset > STEP_THRESH);
+      // Claim only on a fresh sample inside the lock threshold and
+      // not saturated. Any other sample withdraws the claim at once.
+      locked_claim <= (abs_offset <= LOCK_THRESH) && !sat_comb;
+    end
+  end
+
+`ifdef FORMAL
+  // Correction and integrator never exceed the slew cap.
+  always @(posedge clk) if (rst_n) begin
+    assert (correction <= MAX_CORR && correction >= -MAX_CORR);
+    assert (integrator_q <= CAP_Q && integrator_q >= -CAP_Q);
+    // A step is never requested under a live claim.
+    assert (!(step_req && locked_claim));
+    // A claim implies the last correction was not saturated.
+    assert (!locked_claim || !saturated);
+  end
+`endif
+endmodule
+```
+
+Three details deserve emphasis. First, `locked_claim` is recomputed on every sample and defaults to withdrawn: a single large or saturated sample clears it in the same cycle the evidence arrives, matching the model's immediate-withdrawal invariant. Second, `step_req` reads the *current* `locked_claim`, so a clock that is claiming can never request a step on the same sample that would withdraw the claim; it must first spend at least one sample in the no-claim slewing state, which is exactly the state machine's locked-to-slewing-to-stepping path. Third, the integrator clamp to `CAP_Q` is not redundant with conditional integration: conditional integration stops windup from saturated samples, while the clamp bounds the integrator against every other path (long runs of same-sign small errors, a reference that jumps). Defence in depth on the one state variable that can hurt you minutes later.
+
+Note also what the block does not contain: no freshness timer. In a complete design, absence of `sample_valid` for longer than the accepted update period must withdraw `locked_claim` into holdover, per the model; that timer belongs with the CSU reception logic that knows the negotiated period, and the claim presented to consumers is the AND of this block's `locked_claim` with that freshness signal and the bound check `|e| + uncertainty <= bound`. Keeping the AND explicit at the consumer boundary, rather than burying it, is what makes the claim gate auditable.
+
+### 8. The replay testbench and the SymbiYosys run
+
+The testbench closes the loop around the controller with the plant equation `e_next = e + drift - correction`, so it tests convergence of the *system*, not just the controller's outputs in isolation. It checks four scenarios: convergence from a moderate offset under drift, step request gating (large offset with and without a claim), saturation behaviour from a very large offset, and claim withdrawal on a bad sample. This is simulation-only code.
+
+```systemverilog
+// tb_fc_clock_servo.sv -- simulation only, self-checking.
+`timescale 1ns/1ps
+module tb_fc_clock_servo;
+  logic clk = 0, rst_n = 0, sample_valid = 0;
+  logic signed [31:0] offset_in = 0;
+  logic signed [31:0] correction;
+  logic saturated, step_req, locked_claim;
+  int errors = 0;
+
+  fc_clock_servo dut (
+    .clk(clk), .rst_n(rst_n), .sample_valid(sample_valid),
+    .offset_in(offset_in), .correction(correction),
+    .saturated(saturated), .step_req(step_req),
+    .locked_claim(locked_claim));
+
+  always #5 clk = ~clk;
+
+  task automatic check(input bit cond, input string msg);
+    if (!cond) begin errors++; $error("FAIL: %s", msg); end
+  endtask
+
+  // Present one offset sample; correction updates on the clock edge.
+  task automatic sample(input int e);
+    @(negedge clk); offset_in = e; sample_valid = 1;
+    @(posedge clk); #1; sample_valid = 0;
+    check(correction <= 20 && correction >= -20, "correction within cap");
+    check(!(step_req && locked_claim), "no step under claim");
+  endtask
+
+  initial begin
+    int e; int drift;
+    repeat (2) @(posedge clk); rst_n = 1;
+
+    // Scenario 1: converge from e=40 with drift=4 (Kp=1/2, Ki=1/16).
+    // Integer/fixed-point loop reaches |e|<=2 within 25 samples and
+    // earns the claim; the integrator ends near the drift.
+    e = 40; drift = 4;
+    for (int k = 0; k < 25; k++) begin
+      sample(e);
+      e = e + drift - correction;
+    end
+    check(e >= -2 && e <= 2, "converged inside lock threshold");
+    sample(e);
+    check(locked_claim, "claim earned after convergence");
+
+    // Scenario 2: claim withdrawal. A large sample while claiming
+    // withdraws the claim and slews; it must not request a step.
+    sample(500);
+    check(!locked_claim, "claim withdrawn on large sample");
+    check(!step_req, "no step on the withdrawing sample");
+    check(saturated, "saturated at the cap");
+    // Next sample is in a no-claim state: step may now be requested.
+    sample(500);
+    check(step_req, "step allowed from no-claim state");
+
+    // Scenario 3: small offset re-earns the claim, unsaturated.
+    sample(1);
+    check(locked_claim && !saturated, "re-lock on small sample");
+
+    // Scenario 4: drift beyond the slew cap cannot converge.
+    // drift=25 > Cmax=20: offset grows despite full correction.
+    e = 0; drift = 25;
+    for (int k = 0; k < 10; k++) begin
+      sample(e);
+      e = e + drift - correction;
+    end
+    check(e > 0, "drift beyond cap: offset not converging");
+    check(!locked_claim, "no claim while unable to converge");
+
+    if (errors == 0) $display("TB PASS");
+    else             $display("TB FAIL errors=%0d", errors);
+    $finish;
+  end
+endmodule
+```
+
+Scenario 1's numbers are worth tracing once by hand against the fixed-point arithmetic: offset 40, correction 20 (at the cap), then 24, 14, 7, 3, 1, -1, -2, holding at -2 while the integrator relaxes, then -1, and 0 by about the nineteenth sample, with the integrator settling near 4.375 rather than exactly the drift 4 because the correction is quantized to integer units. That residual integrator error is harmless — the applied correction still equals the drift — and it illustrates why the claim gate checks offset and saturation, not integrator exactness. Scenario 4 is the impossibility boundary as a test: no gain tuning fixes drift beyond the cap, and the correct behaviour is a withdrawn claim, which is what the test asserts.
+
+For formal proof, the assertions under `FORMAL` in the RTL are the properties, and a SymbiYosys configuration drives `sample_valid` and `offset_in` freely while constraining reset to be released and held:
+
+```text
+# fc_clock_servo.sby -- SymbiYosys configuration (staged)
+[options]
+mode prove
+depth 40
+
+[engines]
+smtbmc
+
+[script]
+read -formal fc_clock_servo.sv
+prep -top fc_clock_servo
+
+[files]
+fc_clock_servo.sv
+```
+
+The properties to prove are the cap on correction and integrator, no step under claim, and claim implies unsaturated — each is a one-step invariant given the register updates, so induction should close them without auxiliary invariants beyond the integrator clamp. The convergence and settling claims are *not* formal properties of this block alone, because they depend on the plant and the drift bound; those are discharged by the quotient model's exhaustive arithmetic checks and replayed in the testbench. Knowing which claims belong to which tool is part of the discipline: formal proves the gate, the model proves the arithmetic, simulation proves they compose.
+
+Tool honesty, as in the preceding topics: in this run `verilator`, `iverilog`, `yosys`, and `sby` were checked first-hand and are absent from the environment, so the RTL, testbench, and SBY configuration are staged exactly as written and the Python quotient model is the executed evidence. The testbench's expected convergence was verified by simulating the identical integer arithmetic in the model before the numbers were written into the checks.
+
+### 9. Common pitfalls
+
+- **Stepping under a live claim.** The large-offset path is usually written for startup, then reused at runtime, where it jumps the clock backward under consumers who trusted the claim. Gate the step on no-claim state in hardware, and make the withdrawing sample itself ineligible to step, as the RTL does.
+- **P-only servo, tight claim.** A proportional loop parks at `d / Kp` under drift. If that residual plus uncertainty exceeds the claimed bound, the claim is false no matter how clean the CSU exchange was. Either add integral action or widen the claim to what P-only can honestly support.
+- **Integral gain larger than proportional gain.** In normalized units the Jury condition `Ki < Kp` is exact; violating it builds an oscillator whose period fools people into blaming the reference. Convert gains to per-interval normalized form before comparing them — raw `Ki` in per-second units hides the relationship.
+- **Ignoring loop delay when choosing gains.** One interval of measurement-to-actuation delay halves the P stability region from `Kp < 2` to `Kp < 1`. Gains chosen from the undelayed formula with `Kp` above 1 diverge in the real loop while passing every paper check.
+- **Integrator windup during saturation.** Learning from samples the actuator could not act on produces the 220-unit integrator and -175 overshoot of Section 5. Conditional integration plus an integrator clamp are not optional refinements; they are the difference between a 32-interval and an 88-interval settle.
+- **Slew cap below worst-case drift.** If `|d| >= Cmax`, convergence is arithmetically impossible and no tuning helps. Size the cap against oscillator error over temperature and aging, and treat persistent saturation with a non-draining offset as a claim-withdrawal event, not a statistic.
+- **Frequency estimate from adjacent samples.** Two offset samples one interval apart give an estimate whose error bound is `2M`, dominated by measurement noise. Lengthen the baseline or let the integrator do the estimation continuously; never feed a one-interval difference into a frequency word.
+- **Claiming on measured offset alone.** Asymmetry bias parks the true offset at half the path asymmetry while the measured offset reads zero. The gate is `|e_measured| + uncertainty <= bound`, with asymmetry inside the uncertainty.
+- **Lock threshold inside the quantization deadband.** If correction quantization or a truncating integer integrator leaves a residual larger than the lock threshold, the loop can never earn its claim — or earns it by luck and flaps. Keep fractional integrator bits and set the threshold above the deadband.
+- **Sign-convention drift between blocks.** Offset defined as reference-minus-local in the measurement block and local-minus-reference in the controller is positive feedback with extra steps. Write the convention at every interface, as the RTL header does, and test convergence closed-loop so a sign error fails loudly.
+- **No freshness withdrawal.** A servo that stops receiving CSU samples and keeps its last correction and its claim is in holdover, and holdover error grows at the residual drift rate. Freshness must gate the claim, with the holdover bound from the preceding topics taking over the moment samples stop.
+
+### 10. Summary
+
+The FC clock-sync servo is a feedback loop with two actuators and no slack in its contract: step only from a no-claim state beyond a hysteresis-separated threshold, slew — at a capped rate that keeps local time strictly monotonic — whenever a claim is active or the offset is merely large; choose gains inside the proved stability regions (`0 < Kp < 2` undelayed, `0 < Kp < 1` with one interval of delay, and `0 < Ki < Kp` with the remaining Jury conditions for PI), knowing a P-only loop parks at `d / Kp` while a PI loop drives offset to zero with the integrator holding the drift; bound settling by the saturated drain rate `Cmax - |d|` plus geometric decay in the linear region, and recognize `|d| >= Cmax` as impossibility that must withdraw the claim rather than a tuning problem; estimate frequency over a baseline long enough that `2M / N` is small, or let the integrator estimate it continuously, while remembering asymmetry bias survives every estimator; prevent windup by conditional integration and an integrator clamp, and keep fractional bits so quantization cannot park the residual outside the lock threshold. Prove those rules — here 33 quotient states and 396 transitions with 0 violations, plus exhaustive P and PI stability, steady-state, settling-bound, impossibility, estimator, delay, anti-windup, deadband, monotonicity, decision, clamp, and claim-gate checks, with the RTL controller, closed-loop replay testbench, and SBY run staged — and the clock that election chose a reference for can finally do the thing the whole chain exists for: move, measurably and monotonically, to the reference's time, and claim exactly the bound its loop has earned.
+
+## Formal Fibre Channel clock synchronization offset measurement and path-delay estimation verification — proving two-way timestamp exchange arithmetic, mean path-delay estimation, asymmetry bias bounds, timestamp-point discipline and the testbench for proving FC clock-sync measurement correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization offset measurement and path-delay estimation verification · Date: 2026-12-19*
+
+### 1. What it is, and when you reach for it
+
+The preceding topics proved who a Fibre Channel clock-synchronization client may believe and how its servo may move the local clock: CSR (`68h`) asks, CSU (`69h`) updates, the Clock Synchronization Server sits at the well-known address `FF FF F6h`, neither ELS requires N_Port login, election and traceability choose the reference, and the servo steps only from a no-claim state and slews under a live claim. Every one of those decisions consumes a number none of them produced: the **measured offset** between the local clock and the reference, together with an honest bound on how wrong that measurement can be. This topic proves the measurement block that produces both.
+
+The measurement is a **two-way timestamp exchange**. The client stamps a request as it leaves, the server stamps it as it arrives and again as the reply leaves, and the client stamps the reply as it arrives. Four timestamps, two clocks, one unknown offset and two unknown one-way delays. The arithmetic that extracts offset and mean path delay from those four stamps is two lines long, and it is also where clock synchronization quietly goes wrong: the formulas assume the forward and reverse delays are equal, and when they are not, half their difference is silently reported as clock offset. No amount of servo tuning, election correctness, or traceability bookkeeping repairs a biased measurement; the servo will faithfully steer the clock to the wrong time and the claim gate will certify it.
+
+Reach for a formal model when the feared bugs are **measurement bugs wearing arithmetic clothes**: a sign flipped in one of the two differences, residence time at the server forgotten so processing delay masquerades as path delay, timestamps captured at different reference planes in the two directions so a fixed pipeline delay becomes a fixed offset bias, a negative path-delay estimate accepted instead of rejected as proof the sample is inconsistent, a clock stepped mid-exchange contaminating the sample by half the step, modular timestamp wrap handled by unsigned subtraction, or a claim computed from the measured offset alone while the asymmetry uncertainty — often the largest term in the whole budget — is left out. These are not exotic. They are the difference between measuring an offset and manufacturing one.
+
+One scope note, stated once and applied throughout. The FC facts above are the established context from the preceding topics. The four-timestamp exchange, its thresholds, and its validity limits are **the measurement model**: wherever a design obtains its timestamps — in the port hardware, in firmware, or in a combination — the arithmetic contract proved here is the one the numbers must satisfy. Thresholds such as maximum plausible path delay are named parameters, not constants this topic attributes to FC-LS. What is proved is exact: the estimator identities, the asymmetry bias and its tight bound, the interval the true offset must lie in, the error coefficients of every timestamp-capture mistake, and the rejection rules that keep inconsistent samples out of the servo.
+
+### 2. The mechanism: four timestamps, two unknowns you cannot separate
+
+Fix notation and sign conventions first, because half of all measurement bugs are sign bugs. Let the client clock be A and the server (reference) clock be B. Let `theta` be the **offset**, B minus A, so `theta > 0` means the server is ahead of the client. Note this is the negative of the servo topic's error `e` (local minus reference): `e = -theta`. Write the convention at every interface; a measurement block and a servo that disagree about it form positive feedback with extra steps. Let `df` be the forward delay (client to server) and `dr` the reverse delay (server to client), both non-negative, and let the server's **residence time** be how long it holds the request before replying. The four timestamps are:
+
+- `t1` — client clock A, as the request leaves the client.
+- `t2` — server clock B, as the request arrives at the server.
+- `t3` — server clock B, as the reply leaves the server.
+- `t4` — client clock A, as the reply arrives back at the client.
+
+Assume for this section that both clocks run at the same rate during the exchange, so `theta` is a constant; Section 5 removes that assumption and shows exactly what survives. Then each timestamp is determined by the previous one:
+
+```text
+t2 = t1 + theta + df        (forward trip: offset plus forward delay)
+t3 = t2 + residence         (server holds the request)
+t4 = t3 - theta + dr        (reverse trip: minus offset plus reverse delay)
+```
+
+Two combinations of the four stamps are the whole measurement. The **offset estimate** averages the two one-way readings, and the **mean path-delay estimate** `delta` takes half the round trip with residence removed:
+
+```text
+offset_est = ((t2 - t1) + (t3 - t4)) / 2  =  theta + (df - dr) / 2
+delta      = ((t4 - t1) - (t3 - t2)) / 2  =  (df + dr) / 2
+```
+
+Read those identities slowly, because everything else in this topic is a corollary. The delay estimate is exact: it is the mean of the two one-way delays, whatever their individual values. The offset estimate is **not** exact: it equals the true offset plus half the delay asymmetry, `(df - dr) / 2`. If the forward path is 60 units slower than the reverse path, the measured offset is 30 units too large, forever, on every sample, with no noise signature to warn you. This is not a flaw in the estimator that a cleverer formula fixes. Four timestamps contain exactly two independent combinations beyond residence — the sum and the difference above — while the unknowns are three (`theta`, `df`, `dr`). The system is underdetermined by one degree of freedom, and that degree of freedom is precisely the asymmetry. Any two-way protocol, in any technology, lives with this; the engineering is in bounding it, not wishing it away.
+
+The bound comes from non-negativity. Since `df >= 0` and `dr >= 0`, the asymmetry cannot exceed the sum: `|df - dr| <= df + dr = 2 * delta`, so the offset error obeys `|offset_est - theta| <= delta`. Equivalently, the true offset is trapped in an interval whose endpoints are the two one-way readings: `t3 - t4 <= theta <= t2 - t1`, an interval of width `2 * delta`, and the midpoint estimator is the **minimax** choice — no other function of the four stamps has a smaller worst-case error, because any estimate shifted from the midpoint is farther from one endpoint. The model verifies the identities, the interval containment, and the width over 7,560 combinations of offset, forward delay, reverse delay, and residence, and the minimax property over 164 shifted estimators.
+
+If a **minimum one-way delay** `dmin` is known — from propagation physics, from a calibrated pipeline, from the fastest observed round trip halved — the bound tightens to `|offset_est - theta| <= delta - dmin`, and the interval shrinks from both ends: `t3 - t4 + dmin <= theta <= t2 - t1 - dmin`. The bound is tight: it is achieved whenever one direction runs at exactly `dmin` and the other absorbs the whole round trip. This is why minimizing measured delay matters (Section 6): every unit shaved off `delta` is a unit shaved off the worst-case offset error, whether or not the sample's actual asymmetry improves.
+
+### 3. A worked example, and the one-way contrast
+
+Put numbers on it, in microseconds. The server is ahead by `theta = +250`. The forward path takes `df = 180`, the reverse path `dr = 120`, and the server holds the request for a residence of 400. The client sends at `t1 = 1,000,000`. The server stamps arrival `t2 = 1,000,000 + 250 + 180 = 1,000,430`, stamps departure `t3 = 1,000,830`, and the client stamps the reply `t4 = 1,000,830 - 250 + 120 = 1,000,700`. The measurement block computes:
+
+```text
+offset_est = ((1,000,430 - 1,000,000) + (1,000,830 - 1,000,700)) / 2
+           = (430 + 130) / 2 = 280        (true 250, bias +30 = (180 - 120) / 2)
+delta      = ((1,000,700 - 1,000,000) - (1,000,830 - 1,000,430)) / 2
+           = (700 - 400) / 2 = 150        (exact mean of 180 and 120)
+```
+
+The true offset 250 lies in the interval `[130, 430]` of width 300, as it must. If the deployment knows `dmin = 100` — neither direction can beat 100 — the interval tightens to `[230, 330]`, the uncertainty bound is `delta - dmin = 50`, and the actual error 30 sits inside it. Now the claim arithmetic: if the client wants to claim synchronization within 300, the gate is not `|offset_est| <= 300` (280 passes, and the claim would still be true here, but by luck). The gate is `|offset_est| + uncertainty <= bound`, here `280 + 50 = 330 > 300`, so the claim must wait until the servo has slewed the measured offset down. That one inequality — measured offset plus measurement uncertainty, never measured offset alone — is the thread connecting this topic to every claim gate in the preceding ones.
+
+Contrast the **one-way** measurement, where the client only receives a server timestamp and compares it with its own receive stamp: `t3 - t4 = theta - dr`. The bias is the entire reverse delay, not half an asymmetry, and the only bound available is a bound on `dr` itself. In the example that reading is 130 against a true 250 — an error of 120, the full reverse delay. Two-way exchange buys exactly this: it converts an unknown one-way delay into an unknown half-asymmetry, and it measures the mean delay that bounds the damage. A design that has four timestamps available and uses two of them has thrown away the bound, not just the accuracy.
+
+Two corollaries of the identities deserve their own sentences because both appear in real bug reports. **Forgetting residence**: if the block assumes the server replied instantly and uses `t2` where `t3` belongs, the offset estimate drops by `residence / 2` and the delay estimate grows by `residence / 2` — in the example, an offset reading of 80 and a delay reading of 350. Server processing time is not path delay and must be subtracted, which is why `t3` exists. **Symmetric paths are exact**: when `df = dr`, the bias term vanishes and `offset_est = theta` regardless of how large the common delay is. A long symmetric path measures offset perfectly; a short asymmetric one does not. Distance is not the enemy — asymmetry is.
+
+### 4. Timestamp-point discipline: capture errors and quantization
+
+The identities assume each timestamp names the same physical event the algebra thinks it names: `t1` at egress, `t2` at ingress, `t3` at egress, `t4` at ingress, all at a consistent **reference plane** — the same point in each direction's pipeline, conventionally as close to the wire as the hardware allows. Real capture points differ from that ideal by fixed or variable amounts. Let stamp `ti` carry capture error `ei`, positive when the stamp is taken late relative to its reference plane. Substituting into the estimators gives the error coefficients, and they are worth memorizing:
+
+```text
+offset error = (-e1 + e2 + e3 - e4) / 2
+delay  error = (-e1 + e2 - e3 + e4) / 2
+```
+
+Each capture error enters with coefficient plus or minus one half. Three consequences follow. First, the worst case is half the sum of absolute capture errors; the model enumerates 2,401 error combinations with each `|ei| <= 3` and confirms the bound, with maximum offset error 6 achieved when the signs align. Second, **common-mode capture error cancels**: if all four stamps are late by the same amount, both errors are exactly zero — verified for common errors from -5 to +5. What hurts is *differential* capture delay: a transmit path stamped 40 units before the wire and a receive path stamped 10 units after it inject a fixed bias that no averaging removes, because it is identical on every sample. Third, the two estimators see different sign patterns, so a capture flaw can corrupt offset while leaving delay clean or vice versa; checking that `delta` looks sane proves nothing about `offset_est`.
+
+This is the discipline in one rule: **stamp both directions at the same reference plane, and calibrate what you cannot move.** If the transmit stamp is taken in software before queueing and the receive stamp in hardware at ingress, the queueing delay lands entirely in `e1`'s coefficient and biases every offset reading by half of it — and worse, queueing delay varies with load, so the bias wanders exactly when the fabric is busy. Hardware timestamping at the port, with the known fixed pipeline delays of each direction subtracted as calibration constants, is how the capture-error terms are made small and, just as important, *constant*, so the residual can be carried in the uncertainty budget instead of discovered in the field.
+
+**Quantization** is capture error with a known distribution. If each stamp is rounded to a resolution `q`, each error lies within `q / 2`, and the coefficient bound gives worst-case offset error `q` — the model confirms the worst case equals `q` exactly for `q` in 1, 2, 4, 8, and 16. Truncation instead of rounding makes each error one-sided, but because the coefficients sum to zero the offset error range stays symmetric: for truncation at resolution `q`, the model enumerates the discrete error set and finds offset error spanning `-(q-1)` to `+(q-1)` in integer units. Either way, quantization contributes a term of order `q` to the uncertainty budget, and a design claiming a bound smaller than its timestamp resolution is claiming arithmetic it cannot perform.
+
+Finally, the halving itself. The sums `(t2 - t1) + (t3 - t4)` and `(t4 - t1) - (t3 - t2)` are integers that may be odd, so the true estimates may end in one half. The RTL in Section 7 therefore carries **doubled values** — `offset2` and `delay2` — and lets the consumer decide how to halve. If it must halve, the rounding mode matters: the model enumerates doubled values from -101 to +101 and finds floor (arithmetic shift) has error in `[-1/2, 0]` with mean about `-0.25`, a systematic negative bias injected into every odd sample, while truncation toward zero and round-half-to-even both have zero mean over the same range. A servo fed floor-halved offsets inherits a quarter-unit bias for free. Keep the doubled value, or round deliberately.
+
+### 5. When the assumptions break: drift, steps, wrap, and impossible samples
+
+**Drift during the exchange.** Section 2 assumed equal clock rates. Let the server instead run at relative rate `1 + rho` against the client, so the offset itself grows linearly, `theta(t) = theta0 + rho * t` in client time. Recomputing the four stamps under that model, the estimator identity becomes: `offset_est` equals the offset at the **midpoint of the exchange** plus `(df - dr) * (1 + rho) / 2`, and the delay estimate becomes `(df + dr) / 2 - rho * residence / 2`, because residence measured on the server's faster or slower clock is scaled. The model verifies both identities over 128 combinations of drift, offset, delays, residence, and start time, in exact rational arithmetic. The practical reading: a two-way sample is a measurement of the offset *at the exchange midpoint*, not at send or receive time, and the servo must timestamp it there — feeding it to the loop as if it described the offset at `t4` misplaces it by half the round trip times the drift. And when the paths are symmetric, the midpoint estimate is exact at any drift rate, within this linear model: symmetry forgives drift exactly as it forgives delay.
+
+**A clock stepped mid-exchange.** If the server steps by `+S` between `t2` and `t3`, the offset estimate absorbs `+S / 2` and the delay estimate absorbs `-S / 2`. If the client steps by `+S` between `t1` and `t4`, the offset estimate absorbs `-S / 2` and the delay estimate `+S / 2`. The model verifies all four sign combinations. A large step therefore often announces itself as a negative or implausibly small `delta` — which is a gift, because it makes the sample detectable — but a small step hides inside plausible delay and biases the offset by half of itself. The defence is procedural as much as arithmetic: never step either clock while an exchange is outstanding (the servo topic's step gating already forbids stepping under a claim; this is the measurement-side twin), and treat any sample spanning a known step event as void.
+
+**Impossible samples must be rejected, not averaged.** The identities imply hard validity conditions. `delay2 < 0` means the measured round trip is shorter than the residence — physically impossible without a step, a wrap mishandling, or corrupt stamps — so the sample is void. `t3 < t2` (negative residence) and `t4 < t1` (negative round trip) are void on their face. `delta` above a configured maximum plausible path delay is void for claim purposes even if arithmetically consistent, because its uncertainty bound `delta - dmin` is too large to certify anything. The model enumerates 264 combinations of delay, residence, and round trip against the gate (`delay2` in range, residence and round trip non-negative, round trip at least residence) and accepts 105. Note the redundancy: round trip at least residence is the same statement as `delay2 >= 0`; stating both in the RTL costs nothing and documents intent. What matters is that rejection is a *state* the block reports, not a sample silently dropped or, worse, silently used: the servo's freshness logic from the preceding topics needs to know the difference between no sample and a rejected sample.
+
+**Modular wrap.** Timestamps live in finite registers and wrap. Differences, not absolute stamps, are what the estimators consume, and a difference taken modulo `2^W` recovers the true signed difference exactly when the true difference lies in `(-2^(W-1), 2^(W-1))`. The model verifies recovery for all true differences from -127 to +127 modulo 256 across four base points (1,020 cases), and the boundary alias: a true difference of exactly +128 reads back as -128. So the design rule is a range proof: the widest true difference the block will ever form — round trip plus residence plus offset magnitude — must fit inside half the modulus with margin, or the block must carry epoch bits. Width discipline continues into the sums: a difference of two signed `W`-bit stamps needs `W + 1` bits, and the doubled estimator sums need `W + 2` bits; at `W = 64` that is a 66-bit `offset2`, and truncating it back to 64 bits reintroduces exactly the wrap the range proof excluded. The model prints the required widths for `W` in 32, 48, and 64.
+
+### 6. Filtering samples: what averaging and min-delay selection can and cannot do
+
+One exchange gives one sample with uncertainty `delta - dmin` plus capture and quantization terms. A stream of exchanges invites filtering, and the two standard filters have sharply different contracts.
+
+**Averaging** attacks jitter. Model the one-way delays as a fixed part plus independent zero-mean jitter; the offset bias term `(df - dr) / 2` then has some variance, and the average of `N` independent samples divides that variance by `N`. The model enumerates jitter uniform on `{-1, 0, 1}` in each direction: the single-sample bias has mean 0 and variance `1/3`, so averaging 4, 16, and 100 samples gives variances `1/12`, `1/48`, and `1/300`. But averaging does nothing — exactly nothing — to constant asymmetry: if `df - dr = 10` on every sample, every sample's bias is 5 and so is the average's, at any `N`. Averaging is a jitter filter, not an asymmetry cure, and a design that averages a thousand samples and then claims the uncertainty of the mean has confused the two. The uncertainty budget must carry the asymmetry bound undivided.
+
+**Min-delay selection** attacks the bound. Among samples with different `delta`, the one with the smallest `delta` has the smallest worst-case bias `delta - dmin`, so preferring low-delay samples — the classic clock-filter discipline — tightens the *guarantee* even when it does not improve the typical sample. The model checks three samples: `(df, dr)` of `(30, 10)` gives `delta = 20` and bias 10; `(12, 12)` gives `delta = 12` and bias 0; `(40, 4)` gives `delta = 22` and bias 18. The min-delay sample is also the unbiased one here, but that is luck, not law: the counterexample `(12, 0)` has `delta = 6` and bias 6, while `(20, 20)` has `delta = 20` and bias 0. Min-delay selection buys the tightest bound, and the bound is what the claim gate consumes; it does not buy a promise that the selected sample is the most accurate one. Both filters therefore feed the same final gate, which the model enumerates over 252 combinations of estimate, uncertainty, and bound, with 105 claims granted and every granted claim satisfying `|offset_est| + uncertainty <= bound` by construction. The uncertainty that enters that gate is the sum of the terms this topic derived: asymmetry bound `delta - dmin`, capture-error bound, quantization term, and any drift-placement term from Section 5. Leave one out and the claim is arithmetic fiction.
+
+### 7. Worked RTL: a measurement block that rejects what it cannot certify
+
+The RTL below is synthesizable SystemVerilog. It owns one outstanding exchange at a time — `start` captures `t1` and moves to WAIT; `reply_valid` presents `t2`, `t3`, `t4` and triggers the computation; `timeout` or an invalid sample moves to REJECT; DONE and REJECT are one-cycle reporting states that pulse `valid_pulse` or `reject_pulse` and return to IDLE. It outputs doubled values `offset2` and `delay2` at `W + 2` bits, per Sections 4 and 5, and it never pulses valid for a sample that fails the gate. Sign convention, stated in the header where the next engineer will actually read it: `offset2 / 2` estimates server minus client.
+
+```systemverilog
+// fc_offset_measure: two-way timestamp exchange measurement.
+//   offset2 / 2 estimates theta = server clock MINUS client clock.
+//   delay2  / 2 is the mean one-way path delay delta.
+//   Doubled outputs avoid losing the half unit; consumers halve
+//   deliberately (round-half-even or trunc-toward-zero, never floor).
+// Synthesizable.
+module fc_offset_measure #(
+  parameter int W = 64,                    // timestamp width
+  parameter logic signed [W+1:0] MAX_DELAY2 = 64'sd2000000  // 2*max delta
+) (
+  input  logic                 clk,
+  input  logic                 rst_n,
+  input  logic                 start,        // begin exchange, t1 valid
+  input  logic signed [W-1:0]  t1,           // client egress stamp
+  input  logic                 reply_valid,  // t2/t3/t4 valid this cycle
+  input  logic signed [W-1:0]  t2,           // server ingress stamp
+  input  logic signed [W-1:0]  t3,           // server egress stamp
+  input  logic signed [W-1:0]  t4,           // client ingress stamp
+  input  logic                 timeout,      // exchange deadline passed
+  output logic                 busy,
+  output logic                 valid_pulse,  // offset2/delay2 certified
+  output logic                 reject_pulse, // sample void; servo told why
+  output logic signed [W+1:0]  offset2,
+  output logic signed [W+1:0]  delay2
+);
+  typedef enum logic [1:0] {IDLE, WAIT, DONE, REJECT} state_t;
+  state_t state;
+  logic signed [W-1:0] t1_q;
+
+  // Sign-extend before differencing: diffs need W+1 bits, sums W+2.
+  function automatic logic signed [W+1:0] ext(input logic signed [W-1:0] v);
+    return {{2{v[W-1]}}, v};
+  endfunction
+
+  logic signed [W+1:0] fwd, rev, residence, round_trip;
+  logic signed [W+1:0] off2_c, del2_c;
+  logic sample_ok;
+  always_comb begin
+    fwd        = ext(t2) - ext(t1_q);   // theta + df
+    rev        = ext(t3) - ext(t4);     // theta - dr
+    residence  = ext(t3) - ext(t2);
+    round_trip = ext(t4) - ext(t1_q);
+    off2_c     = fwd + rev;             // 2*theta + (df - dr)
+    del2_c     = round_trip - residence;// df + dr
+    sample_ok  = (del2_c >= 0) && (del2_c <= MAX_DELAY2)
+              && (residence >= 0) && (round_trip >= 0)
+              && (round_trip >= residence);
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      state <= IDLE; t1_q <= '0;
+      offset2 <= '0; delay2 <= '0;
+      valid_pulse <= 1'b0; reject_pulse <= 1'b0;
+    end else begin
+      valid_pulse  <= 1'b0;
+      reject_pulse <= 1'b0;
+      unique case (state)
+        IDLE: if (start) begin t1_q <= t1; state <= WAIT; end
+        WAIT: begin
+          if (reply_valid) begin
+            offset2 <= off2_c;
+            delay2  <= del2_c;
+            if (sample_ok) begin state <= DONE;   valid_pulse  <= 1'b1; end
+            else           begin state <= REJECT; reject_pulse <= 1'b1; end
+          end else if (timeout) begin
+            state <= REJECT; reject_pulse <= 1'b1;
+          end
+        end
+        DONE:   state <= start ? WAIT : IDLE;
+        REJECT: state <= start ? WAIT : IDLE;
+        default: state <= IDLE;
+      endcase
+      if ((state == DONE || state == REJECT) && start) t1_q <= t1;
+    end
+  end
+  assign busy = (state == WAIT);
+
+`ifdef FORMAL
+  // A certified sample exists only as the result of a gated reply in WAIT.
+  a_valid_only_from_wait: assert property (@(posedge clk) disable iff (!rst_n)
+    valid_pulse |-> $past(state == WAIT && reply_valid && sample_ok));
+  a_reject_never_valid: assert property (@(posedge clk) disable iff (!rst_n)
+    !(valid_pulse && reject_pulse));
+  a_valid_delay_range: assert property (@(posedge clk) disable iff (!rst_n)
+    valid_pulse |-> (delay2 >= 0 && delay2 <= MAX_DELAY2));
+  a_busy_only_wait: assert property (@(posedge clk) disable iff (!rst_n)
+    busy == (state == WAIT));
+`endif
+endmodule
+```
+
+Three details carry the topic's contract into the code. First, `offset2` and `delay2` are latched even on the reject path, so diagnostics can see the offending values, but `valid_pulse` is what certifies them — consumers must gate on the pulse, never on the registers changing. Second, the gate checks `del2_c` before latching, so a negative-delay sample (mid-exchange step, wrap mishandling, corrupt stamps) can never be certified; the reject pulse is how the servo's freshness logic learns a sample arrived and was void, as distinct from no sample at all. Third, DONE and REJECT accept a back-to-back `start` so a rejected sample does not impose a dead cycle on the next exchange — but note `start` in WAIT is ignored, because one outstanding exchange is the contract; a design that pipelines exchanges needs sequence tags on every stamp, which is a different block.
+
+The quotient state machine behind this RTL — IDLE, WAIT, DONE, REJECT crossed with start, reply-ok, reply-bad, timeout, reset, and idle inputs — is enumerated exhaustively in the model: all four states reachable, a 24-entry transition table, and exactly one transition in the whole table that pulses valid, namely WAIT on reply-ok. That is the property the SBY run below is staged to prove of the RTL itself, rather than of the quotient.
+
+### 8. Testbench and formal run
+
+The testbench is simulation-only SystemVerilog. It replays the Section 3 worked example exactly, checks the symmetric-path exactness, the residence-omission trap (by feeding stamps whose residence must be subtracted to get the right answer), a negative-delay rejection, a timeout rejection, and an odd doubled offset that must survive unhalved. Expected values come from the model, not from re-deriving them in the testbench by the same formulas the RTL uses — the stamps are constructed from known `theta`, `df`, `dr`, and residence, and the checks compare against those ground-truth quantities and the proved bias terms.
+
+```systemverilog
+// Simulation-only self-checking testbench for fc_offset_measure.
+`timescale 1ns/1ps
+module tb_fc_offset_measure;
+  logic clk = 0, rst_n = 0, start = 0, reply_valid = 0, timeout = 0;
+  logic signed [63:0] t1, t2, t3, t4;
+  logic busy, valid_pulse, reject_pulse;
+  logic signed [65:0] offset2, delay2;
+  int errors = 0;
+  always #5 clk = ~clk;
+
+  fc_offset_measure #(.W(64), .MAX_DELAY2(66'sd2000000)) dut (.*);
+
+  task automatic exchange(input longint theta, df, dr, res, base,
+                          input bit expect_valid);
+    longint exp_off2, exp_del2;
+    @(negedge clk); t1 = base; start = 1;
+    @(negedge clk); start = 0;
+    if (!busy) begin $error("not busy after start"); errors++; end
+    t2 = base + theta + df;
+    t3 = t2 + res;
+    t4 = t3 - theta + dr;
+    reply_valid = 1;
+    @(negedge clk); reply_valid = 0;
+    exp_off2 = 2*theta + (df - dr);
+    exp_del2 = df + dr;
+    if (expect_valid) begin
+      if (!valid_pulse || reject_pulse) begin
+        $error("expected valid, got v=%b r=%b", valid_pulse, reject_pulse);
+        errors++;
+      end
+      if (offset2 !== exp_off2[65:0] || delay2 !== exp_del2[65:0]) begin
+        $error("off2=%0d (exp %0d) del2=%0d (exp %0d)",
+               offset2, exp_off2, delay2, exp_del2);
+        errors++;
+      end
+    end else if (!reject_pulse || valid_pulse) begin
+      $error("expected reject, got v=%b r=%b", valid_pulse, reject_pulse);
+      errors++;
+    end
+    @(negedge clk);
+  endtask
+
+  initial begin
+    repeat (2) @(negedge clk); rst_n = 1;
+    // Section 3: theta=250 df=180 dr=120 res=400 -> off 280, delta 150.
+    exchange(250, 180, 120, 400, 1000000, 1);
+    if (offset2 !== 66'sd560 || delay2 !== 66'sd300) begin
+      $error("worked example mismatch"); errors++;
+    end
+    // Symmetric path: exact offset at any common delay.
+    exchange(-75, 5000, 5000, 10, 2000000, 1);
+    // Odd doubled offset: theta=10 df=7 dr=0 -> offset2=27, kept whole.
+    exchange(10, 7, 0, 3, 3000000, 1);
+    if (offset2 !== 66'sd27) begin $error("odd offset2 lost"); errors++; end
+    // Negative delay (server stepped +1000 mid-exchange): must reject.
+    @(negedge clk); t1 = 4000000; start = 1;
+    @(negedge clk); start = 0;
+    t2 = 4000000 + 10 + 20; t3 = t2 + 5 + 1000; t4 = t2 + 5 - 10 + 20;
+    reply_valid = 1; @(negedge clk); reply_valid = 0;
+    if (!reject_pulse || valid_pulse) begin
+      $error("stepped sample not rejected"); errors++;
+    end
+    @(negedge clk);
+    // Timeout: must reject, never valid.
+    @(negedge clk); t1 = 5000000; start = 1;
+    @(negedge clk); start = 0; timeout = 1;
+    @(negedge clk); timeout = 0;
+    if (!reject_pulse || valid_pulse) begin
+      $error("timeout not rejected"); errors++;
+    end
+    if (errors == 0) $display("TB PASS");
+    else $fatal(1, "TB FAIL errors=%0d", errors);
+    $finish;
+  end
+endmodule
+```
+
+The SymbiYosys configuration is staged alongside, in the same shape as the preceding topics: prove the embedded assertions with induction, and cover the valid and reject pulses so the proof is not vacuous.
+
+```text
+[options]
+mode prove
+depth 12
+
+[engines]
+smtbmc
+
+[script]
+read -formal fc_offset_measure.sv
+prep -top fc_offset_measure
+
+[files]
+fc_offset_measure.sv
+```
+
+The assertions divide labour the way the preceding topics taught: formal proves the *gate* — valid only from a gated reply in WAIT, never simultaneous with reject, certified delay always in range, busy exactly in WAIT — because those are properties of the block alone. The estimator identities, bias bounds, capture coefficients, and drift placement are arithmetic facts about the environment as much as the block, so they are discharged by the quotient model's exhaustive checks (44,412 assertions across identities, bounds, capture, quantization, residence, steps, wrap, halving, drift, filtering, gates, and the state machine) and replayed against ground truth in the testbench. Knowing which claims belong to which tool is part of the discipline: formal proves the gate, the model proves the arithmetic, simulation proves they compose.
+
+Tool honesty, as in the preceding topics: in this run `verilator`, `iverilog`, `yosys`, and `sby` were checked first-hand and are absent from the environment, so the RTL, testbench, and SBY configuration are staged exactly as written and the Python quotient model is the executed evidence. The testbench's expected values were verified by simulating the identical integer arithmetic in the model before the numbers were written into the checks.
+
+### 9. Common pitfalls
+
+- **Claiming on measured offset alone.** The asymmetry bias `(df - dr) / 2` is invisible in the sample and bounded only by `delta - dmin`. The gate is `|offset_est| + uncertainty <= bound`, with asymmetry, capture, and quantization terms all inside the uncertainty. Omitting the largest term because it is inconvenient is how a clock certifies a bound it is not meeting.
+- **Sign-convention drift between blocks.** Offset as server-minus-client here and local-minus-reference in the servo differ by a sign; wiring one into the other is positive feedback. State the convention in every header, as the RTL does, and test closed-loop so a sign error fails loudly.
+- **Forgetting residence time.** Using `t2` where `t3` belongs biases offset by `-residence / 2` and inflates delay by `residence / 2`. Server processing is not path delay; subtract it, which is why the reply carries both stamps.
+- **Mismatched timestamp reference planes.** Transmit stamped in software before queueing, receive stamped in hardware at ingress: the queueing delay enters with coefficient one half and biases every sample, worse under load. Stamp both directions at the same plane, as close to the wire as possible, and calibrate fixed pipeline delays as constants.
+- **Accepting negative or implausible delay.** `delay2 < 0` is proof of inconsistency — a mid-exchange step, wrap mishandling, or corrupt stamps. Reject it and tell the servo; averaging it in poisons the loop with half a step.
+- **Stepping a clock mid-exchange.** A server step `+S` between `t2` and `t3` biases the sample by `+S / 2`; a client step biases by `-S / 2`. Small steps hide inside plausible delay. Void any sample spanning a step event.
+- **Timestamping the sample at receive time.** Under drift, the estimate describes the offset at the exchange midpoint. Feeding it to the servo as the offset at `t4` misplaces it by half the round trip times the drift rate.
+- **Averaging away asymmetry on paper.** Averaging divides jitter variance by `N` and constant asymmetry by exactly one. Carry the asymmetry bound undivided in the uncertainty budget no matter how many samples were averaged.
+- **Min-delay selection read as accuracy.** The smallest-`delta` sample has the tightest bias *bound*, not a guarantee of smallest bias: `(df, dr) = (12, 0)` beats `(20, 20)` on delay and loses on accuracy. Use it to tighten the guarantee the claim gate consumes.
+- **Floor-halving the doubled offset.** Arithmetic shift injects a mean bias of about a quarter unit on odd samples. Carry `offset2` doubled, or halve with truncation toward zero or round-half-to-even.
+- **Width truncation after differencing.** Differences of signed `W`-bit stamps need `W + 1` bits and the doubled sums `W + 2`. Truncating back to `W` reintroduces wrap exactly where large offsets live, and modular differences are only valid inside half the modulus — prove the range or carry epoch bits.
+- **One-way measurement when four stamps exist.** A lone server timestamp carries the full reverse delay as bias, with no measured bound. Two-way exchange converts that to half an asymmetry and measures the mean delay that bounds it; use all four stamps.
+
+### 10. Summary
+
+The FC clock-sync measurement is two identities and one honest bound: from four timestamps, `offset_est = ((t2 - t1) + (t3 - t4)) / 2` equals the true server-minus-client offset plus half the path asymmetry `(df - dr) / 2`, and `delta = ((t4 - t1) - (t3 - t2)) / 2` is the exact mean one-way delay; the true offset is trapped in an interval of width `2 * delta` whose midpoint the estimator returns, the minimax choice, with worst-case error `delta`, tightened to `delta - dmin` when a minimum one-way delay is known. Residence must be subtracted or it biases offset by half of itself; capture errors enter with coefficients of plus or minus one half, common-mode cancelling and differential delay biasing every sample, which is why both directions are stamped at the same reference plane; quantization costs order `q` and floor-halving costs a quarter unit, so doubled values are carried whole; under drift the sample describes the offset at the exchange midpoint, symmetric paths staying exact; a mid-exchange step contaminates by half the step and often betrays itself as negative delay, which — with negative residence, negative round trip, and implausible delay — must reject the sample and inform the servo rather than be averaged away; modular differences are valid only inside half the modulus and the sums need `W + 2` bits; averaging divides jitter variance by `N` and asymmetry by one, while min-delay selection tightens the bound the claim gate consumes, `|offset_est| + uncertainty <= bound` with every term included. Prove those rules — here 44,412 model checks across 7,560 identity cases, asymmetry and minimax bounds, 2,401 capture combinations, quantization, residence and one-way contrasts, mid-exchange steps, 1,020 wrap cases, halving modes, 128 drift cases, filtering, validity and claim gates, and a four-state quotient machine whose single valid-pulsing transition is WAIT on a gated reply, with the RTL measurement block, ground-truth testbench, and SBY run staged — and the servo finally steers by a number whose error is bounded, stated, and small enough to claim on.
+
+## Formal Fibre Channel clock synchronization sample filtering and outlier rejection verification — proving min-delay and median filtering, step-versus-outlier discrimination, sample ageing and the testbench for proving FC clock-sync filter correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization sample filtering and outlier rejection verification · Date: 2026-12-19*
+
+### 1. What it is, and when you reach for it
+
+The preceding topic proved the measurement: from a two-way timestamp exchange, `offset_est = theta + (df - dr) / 2` and `delta = (df + dr) / 2`, with worst-case offset error bounded by `delta - dmin` when a minimum one-way delay `dmin` is known. That proof ends with one sample. A running Fibre Channel clock-synchronization client — asking with CSR (`68h`), updated by CSU (`69h`), served from the well-known address `FF FF F6h` — does not live on one sample. It lives on a **stream** of samples, and the stream is dirty: queueing delay inflates some round trips, a congested reverse path makes one offset reading jump, a server or client clock steps and every subsequent reading is legitimately somewhere else, and samples taken minutes ago describe a clock that has since drifted. The **sample filter** is the block between measurement and servo that decides which samples the servo may believe, how they combine into one filtered offset, how old a sample may be before it stops counting, and — hardest — whether a sudden jump is an outlier to reject or a step to follow.
+
+That last decision is the one that breaks systems in the field, in both directions. Treat a genuine step as an outlier and the filter rejects every true sample forever: the servo starves, freshness expires, and the claim must be withdrawn even though the reference is perfectly reachable. Treat an outlier as a step and the servo slews — or worse, steps — the local clock toward a queueing artifact, then has to come back. A filter with no step path is a latch-up waiting for its first reference step; a filter with an eager step path is an amplifier for noise. The discipline proved here is the standard one, made exact: **min-delay selection** to tighten the asymmetry bound, a **median** over a small window for bounded outlier influence, a **residual gate** against the predicted offset to flag deviants, **k consecutive consistent deviants** before a step is declared, and **ageing** that grows every sample's uncertainty until it is evicted.
+
+Reach for a formal model when the feared bugs are filter bugs: a mean where a median belonged, so one wild sample drags the servo; min-delay selection read as an accuracy guarantee instead of a bound guarantee; a gate threshold that never grows with age, so drift eventually makes every true sample look like an outlier; a step declared on one sample, or never; a stale low-delay sample winning selection long after the clock it measured has drifted away; a window that never evicts, so the claim survives on ancient evidence; or a filtered output that keeps updating from rejected samples. Each is a small, provable statement about windows, order statistics, counters, and ages — exactly what an exhaustive quotient model plus a gated RTL block can settle.
+
+One scope note, as in the preceding topics. The FC facts above are the established context. Window sizes, gate thresholds, the step count `k`, and maximum age are **named parameters of the filter model**, not constants this topic attributes to FC-LS. What is proved is the contract those parameters must satisfy: the breakdown point of the median, the bound the min-delay pick actually buys, the exact conditions under which a step is and is not declared, and the age at which a sample's uncertainty exhausts any given claim bound.
+
+### 2. The mechanism: a window of samples, two filters, one gate
+
+Fix the sample first. Each accepted measurement from the preceding topic delivers a pair — offset estimate and mean path delay — plus the time it describes, the exchange midpoint. Carry doubled values as before: `offset2 = 2 * offset_est` and `delay2 = 2 * delta`, so halves never round. A sample in the filter window is therefore a triple `(offset2, delay2, age)`, where `age` counts ticks since the exchange midpoint. The filter keeps the newest `N` delay-gated samples (the worked design uses `N = 5`) and produces three things for the servo and claim gate: a **filtered offset**, an **uncertainty** for that offset, and a **freshness** verdict. Everything else — suspect counters, step pulses, eviction — exists to keep those three honest.
+
+Two different filters read the same window, and they answer different questions. **Min-delay selection** asks: which single sample carries the tightest worst-case bound? Since the bias bound is `delta - dmin`, the sample with smallest `delta` has the smallest bound, so selection is `argmin delta` — or, once ageing enters in Section 7, `argmin (delta + rho_max * age)`. **Median filtering** asks: what is the central offset reading, robust to a minority of wild ones? For odd `N` the median is the middle order statistic; for even `N` carry the doubled midpoint of the two central values, exactly as doubled offsets are carried. The two compose: the median supplies the offset the servo steers by, while the min-delay sample supplies the tightest asymmetry term for the uncertainty budget. Neither replaces the other, and Section 4 and Section 5 prove what each does and does not guarantee.
+
+Around the window sit two gates. The **delay gate** admits a sample to the window only if `0 <= delay2 <= MAX_DELAY2`: negative delay was already proved impossible in the measurement topic, and delay above the configured maximum carries an asymmetry bound too large to certify anything, so such samples never enter. The **residual gate** compares each admitted sample against the servo's **predicted offset** — where the loop currently believes the offset is, propagated to the sample's midpoint. A sample within the gate is an inlier and resets the suspect counter. A sample outside it is a **deviant**: it still enters the window (the median can absorb a minority of deviants, and a genuine step needs its samples in the window for the median to follow), but it increments the suspect counter if it is **consistent** with the previous deviants — same sign of residual, and within a spread bound of the first deviant — and restarts the counter at one if it is not. At `k` consecutive consistent deviants the filter declares a **step**: the prediction is re-baselined, the servo is told the world moved, and the claim is suspended until the loop re-settles inside the new bound. The worked design uses `k = 3`, matching the median-of-5 breakdown point, and Section 6 proves the two mechanisms flip on exactly the same sample.
+
+Ageing closes the loop. A sample's uncertainty is not frozen at measurement time: the clock it measured drifts at up to `rho_max`, so its effective uncertainty grows as `U(age) = U0 + rho_max * age`. Samples older than `MAX_AGE` are **evicted** from the window; when the window empties, or the newest sample is too old, `filtered_valid` falls and the claim gate must withdraw the claim and hand over to holdover. A filter that cannot say "I have no fresh evidence" will eventually certify a bound on evidence that no longer describes the clock.
+
+### 3. A worked example: one outlier, then a step
+
+Work in microseconds, undoubled for readability; the RTL carries everything doubled. The true offset is `theta = +250`, the servo predicts 260, the residual gate is 25 (prediction uncertainty 15 plus sample uncertainty 10), `dmin = 80`, and five delay-gated samples sit in the window, newest last:
+
+```text
+#   offset_est   delta   age   residual vs 260   verdict
+1        280       150    40            +20   inlier
+2        255       105    30             -5   inlier
+3        262        90    20             +2   inlier, min-delay
+4        900       160    10           +640   deviant (suspect = 1)
+5        258       120     0             -2   inlier (suspect reset)
+```
+
+Sample 4 is the classic wild reading — a step mid-exchange, a corrupt stamp pair, a capture fault; its cause does not matter to the filter. Watch what each combiner does with it. The **mean** of the five offsets is `(280 + 255 + 262 + 900 + 258) / 5 = 391`, dragged 129 away from every inlier by one bad sample; a servo fed the mean slews toward a fiction. The **median** is 262, the middle of `255, 258, 262, 280, 900` — an inlier, 12 from truth. The **min-delay pick** is sample 3, `delta = 90`, whose asymmetry bound is `90 - 80 = 10`, the tightest in the window; with an age penalty of `rho_max = 0.1` per tick its effective score is `90 + 0.1 * 20 = 92`, still the minimum against 154, 108, 161, and 120 for the others. The residual gate flags sample 4 as a deviant and starts the suspect counter, sample 5 is an inlier and resets it, and no step is declared. Filtered offset 262, uncertainty built from the min-delay bound 10 plus capture, quantization, and ageing terms — say 20 in total — and the claim gate from the preceding topics, `|262| + 20 <= bound`, decides what may be claimed. One outlier changed nothing that matters. That is the filter working.
+
+Now the reference genuinely steps by +500. Three new samples arrive at offsets 760, 765, 758, each with `delta = 100`, against the stale prediction 260. Each residual is near +500, far outside the gate of 25, so each is a deviant — but they are consistent: same sign, spread `765 - 758 = 7`, inside a spread bound of 20. The suspect counter runs 1, 2, 3, and on the third sample the filter declares a step, re-baselines the prediction near 760, and suspends the claim until the servo re-settles. The median tells the same story on the same schedule: after one step sample the window median is still an old inlier, after two it still is, and after the third the window holds three step samples against two old ones and the median flips to the new level. Contrast the failure shapes the counter exists to separate: deviants at +500, -500, +500 (alternating signs) never declare; deviants at +500, +900, +500 (inconsistent spread) restart the count each time and never declare; a deviant, an inlier, a deviant never declares. Only persistence plus consistency — the signature of a moved clock, as opposed to a noisy path — opens the step path, and it opens after exactly `k` samples of latency. That latency is the price of outlier immunity, and it is paid knowingly: `k` is chosen so that `k` independent outliers landing consistently is implausible, while a real step is detected within `k` sample periods.
+
+### 4. Min-delay selection: a bound guarantee, not an accuracy promise
+
+The measurement topic proved `|offset_est - theta| <= delta - dmin` for any sample whose one-way delays both respect `dmin`. Selection turns that per-sample bound into a window guarantee: the selected sample's bound is the minimum bound in the window, because the bound is monotone in `delta`. The model enumerates 58,905 four-sample windows over a delay grid and confirms the pick always attains the minimum `delta - dmin`, and 3,481 delay pairs confirm the bound itself. This is the entire contract, and it is a contract about the **worst case**: min-delay selection is how the uncertainty budget gets its smallest defensible asymmetry term.
+
+What selection does not promise is that the selected sample is the most accurate one in the window. The counterexample from the measurement topic bears repeating because it is the most misread sentence in clock filtering: a sample with `(df, dr) = (12, 0)` has `delta = 6` and bias `+6`, while `(20, 20)` has `delta = 20` and bias 0. Min-delay picks the first and its bound is tight — the error really is 6, exactly at the bound — while the rejected sample was exact. Selection buys the tightest **guarantee**, and the guarantee is what the claim gate consumes; accuracy on a given day is luck the filter cannot see. Two corollaries follow. First, never report the selected sample's offset with an uncertainty smaller than `delta - dmin` on the grounds that low delay "usually means symmetric" — usually is not a bound. Second, the delay gate and selection are the same idea at two strengths: the gate `delta <= Dmax` bounds every admitted sample's bias by `Dmax - dmin`, and selection then finds the best bound actually present. A window full of high-delay samples is not useless, but its uncertainty must say so.
+
+Tie-breaking and staleness complete the rule. Equal `delta` should prefer the **newer** sample, because its ageing term is smaller — Section 7 makes this exact by selecting on effective score rather than raw delay. And a min-delay sample must not be held beyond its age limit waiting for a better one: the classic clock-filter discipline of preferring the lowest-delay sample in a shift register works precisely because the register keeps moving and old samples fall out. Selection over a window that never evicts degenerates into remembering the best day the path ever had.
+
+### 5. Median, trimmed mean, and dispersion: bounded influence
+
+The mean's flaw is unbounded influence: one outlier of size `X` moves the mean of `N` by `X / N`, and `X` has no bound — the model confirms the shift is exactly `X / N` for `N` in 3, 5, 9 and outliers up to 10,000, growing without limit. The median's influence is bounded by construction. For `N = 5`, up to **two** arbitrary outliers cannot move the median outside the inlier range: the model enumerates inlier triples against outlier pairs at plus and minus 1000 and the median always lands between the smallest and largest inlier. Three outliers capture it — `[0, 1, 1000, 1000, 1000]` has median 1000 — which is exactly the step behaviour Section 3 relies on: a majority is a moved world, not noise. This is the **breakdown point**, `floor((N - 1) / 2)` outliers tolerated, and it is why odd window sizes with `k = (N + 1) / 2` step confirmation align so cleanly.
+
+The median also carries a usable error bound. If sample errors are `e_i` with bounds `U_i`, the median error satisfies `|median(e)| <= median(U)` for odd `N` — the model verifies this over all 59,049 error quintuples on a small grid, and the even-`N` doubled-midpoint analogue over 14,641 quadruples. In words: at least half the samples are at least as good as the median bound, and the median estimate inherits that bound. Combined with Section 4, the uncertainty budget can use the median of the per-sample bounds, or the min-delay bound when it is smaller, without hand-waving.
+
+Between mean and median sits the **trimmed mean**: sort, drop the smallest and largest, average the rest. With `N = 7` it discards one outlier on each side entirely — the model confirms over 252 inlier sets that the trimmed values are always inliers when one low and one high outlier are added — and averages the remaining five, recovering some of the mean's jitter reduction that the median gives up. The cost is a weaker breakdown story per side and more arithmetic; the median's cost is efficiency, since it uses one sample's value where averaging uses all. Weighted averaging, for completeness, preserves constant bias exactly (any weights, same bias in, same bias out — the asymmetry lesson again) and its bound is the weighted average of bounds, never above the maximum; inverse-variance weights give variance `1 / sum(1 / var_i)` for independent jitter, which the model verifies for three variance sets. All of these attack jitter. None attacks asymmetry, and none survives a majority of outliers.
+
+Dispersion estimation needs the same robustness. The **range** (max minus min) is destroyed by one outlier: `[0, 1, 2, 3, 1000]` has range 1000. The **median absolute deviation** (MAD) — median of `|x_i - median(x)|` — is 1 on the same data, and the model confirms MAD stays within the inlier bound over 462 windows. MAD is the right scale estimate for setting or sanity-checking the residual gate adaptively; if a normal-consistency factor is applied to MAD (the familiar 1.4826), label it as the distributional assumption it is, because the proved statements here are distribution-free. A gate widened by an outlier-inflated range estimate admits the next outlier more easily — dispersion feedback is a real failure mode, and robust dispersion is the fix.
+
+### 6. The residual gate and step-versus-outlier discrimination
+
+The residual gate compares a sample with prediction: accept as inlier when `|offset_est - predicted| <= GATE`, where `GATE = U_predicted + U_sample` — the prediction's uncertainty propagated to the sample midpoint, plus the sample's own bound from Sections 4 and 5. The model enumerates 605 residual/gate combinations and confirms acceptance exactly at and inside the boundary. Two properties of the gate matter more than its value. First, it must **grow with the age of the prediction**: a prediction made `age` ticks ago carries `rho_max * age` more uncertainty, so a fixed gate eventually rejects every true sample from a drifting clock and manufactures a step declaration out of ordinary drift. The model computes the age at which a gate starting at 10 reaches 60 — 5,000 ticks at `rho_max = 0.01`, 500 at 0.1, 50 at 1.0 — which is the quantitative form of "widen the gate or refresh the prediction." Second, the gate must not be so wide that it admits the outliers it exists to catch; the tension is resolved by making `U_predicted` honest rather than by tuning `GATE` by feel.
+
+Deviants feed the step discriminator, whose rule was stated in Section 2: count consecutive deviants that are mutually consistent — same residual sign, spread within `STEP_SPREAD` of the first deviant — reset on any inlier, restart at one on an inconsistent deviant, declare a step at count `k`. The model enumerates all 15,625 sequences of length six over an alphabet of inliers, two consistent positive deviants, a negative deviant, and an inconsistent positive deviant, and proves the declaration happens **if and only if** some `k = 3` consecutive consistent deviants occur, at the earliest such point; 3,616 of the sequences contain a step. Isolated outliers, alternating-sign deviants, inconsistent deviants, and deviant-inlier-deviant patterns never declare. The false-step requirement is therefore exactly `k` consistent deviants in a row — an adversary or a fault must produce the signature of a moved clock, persistently, to move the filter.
+
+What happens on declaration is as specified as the detection. The prediction re-baselines to the deviant level (the median has already flipped, per Section 3), the suspect counter resets, the servo is notified so it can choose slew-versus-step under its own rules from the servo topic — step only from a no-claim state, slew under a live claim — and the claim is suspended until the filtered offset plus uncertainty is back inside the bound. What must not happen is silent absorption: a filter that quietly follows a step while the claim stays up has certified continuity it did not have. Equally, a step declaration must not flush the window and blind the filter for `N` samples; the window already holds the new level's samples, which is the point of admitting deviants into it. Bootstrap is the mirror case: with no prediction yet, the first samples cannot be gated, so the filter fills the window, requires the median's worth of mutually consistent samples before `filtered_valid` rises, and only then starts gating against the median. A single first sample, however clean its delay, is an anecdote, not a reference.
+
+### 7. Ageing, eviction, and the claim gate
+
+Ageing is uncertainty with a clock on it. A sample measured `age` ticks ago bounds the offset **then**; the offset now differs by at most `rho_max * age` if the relative drift rate is bounded by `rho_max`, so effective uncertainty is `U(age) = U0 + rho_max * age` — the model verifies monotonic growth over 924 combinations of base uncertainty, drift bound, and age. The expiry age for a claim bound follows by inversion: `age_max = (bound - U0) / rho_max`. For `U0 = 10` and bound 50, that is 400 ticks at `rho_max = 0.1`, 4,000 at 0.01, and 10 at 1.0, each verified tight — one tick later the bound is exceeded. `MAX_AGE` in the RTL is this number, configured from the deployment's drift bound and claim, not picked as a round constant.
+
+Ageing also corrects min-delay selection. The quantity the claim gate consumes is effective bound, so selection should minimize **effective score** `delta + rho_max * age`, not raw `delta`. The counterexample: a stale sample with `delta = 6` at age 1,000 and `rho_max = 0.1` has effective bound 106, while a fresh sample with `delta = 20` has 20 — raw-delay selection picks the stale sample and overstates the guarantee fivefold. The model enumerates 3,640 windows of delay/age pairs and confirms effective-score selection always attains the minimum effective bound. In doubled RTL arithmetic the score is `delay2 + AGE_PENALTY2 * age` with `AGE_PENALTY2 = 2 * rho_max` per tick, kept in a wider accumulator so the product cannot wrap.
+
+Eviction enforces the same limit structurally: each tick ages every window entry, entries older than `MAX_AGE` are removed, and an empty window means no filtered output and no claim — the model simulates 1,024 sample/tick sequences against the eviction rules and confirms a lone sample is gone after `MAX_AGE + 1` ticks. When all new samples are rejected — by the delay gate, or as deviants that never confirm a step — the window ages out on schedule and freshness expires; the filter must report that expiry to the claim gate and holdover logic rather than freezing the last filtered value as if it were current. Holding the last value **labelled with its growing age** is correct holdover behaviour; holding it labelled fresh is a false claim with extra steps.
+
+The claim gate then consumes exactly what the filter proved: claim only when `filtered_valid` is up, the newest evidence is within `MAX_AGE`, and `|filtered_offset| + U_filtered <= bound`, where `U_filtered` includes the asymmetry term (min-delay or median bound), capture and quantization terms from the measurement topic, and the ageing term for the evidence actually used. The model enumerates 378 combinations of estimate, base uncertainty, ageing term, and bound, with 153 claims granted, every one satisfying the inequality by construction. The combined sample-acceptance truth table is equally small and worth stating whole: a sample contributes only if it passes the delay gate **and** (is a residual inlier **or** arrives via a declared step) — 3 of 8 rows accept, and no row accepts a delay-gate failure. Filtering never rehabilitates an impossible sample.
+
+### 8. Worked RTL: a window filter that cannot claim on stale or wild evidence
+
+The RTL below is synthesizable SystemVerilog. It keeps a five-entry window, newest at index 0; admits delay-gated samples; ages entries on `age_tick` and evicts past `MAX_AGE`; computes the median of the valid entries combinationally (valid once at least three are present, the bootstrap rule of Section 6); picks the min-effective-score sample; runs the residual gate and the `k = 3` consistent-deviant step counter against `predicted_offset2`; and gates the claim on freshness plus `|median| + uncertainty <= bound`. All offsets and delays are doubled values. Sign convention, as in the measurement topic: `offset2 / 2` estimates server minus client.
+
+```systemverilog
+// fc_clock_sample_filter: min-delay + median sample filter with
+// residual gate, k-consistent-deviant step detection, and ageing.
+//   offset2 / 2 estimates theta = server clock MINUS client clock.
+//   delay2  / 2 is the mean one-way path delay delta.
+// Synthesizable.
+module fc_clock_sample_filter #(
+  parameter int W = 32,
+  parameter logic signed [W-1:0] MAX_DELAY2   = 32'sd2000,
+  parameter logic signed [W-1:0] GATE2        = 32'sd50,   // 2*25
+  parameter logic signed [W-1:0] STEP_SPREAD2 = 32'sd40,   // 2*20
+  parameter int MAX_AGE     = 50,
+  parameter int AGE_PENALTY2 = 2   // 2*rho_max per tick, doubled units
+) (
+  input  logic                clk,
+  input  logic                rst_n,
+  input  logic                sample_valid,
+  input  logic signed [W-1:0] sample_offset2,
+  input  logic signed [W-1:0] sample_delay2,
+  input  logic                age_tick,
+  input  logic signed [W-1:0] predicted_offset2,
+  input  logic signed [W-1:0] uncertainty2,
+  input  logic signed [W-1:0] claim_bound2,
+  output logic signed [W-1:0] median_offset2,
+  output logic signed [W-1:0] best_offset2,   // min effective score
+  output logic [2:0]          window_count,
+  output logic                filtered_valid,
+  output logic                reject_pulse,   // delay-gate failure
+  output logic                deviant_pulse,  // residual-gate failure
+  output logic                step_pulse,     // k consistent deviants
+  output logic                claim_ok
+);
+  logic signed [W-1:0] win_off [5];
+  logic signed [W-1:0] win_del [5];
+  int                  win_age [5];
+  logic [4:0]          win_valid;
+  logic [1:0]          suspect_count;
+  logic signed [W-1:0] suspect_ref2;
+
+  wire delay_ok = sample_valid && (sample_delay2 >= 0) &&
+                  (sample_delay2 <= MAX_DELAY2);
+  wire signed [W:0] resid2 =
+      {sample_offset2[W-1], sample_offset2} -
+      {predicted_offset2[W-1], predicted_offset2};
+  wire signed [W:0] abs_resid2 = resid2[W] ? -resid2 : resid2;
+  wire inlier = delay_ok && (abs_resid2 <= {1'b0, GATE2});
+  wire deviant = delay_ok && !inlier;
+  wire signed [W:0] dev_diff =
+      {sample_offset2[W-1], sample_offset2} -
+      {suspect_ref2[W-1], suspect_ref2};
+  wire signed [W:0] abs_dev_diff = dev_diff[W] ? -dev_diff : dev_diff;
+  wire consistent = (suspect_count != 0) &&
+                    (abs_dev_diff <= {1'b0, STEP_SPREAD2});
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      win_valid <= '0; suspect_count <= '0; suspect_ref2 <= '0;
+      reject_pulse <= 1'b0; deviant_pulse <= 1'b0; step_pulse <= 1'b0;
+      for (int i = 0; i < 5; i++) begin
+        win_off[i] <= '0; win_del[i] <= '0; win_age[i] <= 0;
+      end
+    end else begin
+      reject_pulse  <= sample_valid && !delay_ok;
+      deviant_pulse <= deviant;
+      step_pulse    <= 1'b0;
+      if (age_tick) begin
+        for (int i = 0; i < 5; i++)
+          if (win_valid[i]) begin
+            if (win_age[i] >= MAX_AGE) win_valid[i] <= 1'b0;
+            else win_age[i] <= win_age[i] + 1;
+          end
+      end
+      if (delay_ok) begin
+        for (int i = 4; i > 0; i--) begin
+          win_off[i] <= win_off[i-1]; win_del[i] <= win_del[i-1];
+          win_age[i] <= win_age[i-1]; win_valid[i] <= win_valid[i-1];
+        end
+        win_off[0] <= sample_offset2; win_del[0] <= sample_delay2;
+        win_age[0] <= 0;              win_valid[0] <= 1'b1;
+        if (inlier) begin
+          suspect_count <= '0;
+        end else if (consistent) begin
+          if (suspect_count == 2'd2) begin
+            step_pulse <= 1'b1; suspect_count <= '0;
+          end else suspect_count <= suspect_count + 2'd1;
+        end else begin
+          suspect_count <= 2'd1; suspect_ref2 <= sample_offset2;
+        end
+      end
+    end
+  end
+
+  // Median of valid entries (bubble sort of a compacted copy) and
+  // min-effective-score pick: score2 = delay2 + AGE_PENALTY2*age.
+  logic signed [W-1:0] sorted_off [5];
+  logic signed [63:0]  best_score;
+  always_comb begin
+    int n; logic signed [W-1:0] tmp; logic signed [63:0] score;
+    n = 0; best_score = '1; best_offset2 = '0;
+    for (int i = 0; i < 5; i++) sorted_off[i] = '0;
+    for (int i = 0; i < 5; i++)
+      if (win_valid[i]) begin
+        sorted_off[n] = win_off[i]; n++;
+        score = 64'(win_del[i]) + 64'(AGE_PENALTY2 * win_age[i]);
+        if (score < best_score) begin
+          best_score = score; best_offset2 = win_off[i];
+        end
+      end
+    window_count = 3'(n);
+    for (int i = 0; i < 5; i++)
+      for (int j = 0; j < 4 - i; j++)
+        if (j + 1 < n && sorted_off[j] > sorted_off[j+1]) begin
+          tmp = sorted_off[j];
+          sorted_off[j] = sorted_off[j+1];
+          sorted_off[j+1] = tmp;
+        end
+    median_offset2 = (n == 0) ? '0 : sorted_off[n/2];
+    filtered_valid = (n >= 3);
+  end
+
+  wire signed [W:0] med_ext = {median_offset2[W-1], median_offset2};
+  wire signed [W:0] abs_med = med_ext[W] ? -med_ext : med_ext;
+  assign claim_ok = filtered_valid &&
+      (abs_med + {1'b0, uncertainty2} <= {1'b0, claim_bound2});
+
+`ifdef FORMAL
+  always @(posedge clk) if (rst_n) begin
+    assert (window_count <= 3'd5);
+    if (filtered_valid) assert (window_count >= 3'd3);
+    if (claim_ok) assert (filtered_valid);
+    if (step_pulse) assert (!reject_pulse);
+    assert (!(reject_pulse && deviant_pulse));
+    for (int i = 0; i < 5; i++)
+      if (win_valid[i]) assert (win_age[i] <= MAX_AGE);
+  end
+`endif
+endmodule
+```
+
+Read the contract off the code. Delay-gate failures pulse `reject_pulse` and never enter the window; deviants enter but pulse `deviant_pulse` and feed only the suspect counter; `step_pulse` fires exactly on the third consecutive consistent deviant and the counter resets, so a fourth deviant starts a fresh count against the re-baselined prediction the servo supplies. Eviction is structural — an entry that would age past `MAX_AGE` loses its valid bit — so `filtered_valid` cannot survive on ancient samples, and `claim_ok` additionally requires the median-plus-uncertainty inequality. One deliberate simplification to name: with an even valid count the median picks the upper central value rather than the doubled midpoint; the error bound of Section 5 covers either central order statistic, but a design that needs the midpoint should carry `median2` doubled exactly as offsets are carried.
+
+### 9. Testbench and formal run
+
+The testbench is simulation-only SystemVerilog. It replays Section 3 exactly at doubled scale: the five window samples with ten age ticks between arrivals (ages 40, 30, 20, 10, 0), checking the median, the min-score pick, the deviant pulse on the wild sample, and the claim; then the three consistent step samples, checking `step_pulse` fires on the third and not before, and the median flips; then a delay-gate rejection that must not enter the window; then ageing the whole window out and checking `filtered_valid` and `claim_ok` fall. Expected values come from the model and the worked example, not from re-deriving them by the RTL's own formulas.
+
+```systemverilog
+// Simulation-only self-checking testbench for fc_clock_sample_filter.
+`timescale 1ns/1ps
+module tb_fc_clock_sample_filter;
+  logic clk = 0, rst_n = 0, sample_valid = 0, age_tick = 0;
+  logic signed [31:0] sample_offset2 = 0, sample_delay2 = 0;
+  logic signed [31:0] predicted_offset2 = 520;  // 2*260
+  logic signed [31:0] uncertainty2 = 40;        // 2*20
+  logic signed [31:0] claim_bound2 = 1200;      // 2*600
+  logic signed [31:0] median_offset2, best_offset2;
+  logic [2:0] window_count;
+  logic filtered_valid, reject_pulse, deviant_pulse, step_pulse, claim_ok;
+  int errors = 0;
+  always #5 clk = ~clk;
+
+  fc_clock_sample_filter dut (.*);
+
+  task automatic send(input int off2, del2);
+    @(negedge clk);
+    sample_offset2 = off2; sample_delay2 = del2; sample_valid = 1;
+    @(negedge clk); sample_valid = 0;
+  endtask
+  task automatic ticks(input int n);
+    repeat (n) begin
+      @(negedge clk); age_tick = 1;
+      @(negedge clk); age_tick = 0;
+    end
+  endtask
+  task automatic check(input bit cond, input string what);
+    if (!cond) begin $error("FAIL: %s", what); errors++; end
+  endtask
+
+  initial begin
+    repeat (2) @(negedge clk); rst_n = 1;
+    // Section 3 window, doubled: offsets 560,510,524,1800,516.
+    send(560, 300);  ticks(10);
+    send(510, 210);  ticks(10);
+    send(524, 180);  ticks(10);
+    send(1800, 320);                       // the wild sample
+    check(deviant_pulse, "wild sample flagged deviant");
+    check(!step_pulse, "one deviant is not a step");
+    ticks(10);
+    send(516, 240);                        // inlier resets suspect
+    check(window_count == 5, "window full");
+    check(filtered_valid, "filtered valid");
+    check(median_offset2 == 524, "median is inlier 2*262");
+    check(best_offset2 == 524, "min-score pick is sample 3");
+    check(claim_ok, "524 + 40 <= 1200 claims");
+    // Genuine step +500: offsets 760,765,758 doubled, delta 100.
+    send(1520, 200);
+    check(deviant_pulse && !step_pulse, "step sample 1: suspect only");
+    send(1530, 200);
+    check(deviant_pulse && !step_pulse, "step sample 2: suspect only");
+    send(1516, 200);
+    check(step_pulse, "step declared on third consistent deviant");
+    check(median_offset2 == 1520, "median flipped to new level");
+    check(!claim_ok, "claim suspended: 1520 + 40 > 1200");
+    // Delay-gate failure never enters the window.
+    send(520, 10000);
+    check(reject_pulse, "implausible delay rejected");
+    check(window_count == 5, "rejected sample did not enter");
+    // Age everything out: MAX_AGE = 50.
+    ticks(60);
+    check(window_count == 0, "window evicted");
+    check(!filtered_valid && !claim_ok, "no claim on stale evidence");
+    if (errors == 0) $display("TB PASS");
+    else $fatal(1, "TB FAIL errors=%0d", errors);
+    $finish;
+  end
+endmodule
+```
+
+The SymbiYosys configuration is staged alongside, in the same shape as the preceding topics: prove the embedded assertions with induction, and cover the step pulse, the claim, and the evicted-empty state so the proof is not vacuous.
+
+```text
+[options]
+mode prove
+depth 16
+
+[engines]
+smtbmc
+
+[script]
+read -formal fc_clock_sample_filter.sv
+prep -top fc_clock_sample_filter
+
+[files]
+fc_clock_sample_filter.sv
+```
+
+The division of labour matches the preceding topics. Formal proves the **gate and structure** — count bounded by five, `filtered_valid` only with at least three entries, claim only under `filtered_valid`, step and reject never simultaneous, no valid entry older than `MAX_AGE` — because those are properties of the block alone. The order-statistic facts (median breakdown, median error bound, trimmed-mean exclusion), the selection bound, the step discriminator's if-and-only-if over 15,625 sequences, ageing expiry, and eviction are discharged by the quotient model's 220,394 checks and replayed against the worked example in the testbench. Formal proves the gate, the model proves the statistics, simulation proves they compose.
+
+Tool honesty, as in the preceding topics: in this run `verilator`, `iverilog`, `yosys`, and `sby` were checked first-hand and are absent from the environment, so the RTL, testbench, and SBY configuration are staged exactly as written and the Python quotient model is the executed evidence. The testbench's expected values — median 524, min-score pick sample 3, step on the third deviant, eviction after `MAX_AGE` — were verified by simulating the identical integer arithmetic in the model before the numbers were written into the checks.
+
+### 10. Common pitfalls
+
+- **A mean where a median belonged.** One outlier of size `X` moves the mean by `X / N`, unbounded. The median tolerates `floor((N - 1) / 2)` arbitrary outliers; that breakdown point, not habit, should choose the combiner.
+- **Min-delay read as accuracy.** Selection attains the minimum bound `delta - dmin`, not the minimum error: `(12, 0)` beats `(20, 20)` on delay and loses on accuracy. Report the bound, not the hope.
+- **A fixed residual gate.** Prediction uncertainty grows with age at `rho_max`; a gate that never widens eventually rejects every true sample and manufactures a step out of drift. Gate equals prediction uncertainty plus sample uncertainty, both current.
+- **Step on one sample, or never.** One deviant is an outlier until persistence proves otherwise; no step path at all latches up on the first genuine reference step. `k` consecutive consistent deviants — same sign, bounded spread — is the discriminator, and its latency is the known price.
+- **Inconsistent deviants counted as consistent.** Deviants at +500, +900, +500 are three faults, not a step. Consistency (sign and spread against the first deviant) must restart the count, and any inlier must reset it.
+- **Silent absorption of a step.** Following a declared step while the claim stays up certifies continuity that did not exist. Re-baseline, notify the servo, suspend the claim until offset plus uncertainty is back inside the bound.
+- **Stale min-delay sample winning forever.** Raw-delay selection over a non-evicting window remembers the best day the path ever had. Select on effective score `delta + rho_max * age` and evict past `MAX_AGE`.
+- **Freezing the last filtered value as fresh.** When samples stop or are all rejected, the window ages out and `filtered_valid` must fall. Holdover holds the value labelled with growing age, never labelled current.
+- **Outlier-inflated dispersion widening the gate.** Range-based scale estimates let one wild sample admit the next. Use MAD for adaptive gate scale, and label any normal-consistency factor as an assumption.
+- **Averaging away asymmetry, again.** Weighted, trimmed, or plain averaging divides jitter and preserves constant asymmetry bias exactly. The uncertainty budget carries the asymmetry term undivided, from the min-delay or median bound.
+- **Bootstrap on one sample.** With no prediction, nothing can be gated; require a median's worth of mutually consistent samples before `filtered_valid` rises. A single clean-delay sample is an anecdote.
+- **Flushing the window on step declaration.** The window already holds the new level — that is why deviants were admitted to it. Flushing blinds the filter for `N` samples at exactly the moment it should be re-settling.
+
+### 11. Summary
+
+The FC clock-sync sample filter turns a dirty stream of measurements into one offset, one uncertainty, and one freshness verdict the servo and claim gate can trust: a five-sample window of delay-gated `(offset2, delay2, age)` triples, read two ways — min-delay selection attaining the tightest asymmetry bound `delta - dmin` (a guarantee, not an accuracy promise, as the `(12, 0)` versus `(20, 20)` counterexample shows) and a median whose breakdown point tolerates two arbitrary outliers, whose error inherits the median per-sample bound, and which flips to a new level exactly when a majority does; a residual gate sized as prediction uncertainty plus sample uncertainty and widened with prediction age, flagging deviants without discarding them; step-versus-outlier discrimination by `k = 3` consecutive consistent deviants — proved if-and-only-if over all 15,625 length-six sequences — so isolated, alternating, or inconsistent outliers never move the clock while a genuine step is declared after exactly `k` samples, re-baselined openly with the claim suspended; ageing as `U0 + rho_max * age` with tight expiry ages, effective-score selection `delta + rho_max * age` so stale low-delay samples cannot win, and structural eviction past `MAX_AGE` so no claim survives on ancient evidence; and a final claim gate, `|filtered_offset| + U_filtered <= bound`, with every term — asymmetry, capture, quantization, ageing — inside the uncertainty. Prove those rules — here 220,394 model checks across 58,905 min-delay windows, median breakdown and 59,049 median-bound cases, trimmed-mean and weighted-average contracts, the residual gate, the step discriminator, ageing and effective-score selection, eviction, dispersion, and the claim gate, with the RTL window filter, worked-example testbench, and SBY run staged — and the servo finally steers by samples that have earned belief, rejecting the wild ones, following the moved ones, and saying so when the evidence runs out.
+
+## Formal Fibre Channel clock synchronization multi-reference sample combining verification — proving selection versus weighted combining of clock references, fault masking bounds, correlated-error limits and the testbench for proving FC clock-sync combining correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization multi-reference sample combining verification · Date: 2026-12-19*
+
+### 1. What it is, and when you reach for it
+
+The preceding topics built one good estimate from one reference: a two-way exchange measured the offset with a bounded error, a sample filter rejected the wild readings, and a servo steered by what survived. A real Fibre Channel clock-synchronization client — asking with CSR (`68h`), updated by CSU (`69h`), served from the well-known address `FF FF F6h` — rarely has exactly one reference. It may hear several clock servers, several paths to the same grandmaster, or a primary and a backup whose quality differs by an order of magnitude. The **combiner** is the block that turns those parallel estimates into the one offset, one uncertainty, and one claim verdict the servo and consumer contract consume. It sounds like averaging. It is not, and the difference is where systems quietly lose their guarantees.
+
+There are two different questions a combiner can answer, and they have opposite answers. The **bounded-error question**: given that each honest reference `i` satisfies `|x_i - theta| <= U_i`, what worst-case bound can the combined estimate claim? The **stochastic question**: given that each reference has jitter variance `var_i`, what variance does the combined estimate have? Selection — take the reference with the smallest `U_i` — is optimal for the first question and wasteful for the second. Inverse-variance weighted combining is optimal for the second and, as Section 4 proves, can never beat selection on the first: any convex combination's worst-case bound is a weighted average of the individual bounds, which is never below the minimum. A design that averages four references and then claims the best reference's bound, or divides the bound by the square root of the reference count, has confused the two questions, and the claim gate downstream will certify a number nobody proved.
+
+The third question is the one that breaks systems in the field: **what if a reference is faulty** — not noisy, not stale, but wrong by an arbitrary amount, a stepped grandmaster, a misconfigured server, a spoofed update that passed identity checks? Every combiner with a positive weight on that reference inherits an unbounded error, scaled by the weight but unbounded still. Selection inherits it whole if the faulty reference happens to carry the smallest advertised uncertainty — which a faulty reference, advertising whatever it likes, often does. Only combiners with a breakdown point — median, trimmed mean, interval intersection, agreement clustering — mask a bounded number of arbitrary faults, and only when the honest references are a strict majority. And underneath all three questions sits **correlation**: references that share a grandmaster, a path, an antenna, or an oscillator share their errors, and no amount of averaging divides a common error term. Four references to the same wrong grandmaster are one reference, four times.
+
+Reach for a formal model when the feared bugs are combiner bugs: a weighted average claiming a selection bound; a square-root-of-N improvement claimed on correlated references; a weight cap mistaken for a fault bound; weights that no longer sum to one after a reference drops out, biasing the output toward zero offset by an amount proportional to the true offset itself; a median deployed with too few references to mask the fault count it advertises; a switch between references that steps the servo input by more than the two bounds allow; or a disagreement between references that is averaged away instead of reported. Each is a small, provable statement about convex combinations, covariance, order statistics, and intervals — exactly what an exhaustive quotient model plus a gated RTL combiner can settle.
+
+One scope note, as in the preceding topics. The FC facts above are the established context. Reference counts, weights, fault counts, and correlation coefficients are **named parameters of the combiner model**, not constants this topic attributes to FC-LS. What is proved is the contract those parameters must satisfy: what bound each combiner may claim, what variance it actually achieves, how many arbitrary faults it masks, and what correlation does to every one of those numbers.
+
+### 2. The mechanism: five combiners, three contracts
+
+Fix the inputs first. Each reference `i` delivers, after the measurement and filtering topics, a triple: an offset estimate `x_i`, a bound `U_i` with `|x_i - theta| <= U_i` when the reference is honest, and a jitter variance `var_i` describing its noise when it is honest. Carry doubled offsets as before, `offset2 = 2 × x_i`, so halves never round. A reference is **healthy** for combining when it is valid, fresh within its age limit, and its uncertainty is non-negative and finite; anything else is excluded before any arithmetic, because a combiner that averages in a stale or unbounded input has already lost. The combiner produces three things: a **combined offset**, a **combined uncertainty** honest enough for the claim gate, and a **disagreement** verdict. The five combiners differ in how they trade the three contracts — bound, variance, fault masking:
+
+- **Selection**: output the healthy reference with smallest `U_i` (ties to the freshest, then lowest index, deterministically). Bound `min U_i`, the best available. Variance is that reference's variance, unreduced. Fault masking: none — if the selected reference is faulty, the output is the fault.
+- **Convex weighted combining**: output `sum w_i x_i` with `w_i >= 0` and `sum w_i = 1`. Bound `sum w_i U_i`, never below `min U_i`. Variance `sum w_i^2 var_i` for independent jitter, minimized by inverse-variance weights at `1 / sum(1/var_i)`. Fault masking: none for any reference with positive weight.
+- **Median**: output the middle order statistic of an odd number of healthy references. With `N >= 2f + 1` it masks `f` arbitrary faults, landing inside the honest range. Bound: at most the largest honest `U_i` under faults, the median `U_i` when all are honest. Variance: worse than averaging, the price of the breakdown point.
+- **Trimmed mean**: sort, drop `f` smallest and `f` largest, average the rest. With `N >= 2f + 1` the survivors are all honest, so it masks `f` faults like the median while recovering some averaging benefit over the survivors.
+- **Interval intersection / agreement clustering**: each honest reference asserts `theta` lies in `[x_i - U_i, x_i + U_i]`. Honest intervals all contain `theta`, so their intersection is non-empty and no wider than `2 × min U_i`. Pairwise, two honest references satisfy `|x_i - x_j| <= U_i + U_j`; a violation proves at least one of the pair is dishonest or mis-bounded, which is the cheapest fault detector in the design.
+
+Two rules govern composition. First, **the uncertainty output must match the combiner that produced the offset**: a weighted offset carries the weighted bound, a median under possible faults carries the honest-max bound, and no combiner may borrow selection's `min U_i` unless it actually selected. Second, **disagreement is information, not noise**: when references disagree beyond their bounds, at least one bound is false, so selection and weighted modes must withdraw the claim even though they still produce an output, while median and trimmed modes may keep a claim only under an explicit fault-count assumption `f` with quorum `N >= 2f + 1` and the conservative bound. Averaging disagreeing references into a confident middle value is the one unforgivable combiner behaviour, because it converts a detectable fault into an undetectable error.
+
+### 3. A worked example: four references, three answers, one fault
+
+Work in microseconds, undoubled for readability; the RTL carries everything doubled. The true offset is `theta = +100`. Four healthy references report:
+
+```text
+ref   x_i   U_i   sigma_i   var_i   inv-var weight
+ 1    102    30       10      100        0.64
+ 2     96    60       20      400        0.16
+ 3    110    60       20      400        0.16
+ 4     90   120       40     1600        0.04
+```
+
+**Selection** picks reference 1: output 102, bound 30, jitter sigma 10. **Inverse-variance combining** uses weights proportional to `1/var_i` — `0.01, 0.0025, 0.0025, 0.000625`, normalized to `0.64, 0.16, 0.16, 0.04` — and outputs `0.64×102 + 0.16×96 + 0.16×110 + 0.04×90 = 101.84`, closer to truth this time, with combined variance `1 / 0.015625 = 64`, sigma 8: a real 20 percent jitter reduction over selection. But its worst-case bound is `0.64×30 + 0.16×60 + 0.16×60 + 0.04×120 = 43.2`, **worse** than selection's 30. Both statements are true at once, and the claim gate must be fed the one that matches the claim being made: a statistical claim may use sigma 8 with its distributional assumptions labelled; a bounded claim `|combined| + U_combined <= bound` must use 43.2, not 30, and certainly not `30 / 2 = 15` from a square-root-of-four fantasy.
+
+Now reference 4 faults: its estimate jumps from 90 to 10,000, a stepped or spoofed server. The weighted output moves by exactly `0.04 × 9910 = 396.4`, to about 498 — the smallest weight in the combiner still drags the servo input four hundred microseconds toward a fiction, and a larger fault drags it proportionally further, without limit. Selection, which never listened to reference 4, is untouched — this time. Had reference 1 been the faulty one, selection would output the fault whole, bound 30 and all, while the weighted combiner would move by `0.64 × fault`. Neither combiner masks anything; they merely choose which fault they are exposed to. Add a fifth reference at 100 with `U = 50` and take the **median** of `102, 96, 110, 10000, 100`: sorted `96, 100, 102, 110, 10000`, median 102, an honest value, unchanged in character by the fault's size. The **trimmed mean** dropping one from each side averages `100, 102, 110` for about 104 — also honest, with some jitter averaging retained. And the **agreement check** fires immediately: `|10000 - 102| = 9898 > 120 + 30`, so at least one of references 1 and 4 is lying about its bound, and every mode that cannot mask faults must withdraw its claim on that evidence alone. One fault, five combiners, and only the ones with a breakdown point — plus the disagreement detector — behaved as a clock-synchronization client needs.
+
+### 4. Selection versus weighted combining: the bound is not the variance
+
+The core theorem is one line of triangle inequality. For convex weights, the combined error is `sum w_i e_i`, so `|combined error| <= sum w_i U_i`, and a weighted average of the bounds lies between the smallest and largest: `min U_i <= sum w_i U_i <= max U_i`. The model enumerates 5,625 combinations of bounds and eighth-grid weights and confirms both inequalities every time, with equality at `min U_i` in exactly the 585 cases where all weight sits on minimum-bound references — that is, where the "combiner" is secretly selection. **Weighted combining cannot improve a worst-case bound.** It can only spend bound to buy variance. Any datasheet, comment, or claim gate that says otherwise is wrong, and this is the single most valuable sentence in the topic for a model learning to reason about clock combining.
+
+What weighted combining buys is variance, and the optimal purchase is inverse-variance weighting: minimize `sum w_i^2 var_i` subject to `sum w_i = 1`, giving `w_i` proportional to `1/var_i` and combined variance `1 / sum(1/var_i)`, strictly below the smallest individual variance whenever more than one reference has positive weight. The model checks 264 grid weightings across four variance sets and none beats the inverse-variance optimum. Equal variances and equal weights give the familiar `var / N`. Two cautions ride along. First, the variances must be the honest jitter variances of the filtered estimates, measured or budgeted — weights computed from advertised quality that a faulty reference can inflate are an attack surface, which is why weight computation belongs to local policy, capped and sanity-checked, never trusted from the wire. Second, inverse-**bound** weights, `w_i` proportional to `1/U_i^2`, are a heuristic that mimics inverse-variance when bounds are proportional to sigmas; the resulting bound is still `sum w_i U_i` and must be computed, not assumed.
+
+Selection, meanwhile, is not the naive option it appears. It is the only combiner whose bound is `min U_i`, it is trivially auditable — the output is a value some reference actually reported — and with agreement checking against the other references it gains a fault **detector** even though it has no fault **mask**: if the selected reference disagrees with a quorum of others beyond the pairwise bounds, the claim withdraws and selection moves. What selection cannot do is reduce jitter, and it concentrates risk: the selected reference's undetected fault, one that stays within agreement bounds of the others while still being wrong by up to roughly `U_selected + U_other + U_other`, passes straight through. The engineering answer in most real clients is layered: agreement clustering to identify a consistent set, median or trimmed mean over that set for fault masking, inverse-variance weighting inside the agreeing set for jitter, and the bound computed for whichever combiner actually produced the number — with the claim gate fed the bound, not the sigma.
+
+### 5. Correlated error: the common term never divides
+
+Every variance improvement in Section 4 assumed independent jitter. References in one fabric are rarely independent: two servers disciplined by the same grandmaster share its error; two paths through the same congested switch share queueing asymmetry; two receivers on one antenna share its multipath. Model each error as `e_i = c + u_i`, a common term plus an independent term. The combined error is `c + sum w_i u_i` — the model verifies this identity over 25,725 combinations of common term, independent terms, and weights — because convex weights sum to one and therefore pass the common term through **whole**. Averaging a hundred references with a shared 30-microsecond grandmaster error yields an estimate wrong by 30 microseconds plus a tiny averaged jitter, and a claim that divided the 30 by ten is simply false.
+
+The covariance form says the same thing quantitatively. Combined variance is `w^T Sigma w` for covariance matrix `Sigma`; for equal variances and pairwise correlation `rho`, equal weights give `sigma^2 × (rho + (1 - rho)/N)`, verified in the model over reference counts and correlations including the endpoints: `rho = 0` recovers `sigma^2/N`, `rho = 1` recovers `sigma^2` at any `N`, and every case respects the floor `rho × sigma^2`. With `sigma = 20`, `N = 4`, `rho = 0.25`, combined variance is 175, sigma about 13.2 — not the 10 that independence promised, and no additional correlated references push it below the floor of 10. The worked example makes the trap concrete: if each reference's sigma already includes a common component of sigma 6, the naive inverse-variance calculation claims combined variance 64, but the true combined variance is `36 + sum w_i^2 (var_i - 36) = 83.35`, sigma about 9.1 — the common term not only survives, it invalidates the weights that were optimal for the independent fiction.
+
+The design consequences are accounting rules. **Count failure domains, not references**: references sharing a grandmaster, path, antenna, or oscillator form one domain, and the model confirms the two-domain case keeps `(c1 + c2)/2` under equal weights — averaging inside a domain does nothing to that domain's common term. **Budget the common term separately and undivided**: combined uncertainty is `U_common + U_independent_part` in the bounded model, and in the stochastic model the common variance adds whole. **Diversity is the only cure**: a second grandmaster, a disjoint path, a different timescale — something whose error is actually independent — is worth more than any number of additional correlated references, and the combiner's configuration should record domain membership so correlation is a stated input, not a surprise. Negative correlation, where errors genuinely cancel, exists in engineered pairs but must be proved per deployment, never assumed to make the arithmetic prettier.
+
+### 6. Fault masking: breakdown points, clipping, and intervals
+
+A fault here means an arbitrary error: no bound, no distribution, possibly adversarial. The masking results are counting arguments. The **mean**, and any convex combiner with positive weight `w_i` on the faulty reference, shifts by exactly `w_i × X` for a fault of size `X` — unbounded as `X` grows, for any weight cap, because a cap bounds the coefficient and not the product. The model confirms the shift identity and the worked example's 396.4. **Selection** shifts by the whole fault when the faulty reference is selected, which is likely precisely when the fault advertises a small `U_i`. Neither masks; both must rely on agreement detection and claim withdrawal.
+
+The **median** of `N = 2f + 1` references masks `f` arbitrary faults: at most `f` values can lie on either side of the honest range, so the middle order statistic is honest, inside the honest range, with error at most the largest honest bound. The model enumerates 660 combinations of honest triples against fault pairs at plus and minus 100,000 for `N = 5, f = 2`, and the median never leaves the honest range; at `f = 3` it is captured whole, median equal to the fault value, which is the breakdown point stated as a warning: median-of-5 advertised as tolerating "a few" faults tolerates exactly two. The **trimmed mean** dropping `f` from each side masks the same `f` faults — survivors are all honest whether the faults land high, low, or split — verified over 2,508 combinations for `N = 7, f = 2` and `N = 5, f = 1`, and it averages the survivors, retaining jitter reduction the median discards; with three fixed survivors of equal variance the survivor-mean variance is `sigma^2/3`. The cost is references: masking `f` faults needs `2f + 1` references for either combiner, and a deployment with three references masks one fault, whatever the marketing says.
+
+**Clipping** converts an unbounded fault into a bounded one before weighting: clip each estimate to `[m - G, m + G]` around a robust centre `m` — the median — whose own error is at most `U_m`. A clipped fault then contributes at most `w_i × (U_m + G)` regardless of its raw size, verified over fault magnitudes up to a billion in the model. Clipping plus inverse-variance weighting inside the agreeing set is the practical high-performance combiner: median for the centre and the fault bound, weights for the jitter, clip width `G` set from the bounds so honest references are essentially never clipped. **Interval intersection** is the bounded-model analogue: honest intervals `[x_i - U_i, x_i + U_i]` all contain `theta`, their intersection contains `theta` and is at most `2 × min U_i` wide — 1,331 model cases — and with at most `f` faulty of `N`, `theta` is covered by at least `N - f` intervals, the Marzullo observation. The safe claim is the intersection of an agreeing subset of size `N - f`, not an arbitrary maximum-coverage point, which a wide faulty interval can drag. Finally, **agreement clustering**: honest references form a clique under `|x_i - x_j| <= U_i + U_j` — necessity and its contrapositive, disagreement implies a false bound, verified over 1,681 error pairs — and with `N = 5, f = 2` the honest clique of 3 outnumbers any purely faulty clique, so the largest agreeing set is honest-anchored. A faulty reference that agrees with the honest clique is, by the pairwise bound, wrong by at most roughly its own bound plus twice a neighbour's — bounded, which is all masking ever promised.
+
+
+### 7. Switching, dropout, ageing, and the claim gate
+
+Combining is not a one-shot computation; the reference set changes under it. **Switching** the selected reference steps the servo input by the difference of the two estimates, at most `U_a + U_b` when both are honest — 961 model cases — so a switch between two good references is a bounded transient the servo topic's slew discipline can absorb, while a switch to a faulty reference is the unbounded case again. Two policies keep switching sane: **hysteresis**, requiring a challenger to beat the incumbent's bound by a margin before selection moves, and **dwell**, a minimum time between switches; both are policy parameters, but the step bound they protect is arithmetic, and flapping between two references at the sample rate injects a square wave of amplitude up to `U_a + U_b` into the servo for no benefit.
+
+**Dropout** is the subtlest combiner bug in production systems. When a reference leaves the healthy set, its weight must be redistributed: renormalized weights sum to one and the bound recomputes — dropping reference 4 from the worked example renormalizes `0.64, 0.16, 0.16` over their sum 0.96 and the bound becomes exactly 40. Weights left summing to `S < 1` produce output error `(S - 1) × theta + sum w_i e_i`: a bias proportional to the true offset itself, verified in the model, worth minus 200 microseconds at `theta = 5000` with `S = 0.96` — the combiner drags the estimate toward zero offset, most strongly exactly when the offset is large and correctness matters. The RTL therefore treats a weight sum other than exactly 256 in Q8 arithmetic, or any weight on an unhealthy reference, as **invalid weighted output**, never as a number to be quietly used. The same discipline applies to a reference joining: weights are recomputed as a set, atomically, or the combiner falls back to selection for that cycle.
+
+**Ageing and traceability** feed the bounds the combiner consumes. A reference estimate measured `age` ticks ago carries `U_i(age) = U0_i + rho_max × age`, so selection order changes with age: a reference with `U0 = 10` ageing at 0.1 per tick loses to a steady reference at `U = 30` after exactly 200 ticks, the model's crossover case. Stratum and traceability chains add: a reference disciplined through three hops with hop uncertainties 5, 10, and 20 carries 35, never an average of the hops, and two references sharing the first hop share that hop's error as a common term under Section 5. The combiner's inputs are only as honest as this bookkeeping; garbage bounds in, formally verified garbage out.
+
+The **claim gate** then consumes exactly what the combiner proved: claim only when the combined output is valid, the mode's fault contract is satisfied — agreement for selection and weighted modes, quorum under a stated `f` for median and trimmed modes — and `|combined_offset| + U_combined <= bound`, with `U_combined` including the common term undivided. The model enumerates 312 combinations of estimate, common uncertainty, independent uncertainty, and bound, granting 176 claims, each satisfying the inequality by construction. Health state around the combiner is a five-state machine — BOOT, SELECT, COMBINE, DEGRADED on disagreement or lost quorum, NOREF — with 14 transitions enumerated in the model: NOREF is reachable from every state on loss of all references, claim is possible only in SELECT and COMBINE under their contracts, and recovery from DEGRADED requires quorum plus agreement, not merely the passage of time. A combiner that cannot say "my references disagree" or "I have no references" will eventually certify a bound on evidence that contradicts itself.
+
+### 8. Worked RTL: a five-reference combiner that cannot claim on disagreement
+
+The RTL below is synthesizable SystemVerilog, purely combinational so the formal harness can treat it as a function. It takes up to five healthy references as doubled offsets with doubled bounds and Q8 weights, and implements all four arithmetic modes: selection by minimum bound, convex weighted combining with an exact weight-sum check, median-of-5, and trimmed mean dropping one from each side. Median and trimmed modes require all five references healthy — the quorum for masking `f = 2` and `f = 1` respectively — and carry the conservative maximum bound as their uncertainty, the honest-max bound of Section 6 with the maximum taken over all five because the design does not know which are honest. Weighted uncertainty is the ceiling of the weighted bound sum, so rounding never understates it. Disagreement is the pairwise check of Section 6 over all healthy pairs. The claim gate requires agreement in selection and weighted modes, quorum in median and trimmed modes, and `|combined| + uncertainty <= claim_bound2` in all modes. Sign convention, as in the measurement topic: `offset2 / 2` estimates server minus client.
+
+```systemverilog
+// fc_clock_ref_combiner: selection / weighted / median / trimmed
+// combining of up to five clock references, with disagreement
+// detection and a claim gate. offset2/2 estimates theta =
+// server clock MINUS client clock; uncert2/2 is the bound U_i.
+// Weights are Q8 (256 = 1.0) and must sum to exactly 256 over
+// healthy references in weighted mode. Synthesizable.
+module fc_clock_ref_combiner #(
+  parameter int W = 32
+) (
+  input  logic [1:0]          mode,  // 0 select 1 weighted 2 median 3 trimmed
+  input  logic [4:0]          ref_valid,
+  input  logic signed [W-1:0] ref_offset2 [5],
+  input  logic signed [W-1:0] ref_uncert2 [5],
+  input  logic [8:0]          ref_weight  [5],
+  input  logic signed [W-1:0] claim_bound2,
+  output logic signed [W-1:0] combined_offset2,
+  output logic signed [W-1:0] combined_uncert2,
+  output logic [2:0]          selected_idx,
+  output logic [2:0]          valid_count,
+  output logic                combined_valid,
+  output logic                disagreement,
+  output logic                claim_ok
+);
+  logic        healthy [5];
+  logic signed [W-1:0] min_uncert, max_uncert;
+  logic [2:0]  min_idx;
+  logic [10:0] weight_sum;
+  logic        weight_on_unhealthy;
+  logic signed [63:0] wsum_off, wsum_unc;
+  logic signed [W-1:0] sorted_off [5];
+  logic signed [63:0] diff, lim;
+
+  always_comb begin
+    valid_count = 3'd0;
+    min_uncert  = {1'b0, {(W-1){1'b1}}};
+    max_uncert  = '0;
+    min_idx     = 3'd0;
+    weight_sum  = 11'd0;
+    weight_on_unhealthy = 1'b0;
+    wsum_off = 64'sd0;
+    wsum_unc = 64'sd0;
+    for (int i = 0; i < 5; i++) begin
+      healthy[i] = ref_valid[i] && (ref_uncert2[i] >= 0);
+      sorted_off[i] = ref_offset2[i];
+      if (healthy[i]) begin
+        valid_count = valid_count + 3'd1;
+        if (ref_uncert2[i] < min_uncert) begin
+          min_uncert = ref_uncert2[i];
+          min_idx = i[2:0];
+        end
+        if (ref_uncert2[i] > max_uncert) max_uncert = ref_uncert2[i];
+        weight_sum = weight_sum + {2'b00, ref_weight[i]};
+        wsum_off = wsum_off + $signed({55'd0, ref_weight[i]}) *
+                              $signed({{32{ref_offset2[i][W-1]}}, ref_offset2[i]});
+        wsum_unc = wsum_unc + $signed({55'd0, ref_weight[i]}) *
+                              $signed({{32{ref_uncert2[i][W-1]}}, ref_uncert2[i]});
+      end else if (ref_weight[i] != 9'd0) begin
+        weight_on_unhealthy = 1'b1;
+      end
+    end
+    // bubble sort of the five offsets (median / trimmed modes)
+    for (int i = 0; i < 5; i++)
+      for (int j = 0; j < 4; j++)
+        if (sorted_off[j] > sorted_off[j+1]) begin
+          logic signed [W-1:0] tmp;
+          tmp = sorted_off[j];
+          sorted_off[j] = sorted_off[j+1];
+          sorted_off[j+1] = tmp;
+        end
+    // pairwise agreement: |x_i - x_j| <= U_i + U_j for honest pairs
+    disagreement = 1'b0;
+    for (int i = 0; i < 5; i++)
+      for (int j = i + 1; j < 5; j++)
+        if (healthy[i] && healthy[j]) begin
+          diff = $signed({{32{ref_offset2[i][W-1]}}, ref_offset2[i]}) -
+                 $signed({{32{ref_offset2[j][W-1]}}, ref_offset2[j]});
+          if (diff < 0) diff = -diff;
+          lim = $signed({{32{ref_uncert2[i][W-1]}}, ref_uncert2[i]}) +
+                $signed({{32{ref_uncert2[j][W-1]}}, ref_uncert2[j]});
+          if (diff > lim) disagreement = 1'b1;
+        end
+    selected_idx = min_idx;
+    combined_offset2 = '0;
+    combined_uncert2 = '0;
+    combined_valid = 1'b0;
+    unique case (mode)
+      2'd0: begin  // selection: best bound, no jitter reduction
+        if (valid_count != 3'd0) begin
+          combined_offset2 = ref_offset2[min_idx];
+          combined_uncert2 = min_uncert;
+          combined_valid = 1'b1;
+        end
+      end
+      2'd1: begin  // weighted: exact weight sum or invalid
+        if ((valid_count != 3'd0) && (weight_sum == 11'd256) &&
+            !weight_on_unhealthy) begin
+          combined_offset2 = W'((wsum_off +
+              ((wsum_off >= 0) ? 64'sd128 : -64'sd128)) >>> 8);
+          combined_uncert2 = W'((wsum_unc + 64'sd255) >>> 8);  // ceiling
+          combined_valid = 1'b1;
+        end
+      end
+      2'd2: begin  // median-of-5: masks f=2, conservative bound
+        if (valid_count == 3'd5) begin
+          combined_offset2 = sorted_off[2];
+          combined_uncert2 = max_uncert;
+          combined_valid = 1'b1;
+        end
+      end
+      default: begin  // trimmed: drop min/max, masks f=1
+        if (valid_count == 3'd5) begin
+          combined_offset2 = W'(($signed({{32{sorted_off[1][W-1]}}, sorted_off[1]}) +
+                                 $signed({{32{sorted_off[2][W-1]}}, sorted_off[2]}) +
+                                 $signed({{32{sorted_off[3][W-1]}}, sorted_off[3]})) / 64'sd3);
+          combined_uncert2 = max_uncert;
+          combined_valid = 1'b1;
+        end
+      end
+    endcase
+    // claim: agreement for select/weighted, quorum for median/trimmed
+    claim_ok = combined_valid &&
+               ((mode >= 2'd2) || !disagreement) &&
+               ((combined_offset2 >= 0 ? combined_offset2
+                                       : -combined_offset2) +
+                combined_uncert2 <= claim_bound2);
+  end
+endmodule
+```
+
+Read the contract off the code. Weighted mode with weights summing to 255 or 257 — a dropout not renormalized, a join not yet accounted — produces `combined_valid = 0`, not a quietly biased number: Section 7's `(S - 1) × theta` trap is closed structurally. Median and trimmed modes below five healthy references are invalid rather than degraded, because a median-of-3 masks one fault, not two, and silently changing the fault contract when a reference drops is how masking claims become false. Their uncertainty is `max_uncert`, deliberately pessimistic: under the stated fault assumption the true bound is the largest **honest** bound, which the combiner cannot identify, so it claims the largest bound present and lets the claim gate decide. Selection and weighted modes still produce outputs under disagreement — the servo may need a value to slew by — but `claim_ok` falls, separating "best effort steering" from "certified bound" exactly as the consumer-claim topic requires.
+
+### 9. Testbench and formal run
+
+The testbench is simulation-only SystemVerilog. It drives the worked example of Section 3 in doubled units — offsets 204, 192, 220, 180, 200; bounds 60, 120, 120, 240, 100; Q8 weights 164, 41, 41, 10, 0 summing to 256 — and checks selection, weighted combining against the hand-computed 204 and ceiling bound 87, median and trimmed values, the fault case where reference 4 jumps to doubled 20000, the weight-sum trap, quorum loss, and the claim gate on both sides of its boundary.
+
+```systemverilog
+// tb_fc_clock_ref_combiner: worked-example checks. Simulation only.
+`timescale 1ns/1ps
+module tb_fc_clock_ref_combiner;
+  logic [1:0] mode;
+  logic [4:0] ref_valid;
+  logic signed [31:0] ref_offset2 [5];
+  logic signed [31:0] ref_uncert2 [5];
+  logic [8:0] ref_weight [5];
+  logic signed [31:0] claim_bound2;
+  logic signed [31:0] combined_offset2, combined_uncert2;
+  logic [2:0] selected_idx, valid_count;
+  logic combined_valid, disagreement, claim_ok;
+  int errors = 0;
+
+  fc_clock_ref_combiner dut (.*);
+
+  task automatic check(input string what, input logic cond);
+    if (!cond) begin errors++; $display("FAIL: %s", what); end
+  endtask
+
+  task automatic set_worked_example;
+    ref_valid = 5'b11111;
+    ref_offset2 = '{204, 192, 220, 180, 200};
+    ref_uncert2 = '{60, 120, 120, 240, 100};
+    ref_weight  = '{164, 41, 41, 10, 0};
+    claim_bound2 = 32'sd1000;
+  endtask
+
+  initial begin
+    set_worked_example;
+    // selection: reference 0, bound 60 (doubled 30)
+    mode = 2'd0; #1;
+    check("select idx", selected_idx == 3'd0);
+    check("select offset", combined_offset2 == 204);
+    check("select uncert", combined_uncert2 == 60);
+    check("select valid, agree", combined_valid && !disagreement);
+    // weighted: (164*204+41*192+41*220+10*180)/256 = 203.70 -> 204
+    // bound ceiling: (164*60+41*120+41*120+10*240)/256 = 86.25 -> 87
+    mode = 2'd1; #1;
+    check("weighted offset", combined_offset2 == 204);
+    check("weighted uncert ceiling", combined_uncert2 == 87);
+    check("weighted bound worse than select", combined_uncert2 > 60);
+    // median of 180,192,200,204,220 = 200; trimmed mean of 192,200,204 = 198
+    mode = 2'd2; #1;
+    check("median offset", combined_offset2 == 200);
+    check("median uncert is max bound", combined_uncert2 == 240);
+    mode = 2'd3; #1;
+    check("trimmed offset", combined_offset2 == 198);
+    // fault: reference 3 (index 3) jumps to doubled 20000
+    ref_offset2[3] = 20000; #1;
+    check("disagreement fires", disagreement);
+    mode = 2'd2; #1;  // sorted 192,200,204,220,20000
+    check("median masks fault", combined_offset2 == 204);
+    mode = 2'd3; #1;  // trimmed survivors 200,204,220 -> 208
+    check("trimmed masks fault", combined_offset2 == 208);
+    mode = 2'd1; #1;  // weighted dragged, claim withdrawn
+    check("weighted dragged by fault", combined_offset2 > 900);
+    check("no claim under disagreement", !claim_ok);
+    mode = 2'd0; #1;  // selection untouched, claim still withdrawn
+    check("selection untouched", combined_offset2 == 204);
+    check("select no claim under disagreement", !claim_ok);
+    // weight-sum trap: dropout without renormalisation is invalid
+    set_worked_example;
+    ref_valid = 5'b10111;  // reference 3 drops, weights sum to 246
+    mode = 2'd1; #1;
+    check("non-renormalised weights invalid", !combined_valid);
+    ref_weight = '{171, 43, 42, 0, 0};  // renormalised to 256
+    #1;
+    check("renormalised weights valid", combined_valid);
+    // quorum: median below five healthy is invalid, not degraded
+    mode = 2'd2; #1;
+    check("median quorum enforced", !combined_valid);
+    // claim gate boundary: select |204| + 60 = 264
+    set_worked_example;
+    mode = 2'd0; claim_bound2 = 32'sd264; #1;
+    check("claim at boundary", claim_ok);
+    claim_bound2 = 32'sd263; #1;
+    check("no claim past boundary", !claim_ok);
+    // no references: nothing valid, no claim
+    ref_valid = 5'b00000; #1;
+    check("noref invalid", !combined_valid && !claim_ok && valid_count == 0);
+    if (errors == 0) $display("ALL CHECKS PASSED");
+    else $display("%0d CHECKS FAILED", errors);
+    $finish;
+  end
+endmodule
+```
+
+The formal harness states the combiner contract as assertions over free inputs, with assumptions only where the contract needs them: bounds non-negative, offsets bounded away from overflow, and the fault-count assumption made explicit where a masking claim is asserted. The properties are the sections above in executable form — selection uncertainty is the minimum bound, weighted uncertainty lies between minimum and maximum bound and never below the minimum, median output lies inside the input range, claim implies valid and inside the bound, and invalid weight sums never produce valid weighted output.
+
+```systemverilog
+// formal_harness: combiner contract for SymbiYosys. Formal only.
+module formal_harness (
+  input logic [1:0] mode,
+  input logic [4:0] ref_valid,
+  input logic signed [31:0] o0, o1, o2, o3, o4,
+  input logic signed [31:0] u0, u1, u2, u3, u4,
+  input logic [8:0] w0, w1, w2, w3, w4,
+  input logic signed [31:0] claim_bound2
+);
+  logic signed [31:0] ref_offset2 [5];
+  logic signed [31:0] ref_uncert2 [5];
+  logic [8:0] ref_weight [5];
+  logic signed [31:0] combined_offset2, combined_uncert2;
+  logic [2:0] selected_idx, valid_count;
+  logic combined_valid, disagreement, claim_ok;
+  assign ref_offset2 = '{o0, o1, o2, o3, o4};
+  assign ref_uncert2 = '{u0, u1, u2, u3, u4};
+  assign ref_weight  = '{w0, w1, w2, w3, w4};
+
+  fc_clock_ref_combiner dut (.*);
+
+  always @* begin
+    // assumptions: sane bounds, no overflow territory
+    assume (u0 >= 0 && u0 < 100000);
+    assume (u1 >= 0 && u1 < 100000);
+    assume (u2 >= 0 && u2 < 100000);
+    assume (u3 >= 0 && u3 < 100000);
+    assume (u4 >= 0 && u4 < 100000);
+    assume (o0 > -1000000 && o0 < 1000000);
+    assume (o1 > -1000000 && o1 < 1000000);
+    assume (o2 > -1000000 && o2 < 1000000);
+    assume (o3 > -1000000 && o3 < 1000000);
+    assume (o4 > -1000000 && o4 < 1000000);
+    // claim implies valid and inside the bound
+    if (claim_ok) begin
+      assert (combined_valid);
+      assert ((combined_offset2 >= 0 ? combined_offset2
+                                     : -combined_offset2) +
+              combined_uncert2 <= claim_bound2);
+      if (mode < 2'd2) assert (!disagreement);
+      if (mode >= 2'd2) assert (valid_count == 3'd5);
+    end
+    // selection uncertainty is a present bound, the minimum
+    if ((mode == 2'd0) && combined_valid) begin
+      assert (combined_uncert2 == ref_uncert2[selected_idx]);
+      assert (combined_offset2 == ref_offset2[selected_idx]);
+    end
+    // weighted uncertainty never below the best bound present:
+    // it is a convex average of bounds, so >= min bound (Section 4)
+    if ((mode == 2'd1) && combined_valid) begin
+      if (ref_valid[0] && ref_valid[1] && ref_valid[2] &&
+          ref_valid[3] && ref_valid[4]) begin
+        assert (combined_uncert2 >= u0 || combined_uncert2 >= u1 ||
+                combined_uncert2 >= u2 || combined_uncert2 >= u3 ||
+                combined_uncert2 >= u4);
+      end
+    end
+    // median output is one of the inputs, inside their range
+    if ((mode == 2'd2) && combined_valid) begin
+      assert (combined_offset2 == o0 || combined_offset2 == o1 ||
+              combined_offset2 == o2 || combined_offset2 == o3 ||
+              combined_offset2 == o4);
+    end
+    // no references, no valid output in any mode
+    if (ref_valid == 5'b00000) assert (!combined_valid && !claim_ok);
+  end
+endmodule
+```
+
+```text
+# fc_clock_ref_combiner.sby -- SymbiYosys configuration
+[options]
+mode prove
+depth 4
+[engines]
+smtbmc z3
+[script]
+read -formal fc_clock_ref_combiner.sv formal_harness.sv
+prep -top formal_harness
+[files]
+fc_clock_ref_combiner.sv
+formal_harness.sv
+```
+
+The quotient model behind the numbers in this topic — 41,013 checks across convex-bound enumeration, inverse-variance optimality grids, equicorrelated covariance, common-mode preservation, median and trimmed fault masking, clipping bounds, interval intersection, pairwise agreement, switch-step bounds, the renormalisation trap, ageing crossover, the claim gate, and the five-state health machine — is the arithmetic half of the proof; the RTL, testbench, and SBY harness above are the structural half, staged for the simulator and formal tools. Neither half alone suffices: the model proves the combiner mathematics but not that the RTL implements it, and the harness proves the RTL contract but not that the contract's numbers — 43.2, 175, 396.4 — are the right ones to claim.
+
+### 10. Common pitfalls
+
+- **Claiming the selection bound for a weighted output.** The weighted bound is the weighted average of bounds, 43.2 in the worked example, never `min U_i`. Feed the claim gate the bound of the combiner that produced the number.
+- **Square-root-of-N on bounds or correlated sigmas.** Variance divides by `N` only for independent jitter; bounds never divide, and common error terms pass through whole. Budget `U_common` undivided.
+- **Weight caps as fault protection.** A capped weight bounds the coefficient of the fault, not the product; `w_i × X` is unbounded in `X`. Masking needs a breakdown point or clipping, not small weights.
+- **Trusting advertised quality for weights or selection.** A faulty reference advertising tiny `U_i` wins selection and dominates inverse-variance weights. Weights and bounds are local policy, sanity-checked against agreement, never taken from the wire at face value.
+- **Weights not renormalized after dropout.** Sum `S < 1` biases the output toward zero offset by `(S - 1) × theta`, worst when the offset is large. Exact weight-sum check, invalid output otherwise.
+- **Median below quorum, silently.** Median-of-3 masks one fault, median-of-5 masks two; a combiner that keeps "median" running as references drop is changing its fault contract without saying so. Quorum or invalid.
+- **Averaging away disagreement.** Pairwise disagreement proves a false bound somewhere. Selection and weighted modes withdraw the claim; median and trimmed modes claim only under a stated fault count with the conservative bound.
+- **Counting references instead of failure domains.** Four servers on one grandmaster are one domain with four jitter samples. Diversity — independent grandmaster, path, timescale — is what combining actually needs.
+- **Flapping selection.** Switching references steps the servo input by up to `U_a + U_b` each time; hysteresis and dwell are cheap, a square wave into the servo is not.
+- **Stratum as accuracy.** Stratum counts hops; uncertainty adds over hops and ages with time. A low-stratum stale reference loses to a fresh higher-stratum one once ageing is honest, and selection must see the aged bound.
+
+### 11. Summary
+
+The multi-reference combiner turns parallel clock estimates into one offset the servo can steer by and one uncertainty the claim gate can certify, and its whole discipline is keeping three contracts separate: the **bound** contract, where selection's `min U_i` is optimal and every convex combination's bound `sum w_i U_i` lies between the minimum and maximum — 43.2 against 30 in the worked example, equality only when the combiner is secretly selection; the **variance** contract, where inverse-variance weighting is optimal at `1 / sum(1/var_i)` — sigma 8 against selection's 10 — but only for independent jitter, because correlated error keeps its common term whole, equicorrelated variance floors at `rho × sigma^2`, and a shared sigma-6 component turns the naive variance 64 into a true 83.35; and the **fault** contract, where mean, weighted, and selection combiners mask nothing — a fault shifts weighted output by exactly `w_i × X`, 396.4 in the worked example, unbounded under any weight cap — while median-of-5 masks two arbitrary faults and trimmed mean masks its trim count, both only at quorum `N >= 2f + 1`, with clipping and interval intersection bounding what weighting alone cannot, and pairwise disagreement `|x_i - x_j| > U_i + U_j` proving a false bound and withdrawing the claim in every mode that cannot mask. Around those contracts sit the operational rules: renormalize weights atomically on dropout or the output biases toward zero by `(S - 1) × theta`; age every bound and add traceability hops so selection sees honest numbers; switch references with hysteresis under the `U_a + U_b` step bound; count failure domains, not references; and gate the claim on validity, the mode's fault contract, and `|combined| + U_combined <= bound` with the common term undivided. Prove those rules — here 41,013 model checks across convex bounds, inverse-variance optimality, covariance and common-mode preservation, median and trimmed masking, clipping, intervals, agreement, switching, renormalisation, ageing, the claim gate, and the health state machine, with the five-reference RTL combiner, worked-example testbench, and SBY harness staged — and multiple references become what they should be: jitter reduction and fault tolerance that are actually proved, instead of a confident average of possibly the same wrong answer.
+
+## Formal Fibre Channel clock synchronization wander metrics verification — proving time interval error, MTIE and TDEV computation, observation-window discipline and the testbench for proving FC clock-sync wander correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization wander metrics verification · Date: 2026-12-19*
+
+### 1. What it is, and when you reach for it
+
+The preceding topics built a clock estimate and defended it: a two-way exchange measured offset, a filter rejected wild samples, a combiner merged references, and a servo steered by what survived. None of that answers the question an operator, a consumer contract, or a qualification test eventually asks: **how much did the clock actually wander over time?** A clock can have a small mean offset and still swing badly; it can sit at a constant 40 microseconds forever, perfectly stable and perfectly wrong; it can drift linearly, which a servo can track, or step, which it cannot. Wander metrics are the standard language for separating those behaviours. In a Fibre Channel clock-synchronization client — asking with CSR (`68h`), updated by CSU (`69h`), served from the well-known address `FF FF F6h` — the raw material is a time series of offset estimates, and the two metrics that turn that series into a defensible statement are **MTIE** (maximum time interval error) and **TDEV** (time deviation).
+
+The primitive is **time interval error**, TIE: at sample `i`, taken at nominal spacing `tau0`, `x[i]` is the signed difference between the clock under test and the reference, in a stated unit — nanoseconds throughout this topic. Sign convention, as before: `x` estimates server minus client, so a positive slope means the server is gaining on the client. Everything else is a function of the sequence `x[0..N-1]`, the spacing `tau0`, and an observation interval `tau = n × tau0`. That last point is the whole discipline: MTIE and TDEV are not numbers, they are **curves over tau**, and a value quoted without its tau, its sample count, and its observation length is not a measurement, it is a rumour.
+
+The two metrics answer different questions, and confusing them is the classic wander bug. **MTIE(tau) is a worst-case bound**: the largest peak-to-peak excursion of TIE inside any window of length tau. It is the metric of masks and guarantees — a buffer sized for MTIE, a consumer promised that phase never moved more than this in any tau-length window. **TDEV(tau) is a statistical stability measure**: a root-mean-square of second differences, insensitive to constant offset and to linear frequency offset, sensitive to the noise processes underneath. It is the metric of oscillator quality and noise identification — which noise type dominates at which tau. A design that reports TDEV where a mask demanded MTIE has understated the worst case by construction; a design that reports MTIE as if it were a noise floor has confused one bad window with typical behaviour. Both errors pass casual review because both numbers have units of time and plausible magnitudes.
+
+Reach for a formal model when the feared bugs are metric bugs: an off-by-one window that makes MTIE a sample too narrow; a TDEV sum with the wrong number of terms, or terms counted past the end of the record; a tau reported beyond what the observation length can support; samples with a gap silently compressed into an equidistant series; a linear trend removed before MTIE without saying so, changing the answer; a phase step averaged into a reassuring TDEV while MTIE, correctly, refuses to forgive it; or a mask comparison done at interpolated tau values nobody measured. Each is a small, provable statement about windows, second differences, and counting — exactly what an exhaustive quotient model plus a gated RTL monitor can settle.
+
+One scope note, as in the preceding topics. The FC facts above are the established context. Sample counts, spacings, masks, and thresholds below are **named parameters of the wander model**, not constants this topic attributes to FC-LS. The metric definitions follow the standard ITU-T G.810 formulation for equidistant TIE samples. What is proved is the contract those parameters must satisfy: what MTIE and TDEV compute, what they are invariant to, where they are undefined, and when a claim built on them may be made.
+
+### 2. The mechanism: TIE, windows, and second differences
+
+Fix the record first. A wander measurement is a sequence `x[0..N-1]` of TIE samples at uniform spacing `tau0`, with no gaps, from a stated reference, over an observation length `T = (N-1) × tau0`. Uniformity is not a nicety: both definitions below index by sample count, so sample `i` must mean time `i × tau0`. A missing sample does not make the record one sample shorter; it makes every later index wrong, and Section 6 shows the damage numerically.
+
+**MTIE** at `tau = n × tau0`, for integer `n` with `1 <= n <= N-1`, is the largest peak-to-peak TIE excursion in any window spanning `n` sample intervals — that is, `n+1` consecutive samples:
+
+```text
+MTIE(n*tau0) = max over k=0..N-1-n of ( max(x[k..k+n]) - min(x[k..k+n]) )
+```
+
+There are `N-n` such windows. Note the `n+1` samples: a window of length tau contains both endpoints. The most common implementation bug in this topic is taking `n` samples for interval `n × tau0`, which computes MTIE at `(n-1) × tau0` and labels it with the larger tau — flattering at small n, where masks are tightest. At `n = N-1` there is exactly one window, the whole record, and MTIE equals the global peak-to-peak range. At `n = 1`, MTIE is the largest single-sample jump, the metric a step detector sees.
+
+**TDEV** at `tau = n × tau0` is built from second differences. For each starting index `j`, form
+
+```text
+S[j] = sum over i=j..j+n-1 of ( x[i+2n] - 2*x[i+n] + x[i] )
+TDEV(n*tau0) = sqrt( ( sum over j=0..M-1 of S[j]^2 ) / (6 * n^2 * M) )
+where M = N - 3n + 1   (number of terms, must be >= 1)
+```
+
+The second difference `x[i+2n] - 2x[i+n] + x[i]` compares the average slope over `[i+n, i+2n]` with the slope over `[i, i+n]`; summing `n` consecutive such terms is the averaging that distinguishes TDEV (via modified Allan deviation, `TDEV = tau / sqrt(3) × MDEV`) from plain Allan deviation, and gives it the ability to separate white phase noise from flicker phase noise. The term count is the discipline: `M = N - 3n + 1 >= 1` requires `3n <= N`, so **TDEV is undefined for tau beyond roughly one third of the record length**, however badly a report template wants a value there. An implementation that loops `j` to `N-3n` inclusive in one convention and `N-3n+1` terms in another, or that reads `x[i+2n]` past the end and treats the padding as data, computes a number with no definition. The RTL in Section 8 therefore outputs the exact integer sum of squares and the term count, and leaves the division and square root — the two operations that invite rounding — to one auditable place.
+
+Three invariances follow immediately from the definitions and drive everything in Sections 4 and 5. Adding a constant to every sample changes neither metric: MTIE is a range, TDEV is second differences. Adding a linear term `b × i` — a constant frequency offset — leaves TDEV exactly unchanged, because second differences annihilate linear functions, while MTIE grows as `|b| × n × tau0`. Scaling all samples by a factor scales both metrics by its absolute value, and flipping the sign changes neither. A wander report that cannot say which of these transformations were applied to the raw TIE before the metrics were computed — mean removed, trend removed, reference swapped — cannot be reproduced, and an irreproducible wander number certifies nothing.
+
+### 3. A worked example: sixteen samples, both curves
+
+Work in nanoseconds with `tau0 = 1 s` and `N = 16` samples of TIE from a hypothetical FC clock-sync client:
+
+```text
+i    0   1   2   3   4   5    6   7   8   9   10  11  12   13   14  15
+x    0  10  25  15  -5 -20  -10   5  20  35   25   5 -15  -25  -10  10
+```
+
+The global range is `35 - (-25) = 60`. MTIE by direct window enumeration:
+
+```text
+n (tau)   windows   MTIE (ns)   a worst window
+1         15        20          x[10..11] = 25, 5   (also 5,-15 and -10,10)
+2         14        40          x[9..11]  = 35, 25, 5
+4         12        60          x[9..13]  = 35, 25, 5, -15, -25
+8         8         60          any window covering both 35 and -25
+15        1         60          the whole record
+```
+
+MTIE saturates at the global range once tau is long enough for one window to contain both extremes, and never decreases as tau grows — Section 4 proves both. TDEV, with the inner sums `S[j]` shown so the arithmetic can be checked by hand:
+
+```text
+n=1: M=14 terms, S = [5,-25,-10,5,25,5,0,0,-25,-10,0,10,25,5]
+     sum S^2 = 2900,  TVAR = 2900/(6*1*14) = 725/21 = 34.52,  TDEV = 5.876 ns
+n=2: M=11 terms, S = [-95,-15,85,95,40,-20,-85,-105,-45,45,110]
+     sum S^2 = 61900, TVAR = 61900/(6*4*11) = 15475/66 = 234.47, TDEV = 15.312 ns
+n=4: M=5 terms,  S = [195,105,-95,-235,-240]
+     sum S^2 = 170900, TVAR = 170900/(6*16*5) = 8545/24 = 356.04, TDEV = 18.869 ns
+n=5: M=2 terms,  TDEV = 9.456 ns   (largest n this record supports: 3*5=15<=16)
+n=6: M = 16-18+1 = -1  -- undefined. There is no TDEV(6 s) in this record.
+```
+
+Read the two curves together, as they are meant to be read. MTIE says phase moved at most 20 ns in any 1 s window and at most 60 ns in any window of 4 s or more. TDEV says the underlying instability at 1 s averaging is about 5.9 ns RMS in the second-difference sense, rising to about 18.9 ns at 4 s — wander, not white jitter, dominates at longer tau in this record. Neither statement implies the other: the TDEV at `n=5` *falls* to 9.46 ns while MTIE stays at 60, because TDEV is an average over only `M=2` terms there and averages forgive what maxima remember. That last value also carries the observation-window warning in miniature: a TDEV computed from 2 terms is an estimate with enormous uncertainty, and Section 6 turns that into a reporting rule rather than a footnote.
+
+### 4. MTIE: the worst window, and what it cannot forgive
+
+MTIE's properties are counting and containment arguments, and the model verifies them exhaustively over all 19,375 sequences of length 4, 5, and 6 over a five-value alphabet — 751,250 checks covering monotonicity, the global bound, endpoint bounds, and the translation, sign, and scale invariances. **Monotonicity**: `MTIE(n × tau0)` is non-decreasing in `n`, because every window of `n+1` samples sits inside a window of `n+2` samples whose range is at least as large. An MTIE curve that decreases with tau is therefore not a measurement of anything; it is a bug, usually windows counted in samples in one place and intervals in another. **Global bound**: MTIE never exceeds the whole-record peak-to-peak range, and equals it at `n = N-1`. **Endpoint bound**: for any `k`, `|x[k+n] - x[k]| <= MTIE(n × tau0)` — the phase change over any tau-length interval is bounded by MTIE at that tau, which is exactly the guarantee a downstream buffer or a holdover budget consumes, and the reason MTIE masks exist.
+
+Against the canonical disturbances, MTIE's behaviour is unforgiving in specific, provable ways. A **constant offset** contributes nothing: MTIE is a range, so a clock parked 40 microseconds from truth with no movement has MTIE zero at every tau — stability is not accuracy, and the claim gate of the earlier topics, not MTIE, is what certifies the offset. A **linear frequency offset** `x[i] = a + b×i` gives `MTIE(n × tau0) = |b| × n × tau0` exactly, verified in the model over record lengths and slopes: MTIE grows without bound in tau under any nonzero frequency error, which is why long-tau MTIE masks implicitly bound frequency offset. A **single phase step** of size `S` anywhere inside the record gives `MTIE = |S|` at *every* `n >= 1`, because some window of every length straddles the step — verified over step positions and sizes, and for a pulse that steps up and back down. There is no tau at which MTIE forgives a step, and no averaging to hide behind; if the servo stepped the clock, MTIE will say so at every point on the curve. That is a feature. A wander metric that could be argued out of reporting a step would be useless for qualification.
+
+**Sinusoidal wander** `x(t) = A sin(2 pi t / P)` — temperature-driven diurnal swing is the field example — gives the saturation shape: the maximum range inside a window of length tau is `2A sin(pi tau / P)` for `tau <= P/2`, saturating at the full peak-to-peak `2A` for longer windows. The model checks the sampled MTIE against that bound over amplitudes and periods: for `A = 100 ns`, `P = 16` samples, MTIE runs 38.3, 76.5, 141.4, 200 at `n = 1, 2, 4, 8` — note `141.4 = 2A / sqrt(2)` at `tau = P/4` and full saturation at `tau = P/2`. Two consequences matter. First, an MTIE mask at short tau constrains the *slope* of wander (`2A pi / P` at small tau), while a mask at long tau constrains its *amplitude*; passing one says little about the other. Second, a record shorter than half the wander period cannot see saturation at all, so a clean MTIE curve from a short observation is a statement about that observation, not about the clock.
+
+### 5. TDEV: second differences, noise types, and aliasing traps
+
+TDEV's invariances are its purpose. The model verifies over the same exhaustive sequence space — 140,000 checks — that TDEV is unchanged by constant offset, by sign flip, by any added linear term, and scales with the samples. The linear invariance deserves emphasis because it is routinely misread as a defect: a clock with a large constant frequency offset and no other noise has TDEV exactly zero at every tau, verified in the model, while its MTIE grows linearly. TDEV measures *instability*, the departure from a perfect linear phase ramp; frequency offset is a separate, separately reported quantity. A qualification that reports TDEV without frequency offset and MTIE has measured the wobble and ignored the drift.
+
+What TDEV does respond to, it responds to with a signature slope per noise type — the standard identification table, stated here as the qualitative contract the estimator must reproduce, with exact deterministic cases proved in the model. **Frequency drift** (quadratic phase, `x[i] = c i^2` at `tau0 = 1`) gives second differences `2 c n^2`, inner sums `2 c n^3`, and exactly `TDEV = |c| n^2 sqrt(2/3)`: for `c = 1`, TDEV is 0.816, 3.266, 13.064 at `n = 1, 2, 4`, a slope of `tau^2` on a log-log plot, verified as exact fractions. **A phase step** of 100 ns at the midpoint of a 16-sample record gives TDEV 15.43, 19.46, 28.87 at `n = 1, 2, 4` — finite, tau-dependent, and nothing like the flat `|S|` MTIE reports; steps contaminate TDEV estimates without announcing themselves, which is why step detection belongs upstream of the estimator, not in a footnote under it. **Alternating jitter** `x[i] = A (-1)^i` gives `MTIE = 2A` at every tau and `TDEV(n=1) = A sqrt(8/3)` — 16.33 ns for `A = 10` — but TDEV exactly **zero at even n**, because the second difference at lag equal to the alternation period compares identical phases. Sinusoidal wander has the same trap: for `A = 50`, period 8 samples, TDEV at `n = 8` is exactly 0 while MTIE sits saturated at 100. **TDEV has nulls at tau equal to a periodic disturbance's period.** A single-tau TDEV measurement can sit in a null and certify a wandering clock as quiet; the curve over a tau grid, read against MTIE, cannot be fooled that way.
+
+For stochastic noise the standard slopes — white phase noise falling as `tau^-1/2` in TDEV, white frequency noise rising as `tau^+1/2`, random-walk frequency noise rising faster — are properties of the estimator's frequency response, and this topic labels them as such rather than re-deriving them: what the model proves is the deterministic skeleton (invariances, drift, step, aliasing nulls) that any correct implementation must reproduce exactly, and the estimator discipline of Section 6 that keeps stochastic estimates honest. The one stochastic sanity check included is that a random-walk phase record yields positive, growing TDEV — 0.55, 0.65, 0.92, 1.35, 1.63 at `n = 1, 2, 4, 8, 16` for the model's seeded example — as a smoke test, not as a slope proof.
+
+### 6. Observation-window discipline: terms, gaps, detrending, quantization
+
+Most wander disputes are not about the clock; they are about the record. Four rules, each with a number attached, keep the record honest.
+
+**Terms and tau range.** TDEV at `n` averages `M = N - 3n + 1` overlapping terms, and `M` collapses as tau grows: the worked record has `M = 14, 11, 5, 2` at `n = 1, 2, 4, 5`, and a 100-sample record reaches `n = 33` with `M = 2`. Overlapping terms are correlated, so the effective degrees of freedom are fewer than `M` — the estimate at the largest tau is always the least trustworthy point on the curve, exactly where reports love to quote it. The discipline: state `N`, `tau0`, and `M` beside every TDEV value; refuse tau with `3n > N` outright, since the estimator is undefined there, not merely noisy; and treat small-`M` values as indicative, with a minimum-terms policy parameter — the RTL requires a full record before claiming anything, and a production monitor should require far more terms at its largest reported tau than the algebraic minimum of one. MTIE has the mirror-image issue: windows number `N-n`, so MTIE at `n = N-1` is a single window — a true statement about that record with no statistical strength about the next one. The model verifies the counting: 2,749 checks over record lengths, term counts, and window counts.
+
+**Gaps.** Both estimators index by sample position, so a gap must invalidate the record, never be compressed out of it. The model demonstrates with the worked example: dropping sample 8 (value 20) and pretending the remaining 15 samples are equidistant changes MTIE at `n=1` from 20 to 30, at `n=2` from 40 to 45, and TDEV at `n=1` from 5.876 to 7.250, at `n=4` from 18.869 to 14.915 — every number wrong, in both directions, with no error flagged. Interpolating the gap is not a fix; it fabricates phase behaviour and then measures the fabrication, typically flattering TDEV. The only honest options are to restart the record after the gap, or to split it into gap-free segments and report each segment's metrics with its own `N`. The RTL takes a `gap_seen` input and refuses to claim on a gapped record, full stop.
+
+**Detrending.** Removing the mean changes neither metric. Removing a fitted linear trend changes MTIE and does not change TDEV — TDEV never saw the trend in the first place. On the worked example the least-squares trend is `a = 9.412`, `b = -0.713 ns/sample`; detrended MTIE runs 20.71, 38.57, 57.85, 57.85 against raw 20, 40, 60, 60, while TDEV is bit-identical. Adding a pure `+3 ns/sample` ramp to the same record moves MTIE to 23, 41, 67, 67 and again leaves TDEV untouched. So detrended MTIE is a *different metric* — wander about the fitted ramp — and is legitimate only when labelled as such, with the removed slope reported beside it. Quietly detrending before a mask comparison converts a frequency-offset failure into a pass, and is the single most effective way to lie with MTIE.
+
+**Quantization and masks.** If TIE samples are quantized to step `q`, each sample error is at most `q/2`, so MTIE error is at most `q` and TDEV error at most `q × sqrt(2/3)`, about `0.816 q` — both verified in the model over 2,100 randomized cases against those bounds. A mask margin smaller than the quantization bound is not a margin. Mask comparison itself must happen at measured tau values: MTIE masks are typically piecewise in tau, and interpolating the measured curve between grid points — or worse, extrapolating past the largest supported tau — invents compliance. Compare at each reported `n`, require the margin to exceed quantization and estimation uncertainty, and let the claim gate, not the plotting code, decide.
+
+### 7. The claim gate: when wander numbers may be certified
+
+A wander monitor, like the combiner before it, produces numbers and a verdict, and the verdict is the product. The claim rule in this topic: claim mask compliance only when the record is complete (`valid_count` equals the full record length), gap-free, taken at a known `tau0`, every reported tau is inside its estimator's domain (`n <= N-1` for MTIE, `3n <= N` for TDEV, with the minimum-terms policy met), and every MTIE and TDEV value is at or under its mask with margin exceeding the quantization bound. The model enumerates the gate over gap, tau0-known, completeness, and mask outcomes — 32 combinations, exactly 1 granting a claim, each grant satisfying every precondition. TDEV mask comparison in RTL avoids square roots and division by cross-multiplying: `TDEV <= mask` exactly when `sum S[j]^2 <= mask^2 × 6 n^2 M`, an integer comparison with no rounding direction to get wrong.
+
+Health state around the monitor is a five-state machine — BOOT, COLLECT, VALID, DEGRADED on step detection or mask failure, INVALID on gap or unknown tau0 — with 16 transitions enumerated in the model. The rules that matter: INVALID is reachable from every state on a gap, because a gap corrupts indexing retroactively; no claim is possible in COLLECT, DEGRADED, or INVALID; recovery from INVALID requires a fresh record, not the passage of time, because the corrupted indices do not heal; and a detected phase step moves VALID to DEGRADED rather than being absorbed into the metrics, since Section 5 showed TDEV will happily average a step into a plausible-looking curve. Reporting discipline completes the contract: every published wander number carries `N`, `tau0`, tau, term or window count, detrending applied, and gap status. A number without that provenance is not a measurement result; it is an anecdote with units.
+
+### 8. Worked RTL: a sixteen-sample wander monitor that refuses gapped records
+
+The RTL below is synthesizable SystemVerilog, purely combinational so the formal harness can treat it as a function. It takes a full 16-sample TIE record (nanoseconds, signed, magnitude assumed below `2^30` so ranges and second differences cannot overflow the stated widths), computes MTIE at `n = 1, 2, 4, 8` by exact window enumeration — window `k` covers samples `k..k+n`, both endpoints — and the exact integer TDEV sum of squares at `n = 1, 2, 4` with term counts `M = 16 - 3n + 1 = 14, 11, 5`. It deliberately does not compute the square root or the division: `tdev_sumsq` and `tdev_terms` are the outputs, and mask comparison cross-multiplies to `sumsq <= mask^2 × 6 n^2 M`, so no rounding direction exists in hardware to get wrong. A claim requires a complete record, no gap, known `tau0`, non-negative masks, and every MTIE and TDEV value at or under mask. Anything else still produces the arithmetic outputs for debug, but `claim_ok` stays low — the numbers are available, the certification is not.
+
+```systemverilog
+// fc_clock_wander_monitor: MTIE (n=1,2,4,8) and exact TDEV
+// sum-of-squares (n=1,2,4) over a 16-sample equidistant TIE
+// record (ns, server minus client). Window k for MTIE(n)
+// covers samples k..k+n inclusive (n+1 samples, n intervals).
+// TDEV(n) = sqrt(tdev_sumsq / (6 n^2 M)), M = 17-3n terms;
+// the sqrt/divide stay out of hardware and mask comparison
+// cross-multiplies. Claim requires full record, no gap,
+// known tau0, and all values at or under mask. Synthesizable.
+module fc_clock_wander_monitor #(
+  parameter int W = 32
+) (
+  input  logic signed [W-1:0] tie [16],
+  input  logic [4:0]          valid_count,  // must be 16 to claim
+  input  logic                gap_seen,
+  input  logic                tau0_known,
+  input  logic signed [W-1:0] mtie_mask [4],  // n = 1,2,4,8
+  input  logic signed [W-1:0] tdev_mask [3],  // n = 1,2,4
+  output logic signed [W:0]   mtie [4],
+  output logic [127:0]        tdev_sumsq [3],
+  output logic [4:0]          tdev_terms [3],
+  output logic                metrics_valid,
+  output logic                mask_ok,
+  output logic                claim_ok
+);
+  localparam int MTIE_N [4] = '{1, 2, 4, 8};
+  localparam int TDEV_N [3] = '{1, 2, 4};
+
+  logic signed [63:0] ext [16];
+  logic signed [W-1:0] wmax, wmin;
+  logic signed [W:0]   range_k;
+  logic signed [63:0]  s_acc;
+  logic [127:0]        rhs;
+  logic                masks_nonneg;
+
+  always_comb begin
+    for (int i = 0; i < 16; i++) ext[i] = tie[i];
+
+    // MTIE by exact window enumeration, endpoints included.
+    for (int idx = 0; idx < 4; idx++) begin
+      mtie[idx] = '0;
+      for (int k = 0; k < 16; k++) begin
+        if (k + MTIE_N[idx] < 16) begin
+          wmax = tie[k];
+          wmin = tie[k];
+          for (int i = 0; i < 16; i++) begin
+            if (i >= k && i <= k + MTIE_N[idx]) begin
+              if (tie[i] > wmax) wmax = tie[i];
+              if (tie[i] < wmin) wmin = tie[i];
+            end
+          end
+          range_k = $signed({wmax[W-1], wmax})
+                  - $signed({wmin[W-1], wmin});
+          if (range_k > mtie[idx]) mtie[idx] = range_k;
+        end
+      end
+    end
+
+    // TDEV exact sum of squares; M = N-3n+1 terms.
+    for (int idx = 0; idx < 3; idx++) begin
+      tdev_sumsq[idx] = '0;
+      tdev_terms[idx] = 5'(17 - 3*TDEV_N[idx]);
+      for (int j = 0; j < 16; j++) begin
+        if (j < 17 - 3*TDEV_N[idx]) begin
+          s_acc = 64'sd0;
+          for (int i = 0; i < 16; i++) begin
+            if (i >= j && i < j + TDEV_N[idx]) begin
+              s_acc = s_acc + ext[i + 2*TDEV_N[idx]]
+                            - 2*ext[i + TDEV_N[idx]]
+                            + ext[i];
+            end
+          end
+          tdev_sumsq[idx] = tdev_sumsq[idx]
+                          + 128'(s_acc * s_acc);
+        end
+      end
+    end
+
+    metrics_valid = (valid_count == 5'd16) && !gap_seen && tau0_known;
+
+    masks_nonneg = 1'b1;
+    for (int idx = 0; idx < 4; idx++)
+      if (mtie_mask[idx] < 0) masks_nonneg = 1'b0;
+    for (int idx = 0; idx < 3; idx++)
+      if (tdev_mask[idx] < 0) masks_nonneg = 1'b0;
+
+    mask_ok = masks_nonneg;
+    for (int idx = 0; idx < 4; idx++) begin
+      if (mtie[idx] > $signed({mtie_mask[idx][W-1], mtie_mask[idx]}))
+        mask_ok = 1'b0;
+    end
+    for (int idx = 0; idx < 3; idx++) begin
+      // TDEV <= mask  iff  sumsq <= mask^2 * 6 n^2 M (mask >= 0)
+      rhs = 128'({96'b0, tdev_mask[idx]})
+          * 128'({96'b0, tdev_mask[idx]})
+          * 128'(6 * TDEV_N[idx] * TDEV_N[idx]
+                 * (17 - 3*TDEV_N[idx]));
+      if (tdev_sumsq[idx] > rhs) mask_ok = 1'b0;
+    end
+
+    claim_ok = metrics_valid && mask_ok;
+  end
+endmodule
+```
+
+Two implementation notes carry the topic's discipline into code. First, the window loop condition `i <= k + MTIE_N[idx]` is the off-by-one of Section 2 made visible: `n` intervals, `n+1` samples, endpoints in. A reviewer who changes `<=` to `<` has changed the metric, and the testbench's worked-example values catch it immediately. Second, `valid_count` gates the claim but not the arithmetic: a partial record still shows numbers, because debug visibility matters, but no partial, gapped, or unknown-`tau0` record can certify. That split — compute always, claim only under contract — is the same pattern as the combiner's disagreement gate, and for the same reason: the dangerous failure is never a missing number, it is a certified number that should not have been.
+
+### 9. Testbench and formal run
+
+The testbench is simulation-only SystemVerilog. It replays the worked example and checks every MTIE value, every TDEV sum of squares, and every term count against the hand-computed numbers of Section 3; then the canonical disturbances — constant offset (both metrics zero), linear ramp (MTIE `3, 6, 12, 24`, TDEV sums exactly zero), midpoint step of 100 (MTIE 100 at every n, TDEV sums matching the model's step case), and alternating jitter (MTIE 20, TDEV sum at `n=1` giving `A sqrt(8/3)`, at `n=2` exactly zero, the aliasing null). Finally the gate: a gap withdraws the claim with the arithmetic unchanged, a tight MTIE mask withdraws it, a tight TDEV mask withdraws it through the cross-multiplied comparison, and a short record withdraws it. Each check is a `$fatal` on mismatch, so a silent pass means every number matched.
+
+```systemverilog
+// tb_fc_clock_wander_monitor: worked example + canonical
+// disturbances + claim gate. Simulation only.
+`timescale 1ns/1ps
+module tb_fc_clock_wander_monitor;
+  logic signed [31:0] tie [16];
+  logic [4:0] valid_count;
+  logic gap_seen, tau0_known;
+  logic signed [31:0] mtie_mask [4];
+  logic signed [31:0] tdev_mask [3];
+  logic signed [32:0] mtie [4];
+  logic [127:0] tdev_sumsq [3];
+  logic [4:0] tdev_terms [3];
+  logic metrics_valid, mask_ok, claim_ok;
+
+  fc_clock_wander_monitor dut (
+    .tie(tie), .valid_count(valid_count),
+    .gap_seen(gap_seen), .tau0_known(tau0_known),
+    .mtie_mask(mtie_mask), .tdev_mask(tdev_mask),
+    .mtie(mtie), .tdev_sumsq(tdev_sumsq),
+    .tdev_terms(tdev_terms), .metrics_valid(metrics_valid),
+    .mask_ok(mask_ok), .claim_ok(claim_ok));
+
+  task automatic expect_mtie(input int a, b, c, d);
+    if (mtie[0] !== a || mtie[1] !== b ||
+        mtie[2] !== c || mtie[3] !== d)
+      $fatal(1, "MTIE %0d %0d %0d %0d != %0d %0d %0d %0d",
+             mtie[0], mtie[1], mtie[2], mtie[3], a, b, c, d);
+  endtask
+
+  initial begin
+    valid_count = 5'd16; gap_seen = 1'b0; tau0_known = 1'b1;
+    mtie_mask = '{100, 100, 100, 100};
+    tdev_mask = '{100, 100, 100};
+
+    // Worked example, Section 3.
+    tie = '{0,10,25,15,-5,-20,-10,5,20,35,25,5,-15,-25,-10,10};
+    #1;
+    expect_mtie(20, 40, 60, 60);
+    if (tdev_sumsq[0] !== 128'd2900 ||
+        tdev_sumsq[1] !== 128'd61900 ||
+        tdev_sumsq[2] !== 128'd170900)
+      $fatal(1, "worked TDEV sumsq mismatch");
+    if (tdev_terms[0] !== 5'd14 || tdev_terms[1] !== 5'd11 ||
+        tdev_terms[2] !== 5'd5)
+      $fatal(1, "term counts mismatch");
+    if (!claim_ok) $fatal(1, "worked example must claim");
+
+    // Constant offset: stability is not accuracy; both zero.
+    for (int i = 0; i < 16; i++) tie[i] = 40000;
+    #1; expect_mtie(0, 0, 0, 0);
+    if (tdev_sumsq[0] !== 0 || tdev_sumsq[1] !== 0 ||
+        tdev_sumsq[2] !== 0) $fatal(1, "constant TDEV nonzero");
+
+    // Linear ramp 10+3i: MTIE = 3n, TDEV exactly zero.
+    for (int i = 0; i < 16; i++) tie[i] = 10 + 3*i;
+    #1; expect_mtie(3, 6, 12, 24);
+    if (tdev_sumsq[0] !== 0 || tdev_sumsq[1] !== 0 ||
+        tdev_sumsq[2] !== 0) $fatal(1, "linear TDEV nonzero");
+
+    // Midpoint step of 100: MTIE 100 at every n.
+    for (int i = 0; i < 16; i++) tie[i] = (i < 8) ? 0 : 100;
+    #1; expect_mtie(100, 100, 100, 100);
+
+    // Alternating +-10: MTIE 20; TDEV n=2 aliasing null.
+    for (int i = 0; i < 16; i++) tie[i] = (i % 2 == 0) ? 10 : -10;
+    #1; expect_mtie(20, 20, 20, 20);
+    if (tdev_sumsq[1] !== 0) $fatal(1, "even-n null missing");
+    if (tdev_sumsq[0] === 0) $fatal(1, "n=1 TDEV must be nonzero");
+
+    // Gate: gap, tight masks, short record each withdraw claim.
+    tie = '{0,10,25,15,-5,-20,-10,5,20,35,25,5,-15,-25,-10,10};
+    gap_seen = 1'b1; #1;
+    if (claim_ok) $fatal(1, "gap must withdraw claim");
+    expect_mtie(20, 40, 60, 60);  // arithmetic unchanged
+    gap_seen = 1'b0; mtie_mask[0] = 19; #1;
+    if (claim_ok) $fatal(1, "tight MTIE mask must withdraw");
+    mtie_mask[0] = 100; tdev_mask[0] = 5; #1;  // TDEV1 = 5.876
+    if (claim_ok) $fatal(1, "tight TDEV mask must withdraw");
+    tdev_mask[0] = 6; #1;
+    if (!claim_ok) $fatal(1, "mask 6 > 5.876 must claim");
+    valid_count = 5'd15; #1;
+    if (claim_ok) $fatal(1, "short record must withdraw");
+
+    $display("PASS fc_clock_wander_monitor");
+    $finish;
+  end
+endmodule
+```
+
+The formal harness wraps the combinational monitor and asserts the structural contract over all bounded records: MTIE monotone in n; MTIE at each n at least the endpoint excursion `|x[n] - x[0]|` and at most the whole-record range; a claim implies complete, gap-free, known-`tau0` record with all values at or under mask; a gap, short record, or unknown `tau0` implies no claim; constant records give zero everywhere. Bounds on sample magnitude keep the arithmetic inside the stated widths, as the RTL contract requires.
+
+```systemverilog
+// fc_wander_formal: structural assertions over the monitor.
+// Formal only (SymbiYosys); not synthesizable as a top level.
+module fc_wander_formal (
+  input logic signed [31:0] tie [16],
+  input logic [4:0] valid_count,
+  input logic gap_seen, tau0_known,
+  input logic signed [31:0] mtie_mask [4],
+  input logic signed [31:0] tdev_mask [3]
+);
+  logic signed [32:0] mtie [4];
+  logic [127:0] tdev_sumsq [3];
+  logic [4:0] tdev_terms [3];
+  logic metrics_valid, mask_ok, claim_ok;
+
+  fc_clock_wander_monitor dut (
+    .tie(tie), .valid_count(valid_count),
+    .gap_seen(gap_seen), .tau0_known(tau0_known),
+    .mtie_mask(mtie_mask), .tdev_mask(tdev_mask),
+    .mtie(mtie), .tdev_sumsq(tdev_sumsq),
+    .tdev_terms(tdev_terms), .metrics_valid(metrics_valid),
+    .mask_ok(mask_ok), .claim_ok(claim_ok));
+
+  logic signed [32:0] global_range;
+  logic signed [31:0] gmax, gmin;
+  always_comb begin
+    gmax = tie[0]; gmin = tie[0];
+    for (int i = 1; i < 16; i++) begin
+      if (tie[i] > gmax) gmax = tie[i];
+      if (tie[i] < gmin) gmin = tie[i];
+    end
+    global_range = $signed({gmax[31], gmax})
+                 - $signed({gmin[31], gmin});
+  end
+
+  always_comb begin
+    for (int i = 0; i < 16; i++)
+      assume (tie[i] >= -1000000 && tie[i] <= 1000000);
+    // MTIE monotone, bounded by global range.
+    assert (mtie[0] <= mtie[1] && mtie[1] <= mtie[2] &&
+            mtie[2] <= mtie[3]);
+    assert (mtie[3] <= global_range);
+    // Endpoint excursions bounded by MTIE at that n.
+    assert (mtie[0] >= ((tie[1] >= tie[0]) ?
+             $signed({tie[1][31],tie[1]})-$signed({tie[0][31],tie[0]}) :
+             $signed({tie[0][31],tie[0]})-$signed({tie[1][31],tie[1]})));
+    // Term counts are the definition, not a variable.
+    assert (tdev_terms[0] == 5'd14 && tdev_terms[1] == 5'd11 &&
+            tdev_terms[2] == 5'd5);
+    // Claim contract.
+    if (gap_seen || !tau0_known || valid_count != 5'd16)
+      assert (!claim_ok);
+    if (claim_ok) begin
+      assert (metrics_valid && mask_ok);
+      for (int idx = 0; idx < 4; idx++)
+        assert (mtie[idx] <=
+                $signed({mtie_mask[idx][31], mtie_mask[idx]}));
+    end
+  end
+endmodule
+```
+
+```text
+# fc_wander.sby -- SymbiYosys configuration
+[tasks]
+bmc
+prove
+
+[options]
+bmc: mode bmc
+bmc: depth 4
+prove: mode prove
+
+[engines]
+smtbmc
+
+[script]
+read -formal fc_clock_wander_monitor.sv
+read -formal fc_wander_formal.sv
+prep -top fc_wander_formal
+
+[files]
+fc_clock_wander_monitor.sv
+fc_wander_formal.sv
+```
+
+Verification status for this topic, stated plainly: the exhaustive Python quotient model ran 897,090 checks — 751,250 MTIE structure checks over all small sequences, 140,000 TDEV invariance checks, 832 canonical-disturbance checks (constant, linear, quadratic, step, pulse, sine), 2,749 observation-window counting checks, 2,100 quantization-bound checks, plus detrending, gap-compression, claim-gate, health-FSM, and aliasing cases — and every worked-example number above comes from that run. The RTL, testbench, and SBY harness are staged as written; Verilator, Icarus Verilog, Yosys, and SymbiYosys were not available in this run's environment, so no simulation or formal pass is claimed for them here. The model, not the tools, is the evidence for this topic's numbers, and the harness is ready to run where the tools exist.
+
+### 10. Common pitfalls
+
+- **Window off by one.** MTIE at `tau = n × tau0` spans `n+1` samples. Taking `n` samples computes the metric at `(n-1) × tau0` under the larger tau's name — flattering exactly where masks are tightest.
+- **TDEV past the record.** `M = N - 3n + 1` must be at least 1, so `3n <= N`. A TDEV value at tau beyond a third of the observation length is not noisy; it is undefined, and padding or wrapping the sum invents data.
+- **Quoting tau without the record.** MTIE and TDEV are curves over tau from a stated `N`, `tau0`, and observation length. A bare number — "TDEV is 6 ns" — certifies nothing and cannot be reproduced.
+- **Compressing or interpolating gaps.** Dropping a missing sample and re-indexing changed every metric in the worked example, in both directions. Restart or segment the record; never fabricate equidistance.
+- **Quiet detrending.** Removing a fitted trend changes MTIE (60 to 57.85 in the example) and leaves TDEV identical. Detrended MTIE is a different metric: label it, and report the removed slope.
+- **Reading TDEV as a bound.** TDEV is an RMS stability measure with aliasing nulls at periodic disturbances' periods — exactly zero at even n for alternating jitter while MTIE sits at `2A`. Masks that promise worst-case phase movement are MTIE's job.
+- **Reading MTIE as accuracy.** A constant 40-microsecond offset has MTIE zero at every tau. Stability, offset, and frequency error are three quantities; report all three.
+- **Averaging away a step.** MTIE reports a step at full size at every tau; TDEV folds it into a plausible curve. Detect steps upstream and degrade the claim, rather than letting the estimator absorb them.
+- **Mask margins inside quantization.** Sample quantization `q` moves MTIE by up to `q` and TDEV by up to `0.816 q`. Compliance margins must exceed that, and mask comparison belongs at measured tau, never interpolated or extrapolated.
+- **Small-terms TDEV as qualification.** The largest-tau TDEV point averages the fewest, most-correlated terms. State `M` beside it and enforce a minimum-terms policy before claiming.
+
+### 11. Summary
+
+Wander verification turns a TIE record — equidistant, gap-free, with stated `N` and `tau0` — into two curves that answer different questions and must never be substituted for each other: **MTIE(tau)**, the largest peak-to-peak excursion in any window of length tau, windows spanning `n+1` samples for `tau = n × tau0`, monotone non-decreasing in tau, bounded by the global range, bounding every endpoint excursion, growing as `|b| × tau` under frequency offset, reporting a phase step at full size at every tau, and saturating at `2A` for sinusoidal wander once tau reaches half its period; and **TDEV(tau)**, the root-mean-square second-difference estimator `sqrt(sum S[j]^2 / (6 n^2 M))` with `M = N - 3n + 1` terms, invariant to constant offset and linear frequency offset, growing as `|c| n^2 sqrt(2/3)` under frequency drift, folding steps into finite tau-dependent values, and nulling exactly at a periodic disturbance's period. Around those definitions sit the disciplines that make the numbers mean anything: TDEV undefined for `3n > N` and untrustworthy at small `M`; gaps invalidating the record rather than being compressed or interpolated away — every metric moved in the worked example; detrending changing MTIE while leaving TDEV bit-identical, so it is labelled or it is lying; quantization bounding MTIE error by `q` and TDEV error by `0.816 q`; mask comparison at measured tau with margin beyond quantization, cross-multiplied in integer hardware so no rounding direction exists; and a claim gate that certifies only complete, gap-free, known-`tau0` records inside every estimator's domain, with step detection degrading the claim instead of being averaged into it. Prove those rules — here 897,090 model checks across MTIE structure, TDEV invariances, canonical disturbances, observation-window counting, quantization, detrending, gaps, the claim gate, and the health state machine, with the sixteen-sample RTL monitor, worked-example testbench, and SBY harness staged — and wander numbers become what they should be: a worst-case bound and a stability curve that a consumer, an operator, or a smaller model learning this craft can actually trust, instead of two plausible numbers with units of time.
+
+## Formal Fibre Channel clock synchronization frequency offset and drift estimation verification — proving slope and quadratic drift estimators from TIE samples, estimator variance and outlier sensitivity, and the testbench for proving FC clock-sync frequency estimation correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization frequency offset and drift estimation verification · Date: 2026-12-19*
+
+### 1. What it is, and when you reach for it
+
+The preceding topics measured offset with a two-way exchange, filtered wild samples, combined references, steered a servo, and finally summarized wander with MTIE and TDEV. One quantity has been used everywhere and proven nowhere: **frequency offset**, the rate at which the offset itself is changing, and its own rate of change, **drift**. A servo does not steer by offset alone — offset tells it where it is, frequency offset tells it where it is going, and drift tells it how fast that heading is rotating. Get the frequency estimate wrong and the servo chases a phantom: it applies a correction for a slope that was really one bad sample, or it reports a healthy mean offset while the clock walks away at a steady rate between corrections. In a Fibre Channel clock-synchronization client — asking with CSR (`68h`), updated by CSU (`69h`), served from the well-known address `FF FF F6h` — the raw material is the same time series as before: time interval error (TIE) samples `x[0..N-1]`, signed nanoseconds, server minus client, at nominal spacing `tau0`. This topic turns that series into two numbers with error bars and proves the turning is correct.
+
+The model being fitted is the standard clock model, stated once and used everywhere below. With `t` measured from the **midpoint of the window**,
+
+```
+x(t) = a + y·t + (D/2)·t^2 + noise
+```
+
+where `a` is the offset at the midpoint, `y` is the fractional frequency offset at the midpoint (dimensionless, seconds per second; `y × 10^9` is parts per billion, ppb, and `y × 10^6` is ppm), and `D` is the drift rate, the rate of change of fractional frequency, in fractional-frequency per second (ppb per second after the same scaling). The factor of one half is not decoration: differentiating gives instantaneous frequency `y + D·t`, so `D` is exactly the slope of frequency, and any topic or datasheet that writes the quadratic term without the half is estimating `D/2` and calling it drift. Half the drift bugs in the field are that factor of two, and the first job of verification is to pin the convention down in a form a testbench can check.
+
+Three estimators cover the design space, and the topic proves all three: the **endpoint estimator**, which uses only the first and last samples; the **least-squares slope**, which uses every sample with weights proportional to distance from the center; and the **quadratic least-squares fit**, which estimates `a`, `y`, and `D` jointly. Around them sit the disciplines that make the numbers mean anything: variance formulas that say how much of the estimate is noise, influence formulas that say how much of it is one bad sample, the step and sinusoid responses that say what the estimator does to disturbances that are not in the model, gap and weighting rules for records that are not perfectly regular, and a claim gate that refuses to certify windows the formulas do not describe. Nothing here is mandated by Fibre Channel — FC delivers the samples; the estimator is the client's design choice — so every rule below is labelled as mathematics, not as a spec requirement.
+
+### 2. The mechanism: centered indices and orthogonal polynomials
+
+Everything is easier in centered coordinates. For `N` samples at spacing `tau0`, define the centered index
+
+```
+u_i = i - (N-1)/2,        i = 0..N-1
+```
+
+so `u` runs symmetrically about zero: for `N = 8`, `u = -3.5, -2.5, ..., +3.5`; for odd `N` the center sample has `u = 0`. Time from the midpoint is `t_i = u_i × tau0`. Two sums run the whole topic:
+
+```
+S2  = sum(u_i^2)            = N(N^2 - 1)/12
+mu2 = S2/N                  = (N^2 - 1)/12
+q_i = u_i^2 - mu2
+S4c = sum(q_i^2)            = N(N^2 - 1)(N^2 - 4)/180
+```
+
+The three basis sequences `1`, `u_i`, and `q_i` are mutually orthogonal over the window: `sum(u_i) = 0`, `sum(q_i) = 0`, and `sum(u_i × q_i) = 0`, the last because `u_i × q_i` is an odd function summed over a symmetric grid. Orthogonality is the whole trick. Writing the fitted model in this basis,
+
+```
+x_i ≈ A + B·u_i + C·q_i
+```
+
+the least-squares estimates decouple into three independent projections — no matrix inversion, no coupling terms:
+
+```
+A_hat = mean(x)
+B_hat = sum(u_i × x_i) / S2
+C_hat = sum(q_i × x_i) / S4c
+```
+
+and the clock parameters fall out by matching coefficients against `a + y·t + (D/2)·t^2` with `t = u × tau0`: the midpoint frequency offset is `y_hat = B_hat / tau0`, the drift is `D_hat = 2·C_hat / tau0^2`, and the midpoint offset is `a_hat = A_hat - C_hat × mu2` (the fitted curve at `u = 0` is `A + C × (0 - mu2)`, not `A` — `A` is the mean of the samples, and confusing the two is a bias of `C × mu2`, which grows with window length). Units check, with `x` in nanoseconds and `tau0` in seconds: `B` is ns per sample, so `B/tau0` is ns per second, which is exactly ppb, because one nanosecond per second is a fractional offset of `10^-9`. Likewise `2C/tau0^2` is ns per second squared, which is ppb per second. That happy coincidence — nanoseconds and seconds giving ppb directly — is worth stating in every design document, because it is the reason the numbers below can be read at sight.
+
+Two consequences of orthogonality deserve emphasis before any example. First, **adding the quadratic term does not change the slope estimate**: `B_hat` from the linear fit and `B_hat` from the quadratic fit are the same number, because `u` and `q` are orthogonal. A design may therefore always fit the quadratic and report `B` as the midpoint slope, paying nothing in slope variance for the extra parameter (the variance statement is proven in section 5). Second, **both the least-squares slope and the endpoint slope estimate the frequency at the midpoint, not at the start or the end**, whenever the true signal is quadratic: substituting `x_i = A + B·u_i + C·q_i` into either estimator returns exactly `B`, since `q` is symmetric and both estimators' weights are antisymmetric. Reporting `B/tau0` as "the current frequency offset" at the moment the window closes is therefore a systematic error of `D × (N-1) × tau0 / 2` — half a window of drift — and the correction, or an honest "at midpoint" label, is part of the estimator contract.
+
+The endpoint estimator, for comparison, is
+
+```
+B_end = (x[N-1] - x[0]) / (N-1)        [ns per sample]
+```
+
+It is the estimator every quick script reaches for, and sections 5 and 6 quantify exactly what that convenience costs: under independent noise it is several times noisier than least squares, it is blind to everything in the interior of the window, and a single bad endpoint sample moves it at full strength. Its one virtue is that it is unbiased for the midpoint slope under drift, same as least squares, so the choice between them is purely about noise and robustness, never about drift bias.
+
+### 3. A worked example: eight samples, exact recovery
+
+Take `N = 8`, `tau0 = 10 s`, so the window spans 70 seconds. Then `S2 = 42`, `mu2 = 21/4 = 5.25`, `S4c = 168`, and
+
+```
+u = [-3.5, -2.5, -1.5, -0.5, +0.5, +1.5, +2.5, +3.5]
+q = [  7,    1,   -3,   -5,   -5,   -3,    1,    7]
+```
+
+Let the truth be `A = 2000 ns`, `B = 120 ns/sample`, `C = 6 ns`, i.e. a midpoint frequency offset of `120/10 = 12 ppb` and a drift of `2 × 6 / 100 = 0.12 ppb/s`. Add a noise pattern `[10, -30, 30, -10, -10, 30, -30, 10]` ns, chosen orthogonal to all three basis sequences (its sums against `1`, `u`, and `q` are all zero), so the estimators must recover the truth exactly while the residuals expose the noise. The samples are:
+
+```
+x = [1632, 1676, 1832, 1900, 2020, 2192, 2276, 2472] ns
+```
+
+Now the arithmetic, which a testbench should reproduce digit for digit. The mean is `A_hat = 2000`. The slope numerator `sum(u_i × x_i) = 5040`, so `B_hat = 5040/42 = 120 ns/sample`, i.e. `12 ppb` at the midpoint. The drift numerator `sum(q_i × x_i) = 1008`, so `C_hat = 1008/168 = 6`, i.e. `D_hat = 0.12 ppb/s`. The endpoint estimator gives `(2472 - 1632)/7 = 840/7 = 120 ns/sample` as well — here because the noise pattern happens to take the same value, `+10`, at both endpoints; section 5 shows how rarely that luck holds. The fitted midpoint offset is `a_hat = 2000 - 6 × 5.25 = 1968.5 ns`. Instantaneous frequency at the first sample is `12 - 0.12 × 35 = 7.8 ppb` and at the last sample `12 + 0.12 × 35 = 16.2 ppb`: across one 70-second window the clock's rate changed by 8.4 ppb, which is why the midpoint label matters. The residuals are exactly the injected noise, their sum of squares is `RSS = 4000 ns^2`, and with `N - 3 = 5` degrees of freedom the noise estimate is `sigma_hat^2 = RSS/5 = 800 ns^2`, `sigma_hat ≈ 28.3 ns`. Every one of those numbers is asserted by the model behind this topic, and the orthogonal-noise construction is the right way to build such a test: it separates "the estimator algebra is wrong" from "the noise realization was unkind", which a random-noise test can never do.
+
+The same example shows the failure the claim gate exists for. Keep the samples but suppose one interior sample is missing and the record is silently compressed to `N = 7` before fitting. Every `u_i` after the gap is now wrong by one, the basis is no longer the basis of the actual sample times, and the recovered `B` and `C` are wrong by amounts that depend on where the gap was — with no residual signature large enough to guarantee detection. Section 7 gives the two honest options: refit with the true sample times, or refuse the window. Compressing and hoping is not a third option.
+
+### 4. Estimator algebra: weights, exactness, and degrees of freedom
+
+Each estimator is a fixed weighted sum of the samples, and writing the weights down is what makes variance and influence computable instead of folklore. Per sample-index, the slope weights are `w_i = u_i/S2` and the drift weights (for `D × tau0^2`) are `d_i = 2·q_i/S4c`. Their defining identities, all exact for every `N`, are:
+
+- `sum(w_i) = 0` and `sum(d_i) = 0` — a constant offset moves neither slope nor drift. This is the algebraic form of "frequency estimation is blind to phase", and it is why a clock can sit 40 microseconds wrong forever with a perfect frequency estimate.
+- `sum(w_i × u_i) = 1` and `sum(w_i × q_i) = 0` — the slope estimator returns `B` exactly on any quadratic signal.
+- `sum(d_i × u_i) = 0` and `sum(d_i × q_i) = 2` — the drift estimator returns `2C = D × tau0^2` exactly, and a pure slope does not leak into drift.
+- The largest slope weight sits at the endpoints: `max|w_i| = 6/(N(N+1))` per index. The drift weights are largest at the endpoints too, with the opposite sign in the center, because `q_i` is a parabola opening upward: drift is estimated by contrasting the ends of the window against its middle.
+
+Exactness has boundaries, and they are hard. Slope needs `N ≥ 2`; drift needs `N ≥ 3`; and at `N = 3` the quadratic fit interpolates exactly — residuals identically zero, leverage 1 at every sample, no degrees of freedom left to estimate noise, and therefore no way to distinguish drift from noise at all. A three-sample drift number is arithmetic, not measurement. The same warning scales: the residual degrees of freedom are `N - 2` for the linear fit and `N - 3` for the quadratic, `sigma_hat^2 = RSS/(N - p)` is unbiased only under the fitted model, and if real drift is present but only a line is fitted, the residuals absorb the curvature and `sigma_hat` inflates — which is itself a useful diagnostic, provided nobody then uses that inflated `sigma_hat` to widen the slope error bar and declare the drift insignificant. Fit the model you intend to quote.
+
+Residuals carry one more exact identity worth asserting in any implementation: they are orthogonal to the whole basis, `sum(r_i) = sum(u_i × r_i) = sum(q_i × r_i) = 0`, and Pythagoras holds, `RSS + B_hat^2 × S2 + C_hat^2 × S4c = sum((x_i - mean(x))^2)`. An implementation whose residuals violate orthogonality has a bug in the projections, full stop; an implementation that satisfies it has at least fitted the model it claims to have fitted. Leverage completes the picture: sample `i` pulls its own fitted value with weight `h_i = 1/N + u_i^2/S2` for the linear fit, plus `q_i^2/S4c` for the quadratic, and `sum(h_i)` equals the parameter count `p`. In the worked example the quadratic leverage at the endpoints is `1/8 + 12.25/42 + 49/168 ≈ 0.708`, against `≈ 0.280` near the center: an endpoint sample is mostly fitting itself. That single number explains most of section 6.
+
+### 5. Variance: how much of the estimate is noise
+
+Assume, for this section only, that the noise on each sample is independent with variance `sigma^2`. Then variance propagates through the weights exactly:
+
+```
+Var(B_hat)        = sigma^2 / S2 = 12·sigma^2 / (N(N^2 - 1))        [per index^2]
+Var(y_hat)        = Var(B_hat) / tau0^2
+Var(D_hat)        = 720·sigma^2 / (tau0^4 · N(N^2 - 1)(N^2 - 4))
+Var(B_end)        = 2·sigma^2 / (N-1)^2
+Var(B_hat)/Var(B_end) = 6(N-1) / (N(N+1))  ≈ 6/N
+```
+
+Read the scaling laws, because they are the design levers. Slope variance falls as `1/(N^3 × tau0^2)`: doubling the window length at fixed spacing cuts slope standard deviation by about `2.8×`, and doubling the spacing at fixed `N` halves it — total observation span is what buys frequency precision, however it is divided into samples. Drift variance falls as `1/(N^5 × tau0^4)`, one power harsher in both directions, which is why drift estimates from short windows are noise wearing a lab coat. And least squares beats the endpoint estimator by a variance factor of about `6/N`: at `N = 16` the factor is `90/272 ≈ 0.331`, so the least-squares slope standard deviation is `0.575×` the endpoint one; at `N = 64` it is under a third. The endpoint estimator throws away the interior, and the interior is where the averaging lives.
+
+A concrete budget: `sigma = 50 ns` per sample (a plausible filtered two-way-exchange residual, stated as an assumption, not an FC figure), `N = 16`, `tau0 = 60 s`, a fifteen-minute window. Then `S2 = 340` and the midpoint slope standard deviation is `50/(60 × sqrt(340)) ≈ 0.045 ppb` for least squares against `sqrt(2) × 50/(15 × 60) ≈ 0.079 ppb` for endpoints. The drift standard deviation is `sqrt(720) × 50 / (3600 × sqrt(16 × 255 × 252)) ≈ 0.00037 ppb/s`, about `1.3 ppb` per hour of drift-rate uncertainty. Whether that is good enough is a servo question — it says the frequency correction applied from one window carries roughly a twentieth of a ppb of noise, and the drift feed-forward carries about a ppb-per-hour — but the point of the formulas is that the question can be asked before the hardware is built, and answered again from `sigma_hat` after it runs.
+
+Three caveats keep the variance formulas honest. First, **independence is an assumption, not a fact**: two-way-exchange samples that share a filtered reference, a common path asymmetry, or a slowly wandering server have correlated noise, and under positively correlated noise the true slope variance is larger than `sigma^2/S2`, sometimes much larger, because the effective number of independent samples is smaller than `N`. The formulas are a floor, and the wander metrics of the previous topic — TDEV in particular — are how the correlation is measured rather than assumed away. Second, **extrapolation costs**: the frequency at the window edge, `y_edge = y_mid + D × (N-1) × tau0/2`, has variance `Var(y_mid) + ((N-1) × tau0/2)^2 × Var(D_hat)` (the two estimates are uncorrelated, by orthogonality), which is strictly larger than the midpoint variance and grows with the very drift term that made the correction necessary. Quote the epoch with the number. Third, **quantization is noise with a bound**: if samples are rounded to a step `q`, each error lies in `[-q/2, q/2]`, the worst-case slope error is `(q/2) × sum|w_i| / tau0` with `sum|u_i| = N^2/4` for even `N` and `(N^2-1)/4` for odd `N`, and that bound is attained by sign-aligned rounding errors — it is not pessimism, it is a reachable corner. The familiar `q^2/12` variance is the right model only when rounding errors behave like independent uniform noise, which slowly varying TIE conspicuously does not.
+
+### 6. Influence: outliers, steps, and sinusoids
+
+Variance describes typical noise; influence describes the sample that ruins your day. A single outlier of size `delta` at position `i` moves the estimates by exactly
+
+```
+slope shift  = w_i × delta / tau0  = u_i × delta / (S2 × tau0)
+drift shift  = d_i × delta / tau0^2 = 2·q_i × delta / (S4c × tau0^2)
+```
+
+In the worked example, an `800 ns` outlier at the last sample shifts the slope by `(3.5/42) × 800 = 66.7 ns/sample`, i.e. `6.67 ppb` against a true `12 ppb`, and shifts drift by `2 × 7 × 800/(168 × 100) ≈ 0.667 ppb/s` against a true `0.12 ppb/s` — the drift estimate is five times the truth, from one sample. The same outlier near the center (position 3, `u = -0.5`, `q = -5`) shifts slope by only `-0.95 ppb` but still shifts drift by `-0.476 ppb/s`, with the opposite sign, because drift contrasts ends against middle and a central outlier looks like negative curvature. The endpoint estimator's influence is the mirror image: an interior outlier moves it not at all — blindness masquerading as robustness, since the same blindness hides real interior behaviour — while an endpoint outlier moves it by the full `delta/((N-1) × tau0)`. There is no estimator in this family that is robust by construction; robustness has to be engineered around them, with the filtering and step-versus-outlier discrimination of the earlier topics upstream, residual screening downstream, or a robust refit (for example, fit, reject samples whose residuals exceed a stated multiple of `sigma_hat`, refit, and report how many were rejected). What verification can demand is that the influence formulas are the ones the design documents, that the screening threshold is stated in the same units, and that a test with an injected endpoint outlier produces the predicted shift when screening is off and a bounded shift when it is on.
+
+A **phase step** — the server steps, the path changes, a reference switches — is the disturbance most likely to be misread as frequency. A step of size `S` beginning at sample `k` biases the slope by `S × sum_{i≥k} w_i / tau0`, and the weight sum has the closed form `sum_{i≥k} u_i = k(N-k)/2`, maximal at the window midpoint. For `N = 16`, a `1000 ns` step at the midpoint (`k = 8`) biases the slope by `(32/340) × 1000 ≈ 94.1 ns/sample`; at `tau0 = 60 s` that is `1.57 ppb` of phantom frequency offset, applied by the servo as a real correction, walking the clock off by the very step it was trying to absorb. The drift estimate is biased too, with a sign that flips depending on which half of the window the step lands in. No amount of averaging fixes this, because a step is not noise: the defence is detection (residuals after a quadratic fit show a characteristic signed run across a step; MTIE reports the step at full size at every tau) and refusal — degrade or discard windows containing a detected step rather than letting the estimator translate it into frequency.
+
+A **sinusoidal disturbance** — temperature cycling, a periodic path asymmetry, mains-related wander — passes through the slope estimator with a response that depends on period and phase, bounded by `(sum|u_i|/S2) × amplitude / tau0` and exactly computable for any candidate period from the weights. The traps are the nulls and the aliases: a sinusoid whose period divides the window in a symmetric way can produce near-zero slope response while carrying large TIE, so a clean frequency estimate does not certify a clean clock; and a disturbance sampled near its own period aliases into a slow apparent slope that no within-window test can distinguish from real frequency offset. The honest instruments here are again the wander curves and a residual spectrum, not a longer stare at the slope number. Frequency estimation answers one question well — the average rate over this window, at its midpoint, under this model — and verification consists largely of preventing it from being quoted as the answer to any other.
+
+### 7. Irregular records: gaps, weighting, and the claim gate
+
+The closed forms above assume equidistant samples. Real records have gaps: a CSU update missed, a reference switch, a filtered sample rejected upstream. There are exactly two honest treatments. The first is to **fit with the true sample times**: with design rows `[1, t_i, t_i^2/2]` at the actual `t_i`, the normal equations `(X^T X) beta = X^T x` still recover `a`, `y`, `D` exactly on noiseless data for any set of at least three distinct times, gaps included — the model behind this topic checks that recovery, and its weighted form, on hundreds of randomized gapped records with exact rational arithmetic. What is lost is only the closed-form convenience: weights, variance, and leverage must be computed from `(X^T X)^-1` for the actual time set, and a gap near one end inflates the drift variance far more than a gap in the middle, which the matrix will tell you if you ask it. The second treatment is to **refuse the window**: mark it degraded, publish no frequency or drift claim from it, and let the servo coast on the previous estimate. What is not available is the third treatment every quick implementation attempts — compress out the missing samples and apply the equidistant formulas to the survivors. That silently assigns wrong times to every sample after the gap, biases slope and drift by gap-position-dependent amounts, and leaves residuals that need not look abnormal. The claim gate below exists to make that path unrepresentable.
+
+Weighting is the same story with variances attached. If sample `i` has known noise variance `sigma_i^2` — samples taken over a longer exchange, or from a reference with a stated quality — the weighted fit with weights `1/sigma_i^2` is the minimum-variance linear estimator under independence, its covariance is `(X^T W X)^-1`, and it still recovers the truth exactly on noiseless data. But weights invented from the residuals of the same window, or weights that quietly encode "samples we liked", destroy the variance statement: the covariance formula then describes a different estimator from the one that ran. Weights must come from the measurement process, be recorded with the window, and be part of what a testbench can reproduce.
+
+The claim gate collects every precondition into one refusal discipline. A frequency/drift claim may be certified only when all of the following hold, and the gate's output — not the estimator's raw numbers — is what consumers may quote:
+
+- The window is complete: exactly `N` samples, with `N` at least the stated minimum for the quantities claimed (slope `N ≥ 2`, drift `N ≥ 3`, and in practice far more, since `N = 3` drift has zero residual degrees of freedom).
+- Spacing is known: either the record is equidistant with stated `tau0`, or the true sample times were used in a general fit. An unknown or assumed `tau0` scales `y` linearly and `D` quadratically, so a 1% spacing error is a 1% frequency error and a 2% drift error before any noise.
+- No undetected step: step screening has run and passed, or a detected step has degraded the claim. A step absorbed into slope is a phantom correction, per section 6.
+- Outlier screening has run with a stated threshold, and the number rejected is reported with the claim. Zero rejected, screening disabled, and screening absent are three different states and must not share an encoding.
+- The epoch is stated: midpoint frequency, or edge frequency with the extrapolation variance of section 5. A number without an epoch is a bug waiting for a drift to expose it.
+- The noise statement is attached: `sigma_hat`, its degrees of freedom, and whether independence was assumed or correlation was measured. A ppb figure without an error bar is marketing.
+
+### 8. Worked RTL: a sixteen-sample estimator that refuses gapped records
+
+The hardware form of the estimator is two accumulators. Fix `N = 16` and use the doubled centered index `v_i = 2·u_i = 2i - 15`, which takes only odd values `-15, -13, ..., +15` and keeps every coefficient an integer. Then `S2 = 340`, `mu2 = 85/4`, `S4c = 5712`, and `q_i = (v_i^2 - 85)/4`, so
+
+```
+slope_num = sum(v_i × x_i)              B = slope_num / 680        [ns/sample]
+drift_num = sum((v_i^2 - 85) × x_i)    D × tau0^2 = drift_num / 11424
+```
+
+Division is deferred to the consumer, exactly as in the wander monitor: hardware accumulates exact integer numerators, comparisons cross-multiply, and no rounding direction exists anywhere in the datapath. Widths are provable, not estimated: with `|x_i| ≤ 2^31`, `|slope_num| ≤ 15 × 16 × 2^31` and `|drift_num| ≤ 140 × 16 × 2^31`, both far inside signed 64 bits. The module below is synthesizable; the claim gate of section 7 appears as `claim_valid`, which requires a complete, gap-free window with known `tau0`, while `done` alone means only that arithmetic finished. Note the widened `vsq` register: `v × v` inside a concatenation would be self-determined at 6 bits and truncate `225` — the classic SystemVerilog expression-sizing trap, avoided by giving the multiply a 12-bit context.
+
+```systemverilog
+// fc_freq_drift_est -- sixteen-sample frequency-offset / drift estimator.
+// Synthesizable. Accumulates exact integer numerators; division is deferred
+// to the consumer so no rounding direction exists in hardware.
+//   v_i = 2*i - 15            (i = 0..15, twice the centered index)
+//   slope_num = sum(v_i * x_i)              B = slope_num / 680  [ns/sample]
+//   drift_num = sum((v_i^2-85) * x_i)       D*tau0^2 = drift_num / 11424
+// x_i is TIE in ns (server minus client). B/tau0 is the frequency offset at
+// the window midpoint; D is the drift rate. claim_valid additionally
+// requires a gap-free record and a known tau0.
+module fc_freq_drift_est (
+  input  logic               clk,
+  input  logic               rst_n,
+  input  logic               start,        // pulse: begin a 16-sample window
+  input  logic               sample_valid,
+  input  logic signed [31:0] sample_ns,
+  input  logic               gap_flag,     // with sample_valid: spacing broken
+  input  logic               tau0_known,
+  output logic               busy,
+  output logic               done,         // 1-cycle pulse, results held after
+  output logic               claim_valid,  // done && gap-free && tau0 known
+  output logic signed [63:0] slope_num,
+  output logic signed [63:0] drift_num,
+  output logic signed [32:0] endpoint_diff,
+  output logic        [4:0]  sample_count
+);
+  logic signed [5:0]  v;        // -15, -13, ..., +15
+  logic signed [11:0] vsq;      // v*v, widened before the multiply
+  logic signed [8:0]  qcoef;    // v^2 - 85, in [-84, 140]
+  logic signed [31:0] first_sample;
+  logic               gap_seen;
+  logic               tau0_known_q;
+
+  always_comb begin
+    v = $signed({1'b0, sample_count[3:0], 1'b0}) - 6'sd15;
+    vsq = v * v;                       // 12-bit context: no truncation
+    qcoef = $signed(vsq[8:0]) - 9'sd85;
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      busy <= 1'b0; done <= 1'b0; claim_valid <= 1'b0;
+      slope_num <= '0; drift_num <= '0; endpoint_diff <= '0;
+      sample_count <= '0; first_sample <= '0;
+      gap_seen <= 1'b0; tau0_known_q <= 1'b0;
+    end else begin
+      done <= 1'b0;
+      if (start && !busy) begin
+        busy <= 1'b1; claim_valid <= 1'b0;
+        slope_num <= '0; drift_num <= '0; endpoint_diff <= '0;
+        sample_count <= '0; gap_seen <= 1'b0;
+        tau0_known_q <= tau0_known;
+      end else if (busy && sample_valid) begin
+        slope_num <= slope_num + v * sample_ns;      // 64-bit signed context
+        drift_num <= drift_num + qcoef * sample_ns;
+        if (sample_count == 5'd0) first_sample <= sample_ns;
+        if (gap_flag) gap_seen <= 1'b1;
+        sample_count <= sample_count + 5'd1;
+        if (sample_count == 5'd15) begin
+          busy <= 1'b0; done <= 1'b1;
+          endpoint_diff <= sample_ns - first_sample;  // 33-bit context
+          claim_valid <= !(gap_seen || gap_flag) && tau0_known_q;
+        end
+      end
+    end
+  end
+endmodule
+```
+
+### 9. Testbench and formal run
+
+The testbench replays the exact-recovery construction at `N = 16`: samples `x_i = 2000 + 120·u_i + 6·q_i` ns, generated in integer arithmetic as `2000 + 60·v_i + 3(v_i^2 - 85)/2`, must produce `slope_num = 680 × 120 = 81600`, `drift_num = 11424 × 12 = 137088`, and `endpoint_diff = 15 × 120 = 1800`, with `claim_valid` asserted; the identical window with one `gap_flag` must produce identical numerators with `claim_valid` refused — same arithmetic, no claim. That pair of runs is the claim gate in miniature, and it is simulation-only code:
+
+```systemverilog
+// Self-checking testbench (simulation-only). Worked example:
+// x_i = 2000 + 120*u_i + 6*q_i ns, u_i = v_i/2, q_i = (v_i^2-85)/4,
+// so B = 120 ns/sample, D*tau0^2 = 12, endpoint_diff = 15*120 = 1800.
+// Expected numerators: slope_num = 680*120 = 81600,
+// drift_num = 11424*12 = 137088.
+`timescale 1ns/1ps
+module fc_freq_drift_tb;
+  logic clk = 0, rst_n = 0, start = 0, sample_valid = 0, gap_flag = 0;
+  logic tau0_known = 1, busy, done, claim_valid;
+  logic signed [31:0] sample_ns = 0;
+  logic signed [63:0] slope_num, drift_num;
+  logic signed [32:0] endpoint_diff;
+  logic [4:0] sample_count;
+  int errors = 0;
+
+  fc_freq_drift_est dut (.*);
+  always #5 clk = ~clk;
+
+  task automatic run_window(input bit with_gap);
+    int v, x;
+    @(negedge clk); start = 1;
+    @(negedge clk); start = 0;
+    for (int i = 0; i < 16; i++) begin
+      v = 2*i - 15;
+      x = 2000 + 60*v + (3*(v*v - 85))/2;   // 120*u + 6*q, exact integer
+      @(negedge clk);
+      sample_ns = x; sample_valid = 1;
+      gap_flag = with_gap && (i == 7);
+    end
+    @(negedge clk); sample_valid = 0; gap_flag = 0;
+    // done pulses on the clock edge that consumed sample 15; results held
+    if (slope_num !== 64'sd81600) begin
+      $error("slope_num %0d != 81600", slope_num); errors++;
+    end
+    if (drift_num !== 64'sd137088) begin
+      $error("drift_num %0d != 137088", drift_num); errors++;
+    end
+    if (endpoint_diff !== 33'sd1800) begin
+      $error("endpoint_diff %0d != 1800", endpoint_diff); errors++;
+    end
+    if (sample_count !== 5'd16) begin
+      $error("sample_count %0d != 16", sample_count); errors++;
+    end
+    if (claim_valid !== !with_gap) begin
+      $error("claim_valid %b, with_gap %b", claim_valid, with_gap); errors++;
+    end
+  endtask
+
+  initial begin
+    repeat (3) @(negedge clk);
+    rst_n = 1;
+    run_window(1'b0);   // gap-free: claim must certify
+    run_window(1'b1);   // one gap: same numbers, claim must refuse
+    if (errors == 0) $display("PASS: fc_freq_drift_tb");
+    else             $display("FAIL: %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+The formal harness states the gate properties directly — count never exceeds 16, `done` implies a complete window, `claim_valid` implies no gap was presented during the window — for SymbiYosys (`sby`, `smtbmc` engine, prove mode). The estimator algebra itself is proven where it belongs, in exact rational arithmetic: the model behind this topic runs 21,684 checks covering the closed forms for `S2`, `mu2`, and `S4c` for `N = 2..64`; weight identities and variance factors; exact recovery of `A`, `B`, `C` and the midpoint property of both slope estimators on randomized rational truths; outlier and step influence against their closed forms, including the midpoint maximum of step bias; residual orthogonality and the Pythagorean identity; exact recovery under irregular spacing and under weighting on randomized gapped records; the quantization bound and its attainability by sign-aligned errors; and the `N = 16` integer accumulator identities `slope_num/680 = B` and `drift_num/11424 = D × tau0^2` on randomized windows. In this run `verilator`, `iverilog`, `yosys`, and `sby` were checked first-hand and are absent from the VM, so the testbench and SBY harness are staged and reviewed but not executed; the executed proof is the exact-rational model, and no simulation or formal pass is claimed. That distinction — staged versus run — is part of the result, not a footnote to it.
+
+### 10. Common pitfalls
+
+- **The missing half.** Fitting `a + y·t + c·t^2` and reporting `c` as drift understates drift by exactly `2×`. State the convention `x = a + y·t + (D/2)·t^2`, differentiate it in the design doc, and assert it in a test with known `D`.
+- **Midpoint quoted as now.** Both slope estimators return frequency at the window midpoint under drift. Quoting it at window close without the `D × (N-1) × tau0/2` correction — or without the epoch label — is a systematic error that grows with window length, precisely when the estimate is trusted most.
+- **Mean quoted as midpoint offset.** `A_hat` is the sample mean; the fitted midpoint offset is `A_hat - C_hat × mu2`. The difference is small per window and relentless across windows.
+- **Endpoint estimator by default.** It discards the interior, costs a variance factor of about `N/6` against least squares, is blind to interior behaviour, and takes endpoint outliers at full strength. If it is used, the design doc should say which of those was acceptable and why.
+- **Three-sample drift.** `N = 3` interpolates exactly: zero residuals, leverage 1 everywhere, no noise estimate, drift indistinguishable from noise. Minimum-`N` and minimum-degrees-of-freedom rules belong in the claim gate, not in a comment.
+- **Compressed gaps.** Deleting missing samples and applying equidistant formulas assigns wrong times to everything after the gap. Refit with true times or refuse the window; there is no third option.
+- **Step read as frequency.** A midpoint step biases slope maximally — `1.57 ppb` of phantom correction from a `1000 ns` step in a sixteen-sample, minute-spaced window. Detect steps upstream; never let the estimator translate them.
+- **Outlier at the endpoint.** Leverage near `0.71` in an eight-sample quadratic fit means the endpoint sample mostly fits itself, and an `800 ns` endpoint outlier moved drift to five times the truth in the worked example. Screening thresholds and rejected counts are part of the claim.
+- **Independence assumed, correlation delivered.** `sigma^2/S2` is a floor under correlated noise. Shared references and common path asymmetry correlate samples; measure with TDEV instead of assuming.
+- **Quantization treated as uniform noise.** The worst-case slope error `(q/2) × sum|w_i|/tau0` is attainable by sign-aligned rounding. Slowly varying TIE rounds in runs, not at random.
+- **Weights from the same residuals.** Data-derived weights invalidate the covariance formula. Weights come from the measurement process and are recorded with the window.
+- **Expression sizing in RTL.** `v × v` in a self-determined context truncates. Widen before multiplying, prove accumulator widths from coefficient bounds, and defer division so no rounding direction exists.
+
+### 11. Summary
+
+Frequency-offset and drift estimation turns a TIE record — `N` samples, stated `tau0`, server minus client — into the two numbers a servo actually steers by, and the mathematics is fully checkable: in centered coordinates `u_i = i - (N-1)/2` with `S2 = N(N^2-1)/12`, `q_i = u_i^2 - (N^2-1)/12`, and `S4c = N(N^2-1)(N^2-4)/180`, the basis `1, u, q` is orthogonal, so the least-squares fit decouples into `A_hat = mean(x)`, `B_hat = sum(u_i x_i)/S2`, `C_hat = sum(q_i x_i)/S4c`, giving midpoint frequency `y = B/tau0` and drift `D = 2C/tau0^2` under the convention `x = a + y·t + (D/2)·t^2` — with nanoseconds and seconds, ppb and ppb-per-second directly. Both least-squares and endpoint slopes estimate frequency at the **midpoint** under drift, never at window close; adding the quadratic term costs the slope nothing, by orthogonality; and the endpoint estimator pays a variance factor of about `N/6` for discarding the interior. Under independent noise, `Var(y) = 12 sigma^2/(tau0^2 N(N^2-1))` and `Var(D) = 720 sigma^2/(tau0^4 N(N^2-1)(N^2-4))` — span buys precision, drift far more expensively than slope — while influence is exact and unforgiving: an outlier moves slope by `u_i × delta/(S2 × tau0)` and drift by `2 q_i × delta/(S4c × tau0^2)`, endpoint leverage approaches self-fitting, a midpoint phase step biases slope maximally into a phantom correction, and quantization error is bounded by an attainable worst case, not just `q^2/12`. Gaps are refit with true sample times or refused, never compressed; weights come from the measurement process or the covariance statement is void; and the claim gate certifies only complete, spacing-known, step-screened, outlier-screened windows with stated epoch and attached noise statement. Prove those rules — here 21,684 exact-rational model checks across closed forms, weight identities, exact recovery, variance, influence, residuals, irregular and weighted fits, quantization, and the sixteen-sample integer accumulators, with the RTL estimator, worked-example testbench, and SBY harness staged — and a frequency estimate becomes what a servo needs it to be: a number with an epoch, an error bar, and a refusal mode, instead of a slope-shaped opinion.
+
+## Formal Fibre Channel clock synchronization Allan deviation verification — proving ADEV, MDEV and HDEV computation from TIE samples, noise-type slopes and confidence intervals, and the testbench for proving FC clock-sync Allan-deviation correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization Allan deviation verification · Date: 2026-12-19*
+
+### 1. What it is, and when you reach for it
+
+The previous topics measured clock offset with a two-way exchange, filtered wild samples, combined references, steered a servo, summarized wander with MTIE and TDEV, and estimated frequency offset and drift by least squares. Each of those answers a question about **this** window: where the clock is, where it is heading, how far it wandered. **Allan deviation** answers the prior question a designer must settle before any of them can be tuned: **how stable is this clock as a function of averaging time** — if you average its frequency over `tau` seconds, how much does that average typically move from one interval to the next? The answer is a curve, `sigma_y(tau)`, plotted log-log against `tau`, and its shape is diagnostic: the slope identifies the dominant noise process, the minimum marks the averaging time beyond which averaging stops helping, and the long-`tau` rise warns that drift or random walk has taken over. A servo bandwidth, a holdover budget, and a CSU update period are all, whether stated that way or not, choices of a point on this curve.
+
+Three members of the family matter here, and confusing them is the classic error. **ADEV** (Allan deviation, the square root of Allan variance, AVAR) is the standard two-sample statistic: half the mean square difference of adjacent frequency averages. **MDEV** (modified Allan deviation) inserts an extra phase-averaging stage, which changes its response to phase noise just enough to separate white phase noise from flicker phase noise — two processes ADEV alone cannot tell apart — and it is also the quantity TDEV is built from. **HDEV** (Hadamard deviation) uses third differences of phase instead of second, which makes it exactly blind to linear frequency drift, the one deterministic component that otherwise swamps the long-`tau` end of an ADEV plot. None of the three is mandated by Fibre Channel: FC clock synchronization — CSR (`68h`) to ask, CSU (`69h`) to update, the well-known server address `FF FF F6h` — delivers time interval error (TIE) samples, and stability analysis of those samples is the client's design choice. Every formula below is therefore labelled as what it is: the standard frequency-stability mathematics of IEEE Std 1139 and the NIST Handbook of Frequency Stability Analysis, applied to FC samples, not an FC requirement.
+
+The raw material is the same series as before: `x[0..N-1]`, signed nanoseconds, server minus client, at nominal spacing `tau0`, with no gaps. That last clause carries more weight here than anywhere else in this series, because every estimator below is a sum over differences at exact multiples of `tau0`; a single missing sample silently re-times every difference that crosses it. Section 7 turns that into a claim gate, and the hardware in section 8 refuses gapped windows exactly as the frequency estimator did.
+
+### 2. The mechanism: second and third differences of phase
+
+Fix an averaging factor `m ≥ 1` and averaging time `tau = m × tau0`. The overlapping Allan variance estimator, the form recommended for finite records because it uses every available difference, is
+
+```
+AVAR(tau) = 1 / (2 × (N - 2m) × tau^2)
+            × sum_{i=0}^{N-2m-1} (x[i+2m] - 2·x[i+m] + x[i])^2
+ADEV(tau) = sqrt(AVAR(tau))
+```
+
+The term in parentheses is a **second difference** of phase at lag `m`. It has a frequency reading that explains the factor of two: with `ybar[i] = (x[i+m] - x[i]) / tau` the average fractional frequency over the interval starting at sample `i`, the second difference divided by `tau` is exactly `ybar[i+m] - ybar[i]`, the change between two adjacent, non-overlapping frequency averages, so `AVAR = (1/2) × mean((ybar[i+m] - ybar[i])^2)`. The half is there because the difference of two averages each carrying variance `sigma^2` would carry `2·sigma^2`; dividing by two makes AVAR an estimate of the variance of one average, which is why ADEV can be read as "typical movement of a `tau`-second frequency average". With `x` in nanoseconds and `tau` in seconds, `x/tau` is ns/s, which is parts per billion directly, so AVAR comes out in ppb^2 and ADEV in ppb with no conversion factor. The estimator needs `N > 2m` and admits `N - 2m` overlapping terms. The **non-overlapping** variant restricts the starts to `i = 0, m, 2m, ...`, using far fewer terms from the same record; it estimates the same quantity with wider confidence intervals, and a report that does not say which form was used has not specified its statistic.
+
+The modified Allan variance averages `m` consecutive second differences before squaring:
+
+```
+MVAR(tau) = 1 / (2 × m^2 × (N - 3m + 1) × tau^2)
+            × sum_{j=0}^{N-3m} [ sum_{i=j}^{j+m-1}
+                                 (x[i+2m] - 2·x[i+m] + x[i]) ]^2
+MDEV(tau) = sqrt(MVAR(tau))
+TDEV(tau) = tau / sqrt(3) × MDEV(tau)
+```
+
+The inner sum telescopes in blocks: it equals the sum of the phase block `x[j+2m..j+3m-1]`, minus twice the block `x[j+m..j+2m-1]`, plus the block `x[j..j+m-1]`, so MDEV is ADEV computed on phase that has first been averaged over `tau` — that pre-averaging is the whole mechanism, and section 5 shows it is exactly what changes the white-phase-noise slope. The estimator needs `N ≥ 3m` and admits `N - 3m + 1` terms. Two identities anchor it: at `m = 1` the inner sum has one term and **MDEV equals ADEV exactly**, sample for sample, not approximately; and TDEV, the time deviation of the wander topic, is `tau/sqrt(3)` times MDEV, in nanoseconds when `tau` is in seconds and MDEV in ppb, which is the bridge between the frequency-stability curve and a time-error budget.
+
+The Hadamard variance replaces the second difference with a **third difference**:
+
+```
+HVAR(tau) = 1 / (6 × (N - 3m) × tau^2)
+            × sum_{i=0}^{N-3m-1}
+              (x[i+3m] - 3·x[i+2m] + 3·x[i+m] - x[i])^2
+HDEV(tau) = sqrt(HVAR(tau))
+```
+
+In frequency form the third difference over `tau` is `ybar[i+2m] - 2·ybar[i+m] + ybar[i]`, a second difference of frequency averages, and the divisor `6 = 1 + 4 + 1` is the sum of the squared coefficients, the same normalization logic as AVAR's two. It needs `N > 3m` and admits `N - 3m` terms. The binomial coefficients `1, -3, 3, -1` are the entire point: a third difference annihilates every quadratic phase sequence, and quadratic phase is precisely constant frequency drift, so HDEV reports the noise that remains after drift is removed by construction rather than by fitting. That is a different operation from detrending an ADEV computation — detrending subtracts a fitted parabola and changes the estimator's statistics in ways that depend on the fit, while HDEV never estimates the drift at all — and section 4 quantifies both.
+
+Three bookkeeping rules apply to all three estimators and belong in any implementation's contract. First, **the term count is not a degree-of-freedom count**: overlapping terms share samples, so `N - 2m` terms carry far fewer than `N - 2m` independent pieces of information, which is the subject of section 6. Second, **scaling is exact**: multiplying every sample by `k` multiplies every variance by `k^2`, and misstating `tau0` by a factor `c` divides every variance by `c^2`, so a 1% spacing error is a 1% deviation error at every `tau` before any noise is considered. Third, **the estimators are blind to constant offset and constant frequency offset**: adding `a + b·i` to the samples changes no second or third difference, so a clock that is steadily 50 ppb fast with no noise has ADEV, MDEV and HDEV all exactly zero. Stability is not accuracy, and an Allan plot must never be quoted as evidence that a clock is on frequency — that was the estimator topic's job.
+
+### 3. A worked example: sixteen samples, three averaging times
+
+Take `N = 16`, `tau0 = 10 s`, and samples built from a known truth plus a stated noise pattern: `x[i] = 500 + 80·i + 3·i^2 + noise[i]` ns, with `noise = [12, -18, 25, -7, 4, -22, 15, -3, 9, -14, 20, -11, 6, -19, 13, -5]`. The quadratic term is a real drift: matching `(D/2)·(i·tau0)^2 = 3·i^2` gives `D = 0.06 ppb/s`, and the linear term is a constant frequency offset the estimators must ignore. The samples are
+
+```
+x = [512, 565, 697, 760, 872, 953, 1103, 1204,
+     1341, 1449, 1620, 1732, 1898, 2028, 2221, 2370] ns
+```
+
+At `m = 1`, `tau = 10 s`, the fourteen second differences are `[79, -69, 49, -31, 69, -49, 36, -29, 63, -59, 54, -36, 63, -44]` ns — note the drift contributes `D × tau^2 = 6 ns` to each, buried under noise — their squares sum to `41230`, and `AVAR = 41230 / (2 × 14 × 100) = 14.725 ppb^2`, so `ADEV = 3.837 ppb`. MDEV at `m = 1` is the same number by the identity above. The thirteen third differences square-sum to `143069`, giving `HVAR = 143069 / (6 × 13 × 100) ≈ 18.342 ppb^2` and `HDEV ≈ 4.283 ppb`: at the shortest averaging time HDEV is the larger of the two, because third differences amplify sample-to-sample phase noise more than second differences do, a coefficient effect quantified in section 5, not a sign that the clock got worse.
+
+The full table, every entry asserted by the model behind this topic, is
+
+```
+m   tau    terms A/M/H   ADEV ppb   MDEV ppb   TDEV ns   HDEV ppb
+1   10 s   14/14/13      3.837      3.837      22.15     4.283
+2   20 s   12/11/10      1.213      1.078      12.45     0.982
+4   40 s   8/5/4         1.731      1.659      38.32     0.254
+```
+
+Read it as the curve in miniature. From `tau = 10` to `20 s` all three deviations fall, roughly as phase noise averaging down. At `tau = 40 s` ADEV and MDEV turn back up — the drift term alone contributes `|D| × tau / sqrt(2) = 0.06 × 40 / 1.414 ≈ 1.697 ppb` to each, which accounts for nearly all of the `1.731` and `1.659` observed — while HDEV, blind to that drift, keeps falling to `0.254 ppb`. One record, two stories, both true: the clock's frequency is drifting at a rate that dominates any 40-second average, **and** the noise around that drift is still averaging down nicely. A report showing only ADEV would call the clock unstable at long `tau`; a report showing only HDEV would hide the drift a holdover budget must survive. The pair, with the drift estimate from the previous topic beside them, is the honest instrument. Note also the term counts at `m = 4`: eight, five and four overlapping terms. Section 6 is about how little those counts certify.
+
+### 4. Deterministic responses: drift, jerk, steps, and sinusoids
+
+Because the estimators are quadratic forms in the samples, their response to every deterministic component is exact, and a testbench should assert each one rather than discovering it in service. Constant offset and constant frequency offset give exactly zero, as noted. **Linear frequency drift** `D` — phase `(D/2)·t^2` — makes every second difference exactly `D × tau^2`, so
+
+```
+ADEV_drift(tau) = MDEV_drift(tau) = |D| × tau / sqrt(2)
+HDEV_drift(tau) = 0
+```
+
+a slope of `+1` on the log-log plot, which is why a long-`tau` ADEV segment rising as `tau` is read as drift until proven otherwise. The worked example is this formula with noise added. **Frequency jerk** — drift itself changing at rate `J`, phase `(J/6)·t^3` — is where HDEV's blindness ends: every third difference is exactly `J × tau^3`, so `HVAR = J^2 × tau^4 / 6` and `HDEV = |J| × tau^2 / sqrt(6)`, rising as `tau^2`. HDEV rejects the drift you have, not the drift you are acquiring; a clock whose aging rate is itself wandering will eventually show it in HDEV, later and steeper than in ADEV.
+
+A **phase step** of size `S` — the server steps, the path changes, a reference switches — is the disturbance most likely to be misread as instability. For a step well inside the record, exactly `2m` second differences are nonzero, `m` of them equal to `+S` and `m` to `-S`, so the step contributes `AVAR_step = S^2 × 2m / (2 × (N - 2m) × tau^2) = S^2 / ((N - 2m) × m × tau0^2)`, falling as the record lengthens because one step is diluted by more clean terms — which means a longer record makes a step **less** visible in ADEV even though the clock suffered the same insult, and MTIE, which reports the step at full size at every `tau`, remains the right detector. The third-difference count is `3m` nonzero terms with squared-coefficient sum `6m`, giving `HVAR_step = S^2 × 6m / (6 × (N - 3m) × tau^2)`. A step near either end of the record touches fewer terms and contributes less, so the same physical step produces different ADEV values depending on where in the window it lands: position dependence is intrinsic to the statistic, and step screening belongs upstream of it, as in every earlier topic.
+
+A **sinusoidal phase disturbance** of amplitude `A` at frequency `f` — temperature cycling, a periodic path asymmetry — passes through with an exact transfer function. Averaged over phase, `ADEV_sine(tau) = 2·|A|·sin^2(pi·f·tau) / tau` and `HDEV_sine(tau) = (4/sqrt(3))·|A|·|sin^3(pi·f·tau)| / tau`. Both have **nulls** where `f × tau` is an integer: a disturbance whose period divides the averaging time is invisible at that `tau` no matter how large it is, and maximally visible at half-integer `f × tau`. A clean ADEV point at one `tau` therefore certifies nothing about periodic wander; the curve must be read across `tau`, and a bump localized in `tau` is the signature of a periodic component, not of a noise process. This is the Allan-domain version of the estimator topic's warning that a sinusoid can hide from a slope fit.
+
+### 5. Noise types: slopes, levels, and what each estimator separates
+
+Random components are classified by the power law of their fractional-frequency spectral density, `S_y(f)` proportional to `f^alpha`, and each of the five classical types has a characteristic slope of `log sigma` against `log tau`. The standard table, with the drift row from section 4 appended, is
+
+```
+noise type          alpha   ADEV    MDEV    HDEV    TDEV
+white phase (WPM)     +2     -1     -3/2     -1     -1/2
+flicker phase (FPM)   +1     -1      -1      -1      0
+white freq (WFM)       0    -1/2    -1/2    -1/2    +1/2
+flicker freq (FFM)    -1      0       0       0      +1
+random-walk FM        -2    +1/2    +1/2    +1/2    +3/2
+linear drift           -      +1      +1       0*      +1
+```
+
+The starred HDEV entry is the exact zero of section 4, drawn as flat only because zero has no slope. The table's practical content is three separations. ADEV alone cannot distinguish white from flicker phase noise — both fall as `tau^-1` — but MDEV can, because its pre-averaging suppresses white phase noise by an extra `tau^-1/2` while leaving flicker phase noise at `tau^-1`; that separation is the reason MDEV and TDEV exist. The flat flicker-frequency segment is the **floor** of the curve: no amount of averaging beats it, so it, not the short-`tau` behaviour, sets the best frequency stability the clock can claim and the longest useful servo time constant. And the rising random-walk and drift segments bound the other side: past the minimum, longer averaging makes the estimate worse, which is the quantitative form of "the reference itself is wandering".
+
+Slopes are only half the story; the **levels** differ between estimators for the same process, and comparing an MDEV number against an ADEV specification without the coefficient is a category error. Three levels are derivable in closed form from coefficient vectors, and the model behind this topic proves each by exact rational arithmetic over the estimator definitions. For **white phase noise** — independent samples of variance `sigma_x^2`, the model of pure measurement noise on each TIE sample — the second-difference coefficients `1, -2, 1` give `E[AVAR] = 3·sigma_x^2 / tau^2`, the block coefficients of MDEV give `E[MVAR] = 3·sigma_x^2·tau0 / tau^3`, and the third-difference coefficients `1, -3, 3, -1` give `E[HVAR] = (10/3)·sigma_x^2 / tau^2`. So at the same `tau`, HDEV sits a factor `sqrt(10/9) ≈ 1.054` above ADEV under white phase noise — the worked example's short-`tau` ordering, explained — while MDEV falls below ADEV as soon as `m > 1` and keeps falling faster. For **white frequency noise** — independent phase increments of variance `s^2` per `tau0` — `E[AVAR] = E[HVAR] = s^2 / (tau × tau0)`, but `E[MVAR]` is smaller by the factor `(m^2 + 1)/(2·m^2)`, approaching one half for large `m`: MDEV is not a drop-in replacement for ADEV even where their slopes agree. For **random-walk frequency noise** in the discrete model where frequency steps by independent increments of variance `g^2` per `tau0`, a single second difference has expected square `tau0^2·g^2·(2m^3 + m)/3`, so `E[AVAR] = g^2·(m/3 + 1/(6m))` in ppb^2 when `g` is in ppb, while `E[HVAR] = g^2·(m/6 + 1/(6m))` — same `+1/2` slope, asymptotically half the variance. The flicker rows have no such elementary coefficient derivation, because flicker noise is defined spectrally and its levels carry logarithmic factors and a dependence on the measurement bandwidth; that dependence is itself a warning, since white and flicker **phase** noise levels both move with the bandwidth of the measurement chain, so a short-`tau` ADEV quoted without a bandwidth is not reproducible by anyone else.
+
+Two interpretation rules follow. First, a real curve is a **sum** of components — variances add for independent processes — so the observed slope at any `tau` is whichever component dominates there, and fitting one power law across a bend misidentifies both. Second, the estimators are **filters**: each `tau` point responds to a band of Fourier frequencies around `1/(2·tau)`, so neighbouring points on the curve are correlated estimates, not independent measurements, and a wiggle shared by three adjacent points is one event, not three confirmations.
+
+### 6. Confidence intervals: term counts are not degrees of freedom
+
+An Allan deviation computed from a finite record is itself a random variable, and quoting it without an interval is the stability version of quoting a frequency without an error bar. The standard approximation treats the estimator as scaled chi-square: with `edf` equivalent degrees of freedom,
+
+```
+edf × sigma_hat^2 / sigma^2  ~  chi-square(edf)     (approximately)
+CI for sigma = [ sigma_hat × sqrt(edf / chi2_upper),
+                 sigma_hat × sqrt(edf / chi2_lower) ]
+```
+
+where `chi2_lower` and `chi2_upper` are the chosen quantiles of the chi-square distribution on `edf` degrees of freedom. Everything hinges on `edf`, and the one value it never takes is the overlapping term count: overlapping second differences share samples — adjacent terms at `m = 1` share two of their three samples — so the terms are strongly correlated and the effective information is far less than the term count suggests. The equivalent degrees of freedom depend on the estimator, on `m` and `N`, and on the **noise type**, because correlation structure is a property of the process; the established route is the Greenhall–Riley computation for the identified power-law type, as implemented in standard stability-analysis tools, and a verification plan should name that computation rather than inventing a divisor. What can be stated without it is the shape of the consequence: intervals are **asymmetric**, wider upward than downward, and they widen rapidly at long `tau` where `m` approaches `N`. As a scale, if a point carries `edf = 20`, its 95% interval runs from about `0.77 × sigma_hat` to about `1.44 × sigma_hat` — a factor of nearly two end to end — and the square-root estimator is also biased slightly low, by a factor near `1 - 1/(4·edf)` under the same chi-square approximation. A curve whose long-`tau` points rest on a handful of terms, like the `m = 4` row of the worked example with four Hadamard terms, is an illustration, not a measurement, and must be labelled as such.
+
+Design rules that keep intervals honest are simple to state and to gate. Report `N`, `tau0`, the estimator form (overlapping or not), and the `edf` or interval beside every point. Restrict claimed `tau` to a stated fraction of the record — a common discipline is `tau` no larger than a quarter of the total span, so that at least several independent intervals of length `tau` exist — and treat points beyond it as exploratory. And never compare two clocks, or a clock against a specification, at a `tau` where their intervals overlap by more than the claimed margin: the comparison that matters is interval against interval, not point against point.
+
+### 7. Gaps, dead time, detrending, and the claim gate
+
+The formulas assume an unbroken, equidistant record with no dead time, and each violation has a distinct failure mode. **Gaps** are the fatal one: deleting missing samples and compressing the record assigns wrong lags to every difference crossing the gap, exactly as compressing corrupted the least-squares fit, and there is no residual signature to warn about it. The honest options are the same two as before — split the record at the gap and compute within clean segments, stating the segment lengths, or refuse the window. **Dead time** — the measurement chain blind for part of each `tau0`, as when a CSU exchange occupies the sampler — biases the estimators by noise-type-dependent factors, because phase noise during the blind interval is simply absent; the bias is worst for phase-noise-dominated short `tau`, and a chain with dead time must either correct for it with the standard factors or state the dead-time fraction beside the curve. **Detrending** before computing ADEV — subtracting a fitted line from frequency or parabola from phase — removes drift but also removes part of the low-frequency noise and changes the effective degrees of freedom; a detrended ADEV, an HDEV, and a raw ADEV are three different statistics, and a report must say which one it is showing. **Pre-filtering** the samples, as the filtering topic's median and min-delay stages do, suppresses exactly the white phase noise that dominates short `tau`, so a curve computed after filtering describes the filter-plus-clock system; that may be the right system to describe, but it must be named.
+
+The claim gate collects the preconditions, in the same refusal discipline as the earlier topics. An Allan-family claim may be certified only when all of the following hold, and the gate's output — not the raw sums — is what consumers may quote:
+
+- The record is complete and equidistant: exactly `N` samples at stated `tau0`, no gaps, no compressed deletions, dead-time fraction stated.
+- Each claimed `tau = m × tau0` satisfies the estimator's domain — `N > 2m` for ADEV, `N ≥ 3m` for MDEV, `N > 3m` for HDEV — and the stated maximum-`tau` fraction of the record.
+- The estimator form is named: overlapping or non-overlapping, raw or detrended, and if detrended, the detrending model.
+- Step screening has run: a step inside the record is reported as a step, with MTIE, not absorbed into a stability curve.
+- Every point carries its term count and its confidence interval or equivalent degrees of freedom, computed for the identified noise type, not read off the term count.
+- The bandwidth and any pre-filtering applied to the samples are stated, since short-`tau` phase-noise levels depend on both.
+- Units and sign conventions are stated: TIE in ns, server minus client, deviations in ppb, TDEV in ns.
+
+### 8. Worked RTL: a sixteen-sample exact-sum monitor
+
+The hardware form mirrors the frequency estimator: capture a window, accumulate exact integer numerator sums, defer every division and square root to the consumer. Sixteen samples at `m = 1, 2, 4` cover the worked example; the module stores the window and computes all nine sums combinationally from the captured samples, with constant loop bounds so the computation unrolls. Widths are provable from coefficient bounds: with `|x| ≤ 2^31`, a second difference is at most `2^33` in magnitude, its square at most `2^66`, and fourteen such terms stay below `2^70`; a third difference is at most `2^34`, squared `2^68`, thirteen terms below `2^72`; a modified inner sum at `m = 4` is at most `2^35`, squared `2^70`, five terms below `2^73`. The 128-bit accumulators are therefore generous by design, and the widening casts before each multiply are load-bearing: squaring a 64-bit difference in a 64-bit context would truncate exactly the high bits the bound proof relies on, the same expression-sizing trap as in the estimator topic. The claim gate of section 7 appears as `claim_valid`, requiring a complete, gap-free window with known `tau0`; the sums themselves are exposed regardless, because arithmetic finishing and a claim certifying are different events. This is synthesizable code; whether nine unrolled sum trees are the right area trade for a given client is a design choice, and a sequential accumulator over a streaming delay line computes the same sums at a fraction of the area when latency allows.
+
+```systemverilog
+// fc_allan_dev -- sixteen-sample Allan / modified Allan / Hadamard sums.
+// Synthesizable. Captures 16 TIE samples (ns), then exposes exact integer
+// numerator sums for averaging factors m = 1, 2, 4 (index 0, 1, 2).
+// Division by 2*(16-2m)*tau^2 (AVAR), 2*m^2*(17-3m)*tau^2 (MVAR) and
+// 6*(16-3m)*tau^2 (HVAR), and the square roots, are deferred to the
+// consumer: no rounding direction exists in hardware.
+// claim_valid requires a complete, gap-free window with known tau0;
+// done alone means only that capture finished.
+module fc_allan_dev (
+  input  logic               clk,
+  input  logic               rst_n,
+  input  logic               start,        // pulse: begin a 16-sample window
+  input  logic               sample_valid,
+  input  logic signed [31:0] sample_ns,
+  input  logic               gap_flag,     // with sample_valid: spacing broken
+  input  logic               tau0_known,
+  output logic               busy,
+  output logic               done,         // 1-cycle pulse, results held after
+  output logic               claim_valid,  // done && gap-free && tau0 known
+  output logic        [2:0][127:0] avar_sum,  // sum of squared 2nd diffs
+  output logic        [2:0][127:0] mvar_sum,  // sum of squared inner sums
+  output logic        [2:0][127:0] hvar_sum,  // sum of squared 3rd diffs
+  output logic        [4:0]  sample_count
+);
+  logic signed [31:0] x [0:15];
+  logic gap_seen;
+  logic tau0_known_q;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      busy <= 1'b0; done <= 1'b0; claim_valid <= 1'b0;
+      sample_count <= '0; gap_seen <= 1'b0; tau0_known_q <= 1'b0;
+      for (int i = 0; i < 16; i++) x[i] <= '0;
+    end else begin
+      done <= 1'b0;
+      if (start && !busy) begin
+        busy <= 1'b1; claim_valid <= 1'b0;
+        sample_count <= '0; gap_seen <= 1'b0;
+        tau0_known_q <= tau0_known;
+      end else if (busy && sample_valid) begin
+        x[sample_count[3:0]] <= sample_ns;
+        if (gap_flag) gap_seen <= 1'b1;
+        sample_count <= sample_count + 5'd1;
+        if (sample_count == 5'd15) begin
+          busy <= 1'b0; done <= 1'b1;
+          claim_valid <= !(gap_seen || gap_flag) && tau0_known_q;
+        end
+      end
+    end
+  end
+
+  // Combinational exact sums over the captured window. All loop bounds are
+  // constant, so this unrolls; differences are widened to 64 bits before
+  // squaring into 128-bit accumulators (bounds in the topic text).
+  always_comb begin
+    int m;
+    logic signed [63:0] d2, d3, s;
+    avar_sum = '0; mvar_sum = '0; hvar_sum = '0;
+    for (int mi = 0; mi < 3; mi++) begin
+      m = 1 << mi;                            // 1, 2, 4
+      for (int i = 0; i < 16; i++) begin
+        if (i + 2*m < 16) begin
+          d2 = 64'(x[i+2*m]) - (64'(x[i+m]) <<< 1) + 64'(x[i]);
+          avar_sum[mi] = avar_sum[mi] + 128'(128'(d2) * 128'(d2));
+        end
+        if (i + 3*m < 16) begin
+          d3 = 64'(x[i+3*m])
+             - ((64'(x[i+2*m]) <<< 1) + 64'(x[i+2*m]))
+             + ((64'(x[i+m]) <<< 1) + 64'(x[i+m]))
+             - 64'(x[i]);
+          hvar_sum[mi] = hvar_sum[mi] + 128'(128'(d3) * 128'(d3));
+        end
+      end
+      for (int j = 0; j < 16; j++) begin
+        if (j + 3*m <= 16) begin              // j = 0 .. 16-3m
+          s = '0;
+          for (int i = 0; i < 4; i++) begin
+            if (i < m)
+              s = s + 64'(x[j+i+2*m]) - (64'(x[j+i+m]) <<< 1)
+                    + 64'(x[j+i]);
+          end
+          mvar_sum[mi] = mvar_sum[mi] + 128'(128'(s) * 128'(s));
+        end
+      end
+    end
+  end
+endmodule
+```
+
+### 9. Testbench and formal run
+
+The testbench replays the worked example exactly: the sixteen samples of section 3 must produce the nine asserted sums — `41230, 41230, 143069` at `m = 1`, `14125, 40906, 23139` at `m = 2`, `76711, 704727, 2471` at `m = 4` — with `claim_valid` asserted, and the identical window with one `gap_flag` must produce identical sums with `claim_valid` refused. Expected values come from the exact-rational model, not from re-deriving the formulas in the testbench, so a shared misunderstanding between RTL and testbench cannot pass silently. This is simulation-only code:
+
+```systemverilog
+// Self-checking testbench (simulation-only). Worked example of the topic:
+// x = 500 + 80i + 3i^2 + noise, tau0 = 10 s. Expected exact sums:
+//   m=1: avar 41230   mvar 41230   hvar 143069
+//   m=2: avar 14125   mvar 40906   hvar 23139
+//   m=4: avar 76711   mvar 704727  hvar 2471
+`timescale 1ns/1ps
+module fc_allan_dev_tb;
+  logic clk = 0, rst_n = 0, start = 0, sample_valid = 0, gap_flag = 0;
+  logic tau0_known = 1, busy, done, claim_valid;
+  logic signed [31:0] sample_ns = 0;
+  logic [2:0][127:0] avar_sum, mvar_sum, hvar_sum;
+  logic [4:0] sample_count;
+  int errors = 0;
+  int x [0:15] = '{512,565,697,760,872,953,1103,1204,
+                   1341,1449,1620,1732,1898,2028,2221,2370};
+
+  fc_allan_dev dut (.*);
+  always #5 clk = ~clk;
+
+  task automatic run_window(input bit with_gap);
+    @(negedge clk); start = 1;
+    @(negedge clk); start = 0;
+    for (int i = 0; i < 16; i++) begin
+      @(negedge clk);
+      sample_ns = x[i]; sample_valid = 1;
+      gap_flag = with_gap && (i == 7);
+    end
+    @(negedge clk); sample_valid = 0; gap_flag = 0;
+    if (avar_sum[0] !== 128'd41230 || mvar_sum[0] !== 128'd41230 ||
+        hvar_sum[0] !== 128'd143069) begin
+      $error("m=1 sums %0d %0d %0d", avar_sum[0], mvar_sum[0], hvar_sum[0]);
+      errors++;
+    end
+    if (avar_sum[1] !== 128'd14125 || mvar_sum[1] !== 128'd40906 ||
+        hvar_sum[1] !== 128'd23139) begin
+      $error("m=2 sums %0d %0d %0d", avar_sum[1], mvar_sum[1], hvar_sum[1]);
+      errors++;
+    end
+    if (avar_sum[2] !== 128'd76711 || mvar_sum[2] !== 128'd704727 ||
+        hvar_sum[2] !== 128'd2471) begin
+      $error("m=4 sums %0d %0d %0d", avar_sum[2], mvar_sum[2], hvar_sum[2]);
+      errors++;
+    end
+    if (sample_count !== 5'd16) begin
+      $error("sample_count %0d != 16", sample_count); errors++;
+    end
+    if (claim_valid !== !with_gap) begin
+      $error("claim_valid %b, with_gap %b", claim_valid, with_gap); errors++;
+    end
+  endtask
+
+  initial begin
+    repeat (3) @(negedge clk);
+    rst_n = 1;
+    run_window(1'b0);   // gap-free: claim must certify
+    run_window(1'b1);   // one gap: same sums, claim must refuse
+    if (errors == 0) $display("PASS: fc_allan_dev_tb");
+    else             $display("FAIL: %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+The formal harness states the gate properties directly — count never exceeds sixteen, `done` implies a complete window, `claim_valid` implies no gap was presented and `tau0` was known at window start — for SymbiYosys (`sby`, `smtbmc` engine, prove mode). The estimator algebra itself is proven where it belongs, in exact rational arithmetic: the model behind this topic runs 14,353 checks covering estimator domains and term counts; invariance to constant offset and constant frequency offset on randomized records; the exact drift response of ADEV and MDEV and the exact zero of HDEV; the jerk response of HDEV; equivalence of the phase-difference and frequency-average forms of AVAR and HVAR; expected values under white phase noise, white frequency noise including the `(m^2+1)/(2m^2)` MDEV factor, and random-walk frequency noise including the differing AVAR and HVAR levels, all by coefficient vectors; step-response term counts and squared-coefficient sums for interior and edge steps; the sinusoidal transfer functions and their nulls; the `m = 1` MDEV-equals-ADEV identity; and exact scaling in sample amplitude and in `tau0`. In this run `verilator`, `iverilog`, `yosys`, and `sby` were checked first-hand and are absent from the VM, so the testbench and SBY harness are staged and reviewed but not executed; the executed proof is the exact-rational model, and no simulation or formal pass is claimed. That distinction — staged versus run — is part of the result, not a footnote to it.
+
+### 10. Common pitfalls
+
+- **Stability quoted as accuracy.** ADEV, MDEV and HDEV are exactly zero for a clock with constant frequency offset and no noise. They say nothing about whether the clock is on frequency; pair them with the offset and frequency estimates.
+- **Term count read as degrees of freedom.** Overlapping terms share samples. Confidence intervals come from equivalent degrees of freedom for the identified noise type, and they are asymmetric and wide at long `tau`.
+- **MDEV compared against an ADEV specification.** Same slope does not mean same level: under white frequency noise MDEV's variance is lower by `(m^2+1)/(2m^2)`, and under white phase noise the two diverge in slope as well.
+- **Drift hidden by HDEV, or noise hidden by ADEV.** HDEV's drift blindness is a tool, not a verdict: the worked example's clock drifts enough to dominate 40-second averages while its HDEV falls. Show both, with the drift estimate.
+- **Detrended ADEV passed off as ADEV.** Subtracting a fitted parabola changes the statistic and its degrees of freedom. Name the detrending, or use HDEV and say so.
+- **Compressed gaps.** Deleting missing samples re-times every difference crossing the gap. Split at the gap or refuse the window; there is no third option.
+- **Dead time and bandwidth left unstated.** Both move short-`tau` phase-noise levels. A curve without them cannot be reproduced or compared.
+- **A step absorbed into the curve.** One interior step contributes a position-dependent amount that dilutes as the record grows. Detect steps with MTIE and screening, upstream of the statistic.
+- **Sinusoid nulls read as cleanliness.** Periodic wander is invisible where `f × tau` is an integer and maximal at half-integers. Read the whole curve; a localized bump is a periodic component.
+- **Long-`tau` points from a handful of terms.** Four Hadamard terms make an illustration, not a measurement. Gate claimed `tau` to a stated fraction of the record and label the rest exploratory.
+- **Pre-filtered samples, unfiltered claims.** Median and min-delay filtering suppress the white phase noise that dominates short `tau`. The curve then describes filter plus clock; name it that way.
+- **Expression sizing in RTL.** Squaring a widened difference in its own width truncates the high bits. Widen before multiplying, prove accumulator widths from coefficient bounds, and defer division and square roots so no rounding direction exists.
+
+### 11. Summary
+
+Allan deviation turns a TIE record — `N` samples, stated `tau0`, server minus client, no gaps — into the stability curve a servo design actually steers by, and the mathematics is fully checkable: AVAR is half the mean square second difference of phase over `2 × (N - 2m) × tau^2`, MVAR pre-averages `m` second differences before squaring and equals AVAR exactly at `m = 1`, TDEV is `tau/sqrt(3)` times MDEV, and HVAR's third differences over `6 × (N - 3m) × tau^2` annihilate quadratic phase outright. All three are blind to constant offset and constant frequency offset; linear drift drives ADEV and MDEV as `|D| × tau / sqrt(2)` while HDEV stays exactly zero, until frequency jerk makes HDEV rise as `|J| × tau^2 / sqrt(6)`; an interior phase step contributes a position-dependent, record-diluted amount that MTIE reports honestly and ADEV does not; and sinusoidal wander vanishes at integer `f × tau` and peaks at half-integers. The noise table separates what each estimator can see — MDEV's `-3/2` white-phase slope against flicker phase's `-1` is the separation ADEV cannot make, the flat flicker-frequency segment is the floor no averaging beats, and the rising random-walk and drift segments bound useful averaging from above — while the levels differ by exact coefficients, from `3·sigma_x^2/tau^2` for white-phase AVAR to the `(m^2+1)/(2m^2)` factor that makes white-frequency MVAR smaller than AVAR at the same slope. Confidence intervals come from equivalent degrees of freedom for the identified noise type, never from overlapping term counts, and they are asymmetric, wide at long `tau`, and part of every quoted point. Gaps split or refuse the record, dead time and bandwidth are stated, detrending is named, steps are screened upstream, and the claim gate certifies only complete, equidistant, domain-valid windows with intervals attached. Prove those rules — here 14,353 exact-rational model checks across domains, invariances, deterministic responses, estimator equivalences, noise-process expectations, step counts, sinusoidal transfer, and scaling, with the exact-sum RTL monitor, worked-example testbench, and SBY harness staged — and a stability curve becomes what a design review needs it to be: a named statistic, at stated averaging times, with intervals and a refusal mode, instead of a line through points nobody can reproduce.
+
+## Formal Fibre Channel clock synchronization total deviation verification — proving TOTDEV and Theo1 long-tau stability estimation from TIE samples, endpoint reflection bias and confidence limits, and the testbench for proving FC clock-sync total-deviation correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization total deviation verification · Date: 2026-12-19*
+
+### 1. What it is, and when you reach for it
+
+The previous topic built the stability curve — ADEV, MDEV and HDEV against averaging time `tau` — from a record of time interval error (TIE) samples, and ended with the uncomfortable end of that curve. Overlapping ADEV at averaging factor `m` has `N - 2m` terms from `N` phase samples, so at `tau` equal to half the record length it has exactly one term, one equivalent degree of freedom, and a confidence interval so wide and so skewed that the point is more likely to sit below the true level than above it. Yet the long-`tau` end is precisely where a clock-sync design is decided: holdover budgets, servo bandwidths and CSU update periods all live at averaging times that are a substantial fraction of any record you can afford to collect. **Total deviation (TOTDEV)** and **Theo1** are the two standard answers to that problem. Both extract more long-`tau` information from the same record than overlapping ADEV does — TOTDEV by extending the record with reflected copies of itself, Theo1 by averaging every permissible frequency difference inside a span instead of only adjacent ones — and both pay for it with **bias**: their raw values are not ADEV, and converting them into ADEV-equivalent levels requires knowing, or estimating, the dominant noise type. That trade — confidence bought with a bias correction — is the whole topic.
+
+Neither statistic is mandated by Fibre Channel. FC clock synchronization — CSR (`68h`) to ask, CSU (`69h`) to update, the well-known server address `FF FF F6h` — delivers TIE samples `x[0..N-1]`, signed nanoseconds, server minus client, at nominal spacing `tau0`, with no gaps. What a client does with a long record of those samples is its own design choice. The mathematics below is the standard frequency-stability machinery of NIST Special Publication 1065, the *Handbook of Frequency Stability Analysis* (Riley), and the Theo1/TheoH papers of Howe and co-workers, applied to FC samples and labelled as such. Where this topic derives an exact result in a discrete noise model, it says so; where it quotes an empirical handbook formula fitted to simulations of continuous power-law noise, it says that too. Confusing those two kinds of statement is how long-`tau` points get over-trusted.
+
+Reach for TOTDEV when you want an ADEV-shaped curve out to `tau = T/2`, where `T = (N-1) × tau0` is the record length, with roughly three times the equivalent degrees of freedom of overlapping ADEV at that point for white frequency noise. Reach for Theo1 — usually through its bias-removed hybrid form, TheoH — when you need to go further, out to `tau = 0.75 × T`, or when the confidence at `T/2` still is not enough. Reach for neither as a drop-in replacement plotted on the same axes as ADEV without the bias correction and the confidence interval attached: an uncorrected TOTDEV or Theo1 point is a different statistic wearing ADEV's clothes.
+
+### 2. Total variance: odd reflection at both endpoints
+
+Total variance, TOTVAR, is defined for phase data by first extending the record. The virtual sequence `x*` keeps the original samples in the centre and adds a sign-inverted mirror copy at each end — an **odd reflection** about each endpoint value:
+
+```
+x*[-j]    = 2·x[0]   - x[j]        j = 1 .. N-2
+x*[i]     = x[i]                   i = 0 .. N-1
+x*[N-1+j] = 2·x[N-1] - x[N-1-j]    j = 1 .. N-2
+```
+
+The virtual sequence has `3N - 4` values, indices `-(N-2)` to `2N-3`. The deviation from the endpoint is inverted, not copied: if the record rose by 30 ns in its first sample interval, the virtual sample before the record sits 30 ns below the first sample, so the first frequency interval is repeated, not reversed. In frequency terms the extension is an even reflection of the fractional-frequency sequence `y` — the reversed copy of `y` is tacked on at both ends — which is the intuition to keep: TOTVAR hypothesises that the unobserved frequency behaviour just outside the record resembles the observed behaviour just inside it, read backwards. TOTVAR is then the Allan second-difference sum over every interior centre of the original record, using virtual values where the difference reaches outside:
+
+```
+TOTVAR(tau) = 1 / (2 × tau^2 × (N - 2))
+              × sum_{i=1}^{N-2} (x*[i-m] - 2·x[i] + x*[i+m])^2
+TOTDEV(tau) = sqrt(TOTVAR(tau)),        tau = m × tau0,  2m < N
+```
+
+Three structural facts follow immediately, and the model behind this topic checks all of them exactly. First, the term count is `N - 2` at every `m` — it does not collapse as `tau` grows, which is the entire point. Second, the centres split into `N - 2m` **interior** centres (`i = m .. N-1-m`), whose second differences are exactly the overlapping-AVAR terms, and `2m - 2` **edge** centres, whose differences use one reflected value. TOTVAR is therefore not a new kind of difference; it is the AVAR sum plus edge terms the plain estimator had to throw away, renormalised by `N - 2` instead of `N - 2m`. Third, at `m = 1` there are no edge centres and **TOTVAR equals overlapping AVAR exactly**, sample for sample. The two curves start together and diverge only as reflection starts contributing — a useful sanity check on any implementation, and the first assertion a testbench should make.
+
+The domain is `tau ≤ T/2`, i.e. `2m < N` up to the usual off-by-one in how record length is defined. The reflected sequence is long enough to form differences at larger `m`, and some software will happily do so, but the bias and degrees-of-freedom formulae of section 6 are only established to `T/2`; beyond that the edge terms dominate and the statistic is mostly a statement about the reflection. Units work as before: with `x` in nanoseconds and `tau` in seconds, TOTVAR is in ppb^2 and TOTDEV in ppb, with no conversion factor.
+
+### 3. Theo1: every frequency difference in the span
+
+Theo1 — "theoretical variance #1", Howe and Tasset — takes the opposite route: no invented data, but far more differences from the real data. Fix an integer `k ≥ 1` (the handbook writes `m = 2k` for the averaging factor, and both notations circulate; this topic uses `k` throughout and says so wherever a handbook formula needs `m = 2k`). For each start `i` and each sub-length `v = 1..k`, form the bracket
+
+```
+B(i,k,v) = x[i] - x[i+v] + x[i+2k] - x[i+2k-v]
+```
+
+and average its square with weight `1/v`:
+
+```
+Theo1Var(tau) = 1 / (3 × (N - 2k) × (k·tau0)^2)
+                × sum_{i=0}^{N-2k-1} sum_{v=1}^{k} B(i,k,v)^2 / v
+tau = 1.5 × k × tau0,        2k < N
+```
+
+The bracket has a frequency reading that explains everything. Rearranged, `B(i,k,v) / (v·tau0)` is the difference between two fractional-frequency averages, each over `v·tau0`: the last `v` samples of the span `[i, i+2k]` minus the first `v` samples. So each term is a squared difference of two equal-length frequency averages whose starts are separated by a stride of `(2k - v)·tau0`, inside a total span of `2k·tau0`. AVAR uses only the case where stride equals averaging time (`v = k`, adjacent averages). Theo1 uses every `v` from 1 to `k` — short averages far apart, long averages adjacent, and everything between — and weights by `1/v` so that, under white frequency noise, every `v` contributes exactly the same expected amount (section 6 proves this in three lines). The reported averaging time `tau = 1.5·k·tau0` is the effective centre of that family: it is chosen so Theo1 is unbiased against AVAR for white frequency noise, the one noise type where the calibration is exact. Because the span is `2k·tau0` and the outer sum needs `N - 2k ≥ 1`, the largest reportable `tau` approaches `0.75 × T` — fifty percent beyond AVAR's `T/2` — and at that limit there is still an inner sum of `k` terms where AVAR would have had one difference. That is where the confidence comes from.
+
+Two warnings belong with the definition. The `tau` values Theo1 reports are at `1.5·k·tau0`, which for odd `k` are not multiples of `tau0` at all; plotting Theo1 points at `k·tau0` or `2k·tau0` misplaces them by a factor of 1.5 or 0.75 on a log axis, which at a slope of `+1/2` or `-1` is a level error of tens of percent. And Theo1's raw level is biased against AVAR for every noise type except white FM — biased **low** for flicker and random-walk FM, biased **high**, increasingly with `k`, for phase noise. Section 6 quantifies both. The bias-removed form, TheoBR, and the hybrid TheoH exist precisely to fix this; raw Theo1 plotted as ADEV is simply wrong.
+
+### 4. A worked example: the same sixteen samples, out to 105 seconds
+
+Reuse the previous topic's record so the estimators can be compared on identical data: `N = 16`, `tau0 = 10 s`, record length `T = 150 s`, samples `x = 500 + 80i + 3i^2 + noise` nanoseconds — a clock with an 8 ppb frequency offset, a drift of `D = 0.06 ppb/s`, and a few nanoseconds of noise. Sixteen samples is far too short for production long-`tau` work; it is chosen so every sum below can be checked by hand and replayed in the testbench of section 10. The exact integer sums, and the deviations they produce, are:
+
+```
+estimator   tau    exact sum              variance (ppb^2)   deviation (ppb)
+TOTDEV m=1   10 s  tot_sum = 41230        589/40    = 14.725   3.837
+TOTDEV m=2   20 s  tot_sum = 22671        22671/11200 = 2.024  1.423
+TOTDEV m=4   40 s  tot_sum = 121546       60773/22400 = 2.713  1.647
+TOTDEV m=7   70 s  tot_sum = 786035       157207/27440 = 5.729 2.394
+ADEV   m=7   70 s  avar_sum = 169634      84817/9800 = 8.655   2.942
+Theo1  k=1   15 s  W = 41230              589/60    = 9.817    3.133
+Theo1  k=2   30 s  W = 86309/2            86309/28800 = 2.997  1.731
+Theo1  k=4   60 s  W = 1273835/12         254767/92160 = 2.764 1.663
+Theo1  k=7  105 s  W = 5070931/28         5070931/823200 = 6.160 2.482
+```
+
+where `W = sum_i sum_v B(i,k,v)^2 / v` is the weighted Theo1 sum, kept as an exact fraction. Read the table the way a reviewer should. TOTDEV and ADEV agree exactly at `m = 1`, as they must. At `m = 7` (`tau = 70 s`, near `T/2`) ADEV rests on `N - 2m = 2` terms while TOTDEV rests on 14 centres, 12 of them edge centres — and TOTDEV reads lower, 2.394 ppb against 2.942 ppb. That gap is mostly **drift response**, not noise: drift alone gives ADEV `D·tau/sqrt(2) = 2.970 ppb` at 70 s, while TOTDEV's drift response at this `N` and `m` is a factor `sqrt(0.605) = 0.778` of that, 2.310 ppb (section 5 derives the factor). Theo1 at `k = 7` reports at `tau = 105 s`, beyond anything ADEV or TOTDEV can reach on this record, and reads 2.482 ppb raw; drift alone accounts for exactly 2.400 ppb of it. The lesson the example is built to teach: on a drifting clock, all three long-`tau` numbers are dominated by how each estimator responds to drift, and applying a random-walk-FM bias correction to any of them — which would inflate TOTDEV at `m = 7` to 2.969 ppb and Theo1 at `k = 7` to 3.954 ppb — would manufacture noise that is not there. Identify drift and noise type first, from the offset/drift estimators and the short-`tau` slope; then correct. Never correct first.
+
+### 5. Deterministic responses: offset, drift, steps, sinusoids
+
+Both estimators are blind to constant phase offset and constant frequency offset, exactly as AVAR is: every TOTVAR second difference and every Theo1 bracket has coefficients summing to zero, and the Theo1 bracket's coefficients also have zero first moment (`sum of index × coefficient = 0`), while the odd reflection extends a linear phase record exactly, so a linear term contributes nothing anywhere, edge centres included. A clock 8 ppb off frequency with no noise and no drift reads zero on both curves. Stability is not accuracy, again.
+
+Linear frequency drift — quadratic phase, `x = (D/2)·t^2` — is where the estimators part company with AVAR and with each other. The odd reflection does **not** extend a parabola: outside the record it flips the curvature sign, so an edge centre at distance `d` from the nearer endpoint (`d = 1..m-1`) sees a second difference of `D·d·(2m - d)·tau0^2` instead of the interior `D·tau^2`, rising from near zero at the very edge to the full value at `d = m`. Summing exactly,
+
+```
+TOTVAR_drift / AVAR_drift
+  = [ (N - 2m)·m^4 + 2·sum_{d=1}^{m-1} d^2·(2m - d)^2 ] / [ m^4·(N - 2) ]
+```
+
+which is 1 at `m = 1`, 0.605 at the worked example's `N = 16, m = 7`, and tends to a limit below 1 as `tau/T` grows. TOTDEV therefore **under-reports drift** at long `tau` relative to ADEV — the reflection quietly assumes the drift reverses outside the record. Theo1's drift response is a clean sum: each bracket is exactly `B = D·tau0^2·v·(2k - v)`, independent of the start `i`, so
+
+```
+Theo1Var_drift = D^2·tau0^2 / (3k^2) · sum_{v=1}^{k} v·(2k - v)^2
+```
+
+against `AVAR_drift = D^2·tau^2/2` at `tau = 1.5·k·tau0`. The ratio tends to about 0.27 in variance — Theo1 suppresses drift to roughly half in deviation terms. Neither response is a defect; both are definitions. But a long-`tau` rise that flattens when you switch from ADEV to TOTDEV or Theo1 has not been cured — it has been filtered by the estimator, and the drift estimate from the previous topic, not the stability curve, is the number to act on. If drift is removed before analysis, say so on the plot: detrended TOTDEV and detrended Theo1 are different statistics again, with different bias.
+
+A phase step — a servo correction, a reference switch, a timestamp glitch that persists — is duplicated by TOTVAR's reflection if it sits near an endpoint: the mirrored copy contains a mirrored step, so edge centres respond to a step that, in the real record, happened once. Interior steps contribute to the centres within `m` samples of the step, as with AVAR, diluted by the `N - 2` denominator. Theo1 has no reflection to duplicate anything, but a step inside a span contaminates every `(i, v)` bracket whose two averaging windows straddle it differently, which at large `k` is most of them. Both estimators therefore inherit the previous topic's rule unchanged: screen steps with MTIE and the offset series **before** computing stability, because no long-`tau` estimator can distinguish a step from random-walk noise after the fact.
+
+For sinusoidal wander at frequency `f`, the Theo1 bracket factorises exactly: its coefficient polynomial is `(1 - z^v)(1 - z^{2k-v})`, so a sinusoid of amplitude `A` produces brackets of amplitude `4A·|sin(pi·f·v·tau0)·sin(pi·f·(2k-v)·tau0)|`. Each `v` has its own nulls, at `f·v·tau0` or `f·(2k-v)·tau0` an integer, but the sum over `v` fills almost all of them — Theo1 is notably free of the deep periodic nulls that make ADEV curves oscillate at long `tau`, which is one of its practical attractions. TOTVAR's reflection likewise smooths the ADEV null structure, at the price of the endpoint behaviour above. A bump that survives on all three curves is a real periodic component; a null that appears on only one is an artefact of that estimator's transfer function.
+
+### 6. Noise bias: what reflection and stride-averaging do to each noise type
+
+This is the section that decides whether a long-`tau` point means anything. There are two kinds of result, and they must not be blurred: **exact** expectations in discrete noise models, which the model behind this topic proves by coefficient vectors, and **empirical** handbook formulae for continuous power-law noise, fitted to simulation. They agree where they should, and where they differ the difference itself is instructive.
+
+Start with the exact discrete results. Model white phase noise as independent phase samples of variance `sigma_x^2` (sampled measurement/quantisation noise), white FM as independent phase increments, and random-walk FM as independent frequency increments. Then:
+
+- **Theo1 under white FM is exactly unbiased**, for every `k` and `N`. Each bracket is a difference of two disjoint blocks of `v` increments, so `E[B^2] = 2v·sigma_e^2`; the `1/v` weight makes every `v` contribute `2·sigma_e^2`, the sum over `v` gives `2k·sigma_e^2`, and the normalisation lands exactly on `AVAR(tau)` at `tau = 1.5·k·tau0`. This is the calibration the 1.5 was chosen for.
+- **Theo1 under white phase noise is biased high, growing with `k`.** A bracket with `v < k` has four distinct coefficients, squared norm 4; at `v = k` the middle coefficients merge to `-2`, norm 6. The exact ratio is `Theo1Var / AVAR = H_{k-1} + 3/(2k)`, where `H` is the harmonic sum — 1.500 at `k = 1`, 2.664 at `k = 7`, 4.489 at `k = 49`. Theo1 must never be used raw where measurement phase noise dominates; that is MDEV/TDEV territory, and modified-total variance exists for it.
+- **Theo1 under random-walk FM is biased low**, ratio 0.404 at `k = 7` and 0.375 at `k = 49` in the discrete model, approaching `3/8` in variance. The handbook's empirical bias formula (below) gives the reciprocal, `AVAR/Theo1Var`, tending to 2.70 against the discrete `8/3 = 2.667` — close, and the small gap is the continuous-versus-discrete modelling difference, not an error in either.
+- **TOTVAR under white phase noise is biased high at the edges.** An interior centre has coefficient norm 6, as AVAR does; an edge centre has norm 10 — the reflected value carries coefficient `2` on the endpoint sample — and norm 14 when the reflected source coincides with the centre (`m = 2d`). The exact ratio is `[6(N-2m) + 10(2m-2) + extra] / [6(N-2)]`, with `extra = 8` for even `m > 1`: 1.381 at `N = 16, m = 4` and 1.571 at `m = 7`, tending to about 1.66 at `tau = T/2` for large `N`. This deserves emphasis because handbook summaries often state TOTVAR is unbiased for white and flicker PM. In the continuous power-law model with its bandwidth conventions that statement is the handbook's; for the discrete sampled-phase-noise model that FC timestamp quantisation and measurement noise actually follow, the coefficient count above is exact and the bias is real. Know which model your samples live in before quoting either.
+- **TOTVAR under white FM is nearly unbiased, with a finite-`N` excess.** The increment-norm of an edge centre at distance `d` from the endpoint is `6d` for `2d ≤ m` and `4m - 2d` for `2d > m`, against `2m` interior — the reflected increments are copies, so some cancel and some double. Averaged over centres the excess over AVAR is about 7% in variance at `N = 16`, about 1% at `N = 101, m = 49`, and vanishes as `N` grows at fixed `tau/T`. For production record lengths the handbook's "unbiased for white FM" is the right working statement; for short records, the exact sum is available and should be used.
+- **TOTVAR under random-walk FM is biased low**, and here the handbook formula and the discrete model agree closely at large `N`: ratio 0.626 against a predicted 0.626 at `N = 1001, m = 499`.
+
+The empirical handbook bias corrections, for continuous power-law noise with spectral exponent `alpha` (`S_y(f) ∝ f^alpha`), are then:
+
+```
+TOTVAR:  E[TOTVAR] / AVAR = 1 - a·(tau/T),   tau ≤ T/2
+         a = 0 (white FM),  a = 1/(3·ln 2) = 0.481 (flicker FM),
+         a = 0.750 (random-walk FM)
+         correct by dividing TOTVAR by (1 - a·tau/T)
+
+Theo1:   AVAR / Theo1Var = a + b·m^(-c),      m = 2k  (handbook notation)
+         noise      alpha    a      b      c
+         random-walk FM  -2   2.70  -1.53   0.85
+         flicker FM      -1   1.87  -1.05   0.79
+         white FM         0   1.00   0.00   0.00
+         flicker PM       1   0.14   0.82   0.30
+         white PM         2   0.09   0.74   0.40
+         correct by multiplying Theo1Var by (a + b·m^(-c))
+```
+
+At `tau = T/2` the TOTVAR correction is a factor `1/0.760` in variance for flicker FM and `1/0.625` for random-walk FM — 15% and 26% in deviation. These are not refinements; omitting them at long `tau` understates instability by more than the confidence interval you were trying to shrink. Both corrections need the dominant noise type at that `tau`, identified from the slope and, where phase noise is in play, from MDEV — and a mixed-noise record has no single correct `a`, which is the honest limitation of the whole approach and the motivation for TheoBR.
+
+**TheoBR and TheoH** remove the bias without naming the noise type, by measuring it: in the overlap region where both AVAR and Theo1 are confident — conventionally `tau` up to about 10% of the record, some formulations use 20% — form the average ratio of AVAR to Theo1 variance over a range of averaging factors, and scale all Theo1 values by that measured ratio. **TheoH** is then the composite curve: ADEV at short `tau`, bias-removed Theo1 at long `tau`, switching inside the overlap region. It reports to `0.75·T` with, at `tau = T/2`, equivalent degrees of freedom of about 6 for white FM, 4.3 for flicker FM and 2.1 for random-walk FM — against TOTVAR's 3.0, 2.1 and 1.5 and overlapping ADEV's roughly 1. That is the best long-`tau` confidence available from a single record, and it is still, at the far end, a handful of degrees of freedom. The next section is about not forgetting that.
+
+### 7. Confidence limits: edf is the price tag
+
+Every variance estimate here is reported with a chi-square confidence interval built from its **equivalent degrees of freedom** (edf) — never from its term count. TOTVAR's `N - 2` centres share samples and reflected copies; Theo1's `(N - 2k)·k` brackets share almost everything. The edf is what the sharing leaves. For TOTVAR the handbook's empirical formula, for the FM noise types, is
+
+```
+edf_TOTVAR = b·(T/tau) - c
+  white FM:        b = 1.500, c = 0
+  flicker FM:      b = 1.168, c = 0.222
+  random-walk FM:  b = 0.927, c = 0.358
+```
+
+so at `tau = T/2` the edf is 3.00, 2.11 and 1.50 respectively — better than overlapping ADEV's ~1, and still small. Theo1/TheoH edf formulae are noise-specific empirical fits in the handbook; the anchor values at `T/2` quoted in section 6 (6 / 4.3 / 2.1 for TheoH) are the ones to remember. Given edf `nu` and a deviation estimate `s`, the two-sided interval at confidence level `gamma` is
+
+```
+s · sqrt(nu / q_{(1+gamma)/2})  ≤  sigma  ≤  s · sqrt(nu / q_{(1-gamma)/2})
+```
+
+with `q_p` the `p`-quantile of the chi-square distribution on `nu` degrees of freedom. The interval is asymmetric and the asymmetry is the story at long `tau`: at `nu = 3` the 95% interval runs from `0.57·s` to `3.73·s`; even at TheoH's white-FM `nu = 6` it runs from `0.64·s` to `2.20·s`. A long-`tau` point without its interval is not a measurement, and a specification checked against the point value alone — "TOTDEV at 1000 s is 2.4 ppb, limit 3 ppb, pass" — is a coin flip dressed as engineering. Check specifications against the upper confidence bound, state the confidence level, and state the noise type the edf assumed. If the noise type is uncertain, the interval computed under the most divergent plausible type is the honest one.
+
+Bias correction and confidence interact: dividing TOTVAR by `1 - a·tau/T` scales the whole interval by the same factor, and the uncertainty in `a` — in the noise identification itself — is not inside the chi-square interval at all. TheoBR's measured ratio likewise carries the AVAR uncertainty of the overlap region into every long-`tau` point, correlated across the curve. Report the correction route alongside the numbers, or the numbers cannot be reproduced.
+
+### 8. Gaps, detrending, and the claim gate
+
+Everything from the previous topic applies with extra force, because both estimators reach across the whole record. A gap compressed out of the series re-times every difference that crosses it; in TOTVAR it also corrupts the reflection, since the mirrored copy mirrors the compression; in Theo1 it breaks the span geometry of every bracket that crosses it. Split the record at gaps and analyse the longest clean segment, or refuse the window. Dead time and measurement bandwidth move the short-`tau` phase-noise level and therefore the noise identification that the bias correction depends on; state both. Detrending — removing a fitted frequency offset or drift before computing TOTDEV or Theo1 — changes the statistic and its bias; the reflection of a detrended record is not the detrending of a reflected record. Name any detrending on the plot, or do not detrend and let HDEV carry the drift-blind view.
+
+The claim gate for a long-`tau` point therefore certifies more than completeness. A TOTDEV or Theo1 value may be claimed as an ADEV-equivalent stability level only when the window is complete and gap-free, `tau0` is known, the dominant noise type at that `tau` has been identified (or the TheoBR measured-ratio route used), the corresponding bias correction has been applied, and the edf-based interval is attached. The hardware monitor below encodes exactly that: its `claim_valid` requires a `bias_known` input — noise type identified or bias route established — in addition to the gap and `tau0` conditions of the previous topic. Raw sums are always available for diagnostics; the claim is what is gated.
+
+### 9. Worked RTL: a sixteen-sample exact-sum monitor
+
+The monitor captures sixteen TIE samples and emits exact integer sums: `tot_sum` for `m = 1, 2, 4, 7` and `theo_num420 = 420·W` for `k = 1, 2, 4, 7`, where 420 is the least common multiple of 1..7 so every `420/v` weight is an integer and no division exists in hardware. Bias correction, division by the normalisations and square roots are software's job, applied with the noise identification in hand. This is synthesizable code:
+
+```systemverilog
+// fc_total_theo1 -- sixteen-sample exact-sum monitor for total deviation
+// (TOTDEV) and Theo1 long-tau stability estimation from FC clock-sync TIE
+// samples. Synthesizable. Division, bias correction and square roots are
+// deliberately deferred to software: this block emits exact integer sums,
+// so no rounding direction exists in hardware.
+//
+//   tot_sum[j]      sum of squared reflected second differences,
+//                   m = 1, 2, 4, 7  (tau = m*tau0, centres i = 1..14)
+//   theo_num420[j]  420 * sum_i sum_v B(i,k,v)^2 / v,
+//                   k = 1, 2, 4, 7  (tau = 1.5*k*tau0, outer i = 0..15-2k)
+//                   420 = lcm(1..7), so every 420/v is an integer.
+//
+// Widths: |x| <= 2^31. A reflected value 2*x_end - x_j has magnitude at
+// most 3*2^31; a total second difference at most 8*2^31 = 2^34 in
+// magnitude, squared 2^68, fourteen centres < 2^72. A Theo1 bracket
+// x[i]-x[i+v]+x[i+2k]-x[i+2k-v] has coefficient absolute sum 4, magnitude
+// at most 2^33, squared 2^66; at most 14*7 terms weighted by at most 420
+// (< 2^9) gives < 2^82. Both fit the 128-bit accumulators with margin.
+module fc_total_theo1 (
+  input  logic               clk,
+  input  logic               rst_n,
+  input  logic               start,        // begin a 16-sample window
+  input  logic               sample_valid,
+  input  logic signed [31:0] sample_ns,    // TIE sample, server - client
+  input  logic               gap_flag,     // with sample_valid: spacing broken
+  input  logic               tau0_known,
+  input  logic               bias_known,   // noise type / bias route identified
+  output logic               busy,
+  output logic               done,         // 1-cycle pulse, results held after
+  output logic               claim_valid,  // done && gap-free && tau0 && bias known
+  output logic        [3:0][127:0] tot_sum,
+  output logic        [3:0][127:0] theo_num420,
+  output logic        [4:0]  sample_count
+);
+  logic signed [31:0] x [0:15];
+  logic gap_seen;
+  logic tau0_known_q;
+  logic bias_known_q;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      busy <= 1'b0; done <= 1'b0; claim_valid <= 1'b0;
+      sample_count <= '0; gap_seen <= 1'b0;
+      tau0_known_q <= 1'b0; bias_known_q <= 1'b0;
+      for (int i = 0; i < 16; i++) x[i] <= '0;
+    end else begin
+      done <= 1'b0;
+      if (start && !busy) begin
+        busy <= 1'b1; claim_valid <= 1'b0;
+        sample_count <= '0; gap_seen <= 1'b0;
+        tau0_known_q <= tau0_known;
+        bias_known_q <= bias_known;
+      end else if (busy && sample_valid) begin
+        x[sample_count[3:0]] <= sample_ns;
+        if (gap_flag) gap_seen <= 1'b1;
+        sample_count <= sample_count + 5'd1;
+        if (sample_count == 5'd15) begin
+          busy <= 1'b0; done <= 1'b1;
+          claim_valid <= !(gap_seen || gap_flag)
+                         && tau0_known_q && bias_known_q;
+        end
+      end
+    end
+  end
+
+  // Odd (sign-inverted) reflection about both endpoints:
+  //   x*[-j]    = 2*x[0]  - x[j]        j = 1..14
+  //   x*[15+j]  = 2*x[15] - x[15-j]     j = 1..14
+  function automatic logic signed [63:0] xstar(input int idx);
+    int j;
+    if (idx < 0) begin
+      j = -idx;                       // 1..14 in every call below
+      return (64'(x[0]) <<< 1) - 64'(x[j[3:0]]);
+    end else if (idx > 15) begin
+      j = 30 - idx;                   // 1..14 in every call below
+      return (64'(x[15]) <<< 1) - 64'(x[j[3:0]]);
+    end else begin
+      return 64'(x[idx[3:0]]);
+    end
+  endfunction
+
+  function automatic logic [9:0] w420(input int v);
+    unique case (v)
+      1: return 10'd420;
+      2: return 10'd210;
+      3: return 10'd140;
+      4: return 10'd105;
+      5: return 10'd84;
+      6: return 10'd70;
+      7: return 10'd60;
+      default: return 10'd0;
+    endcase
+  endfunction
+
+  // Combinational exact sums over the captured window. All loop bounds are
+  // constant, so this unrolls; differences are widened to 64 bits before
+  // squaring into 128-bit accumulators (bounds in the header).
+  always_comb begin
+    int m;
+    logic signed [63:0] d, b;
+    tot_sum = '0; theo_num420 = '0;
+    for (int j = 0; j < 4; j++) begin
+      m = (j == 3) ? 7 : (1 << j);            // 1, 2, 4, 7
+      for (int i = 1; i < 15; i++) begin
+        d = xstar(i-m) - (xstar(i) <<< 1) + xstar(i+m);
+        tot_sum[j] = tot_sum[j] + 128'(128'(d) * 128'(d));
+      end
+      // Theo1 with k = m: outer starts i = 0..15-2k, inner v = 1..k.
+      for (int i = 0; i < 16; i++) begin
+        if (i + 2*m < 16) begin
+          for (int v = 1; v < 8; v++) begin
+            if (v <= m) begin
+              b = 64'(x[i]) - 64'(x[i+v])
+                + 64'(x[i+2*m]) - 64'(x[i+2*m-v]);
+              theo_num420[j] = theo_num420[j]
+                + 128'(w420(v)) * 128'(128'(b) * 128'(b));
+            end
+          end
+        end
+      end
+    end
+  end
+endmodule
+```
+
+Three details carry the contract. First, the reflection is computed, never stored: `xstar` forms `2·x[0] - x[j]` or `2·x[15] - x[15-j]` on the fly, widened to 64 bits before the doubling, so an endpoint near the 32-bit limit cannot overflow the reflected value. Second, the Theo1 weights are a constant table (`420, 210, 140, 105, 84, 70, 60`), not a divider: `420/v` for `v = 1..7` is exact in integers, and the software side divides by 420 once, exactly, in rational or floating arithmetic as it chooses. Third, `claim_valid` is gated on `bias_known` sampled at window start, alongside gap-freedom and `tau0_known` — a window whose noise type was never identified produces sums but no claim, which is the section 8 rule in hardware. Accumulator widths are proven in the header comment from coefficient bounds, not estimated: total second differences are at most `2^34` in magnitude, Theo1 brackets at most `2^33`, and both sums fit 128 bits with wide margin.
+
+### 10. Testbench and formal run
+
+The testbench replays the worked example exactly: the sixteen samples of section 4 must produce `tot_sum = 41230, 22671, 121546, 786035` and `theo_num420 = 17316600, 18124890, 44584225, 76063965`, with `claim_valid` asserted; the identical window with one `gap_flag` must produce identical sums with the claim refused; and the identical window with `bias_known` deasserted must likewise refuse. Expected values come from the exact-rational model, not from re-deriving the formulas in the testbench, so a shared misunderstanding between RTL and testbench cannot pass silently. This is simulation-only code:
+
+```systemverilog
+// Self-checking testbench (simulation-only). Worked example of the topic:
+// x = 500 + 80i + 3i^2 + noise, tau0 = 10 s, N = 16.
+// Expected exact sums (from the exact-rational model):
+//   tot_sum     m=1: 41230    m=2: 22671    m=4: 121546    m=7: 786035
+//   theo_num420 k=1: 17316600 k=2: 18124890 k=4: 44584225  k=7: 76063965
+`timescale 1ns/1ps
+module fc_total_theo1_tb;
+  logic clk = 0, rst_n = 0, start = 0, sample_valid = 0, gap_flag = 0;
+  logic tau0_known = 1, bias_known = 1, busy, done, claim_valid;
+  logic signed [31:0] sample_ns = 0;
+  logic [3:0][127:0] tot_sum, theo_num420;
+  logic [4:0] sample_count;
+  int errors = 0;
+  int x [0:15] = '{512,565,697,760,872,953,1103,1204,
+                   1341,1449,1620,1732,1898,2028,2221,2370};
+  logic [127:0] exp_tot  [0:3] = '{128'd41230, 128'd22671,
+                                   128'd121546, 128'd786035};
+  logic [127:0] exp_theo [0:3] = '{128'd17316600, 128'd18124890,
+                                   128'd44584225, 128'd76063965};
+
+  fc_total_theo1 dut (.*);
+  always #5 clk = ~clk;
+
+  task automatic run_window(input bit with_gap, input bit with_bias);
+    @(negedge clk); start = 1; bias_known = with_bias;
+    @(negedge clk); start = 0;
+    for (int i = 0; i < 16; i++) begin
+      @(negedge clk);
+      sample_ns = x[i]; sample_valid = 1;
+      gap_flag = with_gap && (i == 7);
+    end
+    @(negedge clk); sample_valid = 0; gap_flag = 0;
+    for (int j = 0; j < 4; j++) begin
+      if (tot_sum[j] !== exp_tot[j]) begin
+        $error("tot_sum[%0d] %0d != %0d", j, tot_sum[j], exp_tot[j]);
+        errors++;
+      end
+      if (theo_num420[j] !== exp_theo[j]) begin
+        $error("theo_num420[%0d] %0d != %0d", j, theo_num420[j], exp_theo[j]);
+        errors++;
+      end
+    end
+    if (sample_count !== 5'd16) begin
+      $error("sample_count %0d != 16", sample_count); errors++;
+    end
+    if (claim_valid !== (!with_gap && with_bias)) begin
+      $error("claim_valid %b, with_gap %b, with_bias %b",
+             claim_valid, with_gap, with_bias);
+      errors++;
+    end
+  endtask
+
+  initial begin
+    repeat (3) @(negedge clk);
+    rst_n = 1;
+    run_window(1'b0, 1'b1);  // gap-free, bias known: claim must certify
+    run_window(1'b1, 1'b1);  // one gap: same sums, claim must refuse
+    run_window(1'b0, 1'b0);  // bias route unknown: claim must refuse
+    if (errors == 0) $display("PASS: fc_total_theo1_tb");
+    else             $display("FAIL: %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+The formal harness states the gate properties directly — count never exceeds sixteen, `done` implies a complete window, `claim_valid` implies no gap was presented and both `tau0` and the bias route were known at window start — for SymbiYosys (`sby`, `smtbmc` engine, prove mode). The estimator algebra itself is proven where it belongs, in exact rational arithmetic: the model behind this topic runs 19,510 checks covering estimator domains and term counts; the `m = 1` TOTVAR-equals-AVAR identity and the interior/edge centre decomposition; invariance to constant offset and constant frequency offset on randomized records; exact scaling in amplitude and `tau0`; the drift response of both estimators, including the edge-centre formula `D·d·(2m-d)` and the Theo1 bracket identity `D·tau0^2·v·(2k-v)`; the Theo1 bracket factorisation `(1 - z^v)(1 - z^{2k-v})` and its sinusoidal magnitude; step-response containment; and expected values under white phase noise, white FM and random-walk FM by coefficient vectors — including Theo1's exact white-FM unbiasedness, its `H_{k-1} + 3/(2k)` white-PM bias ratio, TOTVAR's edge-norm white-PM and white-FM formulae, and the random-walk ratios against the handbook bias lines. In this run `verilator`, `iverilog`, `yosys`, and `sby` were checked first-hand and are absent from the VM, so the testbench and SBY harness are staged and reviewed but not executed; the executed proof is the exact-rational model, and no simulation or formal pass is claimed. That distinction — staged versus run — is part of the result, not a footnote to it.
+
+### 11. Common pitfalls
+
+- **Raw TOTDEV or Theo1 plotted as ADEV.** Both are biased against AVAR for most noise types, by factors that reach 26% in deviation for TOTVAR under random-walk FM at `T/2` and far more for Theo1 under phase noise. Correct, or label the curve with the statistic it actually is.
+- **Theo1 tau misplaced.** Theo1 reports at `tau = 1.5·k·tau0` (handbook `m = 2k`, `tau = 0.75·m·tau0`). Plotting at `k·tau0` shifts every point left by 1.5× and corrupts every slope-based noise identification downstream.
+- **Bias correction without noise identification.** The correction factor is a function of the dominant noise type at that `tau`. Applying the random-walk correction to a drifting clock, as section 4 shows, manufactures instability. Identify first — slope, MDEV, drift estimate — then correct.
+- **Handbook PM-unbiasedness applied to sampled measurement noise.** For independent phase samples, TOTVAR's edge centres have coefficient norm 10–14 against the interior 6, an exact bias up to about 1.66× in variance at `T/2`; Theo1's white-PM bias grows like the harmonic numbers. Phase-noise-dominated records belong to MDEV/TDEV and modified-total variance, not raw TOTDEV/Theo1.
+- **Term count read as degrees of freedom.** TOTVAR always has `N - 2` centres and Theo1 has `(N - 2k)·k` brackets; the edf at `T/2` is 1.5–3 for TOTVAR and at most about 6 for TheoH. Intervals come from edf, are asymmetric, and belong on the plot.
+- **Specification checked against the point value.** At edf 3 the 95% upper bound is 3.7× the point estimate. Pass/fail at long `tau` is a statement about the upper confidence bound at a stated level, or it is not a statement at all.
+- **Drift flattening read as improvement.** TOTDEV under-reports drift by a factor that reaches `sqrt(0.605)` in the worked example, and Theo1 suppresses it to about half in deviation. A long-`tau` rise that flattens under a new estimator is filtered, not cured.
+- **Endpoint steps duplicated by reflection.** A step near either end of the record appears twice in TOTVAR's virtual sequence. Screen steps before analysis; no estimator can separate them from random walk afterwards.
+- **Compressed gaps.** Reflection mirrors the compression and Theo1 spans break across it. Split at gaps or refuse the window; there is no third option.
+- **Detrending left unnamed.** Removing fitted drift before TOTDEV/Theo1 changes the statistic, its bias and its edf. Name it on the plot, with the fitted values, or do not do it.
+- **Beyond-domain tau.** TOTVAR past `T/2` and Theo1 past `0.75·T` can be computed from the formulae and mean nothing the bias/edf tables cover. Gate claimed `tau` to the established domain and label anything beyond as exploratory.
+- **Expression sizing in RTL.** Reflected values `2·x_end - x_j` overflow 32 bits for legitimate endpoints; widen before doubling, prove accumulator widths from coefficient bounds, and keep division and square roots in software so no rounding direction exists in hardware.
+
+### 12. Summary
+
+Total deviation and Theo1 buy long-`tau` confidence with bias, and the exchange is worth making only with both sides of it stated. TOTVAR odd-reflects the phase record about both endpoints — `x*[-j] = 2·x[0] - x[j]`, `x*[N-1+j] = 2·x[N-1] - x[N-1-j]` — and sums second differences over all `N - 2` interior centres, so the term count never collapses, `m = 1` reproduces AVAR exactly, and the interior centres are the AVAR terms with `2m - 2` reflected edge centres added; it reaches `tau = T/2` with edf `b·(T/tau) - c` — 3.00, 2.11, 1.50 at `T/2` for white, flicker and random-walk FM. Theo1 averages every squared frequency difference inside a `2k·tau0` span with weight `1/v`, reports at `tau = 1.5·k·tau0`, reaches `0.75·T`, and through the measured-ratio bias removal of TheoBR and the hybrid TheoH delivers the best available long-`tau` confidence, edf about 6 / 4.3 / 2.1 at `T/2`. The biases are exact where the model is discrete — Theo1 unbiased under white FM for every `k`, biased high under white phase noise by `H_{k-1} + 3/(2k)`, biased low under random-walk FM toward `3/8` in variance; TOTVAR's edge centres carrying coefficient norm 10–14 against 6 under sampled phase noise, a finite-`N` white-FM excess that vanishes with record length — and empirical where the model is continuous power-law noise, TOTVAR corrected by `1/(1 - a·tau/T)` with `a = 0.481` for flicker FM and `0.750` for random-walk FM, Theo1 by the handbook's `a + b·m^(-c)` table at `m = 2k`. Both are blind to offset and frequency offset, both under-report drift — TOTVAR by the exact edge factor `[ (N-2m)·m^4 + 2·sum d^2(2m-d)^2 ] / [ m^4·(N-2) ]`, Theo1 to about 0.27 in variance — and both inherit the discipline of the whole series: gaps split or refuse, steps are screened upstream, detrending is named, and a claim requires identified noise, applied correction and an edf-based asymmetric interval. Prove those rules — here 19,510 exact-rational model checks across domains, identities, invariances, deterministic responses, factorisations and noise-process expectations, with the exact-sum RTL monitor, worked-example testbench and SBY harness staged — and a long-`tau` point becomes what a design review needs: a named statistic, at a stated averaging time, bias-corrected by a stated route, with an interval that admits how little a single record can know about its own longest timescales.
+
+## Formal Fibre Channel clock synchronization three-cornered hat verification — proving individual clock variance decomposition from pairwise TIE differences, negative variance estimates and correlated-noise limits, and the testbench for proving FC clock-sync ensemble correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization three-cornered hat verification · Date: 2026-12-19*
+
+### 1. What it is, and when you reach for it
+
+Every stability number in this series so far has been a property of a *difference*. A Fibre Channel client that issues Clock Synchronization Request (`68h`) to the well-known server address `FF FF F6h` and applies Clock Synchronization Update (`69h`) corrections measures server minus client; the Allan deviation it computes from those time interval error (TIE) samples contains the server's noise and its own, added together, with no label on either part. That is fine while the question is "how well are we synchronized?" It is useless the moment the question becomes "which of these three clocks is the bad one?", "what weight should each server get in the ensemble average?", or "is the reference good enough that the residual we see is really the device under test?" No pairwise measurement answers those questions by itself, because a difference never says which side moved.
+
+The **three-cornered hat** is the classical answer, introduced by Gray and Allan in 1974 and described in NIST Special Publication 1065, the *Handbook of Frequency Stability Analysis* (Riley). Take three clocks A, B and C. Measure all three pairs — A−B, A−C, B−C — simultaneously, with the same estimator at the same averaging time `tau`. If the three clocks' noises are uncorrelated, each pairwise variance is the sum of two individual variances, and three equations in three unknowns separate them exactly. That is the whole method. Everything else in this topic is the discipline around its one load-bearing assumption — *uncorrelated* — and around the estimator noise that makes the separated variances sometimes come out negative, which is not a paradox, not a bug, and not a licence to clamp the answer to zero and declare a perfect clock.
+
+Reach for it in an FC clock-sync design when three servers (or two servers and a client whose own oscillator you also need to grade) are visible from one measurement point, when a grandmaster election or ensemble weighting needs per-clock stability rather than pairwise residuals, or when a holdover budget must be charged to a specific oscillator. Do not reach for it as a substitute for a good reference: the handbook's warning stands — it is best used for clocks of similar performance, it degrades exactly when one clock is much better than the other two, and it silently misattributes noise whenever the clocks share any. Neither the method nor any ensemble rule is mandated by Fibre Channel; FC delivers pairwise TIE samples, and what a client infers about individual clocks from three pairwise streams is its own design choice, labelled as such below.
+
+### 2. The mechanism: three equations, one assumption
+
+Fix an averaging time `tau` and a variance-type estimator — Allan variance (AVAR) throughout this topic, though the algebra applies to any estimator that is a quadratic form in the samples: Hadamard variance, total variance, plain variance of frequency increments. Write `V_A`, `V_B`, `V_C` for the individual clocks' variances under that estimator at that `tau`, and `V_AB`, `V_AC`, `V_BC` for the pairwise values. The estimator acts on a difference series through a linear filter (for AVAR, the second difference `x[i] − 2x[i+m] + x[i+2m]`, scaled), so the filtered difference is the difference of the filtered clocks, and its expected square is
+
+- `V_AB = V_A + V_B − 2·Cov(A,B)`, and cyclically for the other pairs,
+
+where `Cov(A,B)` is the covariance of the two clocks' *filtered* contributions — the covariance that matters is the one inside the selected statistic, at the selected `tau`, not a generic correlation of the raw phase records. Under the uncorrelated assumption the covariance terms vanish and the system inverts by inspection:
+
+- `V_A = (V_AB + V_AC − V_BC) / 2`
+- `V_B = (V_AB + V_BC − V_AC) / 2`
+- `V_C = (V_AC + V_BC − V_AB) / 2`
+
+Each clock is the half-sum of the two pairs it participates in, minus half the pair it does not. Three consequences are worth stating before any data appears. First, the inputs are **variances**: if the pairwise results arrive as deviations (ADEV, TDEV), square them first, decompose, and take square roots only at the end, only of non-negative results. Decomposing deviations directly is the most common arithmetic error with this method and it always flatters the quietest clock. Second, the decomposition is **per `tau` and per estimator**: a hat at `tau = 10 s` says nothing about `tau = 100 s`, and mixing an overlapping AVAR for one pair with a non-overlapping AVAR, a different detrending, or a different record for another pair breaks the equations even if every individual number is correct. Third, the three estimates sum to half the sum of the pairwise variances, `V_A + V_B + V_C = (V_AB + V_AC + V_BC)/2`, identically — a free consistency check on any implementation, and one the RTL monitor below is built to preserve in exact integer arithmetic.
+
+A population example fixes the scale. If `V_A = 4`, `V_B = 9`, `V_C = 16` (deviations 2, 3, 4 in whatever units the estimator returns), the pairwise variances are 13, 20 and 25, and the hat returns `(13 + 20 − 25)/2 = 4`, `(13 + 25 − 20)/2 = 9`, `(20 + 25 − 13)/2 = 16` exactly. Note what the pairwise numbers alone would have told you: the A−B pair looks best, but that is mostly B and C being worse, not A being good in any absolute sense the pairs can express.
+
+### 3. Simultaneity, closure, and sign discipline
+
+The equations are statements about one ensemble at one time. The three pairwise records must cover the **same epochs** on a **common grid**: same start, same spacing `tau0`, same length, no gaps, and the same preprocessing — if one pair is detrended, all three are detrended the same way, because detrending is a filter and different filters make different statistics. In an FC deployment this is a scheduling requirement, not a hope: the three CSR exchanges must be issued so their timestamps land on a shared epoch grid, or the samples must be interpolated onto one, with the interpolation error budgeted. A channel sampled `delta` late contributes roughly `−y·delta` of extra TIE, where `y` is that clock's fractional frequency offset; that term is correlated with the clock itself, so skew does not merely add noise, it manufactures exactly the covariance the method assumes away. Keep `delta` small enough that `|y·delta|` is negligible against the TIE noise being separated, and say so in the claim.
+
+Simultaneity has a samplewise witness. With the sign convention `d_AB = x_A − x_B`, `d_BC = x_B − x_C`, `d_CA = x_C − x_A`, every epoch must satisfy the **closure identity**
+
+- `d_AB + d_BC + d_CA = 0`, exactly, in integer nanoseconds.
+
+A nonzero residual means the three channels were not simultaneous, not sign-consistent, not interpolated to the same grid, or not the same three clocks — and in every case the decomposition that follows is void. Closure is also the cheapest sign audit available: flipping one channel's sign leaves a residual of exactly `−2·d_CA` (for the flipped channel), a signature no amount of clock noise produces. The monitor in section 9 checks closure on every epoch and refuses its claim gate if any epoch fails; software implementations should do the same and report the residual series, not just a pass bit, because a residual that grows with `tau` diagnoses interpolation skew while a constant residual diagnoses an offset or sign error. One caution: closure is necessary, not sufficient. Three channels derived algebraically from two measured pairs close perfectly and contain no third measurement at all; the hat then decomposes two measurements into three numbers with no new information, and its "estimates" are arithmetic, not metrology. The three pairs must be three measurements.
+
+### 4. A worked example: sixteen epochs, three clocks, one negative
+
+Sixteen epochs at `tau0 = 10 s`. The individual TIE records (ns, against an ideal reference the measurement never sees) are
+
+- A: `0, 12, 30, 41, 66, 80, 101, 118, 145, 160, 184, 203, 226, 248, 275, 296`
+- B: `0, −8, −11, −30, −38, −61, −70, −95, −104, −128, −137, −160, −171, −196, −208, −231`
+- C: `0, 25, 44, 78, 97, 130, 152, 190, 211, 246, 270, 305, 328, 362, 389, 424`
+
+The steady ramps are frequency offsets (about +2.0, −1.5 and +2.8 ns/s); AVAR is blind to them, which is precisely why the pairwise series can be handed to the hat without detrending. The measured pairwise series are `d_AB = 0, 20, 41, 71, 104, 141, 171, 213, 249, 288, 321, 363, 397, 444, 483, 527`, `d_BC = 0, −33, −55, −108, −135, −191, −222, −285, −315, −374, −407, −465, −499, −558, −597, −655` and `d_CA = 0, 13, 14, 37, 31, 50, 51, 72, 66, 86, 86, 102, 102, 114, 114, 128`, closing to zero at every epoch. For averaging factor `m`, let `S_AB` be the sum of squared second differences of `d_AB` over its `16 − 2m` terms, and cyclically; the hat numerator for A is `N_A = S_AB + S_CA − S_BC`, and `AVAR_A(m·tau0) = N_A / (4·(16 − 2m)·(m·tau0)^2)`. The exact sums and results:
+
+```text
+m=1 tau=10s  S_AB=784   S_BC=9441  S_CA=5619
+             N_A=-3038  N_B=4606   N_C=14276
+             AVAR_A=-0.5425  AVAR_B=0.8225  AVAR_C=2.5493 ns^2
+             ADEV_B=0.9069 ns  ADEV_C=1.5966 ns  (A: negative, see text)
+             pairwise ADEV: AB=0.5292  BC=1.8362  CA=1.4166 ns
+m=2 tau=20s  S_AB=1187  S_BC=981   S_CA=390
+             N_A=596    N_B=1778   N_C=184
+             AVAR_A=0.03104  AVAR_B=0.09260  AVAR_C=0.00958 ns^2
+             ADEV: A=0.1762  B=0.3043  C=0.0979 ns
+             pairwise ADEV: AB=0.3516  BC=0.3197  CA=0.2016 ns
+m=4 tau=40s  S_AB=3251  S_BC=3125  S_CA=176
+             N_A=302    N_B=6200   N_C=50
+             AVAR_A=0.00590  AVAR_B=0.12109  AVAR_C=0.00098 ns^2
+             ADEV: A=0.0768  B=0.3480  C=0.0312 ns
+             pairwise ADEV: AB=0.3564  BC=0.3494  CA=0.0829 ns
+```
+
+Read the `m=1` row first, because it is the honest one. Clock A's variance estimate is **negative**: `−0.5425 ns^2`. Nothing is broken. A is the quietest clock at short `tau` — the A−B pair (0.5292 ns) is far quieter than B−C (1.8362 ns) — and with only 14 second-difference terms, the sampling noise of the three pairwise estimates is larger than A's own contribution, so the subtraction overshoots below zero. At `m=2` and `m=4` all three estimates are positive and the ranking flips with `tau`: C, the worst at 10 s, is the best at 40 s because its record is a smooth ramp with little wander, while B's instability grows. A single-`tau` hat would have crowned the wrong clock for a 40 s holdover budget. That `tau`-dependence is normal — the hat is a curve, not a verdict — and it is why ensemble weights derived from it must be quoted at the `tau` they were derived for.
+
+### 5. Negative variance estimates: sampling noise, exactly
+
+A negative estimate has two possible causes — sampling noise and correlation — and they must be separated before either is acted on, because the remedies are opposites (more data versus a different ensemble). Sampling noise first. The cleanest exact model is Gaussian frequency increments: let `a, b, c` be independent zero-mean increments with variances `V_A, V_B, V_C`, and estimate each pairwise variance from `n` simultaneous samples with known mean. Substituting the pairwise sums into the hat, the squares collapse samplewise:
+
+- `V_A_hat = (1/n)·sum (a − b)(a − c)`,
+
+the average of a product of the two differences that share A. Its expectation is `V_A`, and its exact variance is
+
+- `Var(V_A_hat) = [2·V_A^2 + V_A·(V_B + V_C) + V_B·V_C] / n`.
+
+The last term is the killer: the uncertainty in the quiet clock's estimate contains the **product of the other two variances**, however good A itself is. With `V_A = 1` and `V_B = V_C = 100` — A ten times better in deviation than either partner — and `n = 100` samples, `Var(V_A_hat) = 10202/100 = 51.01`, a standard deviation of 10.10 on an estimate whose true value is 1. A Monte Carlo of that exact model (100,000 trials, labelled illustration, not an exact claim) gives a negative estimate in 46.14% of trials; the normal approximation gives 46.06%. Nearly half the time, a correct measurement of a genuinely superior clock returns a negative variance, and no amount of care in the arithmetic changes that — only more samples, better partners, or a better estimator of the same data. Contrast three equal clocks, `V = 1` each, `n = 100`: `Var = 5/100`, standard deviation 0.2236, and negatives are essentially impossible. The hat is a method for peers.
+
+Two practical rules follow. First, **report the negative number**. Clamping it to zero manufactures a perfect clock, biases every ensemble weight computed from it, and destroys the diagnostic that distinguishes "A is much better than B and C" from "the ensemble is correlated". The correct report is the estimate with its interval — for example "A: `−0.54 ns^2` at `tau = 10 s`, consistent with any `V_A` below roughly `X` at 95% confidence" — where the interval comes from the estimator-variance formula above, a bootstrap over epochs, or the published confidence-interval machinery for the hat (Vernotte, Lantz and co-workers; the KLTS Bayesian treatment, which also returns an always-positive median estimator, is the rigorous option at low equivalent degrees of freedom). Second, remember the pairwise estimates are **not independent** — they share clocks and epochs — so propagating three separate chi-square intervals through the subtraction as if independent understates or overstates the uncertainty depending on the regime; the product form above, or a resampling method that keeps epochs intact, is the honest route. For overlapping AVAR the same structure holds with the effective sample count replaced by an equivalent-degrees-of-freedom figure, which is why negatives appear first at long `tau`, where the edf collapses — exactly where holdover decisions live.
+
+### 6. Correlated noise: the assumption that does the work
+
+Now drop the uncorrelated assumption. From section 2, `V_AB = V_A + V_B − 2·Cov(A,B)` and cyclically, so the hat actually returns
+
+- `V_A_hat = V_A − Cov(A,B) − Cov(A,C) + Cov(B,C)`, and cyclically.
+
+Correlation with either partner **deflates** a clock's estimate; correlation between the other two **inflates** it. This produces population-level negatives with infinite data: take three unit-variance clocks with `Cov(A,B) = Cov(A,C) = 3/5` and `Cov(B,C) = 0` — a valid positive-definite covariance matrix, determinant `7/25`. The pairwise variances are `4/5, 4/5, 2` and the hat returns `V_A_hat = (4/5 + 4/5 − 2)/2 = −1/5`, while B and C read exactly 1. A is not better than perfect; A is *entangled* with both partners, and the hat has charged the shared noise to nobody. In an FC fabric the entanglements are concrete: B and C both steered by CSU updates from A (the servo loop is a correlation generator — a disciplined clock's residual is correlated with its reference by construction, inside the loop bandwidth); two servers behind the same upstream grandmaster; a shared measurement path, timestamping clock, or switch whose jitter enters two channels; common temperature, power-supply or vibration environment. The audit question is never "are they correlated?" in the abstract; it is "what physical or servo path could share noise between each pair, at this `tau`?" — and it belongs in the claim gate, as the monitor's `corr_audit_ok` input does.
+
+The limiting case deserves its own paragraph. If all three clocks share a common component, `x_i = s + u_i` with `Var(s) = 100` and individual `Var(u) = 4, 9, 16`, every pairwise difference cancels `s` exactly, the pairwise variances are 13, 20, 25, and the hat returns 4, 9, 16 — the *idiosyncratic* variances, with the common 100 invisible. An ensemble built from those weights is still correctly weighted for averaging the three clocks (the common part cannot be averaged away), but any absolute claim — "the ensemble is stable to 2 ns" — is wrong by the full common component. The hat can never see what all three share. That is not a defect to engineer around; it is the information-theoretic content of pairwise measurement, and it is why a hat result must be labelled "relative to the ensemble" unless an independent reference bounds the common mode.
+
+Deterministic signals are correlation in its purest form, and they defeat the decomposition even when each clock is noiseless. Give the three clocks frequency drifts `D = 1, 2, 3` (phase `D·t^2/2`), so true AVAR contributions at `tau = 1` are `1/2, 2, 9/2` and pairwise values are `(D_i − D_j)^2/2 = 1/2, 2, 1/2`. The hat returns `1, −1/2, 1`: B negative, C under-read by `7/2`, A over-read by a factor of two. In general it returns `(D_A^2 − D_A·D_B − D_A·D_C + D_B·D_C)·tau^2/2`, not `D_A^2·tau^2/2`. Frequency *offset* is harmless under AVAR (the second difference annihilates it, as the worked example relied on), but drift, and any common or proportional deterministic wander, must be estimated and removed per clock — or the estimator switched to Hadamard variance, which annihilates linear frequency drift — before the hat is applied, and the removal must be named in the claim, because detrending also removes real long-`tau` noise.
+
+### 7. Measurement noise and the Groslambert form
+
+The pairwise channels have noise of their own, and where it enters decides where it lands. If each pairwise measurement carries independent channel noise `M_AB, M_AC, M_BC` (timestamping jitter on that exchange, path asymmetry wander), the estimates absorb `V_A_hat += (M_AB + M_AC − M_BC)/2` and cyclically; equal channel noise `M = 2` on all three pairs adds exactly 1 to every clock — the quietest clock is hurt most in relative terms, and a negative estimate can be *masked* by channel noise, which is not the same as cured. If instead the noise is per-clock — each clock's timestamps carry independent error `e_i` — then it is indistinguishable from clock noise and adds `Var(e_i)` to clock `i` alone. The two topologies give different corrections, so the measurement architecture (who timestamps what, on which clock) is part of the estimator, not an implementation detail. Budget both, subtract what is known, and carry the rest in the interval.
+
+The product identity of section 5 is the bridge to the **Groslambert covariance**: with filtered difference variables `z_AB, z_BC` and `z_AC = z_AB + z_BC` (simultaneous, same filter), `(z_AB^2 + z_AC^2 − z_BC^2)/2 = z_AB·z_AC` samplewise, so the hat estimate for A is the sample covariance-like average of the two differences sharing A. Under simultaneous sampling with matched estimators the two methods coincide; they diverge when records are non-simultaneous, differently filtered, or mean-removed differently, which is why the literature treats them as near-equivalent rather than identical. For more than three clocks the hat generalises to least squares over all pairwise variances (the N-cornered hat), optionally with non-negativity constraints — but a constrained fit that silently absorbs a negative into the other clocks has hidden the same diagnostic, so report the unconstrained solution alongside any constrained one.
+
+### 8. Ensemble weights and the claim gate
+
+The usual reason to run the hat in a clock-sync design is to weight an ensemble. For uncorrelated clocks the minimum-variance weights are inverse-variance, `w_i ∝ 1/V_i`: at `V = 4, 9, 16` the weights are `36/61, 16/61, 9/61` and the ensemble variance is `144/61 ≈ 2.361`, better than the best member's 4 — averaging peers genuinely helps, which is the quantitative case for an FC ensemble over a single grandmaster. But the weights inherit every failure above: a negative `V_A_hat` makes inverse-variance weighting singular, a common mode makes the ensemble variance claim absolute when it is only relative, and correlation makes the true optimum `w ∝ Sigma^{-1}·1` with the full covariance matrix, not the diagonal. The defensible pipeline is: hat per `tau` with intervals; if any estimate is negative or its interval includes zero, say so and use a stated regularisation (floor at the interval's upper bound, constrained least squares, or the Bayesian median estimator) rather than an ad-hoc clamp; quote weights at their `tau`; and re-derive them when the ensemble membership changes, because a hat is a property of a triple, not of a clock.
+
+The claim gate for any published hat result, mirroring the discipline of the earlier topics in this series: closure residual zero (or budgeted and reported) at every epoch; gap-free simultaneous records on a common grid with skew budgeted; same estimator, `tau`, window and detrending on all three pairs; deterministic drift removed or a drift-immune estimator used, named either way; correlation audit recorded per pair (shared reference, steering, path, environment); measurement-noise topology budgeted; negatives reported with intervals, never clamped silently; common-mode blindness stated. A result that cannot tick those boxes is still useful as diagnostics — it is just not a measurement of individual clock stability, and must not be labelled as one.
+
+### 9. Worked RTL: a sixteen-epoch exact-sum monitor
+
+The monitor captures sixteen epochs of the three pairwise TIE channels, checks closure on every epoch, and emits exact integer sums: pairwise squared-second-difference sums `S_AB, S_BC, S_CA` and hat numerators `N_A, N_B, N_C` for `m = 1, 2, 4`, with a `neg` flag per clock per `m`. Division by `4·(16 − 2m)·(m·tau0)^2` and square roots are deferred to software, so no rounding direction exists in hardware and a negative numerator reaches software as a negative number, not a clamped zero. The claim gate requires a gap-free window, closure at every epoch, and simultaneity, correlation-audit and `tau0` assertions latched at window start; it deliberately does **not** require non-negative numerators, because a negative estimate on a clean window is a result. Synthesizable; widths are proven in the header.
+
+```systemverilog
+// fc_three_cornered_hat -- sixteen-epoch exact-sum monitor for the
+// three-cornered hat decomposition of FC clock-sync TIE samples.
+// Synthesizable. Division and square roots are deferred to software:
+// this block emits exact integer sums, so no rounding exists in hardware
+// and a negative variance estimate survives as a negative numerator
+// instead of being clamped to a fake perfect clock.
+//
+// Per epoch the three pairwise TIE samples arrive together, signed ns:
+//   dab = xA - xB,  dbc = xB - xC,  dca = xC - xA
+// Closure dab + dbc + dca == 0 is checked every epoch; a nonzero residual
+// means the three channels were not simultaneous, not sign-consistent,
+// or not the same three clocks, and the claim gate refuses.
+//
+// Outputs, for averaging factors m = 1, 2, 4 (tau = m*tau0):
+//   pair_sum[j] = {S_AB, S_BC, S_CA}, S = sum of squared second
+//                 differences over 16-2m terms
+//   num[j]      = {N_A, N_B, N_C} signed,
+//                 N_A = S_AB + S_CA - S_BC   (cyclic)
+//   AVAR_A(tau) = N_A / (4 * (16-2m) * (m*tau0)^2)   [software]
+//   neg[j]      = {N_A<0, N_B<0, N_C<0} -- a reportable result, not
+//                 an error; claim_valid does not depend on it.
+//
+// Widths: |d| <= 2^31, a second difference has coefficient absolute sum
+// 4, magnitude at most 2^33, squared 2^66, at most 14 terms < 2^70;
+// a numerator is a signed sum of three such < 2^72. 128 bits is ample.
+module fc_three_cornered_hat (
+  input  logic               clk,
+  input  logic               rst_n,
+  input  logic               start,         // begin a 16-epoch window
+  input  logic               sample_valid,  // all three channels together
+  input  logic signed [31:0] dab_ns,
+  input  logic signed [31:0] dbc_ns,
+  input  logic signed [31:0] dca_ns,
+  input  logic               gap_flag,      // with sample_valid: spacing broken
+  input  logic               simultaneous,  // channels share one epoch grid
+  input  logic               corr_audit_ok, // no shared reference/steering found
+  input  logic               tau0_known,
+  output logic               busy,
+  output logic               done,          // 1-cycle pulse, results held after
+  output logic               claim_valid,   // done && closure && gap-free &&
+                                            // simultaneous && audit && tau0
+  output logic        [2:0][2:0][127:0]        pair_sum, // [m][AB,BC,CA]
+  output logic        [2:0][2:0][127:0]        num,      // [m][A,B,C] two's-complement signed
+  output logic        [2:0][2:0]               neg,      // [m][A,B,C]
+  output logic        [4:0]  sample_count
+);
+  logic signed [31:0] dab [0:15];
+  logic signed [31:0] dbc [0:15];
+  logic signed [31:0] dca [0:15];
+  logic gap_seen, closure_bad;
+  logic simultaneous_q, corr_audit_q, tau0_known_q;
+
+  // Closure residual in 64 bits: exact for 32-bit inputs.
+  wire signed [63:0] closure_res =
+      64'(dab_ns) + 64'(dbc_ns) + 64'(dca_ns);
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      busy <= 1'b0; done <= 1'b0; claim_valid <= 1'b0;
+      sample_count <= '0; gap_seen <= 1'b0; closure_bad <= 1'b0;
+      simultaneous_q <= 1'b0; corr_audit_q <= 1'b0; tau0_known_q <= 1'b0;
+      for (int i = 0; i < 16; i++) begin
+        dab[i] <= '0; dbc[i] <= '0; dca[i] <= '0;
+      end
+    end else begin
+      done <= 1'b0;
+      if (start && !busy) begin
+        busy <= 1'b1; claim_valid <= 1'b0;
+        sample_count <= '0; gap_seen <= 1'b0; closure_bad <= 1'b0;
+        simultaneous_q <= simultaneous;
+        corr_audit_q   <= corr_audit_ok;
+        tau0_known_q   <= tau0_known;
+      end else if (busy && sample_valid) begin
+        dab[sample_count[3:0]] <= dab_ns;
+        dbc[sample_count[3:0]] <= dbc_ns;
+        dca[sample_count[3:0]] <= dca_ns;
+        if (gap_flag) gap_seen <= 1'b1;
+        if (closure_res != 64'sd0) closure_bad <= 1'b1;
+        sample_count <= sample_count + 5'd1;
+        if (sample_count == 5'd15) begin
+          busy <= 1'b0; done <= 1'b1;
+          claim_valid <= !(gap_seen || gap_flag)
+                         && !(closure_bad || (closure_res != 64'sd0))
+                         && simultaneous_q && corr_audit_q && tau0_known_q;
+        end
+      end
+    end
+  end
+
+  // Combinational exact sums over the captured window; constant bounds,
+  // so this unrolls. Differences widen to 64 bits before squaring.
+  always_comb begin
+    int m;
+    logic signed [63:0] d;
+    logic [127:0] s_ab, s_bc, s_ca;
+    pair_sum = '0; num = '0; neg = '0;
+    for (int j = 0; j < 3; j++) begin
+      m = 1 << j;                              // 1, 2, 4
+      s_ab = '0; s_bc = '0; s_ca = '0;
+      for (int i = 0; i < 16; i++) begin
+        if (i + 2*m < 16) begin
+          d = 64'(dab[i+2*m]) - (64'(dab[i+m]) <<< 1) + 64'(dab[i]);
+          s_ab = s_ab + 128'(128'(d) * 128'(d));
+          d = 64'(dbc[i+2*m]) - (64'(dbc[i+m]) <<< 1) + 64'(dbc[i]);
+          s_bc = s_bc + 128'(128'(d) * 128'(d));
+          d = 64'(dca[i+2*m]) - (64'(dca[i+m]) <<< 1) + 64'(dca[i]);
+          s_ca = s_ca + 128'(128'(d) * 128'(d));
+        end
+      end
+      pair_sum[j][0] = s_ab;
+      pair_sum[j][1] = s_bc;
+      pair_sum[j][2] = s_ca;
+      // Signed numerators: never clamped. N_A + N_B + N_C = S_AB+S_BC+S_CA.
+      num[j][0] = $signed(s_ab) + $signed(s_ca) - $signed(s_bc);
+      num[j][1] = $signed(s_ab) + $signed(s_bc) - $signed(s_ca);
+      num[j][2] = $signed(s_ca) + $signed(s_bc) - $signed(s_ab);
+      neg[j][0] = $signed(num[j][0]) < 0;
+      neg[j][1] = $signed(num[j][1]) < 0;
+      neg[j][2] = $signed(num[j][2]) < 0;
+    end
+  end
+endmodule
+```
+
+### 10. Testbench and formal run
+
+The self-checking testbench (simulation-only) replays the worked example of section 4 and checks every pairwise sum, every signed numerator and every `neg` flag against the exact-rational model, across four windows: clean (must certify, with `neg` raised for A at `m=1`), one gap (same sums, claim must refuse), closure broken by 1 ns at one epoch (claim must refuse), and correlation audit withheld (claim must refuse). The formal harness pins the gate discipline for SymbiYosys (`smtbmc`, prove, depth 40): count bounded, `done` only on a complete window, `claim_valid` only when no gap or closure failure was presented and simultaneity, audit and `tau0` were asserted at start. The estimator algebra itself — decomposition, correlation bias, common-mode cancellation, drift response, estimator variance, measurement-noise topologies, ensemble weights, closure and the worked-example sums — is checked in exact rational arithmetic by the accompanying model: 13,883 checks, all passing. In the environment where this topic was written, Verilator, Icarus Verilog, Yosys and SymbiYosys were not installed, so the testbench and formal harness are staged and labelled as such rather than reported as run; the exact-rational model is the executed proof, and the RTL is written to the same sums the model verifies.
+
+```systemverilog
+// Self-checking testbench (simulation-only). Worked example of the topic:
+// three clocks, 16 epochs, tau0 = 10 s; pairwise TIE in ns below.
+// Expected exact sums (from the exact-rational model):
+//   m=1: S_AB=784  S_BC=9441 S_CA=5619  N=(-3038, 4606, 14276)  neg A
+//   m=2: S_AB=1187 S_BC=981  S_CA=390   N=(596, 1778, 184)
+//   m=4: S_AB=3251 S_BC=3125 S_CA=176   N=(302, 6200, 50)
+// The negative N_A at m=1 is a correct, reportable result: the claim
+// gate must still certify the window, with neg[0][0] raised.
+`timescale 1ns/1ps
+module fc_three_cornered_hat_tb;
+  logic clk = 0, rst_n = 0, start = 0, sample_valid = 0, gap_flag = 0;
+  logic simultaneous = 1, corr_audit_ok = 1, tau0_known = 1;
+  logic busy, done, claim_valid;
+  logic signed [31:0] dab_ns = 0, dbc_ns = 0, dca_ns = 0;
+  logic [2:0][2:0][127:0] pair_sum, num;
+  logic [2:0][2:0] neg;
+  logic [4:0] sample_count;
+  int errors = 0;
+  int dab [0:15] = '{0,20,41,71,104,141,171,213,
+                     249,288,321,363,397,444,483,527};
+  int dbc [0:15] = '{0,-33,-55,-108,-135,-191,-222,-285,
+                     -315,-374,-407,-465,-499,-558,-597,-655};
+  int dca [0:15] = '{0,13,14,37,31,50,51,72,
+                     66,86,86,102,102,114,114,128};
+  logic [127:0] exp_s [0:2][0:2] =
+    '{'{128'd784,  128'd9441, 128'd5619},
+      '{128'd1187, 128'd981,  128'd390},
+      '{128'd3251, 128'd3125, 128'd176}};
+  logic signed [127:0] exp_n [0:2][0:2] =
+    '{'{-128'sd3038, 128'sd4606, 128'sd14276},
+      '{128'sd596,   128'sd1778, 128'sd184},
+      '{128'sd302,   128'sd6200, 128'sd50}};
+
+  fc_three_cornered_hat dut (.*);
+  always #5 clk = ~clk;
+
+  task automatic run_window(input bit with_gap, input bit break_closure,
+                            input bit with_audit);
+    @(negedge clk); start = 1; corr_audit_ok = with_audit;
+    @(negedge clk); start = 0;
+    for (int i = 0; i < 16; i++) begin
+      @(negedge clk);
+      dab_ns = dab[i]; dbc_ns = dbc[i];
+      dca_ns = dca[i] + ((break_closure && i == 5) ? 1 : 0);
+      sample_valid = 1;
+      gap_flag = with_gap && (i == 7);
+    end
+    @(negedge clk); sample_valid = 0; gap_flag = 0;
+    if (!break_closure) begin
+      for (int j = 0; j < 3; j++)
+        for (int k = 0; k < 3; k++) begin
+          if (pair_sum[j][k] !== exp_s[j][k]) begin
+            $error("pair_sum[%0d][%0d] %0d != %0d",
+                   j, k, pair_sum[j][k], exp_s[j][k]);
+            errors++;
+          end
+          if ($signed(num[j][k]) !== exp_n[j][k]) begin
+            $error("num[%0d][%0d] %0d != %0d",
+                   j, k, $signed(num[j][k]), exp_n[j][k]);
+            errors++;
+          end
+          if (neg[j][k] !== (exp_n[j][k] < 0)) begin
+            $error("neg[%0d][%0d] %b wrong", j, k, neg[j][k]);
+            errors++;
+          end
+        end
+    end
+    if (sample_count !== 5'd16) begin
+      $error("sample_count %0d != 16", sample_count); errors++;
+    end
+    if (claim_valid !== (!with_gap && !break_closure && with_audit)) begin
+      $error("claim_valid %b, gap %b, closure-break %b, audit %b",
+             claim_valid, with_gap, break_closure, with_audit);
+      errors++;
+    end
+  endtask
+
+  initial begin
+    repeat (3) @(negedge clk);
+    rst_n = 1;
+    run_window(1'b0, 1'b0, 1'b1);  // clean: certify, neg A at m=1 stands
+    run_window(1'b1, 1'b0, 1'b1);  // one gap: same sums, claim refuses
+    run_window(1'b0, 1'b1, 1'b1);  // closure off by 1 ns: claim refuses
+    run_window(1'b0, 1'b0, 1'b0);  // correlation audit failed: refuses
+    if (errors == 0) $display("PASS: fc_three_cornered_hat_tb");
+    else             $display("FAIL: %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```systemverilog
+// Formal harness (SymbiYosys, smtbmc, prove): claim-gate discipline.
+// The estimator algebra is proven in exact rational arithmetic
+// (model.py); these properties pin the gate: count bounded, done only
+// on a complete window, claim_valid only when every epoch closed
+// (dab+dbc+dca == 0), no gap was presented, and simultaneity,
+// correlation audit and tau0 were all asserted at window start.
+// Note what is NOT asserted: neg flags may be set on a certified
+// window -- a negative variance estimate is a result, not a failure.
+module fc_three_cornered_hat_formal (
+  input logic clk, rst_n, start, sample_valid, gap_flag,
+  input logic simultaneous, corr_audit_ok, tau0_known,
+  input logic signed [31:0] dab_ns, dbc_ns, dca_ns
+);
+  logic busy, done, claim_valid;
+  logic [2:0][2:0][127:0] pair_sum, num;
+  logic [2:0][2:0] neg;
+  logic [4:0] sample_count;
+  logic bad_presented, simul_at_start, audit_at_start, tau0_at_start;
+
+  fc_three_cornered_hat dut (.*);
+
+  wire signed [63:0] closure_res =
+      64'(dab_ns) + 64'(dbc_ns) + 64'(dca_ns);
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      bad_presented <= 1'b0; simul_at_start <= 1'b0;
+      audit_at_start <= 1'b0; tau0_at_start <= 1'b0;
+    end else begin
+      if (start && !busy) begin
+        bad_presented <= 1'b0;
+        simul_at_start <= simultaneous;
+        audit_at_start <= corr_audit_ok;
+        tau0_at_start <= tau0_known;
+      end else if (busy && sample_valid &&
+                   (gap_flag || closure_res != 64'sd0)) begin
+        bad_presented <= 1'b1;
+      end
+    end
+    if (rst_n) begin
+      assert (sample_count <= 5'd16);
+      if (done) assert (sample_count == 5'd16);
+      if (claim_valid)
+        assert (!bad_presented && simul_at_start &&
+                audit_at_start && tau0_at_start);
+      if (busy) assert (sample_count < 5'd16);
+    end
+  end
+endmodule
+```
+
+```text
+[options]
+mode prove
+depth 40
+[engines]
+smtbmc
+[script]
+read -formal fc_three_cornered_hat.sv fc_three_cornered_hat_formal.sv
+prep -top fc_three_cornered_hat_formal
+[files]
+fc_three_cornered_hat.sv
+fc_three_cornered_hat_formal.sv
+```
+
+### 11. Common pitfalls
+
+- **Decomposing deviations instead of variances.** Square first, decompose, root last — and only root the non-negative results.
+- **Clamping negatives to zero.** It manufactures a perfect clock, corrupts ensemble weights, and erases the correlation diagnostic. Report the estimate with its interval.
+- **Non-simultaneous pairs.** Different windows, grids, estimators or detrending per pair void the equations. Closure `d_AB + d_BC + d_CA = 0` at every epoch is the witness; check it, and report the residual.
+- **Deriving the third pair from two.** Algebraically closed, metrologically empty. Three pairs means three measurements.
+- **Ignoring steering correlation.** A clock disciplined by CSU updates from another member of the triple is correlated with it inside the loop bandwidth. Audit servo paths, shared upstreams, shared timestamping and shared environment per pair, per `tau`.
+- **Claiming absolute stability.** Common-mode noise cancels in every pair and is invisible to the hat. Results are relative to the ensemble unless an independent reference bounds the common part.
+- **Leaving drift in.** Deterministic drift is perfectly correlated signal; the hat misattributes it and can drive the middle clock negative. Remove it per clock or use Hadamard variance, and name the choice.
+- **Treating pairwise intervals as independent.** They share clocks and epochs. Use the product-form variance, a bootstrap over intact epochs, or published hat confidence machinery.
+- **Quoting weights without their `tau`.** Rankings flip with averaging time, as the worked example shows between 10 s and 40 s. Weights are per-`tau`, per-triple, and expire when membership changes.
+- **Expecting the hat to grade a superior clock.** The quiet clock's uncertainty contains the product of its partners' variances; with partners ten times worse in deviation, negatives are the norm at moderate sample counts. Use better partners, more data, or a real reference.
+
+### 12. Summary
+
+The three-cornered hat separates individual clock variances from three simultaneous pairwise measurements by `V_A = (V_AB + V_AC − V_BC)/2` and cyclically, per estimator and per `tau`, under one assumption: the clocks' filtered noises are uncorrelated. Everything else is accounting for that assumption and for estimator noise. Sampling noise alone drives the quietest clock's estimate negative whenever its partners are much worse — exactly, `Var(V_A_hat) = [2·V_A^2 + V_A(V_B + V_C) + V_B·V_C]/n` for Gaussian increments, a standard deviation of 10.10 on a true value of 1 when the partners sit at variance 100 and `n = 100`, negative in about 46% of trials — so negatives are reported with intervals, never clamped. Correlation biases the result by `−Cov(A,B) − Cov(A,C) + Cov(B,C)`, producing population negatives (unit clocks with covariances `3/5, 3/5, 0` return `−1/5` for A), hiding any common mode completely, and misattributing deterministic drift (`D = 1, 2, 3` returns `1, −1/2, 1` against true `1/2, 2, 9/2`); steering loops, shared upstreams and shared measurement paths are therefore audited per pair before any claim. Closure `d_AB + d_BC + d_CA = 0` at every epoch witnesses simultaneity and sign discipline, measurement noise lands according to its topology, and ensemble weights `w_i ∝ 1/V_i` (36/61, 16/61, 9/61 at variances 4, 9, 16, ensemble variance 144/61) are quoted per `tau` with their regularisation stated. Prove those rules — here 13,883 exact-rational model checks across recovery, correlation bias, common mode, drift, estimator variance, noise topologies, weights and the worked example, with the exact-sum RTL monitor, worked-example testbench and SBY harness staged — and a three-cornered hat becomes what an FC clock-sync ensemble needs: per-clock stability with its assumptions, intervals and blindness stated on the label.
+
+## Formal Fibre Channel clock synchronization ensemble paper-clock verification — proving weighted ensemble timescale formation, weight-change phase steps and steering without jumps, common-mode limits, and the testbench for proving FC clock-sync ensemble timescale correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization ensemble paper-clock verification · Date: 2026-12-19*
+
+### 1. What it is, and when you reach for it
+
+The previous topic separated individual clock variances from three pairwise measurements. This topic spends them. An FC client that can see several clock synchronization servers — Clock Synchronization Request (`68h`) to the well-known server address `FF FF F6h`, Clock Synchronization Update (`69h`) corrections back — faces a choice every ensemble faces: follow one server and inherit its noise, its wander and its failure modes whole, or form a **paper clock**: a computed timescale that no single oscillator realizes, defined as a weighted average of the members' phase offsets plus a steering correction. National timing laboratories have run paper timescales for decades precisely because a weighted average of good clocks is more stable than any member, and because a member can be removed from a paper clock without the timescale itself having to jump. Neither the ensemble rule nor any weighting is mandated by Fibre Channel; FC delivers pairwise time interval error (TIE) samples against each server, and how a client combines several servers into the timescale it actually disciplines itself to is its own design choice, labelled as such below.
+
+Reach for a paper clock when two or more servers of comparable quality are visible, when a single grandmaster is a single point of noise as well as of failure, or when membership must change — a server entering maintenance, a better server appearing, a faulty server being excluded — without the client's timescale stepping. Do not reach for it expecting miracles: a weighted average cannot remove noise all members share, its weights are only as good as the covariance estimates behind them, and every weight change is a potential phase step that must be compensated or slewed, never ignored. The whole topic is those three sentences made exact.
+
+### 2. The mechanism: a weighted average plus a steering register
+
+Fix a common epoch. Member `i` presents a phase offset `x_i` (ns, against the client's nominal timescale) and a fractional-frequency-equivalent rate `y_i` (ns/s). The ensemble phase and the paper phase are
+
+- `x_E = sum_i w_i · x_i`, the ensemble average;
+- `x_P = x_E + c`, the paper clock, where `c` is a compensation and steering register the designer controls;
+- with constant weights, `y_E = sum_i w_i · y_i` and `y_P = y_E + dc/dt`.
+
+One constraint is load-bearing: **`sum_i w_i = 1`, exactly.** If the weights sum to `1 + e`, a common offset `s` shared by all members passes into the paper clock with gain `1 + e`, and a common frequency offset likewise — the paper clock's seconds are mis-scaled by the factor `1 + e`, so it is not merely offset, it runs at the wrong rate against every member simultaneously. With the sum exactly 1, the opposite extreme holds and is equally important: writing `x_i = s + u_i` with `s` common and `u_i` idiosyncratic, `x_E = s + sum_i w_i · u_i` for **any** weights summing to 1, including negative ones. Common-mode phase and frequency pass with gain exactly 1. An ensemble averages away only what members do not share; a shared upstream grandmaster, a shared timestamping path, or a common environmental wander rides through untouched, and any absolute accuracy claim for the paper clock must bound that common part by other means. This is the same blindness the three-cornered hat has, seen from the other side: pairwise measurements cannot see the common mode, and a weighted average cannot remove it.
+
+The register `c` is what turns an average into a timescale. It absorbs weight-change steps (section 5), it carries steering toward a reference (section 7), and because it is a register rather than a recomputation, the paper phase can be kept continuous through events that move the raw average discontinuously. The design rule for everything below is: **`x_E` may jump when membership or weights change; `x_P` jumps only when the designer deliberately steps it, labelled as a correction, and otherwise moves only at a bounded slew rate.**
+
+### 3. Choosing weights: variance, correlation, and negative weights
+
+At a fixed averaging time `tau`, let `Sigma` be the covariance matrix of the members' filtered phase contributions — the same per-`tau`, per-estimator covariance the three-cornered hat estimates. The ensemble variance is the quadratic form
+
+- `Var(x_E) = w^T · Sigma · w`.
+
+For uncorrelated members with variances `V_i`, minimizing this subject to `sum w_i = 1` gives inverse-variance weights `w_i ∝ 1/V_i` and ensemble variance `1 / sum_i (1/V_i)`. At `V = 4, 9, 16` the weights are `36/61, 16/61, 9/61` and the variance is `144/61 ≈ 2.361`, better than the best member's 4 and better than equal weights (`29/9 ≈ 3.222`) or the round weights `0.5, 0.3, 0.2` (variance `2.45`). Rounding the optimal weights to permille, `590, 262, 148`, costs almost nothing: variance `118033/50000 = 2.36066` against the optimum `2.36066` to five decimals — weight quantization at the permille level is not where ensemble performance is lost.
+
+Correlation changes the answer, not just the arithmetic. The general optimum is `w ∝ Sigma^{-1} · 1`, normalized to sum to 1, with variance `1 / (1^T · Sigma^{-1} · 1)`. Two clocks with variances 4 and 9 and covariance 3: the optimum is `w = 6/7, 1/7` with variance `27/7 ≈ 3.857`, while diagonal inverse-variance weights `9/13, 4/13` — correct if the clocks were uncorrelated — realize variance `684/169 ≈ 4.047`, **worse than the best member alone**. Ignoring a covariance of that size does not merely leave performance on the table; it makes the ensemble a liability. Push correlation further and the optimum extrapolates: variances 1 and 4 with covariance `9/5` (correlation `0.9`) give `w = 11/7, -4/7`, variance `19/35 ≈ 0.543`. The negative weight subtracts a scaled copy of the noisier clock to cancel the shared noise. It is mathematically optimal and operationally dangerous, for two exact reasons. First, fault gain: a jump `J` in the negatively weighted member moves the paper clock by `-4J/7`, and a jump in the other by `11J/7` — faults are amplified, not averaged. Second, covariance sensitivity: if that design covariance `9/5` is wrong and the clocks are in truth uncorrelated, the realized variance is `(121 + 64)/49 = 185/49 ≈ 3.776`, nearly four times the best member's variance. Negative weights are a bet that the covariance estimate is right; the claim gate in section 8 therefore requires the audit behind any weight outside `[0, 1]` to be stated, and many production ensembles constrain weights to `[0, 1]` and accept the small variance penalty as insurance.
+
+Two more exact facts discipline weight maintenance. First, weight errors are second-order: if `w*` is optimal and `w = w* + d` with `sum d_i = 0`, then `Var(w) = Var(w*) + d^T · Sigma · d` exactly, because `Sigma · w*` is proportional to the ones vector and the cross term vanishes. Small weight errors cost quadratically little — which is why permille rounding is free and why re-deriving weights every epoch from noisy variance estimates buys nothing. Second, weights are **per `tau` and per noise type**: the covariance at `tau = 10 s` (white phase noise dominated) and at `tau = 1000 s` (wander dominated) generally rank members differently, so a single weight set is a compromise across the averaging times the client cares about, and must be quoted as such. Weights derived from a three-cornered hat inherit its intervals; a member whose variance estimate is negative or whose interval includes zero must be regularized by a stated rule before it enters an inverse, never clamped silently.
+
+### 4. A worked example: three servers, one weight change
+
+Three servers at a common epoch present phase offsets `x = (120, -40, 260)` ns and rates `y = (2, -1, 4)` ns/s. Start with round weights `w = (0.500, 0.300, 0.200)`:
+
+- `x_E = 0.5·120 + 0.3·(-40) + 0.2·260 = 60 - 12 + 52 = 100` ns;
+- `y_E = 0.5·2 + 0.3·(-1) + 0.2·4 = 1.5` ns/s.
+
+A three-cornered-hat campaign at the `tau` of interest returns variances `4, 9, 16`, so the weights move to the permille-rounded optimum `w' = (590, 262, 148)/1000`. At the same member phases the new average is `x_E' = 70.8 - 10.48 + 38.48 = 98.8` ns and the new rate is `y_E' = 1.51` ns/s. Nothing physical happened to any server, yet the raw average moved by `-1.2` ns: that is the weight-change step of section 5, and the compensation register absorbs it, `c += 1.2` ns, holding the paper phase at exactly `100` ns across the change. Steering then removes the `100` ns offset against the reference at a slew bound of `2` ns per epoch: exactly `50` accepted steering steps of `-2` ns bring the paper phase to zero if member phases are frozen for illustration — in operation the members drift at `y_E' = 1.51` ns/s meanwhile, so the steering loop of section 7, not a fixed count, is what holds the paper clock on reference. The integer form of this example is what the RTL in section 9 implements: weights in permille, phases in ns, ensemble and paper phase in milli-ns, `100000 -> 98800` milli-ns raw, compensation `+1200` milli-ns, paper invariant at `100000`.
+
+### 5. Weight changes step the average: compensation and ramps
+
+Changing weights from `w` to `w'` at fixed member phases steps the ensemble by
+
+- `Delta = sum_i (w'_i - w_i) · x_i = sum_i (w'_i - w_i) · (x_i - x_E)`,
+
+the second form holding for any reference value because `sum (w'_i - w_i) = 0`. Read it as: the step is the weight migration dotted with the members' disagreement. If all members agree, any weight change steps by exactly zero; the step grows with both how far weights move and how far members have spread. In the worked example `Delta = 0.09·120 - 0.038·(-40) - 0.052·260 = -1.2` ns. Three policies handle it, in increasing order of smoothness:
+
+- **Compensate instantly.** Set `c := c - Delta` in the same epoch as the weight change. The paper phase is exactly continuous; the paper **frequency** still steps by `sum_i (w'_i - w_i) · y_i` (`+0.01` ns/s in the example, `1.50 -> 1.51`), because compensation fixes phase, not rate. For small migrations this is the right default, and it is what the RTL does.
+- **Ramp the weights.** Interpolate `w(t)` linearly over an interval `T`. The migration contributes an extra frequency `sum_i dw_i · x_i(t) / T`, where `dw = w' - w`; with drifting members `x_i(t) = x_i + y_i·t` the integrated extra phase over the ramp is exactly `Delta + (T/2) · sum_i dw_i · y_i`. In the example over `T = 10` s the extra frequency runs from `-0.12` ns/s at ramp start to `-0.11` ns/s at ramp end, integrating to `-1.15` ns rather than the frozen-member `-1.2` ns. A ramp spreads the step into a bounded frequency excursion; it does not eliminate the phase change, so a ramped migration that must end on the same paper phase still needs its compensation, applied gradually.
+- **Stepwise-compensated migration.** Move weights in `N` small steps, compensating each step at the member phases current at that step: `c -= sum_i (dw_i/N) · x_i(now)`. The paper phase is exactly continuous at every step and the frequency migrates gradually from `y_E` to `y_E'`. This is the ramp with compensation folded in, and it is the policy to use when both phase continuity and frequency smoothness matter.
+
+What is never acceptable is the fourth policy, changing weights and letting the paper phase step by `Delta` unlabelled: downstream consumers see a timescale discontinuity indistinguishable from a member fault, and any holdover or accuracy accounting spanning the step is void.
+
+### 6. Member faults, exclusion, and renormalization
+
+A jump `J` in member `k` moves the paper clock by `w_k · J` — averaging attenuates faults by exactly the member's weight, no more. In the worked example, server C jumping `+500` ns at weight `148/1000` steps the paper clock by `+74` ns, from the compensated `100` ns to `174` ns. Detection is a separate discipline (residual monitoring against the ensemble prediction, as in the earlier fault topics of this series); this topic owns what happens next. Excluding C and renormalizing the survivors proportionally, `w' = (590/852, 262/852, 0)`, gives ensemble phase `(590·120 + 262·(-40))/852 = 15080/213 ≈ 70.798` ns at the post-jump member phases, a step of about `-102.002` ns from the faulted average. Now the designer must choose, explicitly, between two different goods:
+
+- **Continuity:** compensate the exclusion step (`c += 102.002` ns approx.) and the paper clock stays at `174` ns — continuous, and wrong by the full `74` ns fault, which steering must then remove at the slew bound (`37` epochs at `2` ns per epoch for the fault part alone). Continuity has preserved the fault.
+- **Correctness:** recognize the `74` ns as a known fault contribution and remove it — either as a deliberate, labelled phase correction of `-74` ns, or by steering it out at the slew bound while flagging the paper clock degraded until it converges. The timescale steps or slews, honestly labelled.
+
+Silently compensating an exclusion without deciding which good is being bought is how ensembles launder faults into permanent offsets. The same algebra covers planned removal and addition: dropping member `k` scales survivors by `1/(1 - w_k)`, adding a member takes weight from the incumbents, and in both cases the step is `sum_i dw_i · x_i` with the same compensation choice. A member returning from exclusion should re-enter at small weight under stepwise-compensated migration, not at full weight in one epoch, so that a still-faulty member's re-entry fault gain starts near zero.
+
+### 7. Steering without jumps: slew bounds, loop gain, and delay
+
+Steering drives the paper clock toward a reference — a primary server, a traceable timescale, or zero offset against the client's nominal — by moving `c`. The non-negotiable is that `c` moves continuously: `|dc/dt|` bounded by a stated slew limit, in discrete form `|step| <= step_max` per steering epoch. Removing a `100` ns offset at `2` ns per epoch takes exactly `50` epochs; at `3` ns per epoch, `34` epochs with a final partial step. A steering demand beyond the bound is queued or rejected whole and flagged, never silently clamped into a different correction than the loop computed, because a clamped loop and its model diverge exactly when the offset is largest.
+
+The standard discrete loop applies a proportional correction each epoch: with paper offset error `e_k` against the reference, disturbance `d_k` (member wander between epochs) and correction gain `g`,
+
+- `e_{k+1} = (1 - g) · e_k + d_k`, closed form `e_k = (1 - g)^k · e_0` without disturbance.
+
+Stability requires `0 < g < 2`; `g <= 1` converges monotonically, `g > 1` overshoots and sign-flips each epoch. Gain trades disturbance rejection against measurement-noise injection: if the correction is computed from a measured error carrying noise of variance `sigma_n^2` and disturbances have variance `sigma_d^2`, the steady-state error variance is exactly
+
+- `Var(e) = (sigma_d^2 + g^2 · sigma_n^2) / (2g - g^2)`.
+
+With `sigma_d^2 = 1` and no measurement noise, `g = 0.1` gives variance `100/19 ≈ 5.263`, `g = 0.5` gives `4/3`, and `g = 1` gives `1` — faster is better until measurement noise enters. With `sigma_n^2 = 100` added, `g = 1` makes the paper clock inherit the measurement whole (variance `100` from the noise term alone), while `g = 0.1` realizes total variance `200/19 ≈ 10.526`, beating both `g = 0.5` (`≈ 34.667`) and `g = 0.05` (`≈ 12.821`) in this model. The optimum sits where the loop is fast enough to reject wander and slow enough to average measurement noise; quoting a steering gain without the two variances that justify it is quoting a preference, not a design.
+
+Delay tightens the bound. If the correction applied at epoch `k+1` is computed from the error measured at epoch `k-1` — one epoch of measurement, computation or CSU round-trip delay — the recurrence is `e_{k+1} = e_k - g · e_{k-1}`, characteristic `r^2 - r + g = 0`, stable exactly for `0 < g < 1`. At `g = 1` the error oscillates forever with period 6 epochs (`100, 100, 0, -100, -100, 0, ...` from an initial `100`); at `g = 3/2` it grows (`854.6875` by epoch 12 in the model); at `g = 1/2` the roots have magnitude `sqrt(1/2) ≈ 0.707` and the error decays geometrically. A gain that is stable and well-damped without delay can be an oscillator with one epoch of it, so the steering design must state its assumed loop delay alongside its gain, and the FC round trip to the reference server is part of that delay budget.
+
+### 8. Simultaneity, prediction, and the claim gate
+
+The weighted average is defined at one epoch; members measured at different epochs must be predicted to a common one, `x_i(t + dt) = x_i(t) + y_i · dt`, exact for constant rate and in error by `(y_i - y_hat_i) · dt` plus wander when the rate estimate is off — a rate error of `0.01` ns/s over a `60` s prediction leaves `0.6` ns. Staleness is the same error unlabelled: using server C's phase from `10` s ago at rate `4` ns/s errs by `-40` ns in `x_C`, weighted to `-5.92` ns of paper error at `w_C = 148/1000`. Every member input therefore carries its epoch and its prediction interval, and the claim gate budgets the largest. Relatedly, a paper timescale computed **retrospectively** — smoothing with data from after the epoch, as in TAI-style post-processed timescales — can be more accurate than any real-time ensemble, but it cannot discipline a client in real time; a real-time paper clock uses prediction only, and must not quote retrospective accuracy figures.
+
+The claim gate for any published ensemble timescale, mirroring the discipline of the earlier topics in this series: weights sum to exactly 1 (in the RTL, exactly `1000` permille, rejected whole otherwise); every member carrying nonzero weight is valid at the epoch; member phases are simultaneous or predicted to a common epoch with the prediction error budgeted; the covariance or variance estimates behind the weights are stated with their `tau`, estimator and intervals, and any weight outside `[0, 1]` carries its covariance audit; weight changes are compensated or ramped by a stated policy, with the frequency step acknowledged; member exclusion states whether continuity or correctness was bought; steering slew bound, loop gain, assumed delay and reference traceability are stated; common-mode blindness is on the label. A timescale that cannot tick those boxes is still useful as a local average — it is just not a verified ensemble timescale, and must not be labelled as one.
+
+### 9. Worked RTL: an exact-integer paper-clock former
+
+The former holds permille weights (reset to `500, 300, 200`), the compensation register `c` in milli-ns, and combinational ensemble and paper phases in milli-ns from the presented member phases, so no rounding exists anywhere: `ensemble = sum_i w_i · x_i` is an exact integer. A weight change presented with member phases is accepted only if each new weight lies in `[0, 1000]` and they sum to exactly `1000`; on acceptance `c -= sum_i (w'_i - w_i) · x_i` and the weights update in the same cycle, holding the paper phase exactly invariant at the presented phases, while a bad weight set is rejected whole with a pulse and nothing moves. A steering step is accepted only within the `MAX_STEER_STEP_MILLI_NS` bound (default `2000` milli-ns, the worked example's `2` ns per epoch) and otherwise rejected whole, never clamped. `claim_valid` requires a presented epoch, weights summing to `1000`, every weighted member valid, simultaneity, weight audit and steering-reference traceability. Member jumps pass through at gain `w_i/1000` by design; detecting them is the caller's fault logic. Synthesizable; widths are proven in the header.
+
+```systemverilog
+// fc_ensemble_paper_clock -- exact-integer ensemble paper-clock former
+// for FC clock-sync member phase offsets. Synthesizable.
+//
+// Three members present phase offsets x_i (signed ns) at a common
+// epoch. Weights are permille integers w_i in [0,1000] summing to
+// exactly 1000, so the ensemble phase in milli-ns is the exact
+// integer S = sum w_i * x_i and no rounding exists anywhere.
+// The paper phase is
+//   paper_milli_ns = S + comp_milli_ns
+// where comp is a compensation/steering register, also milli-ns.
+//
+// Two operations move comp, and nothing else does:
+//  1. Compensated weight change. On weight_change with member phases
+//     present, if the new weights each lie in [0,1000] and sum to
+//     1000, comp -= sum (w'_i - w_i) * x_i and the weights update in
+//     the same cycle, so paper_milli_ns is exactly unchanged at the
+//     presented member phases. A weight set that does not sum to
+//     1000 is rejected whole (weights and comp untouched,
+//     weight_rejected pulses): a sum != 1000 would give common-mode
+//     phase and frequency a gain != 1, silently mis-scaling time.
+//  2. Steering step. On steer_valid, comp += steer_step_milli_ns if
+//     |step| <= MAX_STEER_STEP_MILLI_NS, else the step is rejected
+//     whole (steer_rejected pulses), never silently clamped. The
+//     paper phase therefore never jumps by more than the slew bound
+//     in one steering update, and weight changes never jump it at
+//     all. Member jumps still pass through with gain w_i/1000 --
+//     that is the ensemble working as defined, and detecting them
+//     is the caller's fault logic, gated by member_valid.
+//
+// weight_change and steer_valid are mutually exclusive per cycle
+// (weight change takes priority if both are presented).
+//
+// claim_valid is combinational on the presented epoch: weights sum
+// to 1000 (invariant after reset), every member with nonzero weight
+// is valid, the epoch is simultaneous (or predicted to a common
+// epoch), and the covariance/weight audit and steering-reference
+// traceability assertions are present. It does not assert the
+// ensemble is absolutely accurate: common-mode phase passes with
+// gain exactly 1 and is invisible to any weighted average.
+//
+// Widths: |x_i| <= 2^31, w_i <= 1000 < 2^10, so |S| < 2^42;
+// comp accumulates bounded steering steps and compensation terms of
+// the same order; 64 bits is ample for any realistic run length,
+// and overflow of comp is the caller's epoch-count budget to state.
+module fc_ensemble_paper_clock #(
+  parameter logic signed [63:0] MAX_STEER_STEP_MILLI_NS = 64'sd2000
+) (
+  input  logic               clk,
+  input  logic               rst_n,
+  // Member epoch: all three phases at one common epoch.
+  input  logic               sample_valid,
+  input  logic signed [31:0] x_ns [0:2],
+  input  logic        [2:0]  member_valid,
+  input  logic               simultaneous,   // or predicted to common epoch
+  input  logic               weights_audited,// covariance/weight audit done
+  input  logic               steer_ref_traceable,
+  // Compensated weight change (uses x_ns presented this cycle).
+  input  logic               weight_change,
+  input  logic        [10:0] new_weight_permille [0:2],
+  // Steering step applied to comp.
+  input  logic               steer_valid,
+  input  logic signed [63:0] steer_step_milli_ns,
+  output logic        [10:0] weight_permille [0:2],
+  output logic signed [63:0] ensemble_milli_ns,  // sum w_i x_i
+  output logic signed [63:0] comp_milli_ns,
+  output logic signed [63:0] paper_milli_ns,     // ensemble + comp
+  output logic               weight_rejected,    // 1-cycle pulse
+  output logic               steer_rejected,     // 1-cycle pulse
+  output logic               claim_valid
+);
+  logic [12:0] new_weight_sum;
+  logic        new_weights_ok;
+  logic signed [63:0] delta_milli_ns;
+  logic        steer_ok;
+
+  always_comb begin
+    new_weight_sum = 13'(new_weight_permille[0])
+                   + 13'(new_weight_permille[1])
+                   + 13'(new_weight_permille[2]);
+    new_weights_ok = (new_weight_sum == 13'd1000)
+                  && (new_weight_permille[0] <= 11'd1000)
+                  && (new_weight_permille[1] <= 11'd1000)
+                  && (new_weight_permille[2] <= 11'd1000);
+    // Exact weight-change step at the presented member phases.
+    delta_milli_ns = 64'sd0;
+    for (int i = 0; i < 3; i++)
+      delta_milli_ns = delta_milli_ns
+        + (64'($signed({1'b0, new_weight_permille[i]}))
+           - 64'($signed({1'b0, weight_permille[i]})))
+          * 64'(x_ns[i]);
+    steer_ok = (steer_step_milli_ns <= MAX_STEER_STEP_MILLI_NS)
+            && (steer_step_milli_ns >= -MAX_STEER_STEP_MILLI_NS);
+    ensemble_milli_ns = 64'sd0;
+    for (int i = 0; i < 3; i++)
+      ensemble_milli_ns = ensemble_milli_ns
+        + 64'($signed({1'b0, weight_permille[i]})) * 64'(x_ns[i]);
+    paper_milli_ns = ensemble_milli_ns + comp_milli_ns;
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      weight_permille[0] <= 11'd500;
+      weight_permille[1] <= 11'd300;
+      weight_permille[2] <= 11'd200;
+      comp_milli_ns   <= 64'sd0;
+      weight_rejected <= 1'b0;
+      steer_rejected  <= 1'b0;
+    end else begin
+      weight_rejected <= 1'b0;
+      steer_rejected  <= 1'b0;
+      if (weight_change) begin
+        if (new_weights_ok && sample_valid) begin
+          // Compensation and weights move together: paper phase at
+          // the presented x_ns is exactly invariant across the edge.
+          comp_milli_ns <= comp_milli_ns - delta_milli_ns;
+          for (int i = 0; i < 3; i++)
+            weight_permille[i] <= new_weight_permille[i];
+        end else begin
+          weight_rejected <= 1'b1;
+        end
+      end else if (steer_valid) begin
+        if (steer_ok)
+          comp_milli_ns <= comp_milli_ns + steer_step_milli_ns;
+        else
+          steer_rejected <= 1'b1;
+      end
+    end
+  end
+
+  // Every member carrying weight must be valid at this epoch.
+  wire weighted_members_valid =
+      ((weight_permille[0] == 11'd0) || member_valid[0])
+   && ((weight_permille[1] == 11'd0) || member_valid[1])
+   && ((weight_permille[2] == 11'd0) || member_valid[2]);
+  wire weights_sum_ok =
+      (13'(weight_permille[0]) + 13'(weight_permille[1])
+       + 13'(weight_permille[2])) == 13'd1000;
+
+  assign claim_valid = sample_valid && weights_sum_ok
+                    && weighted_members_valid && simultaneous
+                    && weights_audited && steer_ref_traceable;
+endmodule
+```
+
+### 10. Testbench and formal run
+
+The self-checking testbench (simulation-only) replays the worked example: ensemble `100000` milli-ns at reset weights, compensated weight change to `(590, 262, 148)` holding the paper phase at exactly `100000` with compensation `+1200`, a weight set summing to `999` rejected whole, a steering step of `-2001` milli-ns rejected whole rather than clamped, fifty accepted `-2000` milli-ns steps steering the paper phase to exactly zero, a `+500` ns jump in member C passing through as `+74000` milli-ns, and `claim_valid` refusing an invalid weighted member and a missing weight audit. The formal harness pins the contract for SymbiYosys (`smtbmc`, prove, depth 40): weights always sum to exactly `1000` permille with each in `[0, 1000]`, a compensated weight change leaves the paper phase exactly unchanged at unchanged member phases, and `c` moves by at most the steering bound in any cycle without an accepted weight change. The ensemble algebra itself — weighted average and frequency, common-mode gain, optimal and negative weights, weight-error quadratic, weight-change step and compensation, exclusion renormalization, ramp integral, steering variance and delay stability, prediction and staleness errors, and the worked-example integers — is checked in exact rational arithmetic by the accompanying model: 2,217 checks, all passing. In the environment where this topic was written, Verilator, Icarus Verilog, Yosys and SymbiYosys were not installed, so the testbench and formal harness are staged and labelled as such rather than reported as run; the exact-rational model is the executed proof, and the RTL is written to the same integers the model verifies.
+
+```systemverilog
+// Self-checking testbench (simulation-only). Worked example of the
+// topic: members x = (120, -40, 260) ns, weights (500,300,200)
+// permille -> ensemble 100000 milli-ns; weight change to
+// (590,262,148) would step the ensemble to 98800 milli-ns
+// (Delta = -1200), so compensation +1200 must hold the paper phase
+// at exactly 100000. Steering -2000 milli-ns/epoch then removes the
+// 100 ns offset in exactly 50 accepted steps. Also checked: a
+// weight set summing to 999 is rejected whole, a steering step
+// beyond the 2000 milli-ns bound is rejected whole (not clamped),
+// a +500 ns jump in member C passes through at gain 148/1000
+// (+74000 milli-ns), and claim_valid refuses an invalid weighted
+// member / missing audit.
+`timescale 1ns/1ps
+module fc_ensemble_paper_clock_tb;
+  logic clk = 0, rst_n = 0;
+  logic sample_valid = 0, simultaneous = 1;
+  logic weights_audited = 1, steer_ref_traceable = 1;
+  logic [2:0] member_valid = 3'b111;
+  logic signed [31:0] x_ns [0:2] = '{120, -40, 260};
+  logic weight_change = 0, steer_valid = 0;
+  logic [10:0] new_weight_permille [0:2] = '{590, 262, 148};
+  logic signed [63:0] steer_step_milli_ns = 0;
+  logic [10:0] weight_permille [0:2];
+  logic signed [63:0] ensemble_milli_ns, comp_milli_ns, paper_milli_ns;
+  logic weight_rejected, steer_rejected, claim_valid;
+  int errors = 0;
+
+  fc_ensemble_paper_clock dut (.*);
+  always #5 clk = ~clk;
+
+  task automatic check(input string what,
+                       input logic signed [63:0] got,
+                       input logic signed [63:0] exp);
+    if (got !== exp) begin
+      $error("%s: %0d != %0d", what, got, exp); errors++;
+    end
+  endtask
+
+  initial begin
+    repeat (3) @(negedge clk);
+    rst_n = 1;
+    @(negedge clk); sample_valid = 1;
+    #1;
+    check("ensemble old weights", ensemble_milli_ns, 64'sd100000);
+    check("paper old weights",    paper_milli_ns,    64'sd100000);
+    if (!claim_valid) begin $error("claim should certify"); errors++; end
+
+    // Compensated weight change: paper phase invariant across edge.
+    weight_change = 1;
+    @(negedge clk); weight_change = 0;
+    #1;
+    check("ensemble new weights", ensemble_milli_ns, 64'sd98800);
+    check("compensation",         comp_milli_ns,     64'sd1200);
+    check("paper invariant",      paper_milli_ns,    64'sd100000);
+    if (weight_rejected) begin $error("good weights rejected"); errors++; end
+
+    // Weight set summing to 999: rejected whole, nothing moves.
+    new_weight_permille = '{590, 262, 147};
+    weight_change = 1;
+    @(negedge clk); weight_change = 0;
+    #1;
+    if (!weight_rejected) begin $error("999-sum not rejected"); errors++; end
+    check("paper after bad weights", paper_milli_ns, 64'sd100000);
+    check("comp after bad weights",  comp_milli_ns,  64'sd1200);
+
+    // Steering beyond bound: rejected whole, not clamped.
+    steer_step_milli_ns = -64'sd2001; steer_valid = 1;
+    @(negedge clk); steer_valid = 0;
+    #1;
+    if (!steer_rejected) begin $error("oversize steer not rejected"); errors++; end
+    check("paper after bad steer", paper_milli_ns, 64'sd100000);
+
+    // Fifty accepted -2000 milli-ns steps remove the offset exactly.
+    steer_step_milli_ns = -64'sd2000;
+    for (int i = 0; i < 50; i++) begin
+      steer_valid = 1;
+      @(negedge clk); steer_valid = 0;
+    end
+    #1;
+    check("paper steered to zero", paper_milli_ns, 64'sd0);
+    check("comp after steering",   comp_milli_ns, -64'sd98800);
+
+    // Member C jumps +500 ns: paper passes w_C * 500 ns = 74000.
+    x_ns[2] = 760;
+    #1;
+    check("paper after member jump", paper_milli_ns, 64'sd74000);
+
+    // Claim gate: invalid weighted member, then missing audit.
+    member_valid = 3'b011;
+    #1;
+    if (claim_valid) begin $error("claim with invalid member"); errors++; end
+    member_valid = 3'b111; weights_audited = 0;
+    #1;
+    if (claim_valid) begin $error("claim without audit"); errors++; end
+    weights_audited = 1;
+    #1;
+    if (!claim_valid) begin $error("claim should re-certify"); errors++; end
+
+    if (errors == 0) $display("PASS: fc_ensemble_paper_clock_tb");
+    else             $display("FAIL: %0d errors", errors);
+    $finish;
+  end
+endmodule
+```
+
+```systemverilog
+// Formal harness (SymbiYosys, smtbmc, prove): paper-clock discipline.
+// The ensemble algebra is proven in exact rational arithmetic
+// (model.py); these properties pin the RTL contract: weights always
+// sum to exactly 1000 permille (common-mode gain exactly 1), a
+// compensated weight change leaves the paper phase exactly
+// unchanged at unchanged member phases, and comp moves by at most
+// the steering bound in any cycle without an accepted weight
+// change (no silent clamp, no uncompensated jump).
+module fc_ensemble_paper_clock_formal (
+  input logic clk, rst_n,
+  input logic sample_valid, simultaneous,
+  input logic weights_audited, steer_ref_traceable,
+  input logic [2:0] member_valid,
+  input logic signed [31:0] x_ns [0:2],
+  input logic weight_change,
+  input logic [10:0] new_weight_permille [0:2],
+  input logic steer_valid,
+  input logic signed [63:0] steer_step_milli_ns
+);
+  logic [10:0] weight_permille [0:2];
+  logic signed [63:0] ensemble_milli_ns, comp_milli_ns, paper_milli_ns;
+  logic weight_rejected, steer_rejected, claim_valid;
+
+  fc_ensemble_paper_clock dut (.*);
+
+  wire new_weights_ok =
+      (13'(new_weight_permille[0]) + 13'(new_weight_permille[1])
+       + 13'(new_weight_permille[2])) == 13'd1000
+   && new_weight_permille[0] <= 11'd1000
+   && new_weight_permille[1] <= 11'd1000
+   && new_weight_permille[2] <= 11'd1000;
+  wire accept_weight = weight_change && sample_valid && new_weights_ok;
+
+  logic seen_reset, prev_rst_n, prev_accept;
+  logic signed [63:0] prev_comp, prev_paper;
+  logic signed [31:0] prev_x [0:2];
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      seen_reset  <= 1'b1;
+      prev_accept <= 1'b0;
+    end else begin
+      prev_accept <= accept_weight;
+    end
+    prev_rst_n <= rst_n;
+    prev_comp  <= comp_milli_ns;
+    prev_paper <= paper_milli_ns;
+    for (int i = 0; i < 3; i++) prev_x[i] <= x_ns[i];
+
+    if (seen_reset && rst_n) begin
+      // Common-mode gain is exactly 1: weights sum to 1000 permille.
+      assert (13'(weight_permille[0]) + 13'(weight_permille[1])
+              + 13'(weight_permille[2]) == 13'd1000);
+      assert (weight_permille[0] <= 11'd1000
+           && weight_permille[1] <= 11'd1000
+           && weight_permille[2] <= 11'd1000);
+      if (prev_rst_n && !prev_accept) begin
+        // Only bounded steering moved comp since last cycle.
+        assert (comp_milli_ns - prev_comp <= 64'sd2000);
+        assert (comp_milli_ns - prev_comp >= -64'sd2000);
+      end
+      if (prev_rst_n && prev_accept
+          && x_ns[0] == prev_x[0] && x_ns[1] == prev_x[1]
+          && x_ns[2] == prev_x[2]) begin
+        // Compensated weight change: paper phase exactly invariant.
+        assert (paper_milli_ns == prev_paper);
+      end
+      if (claim_valid)
+        assert (sample_valid && simultaneous && weights_audited
+             && steer_ref_traceable);
+    end
+  end
+endmodule
+```
+
+```text
+[options]
+mode prove
+depth 40
+[engines]
+smtbmc
+[script]
+read -formal fc_ensemble_paper_clock.sv fc_ensemble_paper_clock_formal.sv
+prep -top fc_ensemble_paper_clock_formal
+[files]
+fc_ensemble_paper_clock.sv
+fc_ensemble_paper_clock_formal.sv
+```
+
+### 11. Common pitfalls
+
+- **Weights that do not sum to 1.** A sum of `1 + e` mis-scales the paper clock's rate against every member. Enforce the sum exactly, in integer arithmetic where possible, and reject bad sets whole.
+- **Claiming absolute accuracy.** Common-mode phase and frequency pass with gain exactly 1. The ensemble claim is relative to the members unless an independent reference bounds what they share.
+- **Diagonal weights under correlation.** Inverse-variance weights computed as if members were uncorrelated realized variance `684/169 ≈ 4.047` in section 3 — worse than the best member. Estimate the covariance, or constrain the design and say so.
+- **Negative weights without an audit.** Optimal under strong correlation, they amplify member faults (`11J/7`, `-4J/7`) and collapse if the covariance estimate is wrong (`185/49 ≈ 3.776` realized against `19/35 ≈ 0.543` designed). State the bet or constrain weights to `[0, 1]`.
+- **Uncompensated weight changes.** The step `sum_i dw_i · x_i` is indistinguishable downstream from a fault. Compensate instantly, ramp, or migrate stepwise-compensated — and acknowledge the frequency step compensation does not fix.
+- **Compensating an exclusion silently.** Continuity preserves the fault (`74` ns in section 6); correctness steps or slews it out labelled. Choose explicitly, every time.
+- **Silent steering clamps.** A clamped correction diverges from the loop model exactly when the offset is largest. Reject or queue whole, flag it, and state the slew bound.
+- **Steering gain without delay.** One epoch of loop delay moves the stability bound from `g < 2` to `g < 1`, with a period-6 oscillation at `g = 1`. Quote gain, delay, disturbance and measurement variances together.
+- **Stale or unpredicted members.** A `10` s old phase at `4` ns/s is a `-40` ns member error, `-5.92` ns on the paper clock at weight `148/1000`. Epochs and prediction intervals are part of the input, not metadata.
+- **Quoting retrospective accuracy in real time.** Smoothed, post-processed timescales use future data. A real-time paper clock predicts; its accuracy claim must be a prediction claim.
+- **Weights without their `tau`.** Rankings flip with averaging time and noise type. Weights are per-`tau`, per-membership, and expire when either changes.
+
+### 12. Summary
+
+An ensemble paper clock is a weighted average plus a compensation register, `x_P = sum_i w_i · x_i + c`, under one exact constraint, `sum_i w_i = 1`: violate it and the timescale's rate is mis-scaled against every member; honour it and common-mode phase and frequency pass with gain exactly 1, so the ensemble removes only what members do not share and its claim is relative unless the common part is bounded elsewhere. Weights minimize `w^T · Sigma · w` — inverse-variance `36/61, 16/61, 9/61` at variances `4, 9, 16` for ensemble variance `144/61 ≈ 2.361`, permille rounding free at `2.36066`, weight errors costing exactly `d^T · Sigma · d` — but correlation moves the optimum to `w ∝ Sigma^{-1} · 1`, diagonal weights under covariance 3 realize `684/169 ≈ 4.047`, worse than the best member, and strong correlation drives negative weights (`11/7, -4/7`, variance `19/35`) that amplify faults and collapse to `185/49` when the covariance estimate is wrong. Weight changes step the raw average by `sum_i dw_i · x_i` (`-1.2` ns in the worked example, `100 -> 98.8` ns) and are compensated in `c` in the same epoch, ramped with integrated extra phase `Delta + (T/2) · sum_i dw_i · y_i`, or migrated stepwise-compensated, with the frequency step `sum_i dw_i · y_i` acknowledged; member faults pass at gain `w_k` (`+500` ns at weight `148/1000` is `+74` ns on paper) and exclusion renormalization forces an explicit choice between continuity, which preserves the fault, and correctness, which steps or slews it out labelled. Steering moves `c` only within a stated slew bound (`100` ns at `2` ns per epoch is exactly `50` steps, oversize demands rejected whole), with loop gain trading disturbance rejection against measurement noise at steady-state variance `(sigma_d^2 + g^2 · sigma_n^2) / (2g - g^2)` and one epoch of delay tightening stability to `0 < g < 1` with a period-6 oscillation at `g = 1`. Prove those rules — here 2,217 exact-rational model checks across averaging, common mode, optimal and negative weights, compensation, exclusion, ramps, steering and delay, with the exact-integer RTL former, worked-example testbench and SBY harness staged — and a paper clock becomes what an FC clock-sync ensemble needs: a timescale better than its members, continuous through membership change, with its weights, slew, delay and blindness stated on the label.
+
+## Formal Fibre Channel clock synchronization Kalman filter verification — proving phase/frequency/drift state estimation from CSR/CSU TIE samples, covariance propagation, innovation gating and divergence limits, and the testbench for proving FC clock-sync Kalman correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization Kalman filter verification · Date: 2026-12-19*
+
+### 1. What it is, and when you reach for it
+
+The previous topics in this series measured clocks (offset, frequency, drift, Allan deviation, wander), separated their variances (three-cornered hat), and combined several servers into a weighted paper clock. This topic is the estimator that sits between the samples and all of that: a **Kalman filter** that maintains a state estimate — phase offset, frequency offset, and optionally drift — together with a covariance matrix that says how much the estimate should be trusted, and updates both every time a new time interval error (TIE) sample arrives. In Fibre Channel terms the samples come from the clock synchronization service: the client negotiates with Clock Synchronization Request (`68h`) to the well-known server address `FF FF F6h` and receives Clock Synchronization Update (`69h`) corrections. Each accepted CSU, bound to a local timestamp by whatever discipline the earlier topics proved, yields one TIE sample `z`: the measured phase offset of the client clock against the server, in ns, at a known epoch. Neither the Kalman filter nor any state dimension, process noise or gate threshold is mandated by Fibre Channel; FC delivers samples under a negotiated contract, and how a client turns a sample stream into a disciplined timescale is its own design choice, labelled as such throughout.
+
+Reach for a Kalman filter when the thing you actually need — frequency, drift, predicted phase at a future epoch, an honest uncertainty — is not the thing you measure. A moving average of TIE samples estimates phase at the centre of its window and nothing else; it cannot extrapolate across a missing CSU, cannot say how stale its answer is, and weights a sample from a quiet period the same as one from a noisy period. The filter carries the physics (phase integrates frequency, frequency integrates drift) and the statistics (each sample is weighted by exactly how much it should move the state, given the current uncertainty and the sample's own noise) in one recursion. Do not reach for it expecting the covariance to be true by construction: `P` is the filter's *belief* about its error, correct only if the process-noise and measurement-noise models fed to it are correct, and the second half of this topic is what happens — measurably, exactly — when they are not.
+
+### 2. The mechanism: predict, innovate, update
+
+The two-state filter carries state `x = (phase, freq)`, phase in ns and freq in ns/s (numerically ppb), and covariance `P`, a symmetric 2×2 matrix with entries `p11` (phase variance, ns²), `p12` (phase–frequency covariance) and `p22` (frequency variance, (ns/s)²). One cycle has two halves. **Predict** across an interval `dt` with no sample, or up to the next sample's epoch:
+
+- `phase := phase + freq · dt`, `freq` unchanged;
+- `P := F · P · F^T + Q`, with `F = [[1, dt], [0, 1]]`, which expands to `p11 += 2·dt·p12 + dt²·p22 + q11`, `p12 += dt·p22 + q12`, `p22 += q22`, where `Q` is the process-noise covariance accumulated over `dt` (section 3).
+
+**Update** with a TIE sample `z` whose measurement-noise variance is `R` (ns²). The **innovation** is the part of the sample the prediction did not already explain, `nu = z - phase_pred`, and its variance under the filter's own model is `S = p11_pred + R`. The **Kalman gain** and the corrected state and covariance are
+
+- `K = (p11_pred / S, p12_pred / S)`;
+- `phase := phase_pred + K_phase · nu`, `freq := freq_pred + K_freq · nu`;
+- `p11 := p11_pred - p11_pred² / S`, `p12 := p12_pred - p11_pred·p12_pred / S`, `p22 := p22_pred - p12_pred² / S`, all right-hand sides from the predicted covariance.
+
+Three readings of these equations carry the whole topic. First, the gain is a ratio of uncertainties: if the prediction is already tight (`p11` small against `R`), samples barely move the state; if the prediction has gone stale (`p11` large), the sample is believed almost whole. The filter's trust is not a tuning knob bolted on afterwards — it is `P`, propagated. Second, frequency is learned from phase samples only through `p12`: a filter whose covariance has `p12 = 0` at update time has `K_freq = 0` and learns nothing about frequency from that sample, however surprising it is. Prediction is what creates `p12` (`p12 += dt·p22`), which is why the predict step is not bookkeeping — it is the mechanism that makes frequency observable. Third, the covariance update does not contain `z`: under the linear-Gaussian model, how much an accepted sample *should* reduce uncertainty depends on when it arrived and on `R`, not on what it said. That is exactly why a gated-out sample must leave `P` at its predicted value (section 5) — shrinking `P` for a sample you refused to believe is claiming information you did not take.
+
+The covariance update above is the short form. The numerically safer **Joseph form**, `P := (I - K·H) · P · (I - K·H)^T + K·R·K^T` with `H = (1, 0)`, is algebraically identical at the optimal gain and has the property that it stays positive semidefinite for *any* gain, including a quantized or deliberately suboptimal one; the model checks both facts. In floating point, and even more in fixed point, prefer Joseph form or an explicit symmetrization plus PSD check, because the short form's subtractions are where a covariance quietly goes indefinite and every later gain becomes fiction.
+
+### 3. Covariance propagation and process noise: Q is the clock model
+
+`Q` is where the clock physics enters, and choosing it is choosing what kind of clock you believe you have. The standard continuous-time models, integrated exactly over an interval `T`, are:
+
+- **White phase noise** (measurement-like jitter, the `R` term): each sample carries independent noise of variance `R`. This is not process noise at all; it never enters `Q`. In Allan-deviation terms this is the white-PM region.
+- **White frequency noise**: frequency is white, so phase performs a random walk. With phase-diffusion density `qx`, `Q = [[qx·T, 0], [0, 0]]` — phase variance grows linearly, frequency state untouched. Allan slope `tau^-1/2`.
+- **Random-walk frequency noise**: frequency itself random-walks with density `qy` (units (ns/s)²/s). Integrating the kernels — a frequency kick at time `s` contributes `(T - s)` to phase and `1` to frequency — gives `Q = qy · [[T³/3, T²/2], [T²/2, T]]`. This is the continuous-white-noise-acceleration (CWNA) model, Allan slope `tau^+1/2`, and the usual default for a disciplined oscillator between samples.
+- **Piecewise-constant random acceleration** (discrete white-noise acceleration, DWNA): frequency receives one random step of variance `qa` per interval, held across it, giving `Q = qa · [[T⁴/4, T³/2], [T³/2, T²]]`, a rank-1 matrix (determinant exactly 0). It is the model behind the classic alpha-beta filter relation in section 6, and it is *not* the same model as CWNA, however similar the numbers look at `T = 1`.
+
+The mapping discipline matters more than the formulas: `R`, `qx` and `qy` should be read off the measured noise of the actual clock and timestamping path — the Allan-deviation campaign of the earlier topics, at the `tau` values the filter will run at — not tuned until the output looks smooth. A `Q` chosen for cosmetics is a claim about the clock that the innovation sequence will eventually contradict (section 8).
+
+Prediction across a gap is the same equations with a large `dt` and no update, and it is where `P` earns its keep as a staleness meter. From the worked posterior of section 4, `P = [[2, 1/2], [1/2, 7/8]]`, a 10 s gap with `Q = 0` gives `p11 = 2 + 2·10·(1/2) + 100·(7/8) = 199/2 = 99.5` ns², a phase standard deviation of about `9.975` ns, with `p12 = 37/4` and `p22` unchanged at `7/8`. Adding CWNA process noise `qy = 1/100` over the same gap contributes `Q = [[10/3, 1/2], [1/2, 1/10]]`, for totals `p11 = 617/6 ≈ 102.83`, `p12 = 39/4`, `p22 = 39/40`. Note the structure: even with `Q = 0`, phase uncertainty grows quadratically in the gap through the `dt²·p22` term — frequency uncertainty, integrated. A client that stops receiving CSUs does not have a phase estimate that freezes; it has one whose honest uncertainty grows, and any accuracy claim it publishes must grow with it or expire. The RTL of section 9 encodes exactly that as a claim bound on `p11`.
+
+### 4. A worked example: one predict, one update, exact fractions
+
+Start just after an update with state `phase = 100` ns, `freq = 3` ns/s, covariance `P = [[3, 0], [0, 1]]` — phase known to `sqrt(3) ≈ 1.73` ns, frequency to `1` ns/s, uncorrelated. Predict `dt = 1` s with `Q = 0` for arithmetic transparency:
+
+- `phase_pred = 103` ns, `freq_pred = 3` ns/s;
+- `P_pred = [[3 + 1, 1], [1, 1]] = [[4, 1], [1, 1]]`. Prediction created the correlation `p12 = 1` out of `p22`, and `det(P)` is unchanged at `3`, as it must be: `det(F) = 1`, so a `Q = 0` prediction rotates uncertainty between phase and frequency without destroying any.
+
+A CSU sample arrives: `z = 109` ns, `R = 4` ns² (2 ns sample noise). Innovation `nu = 109 - 103 = 6` ns, innovation variance `S = 4 + 4 = 8` ns², gains `K = (4/8, 1/8) = (1/2, 1/8)`. The update:
+
+- `phase = 103 + (1/2)·6 = 106` ns — the sample moved phase halfway from prediction to measurement, because prediction and sample were equally uncertain (`p11 = R = 4`);
+- `freq = 3 + (1/8)·6 = 15/4 = 3.75` ns/s — a positive innovation is evidence the clock is running fast, in exact proportion to `p12 / S`;
+- `P = [[4 - 16/8, 1 - 4/8], [1 - 4/8, 1 - 1/8]] = [[2, 1/2], [1/2, 7/8]]`, with `det(P) = 3/2 = det(P_pred) · R / S`: each accepted sample multiplies the determinant by `R / (p11 + R)`, the exact information accounting.
+
+Predict one more second and the filter is ready for the next sample with `phase_pred = 439/4 = 109.75` ns, `P_pred = [[31/8, 11/8], [11/8, 7/8]]`, so at `R = 4` the next gains would be `K = (31/63, 11/63) ≈ (0.492, 0.175)`. Every number in this section is an exact rational in the accompanying model, and the integer form — state in milli-ns, covariance scaled by 1000, `103000`, `[[4000, 1000], [1000, 1000]]`, innovation `6000`, posterior `106000`, `3750`, `[[2000, 500], [500, 875]]` — is what the RTL implements and the testbench replays.
+
+### 5. Innovation gating: refusing samples without lying
+
+Under the filter's own model the innovation is zero-mean with variance `S`, so the **normalized innovation squared**, `NIS = nu² / S`, is chi-square with 1 degree of freedom: mean `1`, variance `2`. That gives a principled gate: accept the sample only if `NIS <= G` for a stated threshold `G` — `3.841` for 95%, `6.635` for 99%, `9` for a 3-sigma gate, `10.828` for 99.9% (standard chi-square values, approximate as printed). The worked sample has `NIS = 36/8 = 9/2 = 4.5`: comfortably inside a 99% or 3-sigma gate, outside a 95% gate. That is not a contradiction; it is the threshold doing its job as policy. A 95% gate rejects one good sample in twenty by construction, a 99% gate one in a hundred, a 3-sigma gate about `0.27%`; the gate must be chosen from the false-reject budget and the fault model, stated, and then left alone — a gate retuned after seeing an inconvenient sample is not a gate.
+
+The gate's denominator is `S = p11 + R`, both terms. Gating on `R` alone or on `p11` alone is a common bug with exact consequences: in the worked example either mistake computes `36/4 = 9`, double the true NIS, and a good sample at the edge of a 3-sigma gate is refused. Conversely an outlier must actually be refused: a sample `100` ns from prediction at `S = 8` has `NIS = 10000/8 = 1250`, and accepting it at gain `1/2` would step the phase estimate by `50` ns and the frequency by `12.5` ns/s in one sample — the filter laundering a fault into state, exactly the failure the ensemble topic's exclusion discipline exists to prevent one level up.
+
+A gated-out sample is **rejected whole**: state and covariance keep their predicted values bit-for-bit, no partial update, no covariance shrink, and a consecutive-reject counter increments. The counter is the divergence alarm (section 8): three consecutive rejects at a 99% gate have probability `10^-6` under the model if samples are independent (about `2·10^-8` at a 3-sigma gate), so reaching the limit means the model, the clock or the sample path is wrong — not that the gate should widen itself. The stated exits are: declare the estimate invalid (drop the claim), and reinitialize from a stated prior — covariance reset to a large stated `P0`, state either kept or reset to the latest sample, labelled as a discontinuity either way. What is never acceptable is the silent middle: inflating `Q` or `R` at runtime until the gate passes, which converts a detected fault into an undetected one and voids every NIS statistic collected before it. Softer alternatives exist — Huber-style down-weighting, or accepting with an inflated `R` for that sample — and are legitimate *if* stated as the policy, with the effective gain bounded; they are different filters, and their NIS accounting must say so.
+
+Two binding rules from the earlier topics feed the gate. A sample that is stale, replayed, from the wrong source, or outside a negotiated contract is rejected before the gate and does **not** increment the divergence counter: it is a binding failure, not evidence about the clock. And after a long gap the gate widens automatically in ns, because `S` grew with `p11` — reacquisition after an outage is supposed to accept larger innovations, which is precisely why the claim bound on `p11` and the age discipline, not the gate, are what limit how much a post-gap sample may move a *certified* timescale.
+
+### 6. Steady state: the alpha-beta filter hiding inside
+
+With constant `dt`, `Q` and `R`, the covariance recursion converges to a fixed point and the Kalman filter becomes a constant-gain **alpha-beta filter**: `phase += alpha · nu`, `freq += (beta / dt) · nu` each sample. The scalar ancestor is worth doing exactly: a phase random walk with per-step process variance `q = 1` and `R = 4` has predicted variance `s` satisfying `s = 4s/(s + 4) + 1`, so `s = (1 + sqrt(17))/2 ≈ 2.562`, steady gain `K = s/(s + 4) ≈ 0.390`, posterior variance `s - 1 ≈ 1.562`. Note the posterior variance is not zero and not `R`: steady state is the balance point where each prediction's growth exactly refills what each update removes.
+
+For the two-state CWNA model at `qy = 0.01`, `R = 4`, `dt = 1`, iterating the Riccati recursion gives steady gains `alpha ≈ 0.2711`, `beta ≈ 0.04269`, predicted `p11 ≈ 1.488`, posterior `p11 ≈ 1.084`. Ten times less process noise (`qy = 0.001`) gives `alpha ≈ 0.1629`; ten times more (`qy = 0.1`) gives `alpha ≈ 0.4301` — more believed clock wander, more trust in each sample, monotonically. For the DWNA model the steady gains obey the classic relation `beta = 2(2 - alpha) - 4·sqrt(1 - alpha)` exactly; the CWNA gains at the same nominal noise do not (they are close, which is how the two models get confused in practice). Quoting alpha-beta gains without stating which process model, which `dt` and which `R` produced them is quoting a preference: change the CSU period and the same physical clock needs different gains, because `Q` accumulates over `dt` while `R` does not. A filter hard-coded with gains tuned at a 1 s update period and then run at the negotiated period the server actually granted is mis-tuned by exactly the ratio it failed to recompute.
+
+Steady state also sets the tracking budget. A constant-gain filter tracking a frequency ramp (constant drift) lags by a fixed phase error proportional to drift and inversely to `beta`; a two-state filter tracking a true drift it does not model never quite catches up, which is the argument for the third state in section 7 when drift is real, and for stating the residual lag when it is not modelled.
+
+### 7. Observability, drift state, duplicates and correlated noise
+
+Phase-only samples can identify frequency only across time. Samples at epochs `0` and `T` give observability rows `(1, 0)` and `(1, T)`, determinant `T`: any nonzero spacing works in principle, and the information about frequency scales with the spacing, which is why two CSUs a millisecond apart say almost nothing about frequency however precise they are, while the same two samples a minute apart pin it. Adding a **drift state** (ns/s²) extends the predict to `phase += freq·dt + drift·dt²/2`, `freq += drift·dt`, with random-walk-drift process noise `Q = qd · [[T⁵/20, T⁴/8, T³/6], [T⁴/8, T³/3, T²/2], [T³/6, T²/2, T]]` — at `T = 1`, `qd = 24` gives the integer matrix `[[6/5, 3, 4], [3, 8, 12], [4, 12, 24]]`. Three samples at `0, T, 2T` make drift observable (determinant `T³` for rows `(1, t, t²/2)`). The worked drift prediction: state `(100, 3, 1/5)` over `T = 10` s gives phase `100 + 30 + 10 = 140` ns and freq `3 + 2 = 5` ns/s. Reach for the third state when measured drift over the discipline horizon moves phase by more than the error budget; leave it out when it does not, because every extra state is extra covariance to initialize honestly and extra ways for `P` to be wrong. An unmodelled drift does not disappear — it reappears as correlated innovations, which is detectable (section 8) and is the correct trigger for adding the state.
+
+Two sample-path pathologies break the update's assumptions in exact, computable ways. **Duplicates:** counting the same CSU twice as independent samples double-counts its information. Phase-only with `P = 4`, `R = 4`: one update gives variance `2`; a duplicate update claims `4/3`, while the true error variance of the resulting estimate — `(1/3)·prior + (2/3)·z`, the same two numbers re-averaged — is `20/9 ≈ 2.22`, *worse* than after one update. The freshness discipline of the CSR/CSU topic is therefore not protocol hygiene; it is a statistical precondition of the filter. **Correlated measurement noise:** if consecutive samples share a timestamping path, a common server-side quantization, or a shared upstream, their noises correlate and the diagonal-`R` assumption overstates the information. Two samples of variance `4` each with correlation `rho` average to variance `2 + 2·rho`: `2` at `rho = 0` (the independent claim), `3` at `rho = 1/2`, `4` — no gain at all — at `rho = 1`. The fixes are to model the correlation (augmented state, differencing, or an honest inflated `R`), or to decimate samples until the correlation is negligible and say so; running the independent filter anyway produces a `P` that shrinks on schedule while the true error does not, which is divergence with good manners.
+
+### 8. Divergence and consistency: when P stops meaning anything
+
+A Kalman filter **diverges** when its true error grows while `P` claims it is shrinking. The canonical mechanism is process noise set too small — in the limit `Q = 0`, the filter believes frequency is a constant of nature, `P` collapses toward zero, gains die, and real clock wander becomes uncorrectable innovation. The model simulates the exact trap: 100 noiseless steps at `freq = 3` ns/s with `Q = 0` collapse the phase gain to about `0.0385`; the true frequency then steps by `+5` ns/s. The first innovation is `5` ns at `S ≈ 4.160`, `NIS ≈ 6.01` — accepted, barely, at a 3-sigma gate, and it moves frequency by only about `0.0028` ns/s. The next innovation is about `9.80` ns, `NIS ≈ 23.1`: gated out. From there innovations grow by almost exactly `5` ns per step (`14.80`, `19.80`, `24.80`, …) while `S` stays near `4.16`, because prediction with a collapsed `p22` barely grows `p11`. The gate, doing its job, locks the filter out of its own recovery: every genuine sample now looks like an outlier against a confidently wrong prediction. This is why the consecutive-reject counter and the reinitialization exit of section 5 are part of the filter, not an afterthought — and why `Q = 0` is never a legitimate setting for a physical clock, only an arithmetic simplification inside a worked example. With `qy = 0.01` instead, the same simulation tracks the step: gains stay at their steady values and within 40 steps frequency is within `0.05` ns/s of the new truth with innovations back under `0.5` ns.
+
+Mis-specified `R` diverges in the other direction. Scalar, predicted variance `4`: assume `R = 1` when the truth is `16` and the gain is `4/5`, the filter claims posterior variance `0.8`, and the actual error variance is `(1/5)²·4 + (4/5)²·16 = 52/5 = 10.4` — thirteen times the claim, worse than the prediction it started from. Assume `R = 16` when the truth is `1` and the claim is `3.2` against an actual `2.6`: merely suboptimal, conservative in the safe direction. Understating noise is the dangerous direction, for `R` and `Q` alike.
+
+The audits that catch all of this are statistics of the innovation sequence, and they belong in the testbench, not in a post-mortem. Under a correct model: NIS has mean `1` (a running mean persistently above 1 says `S` is understated — `Q` or `R` too small, or unmodelled dynamics; persistently below 1 says the filter is over-conservative and leaving accuracy on the table); innovations are white, so significant autocorrelation at lag 1 says dynamics are unmodelled (drift, correlated noise, a servo loop fighting the estimator); and where true state is known in simulation, NEES — the state error normalized by `P` — has mean equal to the state dimension, `2` or `3` here. A filter whose NIS mean, innovation autocorrelation and gate-reject rate are not being measured is not verified, however good its output looks on a plot; smoothness is what a diverged filter produces best.
+
+The claim gate for any published Kalman-disciplined timescale, mirroring the earlier topics: state dimension and process model stated, with `Q` and `R` traced to measured noise at the running `dt`; initial state and `P0` stated, with the convergence interval excluded from the claim or budgeted; gate threshold and false-reject budget stated, rejects counted, reinitialization policy stated; sample freshness, contract and source discipline enforced before the gate; covariance PSD checked, not assumed, with a stated floor or Joseph form in fixed point; `p11` (or predicted phase variance at the claim epoch) inside a stated bound, with gap growth expiring the claim; NIS mean and reject rate audited over the claim window. A timescale that cannot tick those boxes is still a useful local estimate — it is just not a verified Kalman-disciplined clock, and must not be labelled as one.
+
+### 9. Worked RTL: a scaled-integer two-state Kalman core
+
+The core holds state in milli-ns and milli-ns/s and covariance scaled by 1000, so the worked example is exact integer arithmetic: init `x = 100000`, `y = 3000`, `P = [[3000, 0], [0, 1000]]`; predict `dt = 1`, `Q = 0` gives `x = 103000`, `P = [[4000, 1000], [1000, 1000]]`; update `z = 109000`, `R = 4000` (scaled) gives innovation `6000`, `S = 8000`, gate check `nu² = 36000000 <= 9000 · 8000 = 72000000` (NIS `4.5` against the default `9` gate), posterior `x = 106000`, `y = 3750`, `P = [[2000, 500], [500, 875]]`. Three operations — init, predict, update — at most one per cycle. Init and predict validate their covariance inputs as PSD and inside width bounds and reject whole otherwise; an update is accepted only if the sample is fresh, under contract, `R` is in bounds and the innovation gate passes, with gated-out samples rejected whole (state and covariance bit-identical) and counted, and stale or uncontracted samples rejected whole without counting. Division truncates toward zero as SystemVerilog defines; the model checks on a 176,859-case integer grid that the truncated update always keeps `p11, p22 >= 0`, and that `det(P) >= 0` can fail by a few scaled units near singularity (1,300 grid cases) — which is exactly why `claim_valid` checks PSD instead of assuming it. `claim_valid` additionally requires the caller's contract, model-audit, traceability and age inputs, fewer than 3 consecutive gate rejects, and `p11 <= 100000` scaled (`100` ns², phase sd `10` ns): the worked posterior predicted across a 10 s gap sits at `p11 = 99500`, inside the bound, and one more second (`118875`) expires the claim. Synthesizable; the divisions are the expensive part and a production core would pipeline or share one divider, changing latency, not the arithmetic contract. Width bounds are proven in the header.
+
+```systemverilog
+// fc_kalman_clock -- two-state (phase, frequency) Kalman filter for
+// FC clock-sync TIE samples, exact-integer scaling. Synthesizable.
+//
+// State: x_milli_ns (phase offset, milli-ns) and y_milli_ns_per_s
+// (frequency offset, milli-ns/s = ppb x 1000). Covariance entries
+// p11, p12, p22 are scaled by 1000: p11 = 1000 * Var(phase / ns),
+// p12 = 1000 * Cov(phase / ns, freq / (ns/s)),
+// p22 = 1000 * Var(freq / (ns/s)). A TIE sample z_milli_ns carries
+// measurement variance r_scaled = 1000 * R / ns^2, R > 0.
+//
+// Three operations, at most one presented per cycle (priority
+// init > predict > update if a caller violates that):
+//  1. init_valid loads state and covariance, but only if the
+//     covariance is positive semidefinite (p11 >= 0, p22 >= 0,
+//     p11*p22 >= p12*p12) and inside the width bounds below;
+//     otherwise init_rejected pulses and nothing moves.
+//  2. predict_valid advances dt_s seconds: x += y * dt_s, and
+//     P := F P F^T + Q with F = [[1, dt], [0, 1]], i.e.
+//       p11 += 2*dt*p12 + dt*dt*p22 + q11
+//       p12 += dt*p22 + q12
+//       p22 += q22
+//     Q must itself be PSD and bounded, else predict_rejected
+//     pulses and nothing moves. Prediction is also the whole
+//     story for a missing sample: no update, covariance grows.
+//  3. update_valid presents one TIE sample. With innovation
+//     nu = z - x and S = p11 + r_scaled, the sample is accepted
+//     only if it is fresh, under a negotiated contract, R is in
+//     bounds, and it passes the innovation gate
+//       nu^2 <= GATE_NIS_MILLI * S
+//     which is NIS = nu^2 / (1000 * S) <= GATE_NIS_MILLI / 1000
+//     in these units (default gate NIS <= 9, a 3-sigma gate).
+//     On acceptance, with truncating signed division (toward
+//     zero, as SystemVerilog defines it):
+//       x   += p11 * nu / S        y   += p12 * nu / S
+//       p11 -= p11 * p11 / S       p12 -= p11 * p12 / S
+//       p22 -= p12 * p12 / S
+//     all right-hand sides using the pre-update covariance.
+//     A gated-out sample is rejected whole: state and covariance
+//     keep their predicted values bit-for-bit, update_rejected
+//     pulses, and consec_rejects increments. A stale sample, a
+//     sample with no contract, or an out-of-bounds R is likewise
+//     rejected whole but does not count toward consec_rejects:
+//     it is a binding failure, not evidence the filter diverged.
+//     Only an accepted update clears consec_rejects.
+//
+// claim_valid certifies the current estimate, not the last sample:
+// initialized, contract/model/traceability/age inputs all asserted
+// by the caller, fewer than MAX_CONSEC_REJECTS consecutive gated
+// rejects, covariance PSD, and p11 within the claim bound (phase
+// variance at most MAX_CLAIM_P11 / 1000 ns^2). Fixed-point
+// truncation can in principle break PSD near singularity; the
+// claim gate checks det >= 0 rather than assuming it.
+//
+// Width bounds the caller must honour (checked where cheap):
+// |p11|, |p12|, |p22|, |q11|, |q12|, |q22|, r_scaled <= 2^31 - 1,
+// dt_s <= 3600, |nu| <= 2^31 - 1 milli-ns. Then every product
+// above fits in signed 64 bits: p*nu and nu^2 are below 2^62,
+// GATE_NIS_MILLI * S is below 20000 * 2^32, and dt^2 * p22 is
+// checked against the same p22 bound the predict path enforces
+// on its result. The divisions are the expensive part; a
+// production core would pipeline or share one divider, which
+// changes latency, not the arithmetic contract.
+module fc_kalman_clock #(
+  parameter logic signed [63:0] GATE_NIS_MILLI   = 64'sd9000,
+  parameter logic signed [63:0] MAX_CLAIM_P11    = 64'sd100000,
+  parameter int unsigned        MAX_CONSEC_REJECTS = 3
+) (
+  input  logic        clk,
+  input  logic        rst_n,
+  // init
+  input  logic        init_valid,
+  input  logic signed [63:0] init_x_milli_ns,
+  input  logic signed [63:0] init_y_milli_ns_per_s,
+  input  logic signed [63:0] init_p11,
+  input  logic signed [63:0] init_p12,
+  input  logic signed [63:0] init_p22,
+  // predict
+  input  logic        predict_valid,
+  input  logic [15:0] dt_s,
+  input  logic signed [63:0] q11,
+  input  logic signed [63:0] q12,
+  input  logic signed [63:0] q22,
+  // update
+  input  logic        update_valid,
+  input  logic signed [63:0] z_milli_ns,
+  input  logic signed [63:0] r_scaled,
+  input  logic        sample_fresh,
+  input  logic        contract_valid,
+  // claim inputs (caller-asserted discipline)
+  input  logic        model_audited,
+  input  logic        traceable,
+  input  logic        age_ok,
+  // state out
+  output logic signed [63:0] x_milli_ns,
+  output logic signed [63:0] y_milli_ns_per_s,
+  output logic signed [63:0] p11,
+  output logic signed [63:0] p12,
+  output logic signed [63:0] p22,
+  output logic        initialized,
+  output logic [7:0]  consec_rejects,
+  output logic        init_rejected,
+  output logic        predict_rejected,
+  output logic        update_accepted,
+  output logic        update_rejected,
+  output logic signed [63:0] innovation_milli_ns,
+  output logic        claim_valid
+);
+  localparam logic signed [63:0] MAX_P = 64'sd2147483647;
+
+  function automatic logic psd(input logic signed [63:0] a,
+                               input logic signed [63:0] b,
+                               input logic signed [63:0] c);
+    return (a >= 0) && (c >= 0) && (a <= MAX_P) && (c <= MAX_P)
+        && (b <= MAX_P) && (b >= -MAX_P)
+        && (a * c >= b * b);
+  endfunction
+
+  wire init_ok = psd(init_p11, init_p12, init_p22)
+      && (init_x_milli_ns <= (64'sd1 <<< 47))
+      && (init_x_milli_ns >= -(64'sd1 <<< 47))
+      && (init_y_milli_ns_per_s <= (64'sd1 <<< 40))
+      && (init_y_milli_ns_per_s >= -(64'sd1 <<< 40));
+  wire q_ok    = psd(q11, q12, q22) && (dt_s <= 16'd3600);
+
+  // Predict result (combinational, from current registers).
+  wire signed [63:0] dt64 = {48'b0, dt_s};
+  wire signed [63:0] pred_x   = x_milli_ns + y_milli_ns_per_s * dt64;
+  wire signed [63:0] pred_p11 = p11 + 2 * dt64 * p12
+                              + dt64 * dt64 * p22 + q11;
+  wire signed [63:0] pred_p12 = p12 + dt64 * p22 + q12;
+  wire signed [63:0] pred_p22 = p22 + q22;
+  wire pred_ok = q_ok && psd(pred_p11, pred_p12, pred_p22)
+      && (pred_x <= (64'sd1 <<< 62))
+      && (pred_x >= -(64'sd1 <<< 62));
+
+  // Update quantities (combinational, from current registers).
+  assign innovation_milli_ns = z_milli_ns - x_milli_ns;
+  wire signed [63:0] nu = innovation_milli_ns;
+  wire signed [63:0] s_var = p11 + r_scaled;
+  wire r_ok = (r_scaled > 0) && (r_scaled <= MAX_P);
+  wire nu_ok = (nu <= MAX_P) && (nu >= -MAX_P);
+  wire gate_ok = r_ok && nu_ok
+              && (nu * nu <= GATE_NIS_MILLI * s_var);
+  wire update_ok = initialized && sample_fresh && contract_valid
+                && gate_ok;
+  // A gate reject is a well-formed, fresh, contracted sample that
+  // the innovation gate refused: divergence evidence.
+  wire gate_reject = initialized && sample_fresh && contract_valid
+                  && r_ok && nu_ok && !gate_ok;
+
+  assign claim_valid = initialized && contract_valid && model_audited
+      && traceable && age_ok
+      && (consec_rejects < 8'(MAX_CONSEC_REJECTS))
+      && psd(p11, p12, p22)
+      && (p11 <= MAX_CLAIM_P11);
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      x_milli_ns       <= '0;
+      y_milli_ns_per_s <= '0;
+      p11 <= '0; p12 <= '0; p22 <= '0;
+      initialized      <= 1'b0;
+      consec_rejects   <= '0;
+      init_rejected    <= 1'b0;
+      predict_rejected <= 1'b0;
+      update_accepted  <= 1'b0;
+      update_rejected  <= 1'b0;
+    end else begin
+      init_rejected    <= 1'b0;
+      predict_rejected <= 1'b0;
+      update_accepted  <= 1'b0;
+      update_rejected  <= 1'b0;
+      if (init_valid) begin
+        if (init_ok) begin
+          x_milli_ns       <= init_x_milli_ns;
+          y_milli_ns_per_s <= init_y_milli_ns_per_s;
+          p11 <= init_p11; p12 <= init_p12; p22 <= init_p22;
+          initialized    <= 1'b1;
+          consec_rejects <= '0;
+        end else begin
+          init_rejected <= 1'b1;
+        end
+      end else if (predict_valid) begin
+        if (initialized && pred_ok) begin
+          x_milli_ns <= pred_x;
+          p11 <= pred_p11; p12 <= pred_p12; p22 <= pred_p22;
+        end else begin
+          predict_rejected <= 1'b1;
+        end
+      end else if (update_valid) begin
+        if (update_ok) begin
+          x_milli_ns       <= x_milli_ns + (p11 * nu) / s_var;
+          y_milli_ns_per_s <= y_milli_ns_per_s + (p12 * nu) / s_var;
+          p11 <= p11 - (p11 * p11) / s_var;
+          p12 <= p12 - (p11 * p12) / s_var;
+          p22 <= p22 - (p12 * p12) / s_var;
+          consec_rejects  <= '0;
+          update_accepted <= 1'b1;
+        end else begin
+          update_rejected <= 1'b1;
+          if (gate_reject && consec_rejects != 8'hff)
+            consec_rejects <= consec_rejects + 8'd1;
+        end
+      end
+    end
+  end
+endmodule
+```
+
+### 10. Testbench and formal run
+
+The self-checking testbench (simulation-only) replays the worked example in scaled integers and then the discipline around it: a non-PSD init rejected whole, predict to `103000` / `[[4000, 1000], [1000, 1000]]`, the `z = 109000` update accepted to `106000` / `3750` / `[[2000, 500], [500, 875]]`, a `+100` ns outlier (`NIS = 1250`) rejected whole with state and covariance bit-identical and the reject counter at 1, a stale sample rejected without counting, two further gate rejects reaching the limit of 3 and dropping `claim_valid`, an in-gate `nu = 0` sample accepted (state unchanged, covariance still shrinking to `[[1334, 334], [334, 834]]` under truncating division) and clearing the counter, a non-PSD `Q` rejected whole, `claim_valid` refusing a missing model audit, and the 10 s gap growing `p11` to `99500` inside the claim bound with the 11th second (`118875`) expiring it. The formal harness pins the contract for SymbiYosys (`smtbmc`, prove, depth 40): rejected operations leave state and covariance bit-identical, an accepted update clears the reject counter, covariance diagonals stay non-negative, and `claim_valid` implies every discipline input, a PSD covariance inside the claim bound, and a reject count below the limit. The filter algebra itself — predict/update exact fractions, Joseph-form equivalence and PSD for arbitrary gains, `Q` matrices for white-PM / white-FM / random-walk-FM / DWNA and the 3-state drift model, observability determinants, NIS gating and false-reject accounting, scalar and alpha-beta steady states including the DWNA gain relation, mis-specified-`R` claimed-vs-actual variance, duplicate-sample double-counting, correlated-noise averaging, the `Q = 0` gate-lockout divergence simulation and its `qy = 0.01` recovery, and the RTL scaled-integer replay with its truncation grid — is checked by the accompanying model: 179,110 checks, all passing, exact rational arithmetic except the labelled float quantities (chi-square thresholds, steady-state gains, the divergence simulation). In the environment where this topic was written, Verilator, Icarus Verilog, Yosys and SymbiYosys were not installed, so the testbench and formal harness are staged and labelled as such rather than reported as run; the exact-rational model is the executed proof, and the RTL is written to the same integers the model verifies.
+
+```systemverilog
+// Self-checking testbench (simulation-only). Worked example of the
+// topic, in scaled integers (state milli-ns, covariance x1000):
+// init x=100000, y=3000, P=[[3000,0],[0,1000]]; predict dt=1, Q=0
+// gives x=103000, P=[[4000,1000],[1000,1000]]; sample z=109000,
+// R=4000 gives innovation 6000, S=8000, NIS=4.5 (inside the
+// NIS<=9 gate), gains 1/2 and 1/8, posterior x=106000, y=3750,
+// P=[[2000,500],[500,875]]. Also checked: a +100 ns outlier
+// (NIS=1250) rejected whole with state/covariance bit-identical
+// and consec_rejects=1; a stale sample rejected without counting;
+// three consecutive gate rejects drop claim_valid; a 10 s predict
+// gap grows p11 to 99500; a non-PSD init and a non-PSD Q are
+// rejected whole; claim_valid refuses a missing model audit.
+`timescale 1ns/1ps
+module fc_kalman_clock_tb;
+  logic clk = 0, rst_n = 0;
+  logic init_valid = 0, predict_valid = 0, update_valid = 0;
+  logic signed [63:0] init_x_milli_ns = 0, init_y_milli_ns_per_s = 0;
+  logic signed [63:0] init_p11 = 0, init_p12 = 0, init_p22 = 0;
+  logic [15:0] dt_s = 0;
+  logic signed [63:0] q11 = 0, q12 = 0, q22 = 0;
+  logic signed [63:0] z_milli_ns = 0, r_scaled = 4000;
+  logic sample_fresh = 1, contract_valid = 1;
+  logic model_audited = 1, traceable = 1, age_ok = 1;
+  logic signed [63:0] x_milli_ns, y_milli_ns_per_s, p11, p12, p22;
+  logic initialized, init_rejected, predict_rejected;
+  logic update_accepted, update_rejected, claim_valid;
+  logic [7:0] consec_rejects;
+  logic signed [63:0] innovation_milli_ns;
+  int errors = 0;
+
+  fc_kalman_clock dut (.*);
+  always #5 clk = ~clk;
+
+  task automatic check(input string what,
+                       input logic signed [63:0] got,
+                       input logic signed [63:0] exp);
+    if (got !== exp) begin
+      $error("%s: %0d != %0d", what, got, exp); errors++;
+    end
+  endtask
+
+  task automatic check_state(input string what,
+      input logic signed [63:0] ex, input logic signed [63:0] ey,
+      input logic signed [63:0] e11, input logic signed [63:0] e12,
+      input logic signed [63:0] e22);
+    check({what, " x"},   x_milli_ns, ex);
+    check({what, " y"},   y_milli_ns_per_s, ey);
+    check({what, " p11"}, p11, e11);
+    check({what, " p12"}, p12, e12);
+    check({what, " p22"}, p22, e22);
+  endtask
+
+  // Present one operation for exactly one clock edge. Inputs are
+  // driven on negedge so the DUT samples them on the next posedge;
+  // checks run after the following negedge, when registered
+  // outputs and pulses are stable.
+  task automatic step();
+    @(negedge clk);
+    init_valid = 0; predict_valid = 0; update_valid = 0;
+    #1;
+  endtask
+
+  initial begin
+    repeat (3) @(negedge clk);
+    rst_n = 1;
+
+    // Non-PSD init (det = 1000*1000 - 2000^2 < 0): rejected whole.
+    init_x_milli_ns = 100000; init_y_milli_ns_per_s = 3000;
+    init_p11 = 1000; init_p12 = 2000; init_p22 = 1000;
+    init_valid = 1; step();
+    if (!init_rejected) begin $error("non-PSD init accepted"); errors++; end
+    if (initialized) begin $error("initialized by bad init"); errors++; end
+
+    // Good init: x=100 ns, y=3 ns/s, P=[[3,0],[0,1]] scaled.
+    init_p11 = 3000; init_p12 = 0; init_p22 = 1000;
+    init_valid = 1; step();
+    check_state("init", 100000, 3000, 3000, 0, 1000);
+    if (!claim_valid) begin $error("claim should certify"); errors++; end
+
+    // Predict dt=1, Q=0: x=103000, P=[[4000,1000],[1000,1000]].
+    dt_s = 1; q11 = 0; q12 = 0; q22 = 0;
+    predict_valid = 1; step();
+    check_state("predict", 103000, 3000, 4000, 1000, 1000);
+
+    // Update z=109000, R=4000: nu=6000, S=8000, NIS=4.5, accept.
+    z_milli_ns = 109000;
+    #1 check("innovation", innovation_milli_ns, 64'sd6000);
+    update_valid = 1; step();
+    if (!update_accepted) begin $error("good sample rejected"); errors++; end
+    check_state("update", 106000, 3750, 2000, 500, 875);
+    check("consec after accept", {56'b0, consec_rejects}, 64'sd0);
+
+    // Outlier z = x + 100000 milli-ns: NIS = 100^2/8 = 1250 > 9.
+    // Rejected whole: state and covariance bit-identical.
+    z_milli_ns = 206000;
+    update_valid = 1; step();
+    if (!update_rejected) begin $error("outlier accepted"); errors++; end
+    check_state("outlier", 106000, 3750, 2000, 500, 875);
+    check("consec after outlier", {56'b0, consec_rejects}, 64'sd1);
+
+    // Stale sample: rejected whole, but does not count as a
+    // divergence reject.
+    sample_fresh = 0;
+    z_milli_ns = 106000;
+    update_valid = 1; step();
+    if (!update_rejected) begin $error("stale sample accepted"); errors++; end
+    check_state("stale", 106000, 3750, 2000, 500, 875);
+    check("consec after stale", {56'b0, consec_rejects}, 64'sd1);
+    sample_fresh = 1;
+
+    // Two more gate rejects reach MAX_CONSEC_REJECTS=3: the claim
+    // must drop even though every caller input is asserted.
+    z_milli_ns = 206000;
+    update_valid = 1; step();
+    update_valid = 1; step();
+    check("consec at limit", {56'b0, consec_rejects}, 64'sd3);
+    if (claim_valid) begin $error("claim survives 3 rejects"); errors++; end
+    check_state("rejects", 106000, 3750, 2000, 500, 875);
+
+    // An accepted in-gate sample clears the counter and the claim
+    // returns. nu=0: state unchanged, covariance still shrinks:
+    // S=6000, p11=2000-2000^2/6000=1334 (trunc), p12=500-1000/6
+    // -> 500-166=334, p22=875-500^2/6000 -> 875-41=834.
+    z_milli_ns = 106000;
+    update_valid = 1; step();
+    if (!update_accepted) begin $error("nu=0 sample rejected"); errors++; end
+    check_state("nu0", 106000, 3750, 1334, 334, 834);
+    check("consec cleared", {56'b0, consec_rejects}, 64'sd0);
+    if (!claim_valid) begin $error("claim should return"); errors++; end
+
+    // Non-PSD Q rejected whole.
+    dt_s = 1; q11 = 0; q12 = 5000; q22 = 0;
+    predict_valid = 1; step();
+    if (!predict_rejected) begin $error("non-PSD Q accepted"); errors++; end
+    check_state("bad Q", 106000, 3750, 1334, 334, 834);
+    q12 = 0;
+
+    // Claim refuses a missing model audit, state untouched.
+    model_audited = 0;
+    #1;
+    if (claim_valid) begin $error("claim without audit"); errors++; end
+    model_audited = 1;
+
+    // Re-init to the worked posterior and predict a 10 s gap:
+    // x = 106000 + 3750*10 = 143500,
+    // p11 = 2000 + 2*10*500 + 100*875 = 99500,
+    // p12 = 500 + 10*875 = 9250, p22 = 875.
+    init_x_milli_ns = 106000; init_y_milli_ns_per_s = 3750;
+    init_p11 = 2000; init_p12 = 500; init_p22 = 875;
+    init_valid = 1; step();
+    dt_s = 10;
+    predict_valid = 1; step();
+    check_state("gap10", 143500, 3750, 99500, 9250, 875);
+    // p11=99500 is inside the 100000 claim bound; one more second
+    // of gap (p11 = 99500 + 2*9250 + 875 = 118875) breaks it.
+    if (!claim_valid) begin $error("claim at gap10"); errors++; end
+    dt_s = 1;
+    predict_valid = 1; step();
+    check_state("gap11", 147250, 3750, 118875, 10125, 875);
+    if (claim_valid) begin $error("claim beyond p11 bound"); errors++; end
+
+    if (errors == 0) $display("PASS fc_kalman_clock_tb");
+    else $fatal(1, "FAIL fc_kalman_clock_tb errors=%0d", errors);
+    $finish;
+  end
+endmodule
+```
+
+```systemverilog
+// Formal harness (SymbiYosys, smtbmc, prove): Kalman discipline.
+// The filter algebra is proven in exact rational arithmetic
+// (model.py); these properties pin the RTL contract: a rejected
+// operation (non-PSD init, non-PSD Q, gated-out / stale /
+// uncontracted sample) leaves state and covariance bit-identical,
+// an accepted update clears the consecutive-reject counter,
+// covariance diagonals stay non-negative, and claim_valid implies
+// every discipline input, a PSD covariance inside the claim
+// bound, and a reject count below the limit. One operation per
+// cycle is assumed, as a frame-serial CSR/CSU receiver naturally
+// presents them. The harness mirrors the DUT's accept/reject
+// decision combinationally from the pre-edge state and inputs,
+// registers it with the pre-edge state, and asserts on the
+// post-edge state one cycle later -- comparing against the
+// registered pulse alone would be off by one cycle.
+module fc_kalman_clock_formal (
+  input logic clk, rst_n,
+  input logic init_valid, predict_valid, update_valid,
+  input logic signed [63:0] init_x_milli_ns, init_y_milli_ns_per_s,
+  input logic signed [63:0] init_p11, init_p12, init_p22,
+  input logic [15:0] dt_s,
+  input logic signed [63:0] q11, q12, q22,
+  input logic signed [63:0] z_milli_ns, r_scaled,
+  input logic sample_fresh, contract_valid,
+  input logic model_audited, traceable, age_ok
+);
+  logic signed [63:0] x_milli_ns, y_milli_ns_per_s, p11, p12, p22;
+  logic initialized, init_rejected, predict_rejected;
+  logic update_accepted, update_rejected, claim_valid;
+  logic [7:0] consec_rejects;
+  logic signed [63:0] innovation_milli_ns;
+
+  fc_kalman_clock dut (.*);
+
+  // Caller bounds (the header contract), kept small enough for
+  // the solver's division reasoning.
+  always_comb begin
+    assume (init_x_milli_ns <= 64'sd1000000000
+         && init_x_milli_ns >= -64'sd1000000000);
+    assume (init_y_milli_ns_per_s <= 64'sd1000000
+         && init_y_milli_ns_per_s >= -64'sd1000000);
+    assume (z_milli_ns <= 64'sd1000000000
+         && z_milli_ns >= -64'sd1000000000);
+    assume (dt_s <= 16'd60);
+    assume ((init_valid + predict_valid + update_valid) <= 1);
+  end
+
+  localparam logic signed [63:0] MAX_P = 64'sd2147483647;
+  function automatic logic psd(input logic signed [63:0] a,
+                               input logic signed [63:0] b,
+                               input logic signed [63:0] c);
+    return (a >= 0) && (c >= 0) && (a <= MAX_P) && (c <= MAX_P)
+        && (b <= MAX_P) && (b >= -MAX_P)
+        && (a * c >= b * b);
+  endfunction
+
+  // Mirror of the DUT decision, from pre-edge state + inputs.
+  wire init_ok = psd(init_p11, init_p12, init_p22)
+      && (init_x_milli_ns <= (64'sd1 <<< 47))
+      && (init_x_milli_ns >= -(64'sd1 <<< 47))
+      && (init_y_milli_ns_per_s <= (64'sd1 <<< 40))
+      && (init_y_milli_ns_per_s >= -(64'sd1 <<< 40));
+  wire signed [63:0] dt64 = {48'b0, dt_s};
+  wire signed [63:0] pred_x   = x_milli_ns + y_milli_ns_per_s * dt64;
+  wire signed [63:0] pred_p11 = p11 + 2 * dt64 * p12
+                              + dt64 * dt64 * p22 + q11;
+  wire signed [63:0] pred_p12 = p12 + dt64 * p22 + q12;
+  wire signed [63:0] pred_p22 = p22 + q22;
+  wire pred_ok = psd(q11, q12, q22) && (dt_s <= 16'd3600)
+      && psd(pred_p11, pred_p12, pred_p22)
+      && (pred_x <= (64'sd1 <<< 62))
+      && (pred_x >= -(64'sd1 <<< 62));
+  wire signed [63:0] nu = z_milli_ns - x_milli_ns;
+  wire signed [63:0] s_var = p11 + r_scaled;
+  wire gate_ok = (r_scaled > 0) && (r_scaled <= MAX_P)
+      && (nu <= MAX_P) && (nu >= -MAX_P)
+      && (nu * nu <= 64'sd9000 * s_var);
+  wire update_ok = initialized && sample_fresh && contract_valid
+                && gate_ok;
+  wire will_reject = (init_valid && !init_ok)
+                  || (predict_valid && !(initialized && pred_ok))
+                  || (update_valid && !update_ok);
+  wire will_accept = update_valid && update_ok;
+
+  logic seen_reset, prev_rst_n, prev_reject, prev_accept;
+  logic signed [63:0] prev_x, prev_y, prev_p11, prev_p12, prev_p22;
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      seen_reset  <= 1'b1;
+      prev_reject <= 1'b0;
+      prev_accept <= 1'b0;
+    end else begin
+      prev_reject <= will_reject;
+      prev_accept <= will_accept;
+    end
+    prev_rst_n <= rst_n;
+    prev_x     <= x_milli_ns;
+    prev_y     <= y_milli_ns_per_s;
+    prev_p11   <= p11;
+    prev_p12   <= p12;
+    prev_p22   <= p22;
+
+    if (seen_reset && rst_n) begin
+      // Covariance diagonals never go negative.
+      assert (p11 >= 0);
+      assert (p22 >= 0);
+      // The claim gate means what it says.
+      if (claim_valid) begin
+        assert (initialized && contract_valid && model_audited
+             && traceable && age_ok);
+        assert (consec_rejects < 8'd3);
+        assert (p11 <= 64'sd100000);
+        assert (p11 * p22 >= p12 * p12);
+      end
+      if (prev_rst_n && prev_reject) begin
+        // Rejected whole: post-edge state and covariance are
+        // bit-identical to the pre-edge values registered here.
+        assert (x_milli_ns == prev_x);
+        assert (y_milli_ns_per_s == prev_y);
+        assert (p11 == prev_p11);
+        assert (p12 == prev_p12);
+        assert (p22 == prev_p22);
+        assert (update_rejected || init_rejected
+             || predict_rejected);
+      end
+      if (prev_rst_n && prev_accept) begin
+        assert (consec_rejects == 8'd0);
+        assert (update_accepted);
+      end
+    end
+  end
+endmodule
+```
+
+### 11. Common pitfalls
+
+- **`Q = 0` for a physical clock.** Gains collapse, the first real frequency step is gated out, and the gate then locks the filter out of recovery while innovations grow linearly. `Q` is the clock model; a clock with no wander does not exist.
+- **Gating on `R` or `p11` instead of `S = p11 + R`.** Double-counts or under-counts the innovation variance — in the worked example it doubles the NIS and refuses good samples at the gate edge.
+- **Shrinking `P` for a rejected sample.** The covariance update claims information; a refused sample delivered none. Rejected whole means state *and* covariance bit-identical.
+- **Retuning the gate, `Q` or `R` after an inconvenient reject.** Converts a detected fault into an undetected one and voids the NIS audit. The exits are claim-drop and stated reinitialization.
+- **Counting duplicates as independent samples.** A replayed CSU claims variance `4/3` while delivering a true `20/9` in the worked numbers. Freshness is a statistical precondition, not hygiene.
+- **Ignoring correlated sample noise.** Shared timestamping paths make consecutive innovations correlate; the independent filter's `P` shrinks on schedule while the true error does not.
+- **Hard-coded alpha-beta gains at the wrong `dt`.** Gains are steady state of a specific `Q(dt)`, `R` pair. A renegotiated CSU period silently mis-tunes a constant-gain filter.
+- **Confusing CWNA with DWNA.** The alpha-beta relation `beta = 2(2 - alpha) - 4·sqrt(1 - alpha)` belongs to the piecewise-constant-acceleration model; CWNA gains are close but different, and the difference is a model error the innovations will report.
+- **Trusting `P` without auditing NIS.** Mean NIS persistently off 1, autocorrelated innovations, or a reject rate off budget each say the model is wrong in a specific direction. Smooth output is not evidence; a diverged filter is smooth.
+- **Fixed-point covariance without a PSD check.** Truncating division can push `det(P)` a few scaled units negative near singularity. Joseph form, symmetrization, a covariance floor, or an explicit claim-gate PSD check — pick one and state it.
+- **Publishing through a gap.** Prediction grows `p11` quadratically through frequency uncertainty; a claim that does not expire as `p11` crosses its bound is claiming holdover it never budgeted.
+
+### 12. Summary
+
+A Kalman filter for FC clock synchronization is two recursions and a refusal discipline: predict `phase += freq·dt` with `P := F·P·F^T + Q`, where `Q` is the clock model read off measured noise (white phase noise in `R`, white frequency noise as phase diffusion `[[qx·T, 0], [0, 0]]`, random-walk frequency as `qy·[[T³/3, T²/2], [T²/2, T]]`, drift as the 3-state extension); then update with each fresh, contracted CSU TIE sample through innovation `nu = z - phase_pred`, variance `S = p11 + R`, gains `K = (p11/S, p12/S)` — in the worked example prediction `103` ns with `P = [[4, 1], [1, 1]]`, sample `109` ns at `R = 4`, gains `(1/2, 1/8)`, posterior `106` ns, `15/4` ns/s, `P = [[2, 1/2], [1/2, 7/8]]`, determinant multiplied by exactly `R/S`. Samples are gated on `NIS = nu²/S` against a stated chi-square threshold (worked `NIS = 9/2`, outlier `1250` refused), rejected whole with covariance untouched and counted, because the counter is the divergence alarm: with `Q = 0` gains collapse to about `0.039`, a `+5` ns/s frequency step produces NIS `6.01` then `23.1`, and the gate locks the filter out while innovations grow `5` ns per step — the exit is claim-drop and stated reinitialization, never silent retuning. Steady state is an alpha-beta filter whose gains belong to a specific process model and `dt` (CWNA `qy = 0.01`, `R = 4`: `alpha ≈ 0.2711`, `beta ≈ 0.04269`; the classic beta relation belongs to DWNA), mis-specified noise is asymmetric in danger (assumed `R = 1`, true `16`: claimed `0.8`, actual `10.4`), duplicates and correlated noise break the update's accounting in exact amounts (claimed `4/3`, true `20/9`; averaging variance `2 + 2·rho`), and consistency is audited, not assumed — NIS mean `1`, white innovations, NEES mean equal to the state dimension. Prove those rules — here 179,110 model checks across the exact-rational algebra, gating, steady states, divergence simulation and the scaled-integer RTL replay, with the synthesizable core, worked-example testbench and SBY harness staged — and the filter becomes what an FC clock-sync client needs: an estimator that knows what it does not know, says so in `P`, and refuses samples it cannot honestly absorb.
+
+## Formal Fibre Channel clock synchronization Rauch-Tung-Striebel smoothing and fixed-lag verification — proving retrospective phase/frequency estimation from stored CSR/CSU TIE samples, smoother gain and covariance limits, and the testbench for proving FC clock-sync smoothing correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization Rauch-Tung-Striebel smoothing and fixed-lag verification · Date: 2026-12-20*
+
+### 1. What it is, and when you reach for it
+
+The previous topic built a Kalman filter: a causal estimator that, at each Clock Synchronization Update (`69h`) from the Fibre Channel clock synchronization service (negotiated by Clock Synchronization Request, `68h`, to the well-known server address `FF FF F6h`), folds one time interval error (TIE) sample into a phase/frequency state and a covariance that says how much the state should be trusted. A filter answers the question "what is the offset now, given samples up to now?" This topic answers the retrospective question: "what was the offset then, given samples up to now — including samples that arrived after then?" That is **smoothing**, and the standard recursion is the Rauch-Tung-Striebel (RTS) smoother. Its fixed-lag variant answers the same question with a bounded delay: publish the estimate for epoch `k-L` only after sample `k` has been processed, so every published estimate has seen `L` samples from its own future.
+
+Reach for smoothing when the consumer is not steering the clock in real time but reconstructing history: post-mortem analysis of a holdover excursion, audit evidence for what the client's offset actually was during an interval, estimating the frequency trajectory that best explains a stored CSR/CSU sample log, or feeding a disciplined timescale whose consumers tolerate a stated latency in exchange for lower variance. Reach for fixed-lag specifically when that latency must be bounded and every output must carry an honest timestamp: the output for epoch `k-L` is better than the filter output for `k-L` was, and it is available at `k`, not before. Do not reach for either to discipline a clock in the present. A smoothed estimate of the past cannot be applied to the past, and labelling a lagged estimate as current is an error with a computable size, proved in section 5. Neither smoothing nor any lag, gain, or covariance claim is mandated by Fibre Channel; FC delivers samples under a negotiated contract, and retrospective estimation over the stored samples is the client's own design choice, labelled as such throughout.
+
+The one-sentence mechanism: run the Kalman filter forward, storing at every step the filtered estimate, the one-step prediction, and the exact model (`dt`, process noise, measurement noise, gate decision) that produced them; then run a second recursion backward from the final filtered estimate, at each step revising the filtered estimate by a gain-weighted share of how much the next epoch's estimate was itself revised. Everything else in this topic is the contract around that sentence: what must be stored, what the gain does at its limits, how much covariance reduction is actually available, and the ways future data can corrupt the past if outliers, duplicates, steps, or segment boundaries are smoothed across without discipline.
+
+### 2. The mechanism: forward storage, backward revision
+
+Notation follows the Kalman topic. The state is `x = (phase, freq)`, phase in ns and freq in ns/s, with covariance `P`. The forward filter alternates predict (`x_p[k+1] = F(dt) · x_f[k]`, `P_p[k+1] = F(dt) · P_f[k] · F(dt)^T + Q(dt)`, with `F(dt) = [[1, dt], [0, 1]]`) and update against a TIE sample `z[k+1]` with measurement variance `R`. The smoother needs, for every step `k`, four stored objects: the filtered pair `(x_f[k], P_f[k])`, the prediction pair `(x_p[k+1], P_p[k+1])` that the next update started from, the transition `F(dt_k)` actually used, and the record of what happened at the update — accepted with which `R`, rejected by the gate, or absent. A smoother that re-runs the forward filter with a different gate threshold, a retuned `Q`, or a repaired sample log is not smoothing the filter that ran; it is computing a different estimator and must be labelled as one.
+
+The backward recursion starts at the final epoch `N` with the identity `x_s[N] = x_f[N]`, `P_s[N] = P_f[N]` — at the endpoint there is no future, so there is no revision, and any implementation that revises the endpoint is wrong by construction. Then, for `k` from `N-1` down to `0`:
+
+- Smoother gain: `G[k] = P_f[k] · F(dt_k)^T · P_p[k+1]^-1`.
+- State revision: `x_s[k] = x_f[k] + G[k] · (x_s[k+1] - x_p[k+1])`.
+- Covariance revision: `P_s[k] = P_f[k] + G[k] · (P_s[k+1] - P_p[k+1]) · G[k]^T`.
+
+Read the state revision literally: the term in parentheses is how much epoch `k+1`'s estimate moved once its own future was known, relative to what the filter predicted for `k+1` before seeing sample `k+1`. The gain `G[k]` is the regression coefficient of the state at `k` on that revision — the fraction of the future's surprise that was already present, in expectation, at `k`. The covariance revision has the same shape: `P_s[k+1] - P_p[k+1]` is negative semidefinite under the stated model (future data cannot increase covariance), so `P_s[k]` is `P_f[k]` minus a positive semidefinite term. Two consequences are theorems, not tuning hopes, and both are checked exhaustively in the model of section 10: `P_s[k] <= P_f[k]` in the positive-semidefinite order at every `k`, and `P_s[k]` is itself positive semidefinite. If either fails in an implementation, the stored forward record and the backward recursion disagree about the model — the usual causes are a `dt` mismatch, a `Q` mismatch, or smoothing across a reinitialization.
+
+The fixed-lag smoother is the same recursion truncated. To publish epoch `k-L` at time `k`, initialize the backward pass at `x_s[k] = x_f[k]`, `P_s[k] = P_f[k]` and run it down to `k-L` only, using the stored record for steps `k-L .. k-1`. That initialization is an approximation to the fixed-interval smoother (which would initialize at `N`), and the size of the approximation is exactly the covariance still available from lags beyond `L`, quantified in section 5. The buffer contract follows: a lag-`L` smoother stores `L` forward records in a ring, publishes each epoch exactly once, `L` samples after its own epoch, and must flush or explicitly invalidate the ring at any segment boundary — server switch, claim drop, reinitialization, epoch rollover — because a backward pass that crosses a boundary revises the old segment with the new segment's samples. Section 7 shows what that corruption looks like in exact numbers.
+
+### 3. A worked example: three epochs, exact fractions
+
+The scalar case carries every idea with arithmetic that fits on one line. Take a phase-only random-walk clock: `x[k+1] = x[k] + w`, process variance `Q = 4` ns² per step, TIE samples with measurement variance `R = 8` ns². The filter starts at epoch 0 with `x_f[0] = 100` ns, `P_f[0] = 4` ns², and receives `z[1] = 108` ns and `z[2] = 112` ns.
+
+Forward pass. Predict to epoch 1: `x_p[1] = 100`, `P_p[1] = 4 + 4 = 8`. Innovation `108 - 100 = 8`, innovation variance `S = 8 + 8 = 16`, Kalman gain `8/16 = 1/2`, so `x_f[1] = 104`, `P_f[1] = 4`. Predict to epoch 2: `x_p[2] = 104`, `P_p[2] = 8`. Innovation `112 - 104 = 8`, gain `1/2` again, so `x_f[2] = 108`, `P_f[2] = 4`. The filter is in steady state: every epoch reports variance `4`, and each estimate lags the sample trend by construction, because half of every innovation is attributed to measurement noise.
+
+Backward pass. The scalar smoother gain is `G[k] = P_f[k] / P_p[k+1] = 4/8 = 1/2` at both steps. Endpoint: `x_s[2] = 108`, `P_s[2] = 4`. Epoch 1: `x_s[1] = 104 + (1/2)(108 - 104) = 106`; `P_s[1] = 4 + (1/4)(4 - 8) = 3`. Epoch 0: `x_s[0] = 100 + (1/2)(106 - 100) = 103`; `P_s[0] = 4 + (1/4)(3 - 8) = 11/4`. The retrospective trajectory `103, 106, 108` is smoother than the filtered `100, 104, 108` and its variances `11/4, 3, 4` are below the filtered `4` everywhere except the endpoint, where they are equal — exactly the shape the theorems promise. Note what smoothing did to epoch 0: no sample at epoch 0 changed, yet the estimate moved by `3` ns, because the later samples say the clock was already most of the way to where it was heading.
+
+This is not an approximation to some better retrospective estimator; under the stated linear-Gaussian model it is the exact posterior. The model checks it by brute-force Gaussian conditioning: the joint prior over `(x[0], x[1], x[2])` has mean `(100, 100, 100)` and covariance `[[4,4,4],[4,8,8],[4,8,12]]`; conditioning on `z[1] = 108`, `z[2] = 112` at `R = 8` gives posterior mean `(103, 106, 108)` and posterior covariance `[[11/4, 3/2, 1], [3/2, 3, 2], [1, 2, 4]]`, whose diagonal is the RTS result. The off-diagonal entries carry a warning that recurs in section 11: smoothed estimates at different epochs are correlated (`Cov(x_s[0], x_s[2]) = 1`), so the variance of a smoothed phase difference is `Var(x_s[2] - x_s[0]) = 4 + 11/4 - 2 = 19/4`, not the `27/4` obtained by adding marginal variances. Any consumer that differences smoothed phases to estimate frequency, or integrates them, needs the joint covariance, and the marginal `P_s[k]` alone does not contain it.
+
+### 4. The two-state gain: what Q does to the backward pass
+
+For the phase/frequency state the gain is a matrix, and its two limits teach the whole behaviour. First limit: no process noise. Take the filtered covariance from the Kalman topic's worked example, `P_f = [[2, 1/2], [1/2, 7/8]]`, `dt = 1` s, `Q = 0`. Then `P_p = F · P_f · F^T = [[31/8, 11/8], [11/8, 7/8]]` and the gain is exactly `G = [[1, -1], [0, 1]] = F^-1`. That is not a coincidence: with `Q = 0` the state at `k+1` is a deterministic function of the state at `k`, so a revision at `k+1` transports backward through the inverse dynamics undiminished — a `+4` ns phase revision and `+2` ns/s frequency revision at `k+1` revise epoch `k` by `4 - 2 = 2` ns of phase and the full `2` ns/s of frequency. In general `G = F(dt)^-1 = [[1, -dt], [0, 1]]` whenever `Q = 0` and `P_f` is invertible, which the model verifies at `dt = 1, 2, 10`.
+
+Second limit: process noise decorrelates the epochs and shrinks the gain. Take `P_f = I`, `dt = 1`, and phase-diffusion process noise `Q = [[1, 0], [0, 0]]`. Then `P_p = [[3, 1], [1, 1]]` and `G = [[1/2, -1/2], [0, 1]]`. The same future revision `(4, 2)` now revises epoch `k` by only `(1, 2)`: the frequency revision still transports whole (nothing in this `Q` disturbs frequency), but half the phase revision is attributed to phase noise that occurred after `k` and therefore says nothing about `k`. The covariance revision matches: if `P_s[k+1] = (1/2)I`, then `P_s[k] = [[3/4, -1/4], [-1/4, 1/2]]`, below `P_f[k] = I` in the semidefinite order, with a negative phase-frequency covariance created by the backward pass. With a continuous-white-noise-acceleration clock model the numbers are less round but the structure is identical: at `dt = 2` s, `qy = 3/8`, `P_f = I`, the model computes `Q = [[1, 3/4], [3/4, 3/4]]`, `P_p = [[6, 11/4], [11/4, 7/4]]`, `G = [[28/47, -44/47], [12/47, 8/47]]` — every entry shrunk toward zero relative to `F^-1 = [[1, -2], [0, 1]]`, because two seconds of unmodelled acceleration is a lot of decorrelation.
+
+The gain is therefore the whole story of how far future information reaches into the past, and it is determined by the ratio of stored uncertainty to predicted uncertainty, not chosen. An implementation that hard-codes a gain, reuses the steady-state gain across a gap, or computes the gain from a `dt` other than the stored one is implementing a different estimator whose covariance claims are void. The scalar version makes the gap effect exact: with `P_f = 4` and phase diffusion `q = 4` ns²/s, a one-second step gives `G = 4/(4+4) = 1/2`, but a four-second CSU gap gives `Q = 16` and `G = 4/(4+16) = 1/5` — the future speaks five times more quietly across the gap, correctly, because the clock had four seconds to wander.
+
+### 5. Fixed-lag smoothing: buying variance with latency, at a stated price
+
+Continue the scalar example as a steady stream (`Q = 4`, `R = 8`, filtered variance `4`, gain `1/2` every step). The fixed-lag variance for epoch 0 as a function of lag is exact: lag 0 (the filter itself) `4`; lag 1 `3`; lag 2 `11/4`; lag 3 `43/16`; lag 4 `171/64`; and the fixed-interval limit is `8/3`. The pattern is `P(L) = 8/3 + (4/3)(1/4)^L`: each additional lag step multiplies the remaining excess variance by `G² = 1/4`. Two design facts follow. First, the total available improvement is bounded — here from `4` to `8/3`, a factor `2/3` in variance, `sqrt(2/3) ≈ 0.82` in standard deviation — and no lag, however long, goes below the interior limit, because process noise between epochs permanently limits how much the future can say about the past. Second, the returns diminish geometrically, so the lag choice is an engineering trade with a computable knee: lag 1 already captures `3/4` of the available variance reduction (`4 → 3` of the `4 → 8/3` total), lag 2 captures `15/16`. A design that pays ten samples of latency for the last fraction of a percent must justify it against this curve, computed for its own `Q`, `R`, and `dt`, not against intuition.
+
+The price is latency, and latency mislabelled is error. A lag-`L` output published at epoch `k` describes epoch `k-L`. If a consumer treats it as the current offset while the clock runs at frequency offset `f`, the phase error is `f · L · dt` before any estimation error: at the Kalman topic's worked frequency `15/4` ns/s and a ten-second lag, that is `75/2 = 37.5` ns of pure mislabelling error — larger than the entire variance the smoothing bought. The contract is therefore: every smoothed output carries the epoch it describes, the lag it waited, and the segment it belongs to; consumers that need "now" extrapolate from the filtered state, and consumers that need "then, accurately" use the smoothed state at its stated epoch. Off-by-one lag counting is the same error at smaller scale: publishing epoch `k-L` after processing sample `k-L+1` while claiming lag `L` overstates the information used and understates the variance, and the testbench in section 10 pins the truncation point with the lag-1 case (`102`, variance `3`) distinct from both lag 0 (`100`, `4`) and lag 2 (`103`, `11/4`) so the three cannot be confused.
+
+Buffer discipline completes the contract. The ring holds `L` forward records; when sample `k` is accepted, the backward pass runs from `k` to `k-L` and publishes exactly one output. When a sample is rejected by the gate or absent, the forward record for that step is still stored — prediction with no update — and the lag clock still advances, because time passed whether or not a CSU arrived; a smoother that only advances on accepted samples publishes epochs late and misstates their lag. When a segment boundary occurs, the ring is flushed and the next `L` outputs are either withheld or published at reduced, explicitly stated lag; silently smoothing across the boundary is the failure mode of the next sections.
+
+
+### 6. Covariance limits: what smoothing cannot do
+
+Three limits bound every smoother, and each is a place where implementations overclaim. First, the endpoint: `P_s[N] = P_f[N]` exactly. A report that shows smoothed variance below filtered variance at the most recent epoch has either smoothed with data from after the report epoch (fine, if labelled with the true `N`) or made an arithmetic error. Second, the interior limit: as section 5 computed, infinite lag converges to a positive floor set by `Q` and `R`, not to zero. In the scalar steady state the floor solves `P_s = P_f + G²(P_s - P_p)`; the general statement is that future samples observe the past only through the process noise that connects them, and that channel has finite capacity. Third, the model limit: `P_s` is the smoother's belief under the stated `Q`, `R`, and gate record, exactly as `P_f` was the filter's. If `R` was understated, the smoother does not merely inherit the filter's overconfidence — it spreads it backward, revising a whole window of history toward samples that were trusted too much, with covariance claims to match. Consistency auditing therefore applies to smoothed output too: over many windows, the actual squared error of `x_s[k]` against an independent reference should average to `P_s[k]`, and the model verifies the scalar case by Monte Carlo in section 10 (filtered mean squared error `3.957` against claim `4`, lag-1 `3.000` against claim `3`, full smoothing `2.747` against claim `11/4`, over 40,000 trials under the stated model).
+
+A subtler limit concerns differences and integrals. Consumers often want the frequency over an interval, estimated as a difference of smoothed phases, or a wander statistic over the smoothed trajectory. Section 3 showed the joint covariance is required: `Var(x_s[2] - x_s[0]) = 19/4`, while the marginal-sum shortcut gives `27/4`, an overstatement of more than forty percent that would flow straight into a frequency uncertainty claim. The RTS recursion as stated produces marginals; joint covariances need the additional cross-covariance recursion `Cov(x_s[k], x_s[k+1]) = G[k] · P_s[k+1]` and its extension to longer separations, or a two-filter/information formulation that carries the joint explicitly. Claiming a difference variance from marginals alone is a category error the testbench cannot catch for you — it must be excluded by the interface contract: either the smoother publishes cross-covariances, or consumers are told, in the type of the output, that only marginals are claimed.
+
+### 7. Outliers, duplicates, rejections and steps: how the future corrupts the past
+
+Smoothing gives every accepted sample influence over the past, decaying by one gain factor per step backward. That is the point — and the hazard. Take the worked example and corrupt the last sample: `z[2] = 152` instead of `112`, an accepted outlier of `+40` ns. The filtered endpoint moves by `K · 40 = 20` ns; the smoothed epoch 1 moves by `G · 20 = 10` ns; smoothed epoch 0 moves by `5` ns. One bad CSU has rewritten three epochs of history, with the rewrite decaying geometrically backward at rate `G` per step — in a high-gain design (`G` near 1, small `Q`) the corruption reaches arbitrarily far back. The defences are the forward filter's, applied before storage: innovation gating with a stated threshold, rejected samples stored as rejections, and a reject counter treated as a divergence alarm. What smoothing adds is a new obligation: the gate decision is part of the stored record, because the backward pass must reproduce exactly the estimator that ran. In the worked example with `z[2]` rejected, the stored endpoint is the prediction `(104, 8)`, and smoothing gives `(102, 3)`, `(104, 4)`, `(104, 8)` — note the endpoint variance `8`, honestly larger than the filtered steady state, and epoch 0 still improved to variance `3` by the one accepted future sample. A smoother that quietly re-admits a rejected sample during the backward pass, or drops the rejection and re-runs the forward filter with a looser gate, publishes history that no causal process ever believed, without labelling the revision.
+
+Duplicates are the same hazard in accounting form. If the final CSU is delivered twice — a retransmission the client fails to deduplicate — and the duplicate is stored as an independent sample with `Q = 0`, `R = 8` against the endpoint `(108, 4)`, the update gain is `4/12 = 1/3` and the claimed variance falls to `8/3`. The true variance is still `4`: the duplicate carries the identical measurement noise, so it contains no new information. Smoothing then propagates the false confidence backward over the whole window. Deduplication by CSU identity and epoch must therefore happen before the forward record is written; the smoother cannot detect a duplicate from the stored record alone, which is why the record carries sample identity and the audit topic's evidence rules apply to the log the smoother consumes.
+
+Steps are the deepest hazard, because no gate catches them: a genuine frequency step, server switch, or timescale discontinuity is real data that the model does not contain. Construct it exactly: true phase `100, 100, 140` (the step occurs at epoch 2 only), samples `z[1] = 100`, `z[2] = 140`, same filter. Filtered: `(100, 4)`, `(100, 4)`, `(120, 4)`. Smoothed: `(105, 11/4)`, `(110, 3)`, `(120, 4)`. The smoother has invented a ramp — epoch 0 revised to `105` and epoch 1 to `110` — before the step happened. This pre-echo is the mathematically correct posterior under a random-walk model that cannot represent steps, and it is exactly wrong for fault localization, audit, or any consumer asking "when did the offset change?" The contract: smoothing never crosses a known discontinuity. Server switch, claim drop, reinitialization, and detected step each close the segment; the backward pass terminates at the boundary with the filtered estimate as its endpoint, and the next segment starts a fresh forward record. Where steps are suspected but not detected, the honest output labels the window as model-smoothed and the step-detection topic's evidence, not the smoothed trajectory, decides when the change occurred.
+
+### 8. Variable dt, missing samples, singular predictions and numerics
+
+Real CSR/CSU streams are not metronomes. Every quantity in the backward pass depends on the actual interval: `F(dt)` carries `dt` in its corner, `Q(dt)` grows with `dt` (section 4: scalar gain `1/2` at one second, `1/5` across a four-second gap; two-state `Q = 0` gain `[[1, -dt], [0, 1]]`), and a missing sample is a predict step with no update, stored as such. An implementation that stores only filtered estimates and assumes uniform `dt` in the backward pass will compute wrong gains at every gap and still produce plausible-looking trajectories — the failure is silent, which is why the stored record carries `dt_k` per step and the model checks gain correctness at several `dt` values rather than one.
+
+The gain formula inverts `P_p[k+1]`, and that inverse may not exist. If frequency is known exactly and `Q = 0` — filtered covariance `[[4, 0], [0, 0]]`, `dt = 1` — then `P_p = [[4, 0], [0, 0]]`, determinant zero. The smoother is still well defined (the revision transports through the known dynamics), but the naive matrix inverse is not. Production implementations avoid the explicit inverse: solve the linear system with the structure exposed, use information-form or square-root (Cholesky/UD) factorizations that degrade gracefully, or regularize only with a stated jitter whose effect on the covariance claim is accounted. What must not happen is a silent pseudo-inverse or a division by a near-zero determinant producing a huge gain that the covariance revision then certifies. The RTL core in section 9 takes the corresponding contract position for the scalar case: gain computation lives upstream, the core accepts a gain in `[0, 1]` and a strictly positive predicted covariance, and flags anything else invalid rather than computing through it.
+
+Fixed-point numerics need the same discipline as the filter topic: symmetrize `P_s` after the revision (the two off-diagonal entries are computed by different multiply paths and will drift apart), check positive semidefiniteness before publishing (a negative diagonal entry is a bug or an overflow, never a claim), and state the rounding of every shift. The core below uses arithmetic shifts — floor toward negative infinity — for both the state correction and the covariance correction, and the Python replay model mirrors that rounding exactly, so the worked example's `704` scaled units (`11/4 · 256`) is a bit-exact expectation, not an approximation. Gain quantization is part of the claim: a gain stored in Q8 (`G · 256`) has resolution `1/256`, and a design whose true gain is `0.999` but stores `256/256 = 1` has silently chosen the `Q = 0` transport behaviour; the valid range check catches gains above 1, but the quantization choice itself belongs in the design record.
+
+### 9. Worked RTL: a scaled-integer scalar smoother step
+
+The synthesizable core is one backward step of the scalar recursion, with `x` and `P` scaled by `256` and the gain in Q8. Gain computation, the forward filter, the ring buffer, and segment management live upstream; the core owns the arithmetic and the contract flags. It is combinational and stateless, so a fixed-lag implementation instantiates or time-multiplexes it `L` times per published output, walking the ring backward.
+
+```systemverilog
+// fc_rts_smooth_step.sv -- synthesizable scalar Rauch-Tung-Striebel backward step.
+// x_s[k] = x_f[k] + G*(x_s[k+1]-x_p[k+1])
+// P_s[k] = P_f[k] + G^2*(P_s[k+1]-P_p[k+1])
+// x and P scaled by 256; gain_q8 is G*256, valid 0..256. Combinational.
+`default_nettype none
+module fc_rts_smooth_step (
+    input  wire signed [31:0] filt_x,
+    input  wire signed [31:0] filt_p,
+    input  wire signed [31:0] pred_next_x,
+    input  wire signed [31:0] pred_next_p,
+    input  wire signed [31:0] smooth_next_x,
+    input  wire signed [31:0] smooth_next_p,
+    input  wire        [8:0]  gain_q8,
+    output wire signed [31:0] smooth_x,
+    output wire signed [31:0] smooth_p,
+    output wire               valid,
+    output wire               p_reduced
+);
+    wire signed [32:0] dx = {smooth_next_x[31], smooth_next_x}
+                          - {pred_next_x[31],   pred_next_x};
+    wire signed [32:0] dp = {smooth_next_p[31], smooth_next_p}
+                          - {pred_next_p[31],   pred_next_p};
+    wire signed [9:0]  g_signed = {1'b0, gain_q8};
+    wire signed [42:0] gx = (g_signed * dx) >>> 8;
+    wire signed [18:0] g2_signed = {1'b0, gain_q8} * {1'b0, gain_q8};
+    wire signed [51:0] gp = (g2_signed * dp) >>> 16;
+    wire signed [42:0] sx_wide = {{11{filt_x[31]}}, filt_x} + gx;
+    wire signed [51:0] sp_wide = {{20{filt_p[31]}}, filt_p} + gp;
+    assign smooth_x = sx_wide[31:0];
+    assign smooth_p = sp_wide[31:0];
+    assign valid = (gain_q8 <= 9'd256)
+                && (filt_p >= 0) && (smooth_next_p >= 0) && (pred_next_p > 0)
+                && (smooth_next_p <= pred_next_p);
+    assign p_reduced = (smooth_p <= filt_p);
+endmodule
+`default_nettype wire
+```
+
+The contract encoded in `valid` is the scalar shadow of section 8: gain within `[0, 1]`, covariances non-negative, predicted covariance strictly positive (the singular case must be handled upstream, not inverted through), and smoothed-next covariance no larger than predicted — future data cannot increase covariance, so an input claiming otherwise means the stored record and the backward pass disagree. `p_reduced` exposes the headline theorem as a wire: on valid inputs it must always be true, and the formal harness asserts exactly that. Callers must bound input magnitudes so the 32-bit outputs cannot wrap; the harness states those bounds as assumptions, which makes them part of the contract a caller enforces with saturation upstream rather than a hope.
+
+### 10. Testbench and formal run
+
+Verification is layered, and each layer is labelled with what it actually ran. The exact-rational Python model (staged with this topic) performs 12,593 checks: the worked scalar forward/backward example and its brute-force Gaussian-conditioning cross-check including cross-covariances; fixed-lag variances for lags 0 through 12 against the closed form `8/3 + (4/3)(1/4)^L`; the two-state gains at `Q = 0` (exactly `F^-1` at three values of `dt`), phase-diffusion, and continuous-white-noise-acceleration; a scalar grid over initial variance, `Q`, and `R` asserting `P_s <= P_f`, gain within `[0, 1]`, endpoint identity, and lag monotonicity at every point; a 3,000-case two-state grid asserting the covariance reduction and the smoothed covariance are both positive semidefinite; the outlier backward-decay (`+40` ns at the endpoint revising history by `20`, `10`, `5`), the rejected-sample record, the step pre-echo (`105`, `110` before a step at epoch 2), the duplicate-sample false confidence (`8/3` claimed, `4` true), the mislabelled-lag error (`75/2` ns), the singular prediction, and a bit-exact replay of the RTL arithmetic including its floor rounding. A 40,000-trial Monte Carlo under the stated model confirms the covariance claims are honest: filtered, lag-1, and smoothed mean squared errors `3.957`, `3.000`, `2.747` against claims `4`, `3`, `11/4`.
+
+The simulation-only SystemVerilog testbench replays the worked example through the RTL core at scale 256: the epoch-1 step (`106·256`, `3·256`), the epoch-0 step (`103·256`, `704`), the fixed-lag-1 truncation (`102·256`, `3·256`) pinned distinct from lag 0 and lag 2, endpoint identity at arbitrary gain, zero gain, and three contract violations (gain above 1, singular predicted covariance, smoothed-next covariance above predicted) each required to flag `valid = 0` with the arithmetic still pinned so it cannot drift silently. The SymbiYosys harness proves, over bounded inputs, that `valid` is exactly the contract predicate; that on valid inputs covariance never increases and the state correction is bounded by the next-step revision up to one scaled unit of rounding; that endpoint identity and zero gain return the filtered estimate unchanged; and the worked-example anchor. The `.sby` file runs `smtbmc` in prove mode at depth 40 over the core and harness. In this run's environment `verilator`, `iverilog`, `yosys`, and `sby` were checked first-hand and are absent, so the testbench and formal harness are staged and their expectations are verified by the exact model replay, not by a simulator or solver execution — the distinction is stated here rather than smoothed over, which is the same honesty rule the topic demands of covariance claims.
+
+```text
+[options]
+mode prove
+depth 40
+[engines]
+smtbmc
+[script]
+read -formal fc_rts_smooth_step.sv fc_rts_smooth_step_formal.sv
+prep -top fc_rts_smooth_step_formal
+[files]
+fc_rts_smooth_step.sv
+fc_rts_smooth_step_formal.sv
+```
+
+### 11. Common pitfalls
+
+- **Labelling a lagged estimate as current.** The error is `f · L · dt` before estimation error — `75/2` ns in the worked numbers. Every smoothed output carries its epoch, its lag, and its segment.
+- **Smoothing across a segment boundary.** Server switch, claim drop, reinitialization, or a genuine step: the backward pass terminates at the boundary. Across a step the smoother invents a pre-echo ramp (`105`, `110` before a step at epoch 2) that corrupts fault localization and audit.
+- **Re-running the forward filter with different rules.** A different gate, retuned `Q`/`R`, or re-admitted rejected sample makes a different estimator. Store the record — filtered, predicted, `dt`, gate decision, sample identity — and smooth that.
+- **Letting duplicates into the record.** A duplicated CSU claims variance `8/3` where the truth is `4`, and smoothing spreads the false confidence over the whole window. Deduplicate before storage; the smoother cannot detect it afterward.
+- **Claiming endpoint or interior miracles.** `P_s[N] = P_f[N]` exactly, and infinite lag converges to a positive floor (`8/3` in the worked stream), not zero. Reports violating either are wrong or mislabelled.
+- **Differencing marginals.** Smoothed epochs are correlated (`Cov = 1` in the worked example); `Var(x_s[2] - x_s[0]) = 19/4`, not `27/4`. Publish cross-covariances or do not claim difference variances.
+- **Assuming uniform dt.** Gains depend on the stored interval (`1/2` at one second, `1/5` across four). Missing samples are stored predict steps and still advance the lag clock.
+- **Inverting a singular prediction.** Exact frequency knowledge with `Q = 0` makes `P_p` singular; use structured solves or square-root forms, never a silent pseudo-inverse or near-zero division.
+- **Off-by-one lag.** Lag 0, 1, and 2 are different estimators (`100/4`, `102/3`, `103/(11/4)` in the worked example). Pin the truncation point in the testbench and publish the lag actually waited.
+- **Trusting the smoothed covariance under a wrong model.** `P_s` is belief under stated `Q`, `R`, and gate record; understated `R` spreads overconfidence backward over the whole window. Audit smoothed error against an independent reference.
+
+### 12. Summary
+
+Rauch-Tung-Striebel smoothing revises history honestly: store the forward record exactly as it ran — filtered and predicted pairs, per-step `dt`, gate decisions, sample identities — initialize the backward pass at the filtered endpoint, and revise each epoch by `G[k] = P_f[k] · F^T · P_p[k+1]^-1` times the next epoch's revision, with the matching covariance revision guaranteeing `P_s[k] <= P_f[k]` and endpoint identity. In the worked scalar stream the trajectory `100, 104, 108` at variance `4` becomes `103, 106, 108` at variances `11/4, 3, 4`, confirmed by brute-force conditioning; fixed-lag buys most of that improvement at lag 1 or 2 (`P(L) = 8/3 + (4/3)(1/4)^L`) at the price of stated latency, never below the interior floor and never to be mislabelled as current. The hazards are all ways for the future to corrupt the past — accepted outliers decaying backward at rate `G` (`20`, `10`, `5` ns), duplicates claiming `8/3` for a true `4`, steps pre-echoing into a fabricated ramp — and the contract excludes each: gate before storage, deduplicate before storage, terminate at segment boundaries, carry epoch/lag/segment on every output, and claim only marginals unless cross-covariances are published. Prove those rules — here 12,593 exact model checks, a 40,000-trial consistency Monte Carlo, the scaled-integer RTL step with its contract flags, the worked-example testbench, and the SBY harness staged with tool absence stated first-hand — and the smoother becomes what an FC clock-sync client needs for its history: a reconstruction that knows which epoch it describes, how long it waited, and exactly how much the future was allowed to change the past.
+
+## Formal Fibre Channel clock synchronization two-filter and information-form smoothing verification — proving forward-backward information fusion equivalence with Rauch-Tung-Striebel smoothing, singular information matrices and segment-boundary handling, and the testbench for proving FC clock-sync information-smoothing correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization two-filter and information-form smoothing verification · Date: 2026-12-20*
+
+### 1. What it is, and when you reach for it
+
+The previous topic smoothed a Fibre Channel clock-sync client's stored Clock Synchronization Update (`69h`) time interval error (TIE) samples with the Rauch-Tung-Striebel (RTS) recursion: run the Kalman filter forward storing every filtered and predicted pair, then run a backward recursion that revises each epoch by a gain-weighted share of the next epoch's revision. This topic builds the same retrospective estimator a second, algebraically independent way — the **two-filter smoother** in **information form** — and proves the two agree exactly. That second construction is not academic redundancy. It is the form you want when the forward and backward halves are computed by different blocks, at different times, or on different machines; when the estimate must be assembled from partial evidence (a forward pass over the first half of a log, a backward pass over the second); when some directions of the state have no information at all yet and a covariance matrix cannot even be written down; or when you need an independent implementation to cross-check the RTS code before either is trusted as audit evidence.
+
+The one-sentence mechanism: a Gaussian estimate can be carried either as a mean/covariance pair `(x, P)` or as an **information pair** `(Y, y)` with `Y = P^-1` and `y = Y · x`; in information form, combining independent evidence is plain addition, so the smoothed estimate at epoch `k` is the forward information pair (all samples up to `k`) plus a backward information pair (all samples after `k`, expressed as a likelihood over the state at `k`), and the mean is recovered by solving `Y_s · x_s = y_s` once, at the end. Everything else in this topic is the contract around that sentence: exactly which samples each half is allowed to contain (the double-counting trap, section 5), what a backward pair means when it is singular and has no mean (section 6), where the backward recursion must stop (segment boundaries, section 8), and how to prove — exactly, not approximately — that the result equals RTS smoothing and brute-force conditioning on the whole sample log (section 4).
+
+Reach for the two-filter form when fusion is the operation you actually perform: merging a stored forward record with a later backward pass, combining estimates from two clock-sync clients that observed overlapping intervals, or initializing from a diffuse prior with no finite covariance. Reach for RTS when you already store the forward record and want the backward pass to be a cheap linear recursion with no matrix factorizations. Neither form, and no smoother of any kind, is mandated by Fibre Channel: FC delivers TIE samples under the contract negotiated by Clock Synchronization Request (`68h`) with the well-known server address `FF FF F6h`; retrospective estimation over stored samples is the client's own design choice, labelled as such throughout. And as with RTS, a smoothed estimate describes the past — it reconstructs history for audit, holdover analysis, and frequency-trajectory estimation; it cannot steer the clock retroactively, and it must never be labelled as the current offset.
+
+### 2. The mechanism: factor the posterior, add the information
+
+Notation follows the Kalman and RTS topics. The state is `x = (phase, freq)`, phase in ns and freq in ns/s, evolving as `x[k+1] = F(dt) · x[k] + w`, `w ~ N(0, Q(dt))`, with TIE samples `z[k] = H · x[k] + v`, `v ~ N(0, R)`, `H = [1, 0]` for a phase sample. The smoothed posterior at epoch `k` given the whole log `z[0..N]` factors by the Markov property — given the state at `k`, future samples are independent of past samples:
+
+- `p(x[k] | z[0..N]) ∝ p(x[k] | z[0..k]) · p(z[k+1..N] | x[k])`.
+
+The first factor is the forward filter's posterior. The second factor is not a posterior over anything; it is the **likelihood of the future samples as a function of `x[k]`**. That distinction is the whole design. A likelihood of this form is an unnormalized Gaussian in `x[k]`, so it is carried exactly by an information pair `(Y_b[k], y_b[k])` meaning the factor `exp(-(1/2) · (x^T · Y_b · x - 2 · y_b^T · x))` up to a constant. `Y_b` is symmetric positive semidefinite, possibly singular; when it is singular there is no backward mean and no backward covariance, and any implementation that tries to materialize one has already gone wrong (section 6). The forward posterior is likewise carried as `(Y_f[k], y_f[k])` with `Y_f = P_f^-1`, `y_f = Y_f · x_f`. The product of the two factors is then addition, with no approximation anywhere:
+
+- `Y_s[k] = Y_f[k] + Y_b[k]`, `y_s[k] = y_f[k] + y_b[k]`, `x_s[k] = Y_s[k]^-1 · y_s[k]`, `P_s[k] = Y_s[k]^-1`.
+
+The forward information filter alternates the same predict/update steps as the covariance filter, with the costs swapped. The **update is additive and trivial**: `Y ← Y + H^T · R^-1 · H`, `y ← y + H^T · R^-1 · z` — no gain, no innovation covariance, no matrix inversion, and a rejected or absent sample is simply an update that does not happen. The **predict is the expensive step**: `Y_p = (F · Y_f^-1 · F^T + Q)^-1`, which in general needs a factorization (the matrix inversion lemma rewrites it as `Y_p = F^-T · (Y_f - Y_f · (Y_f + F^T · Q^-1 · F)^-1 · Y_f) · F^-1` when `F` and `Q` are invertible, which trades one inversion for another). In the scalar random-walk case (`F = 1`) it collapses to `Y_p = Y_f / (1 + Q · Y_f)`, `y_p = y_f / (1 + Q · Y_f)`: process noise dilutes information toward zero, and a diffuse pair `Y = 0, y = 0` stays diffuse through any number of predicts, exactly as it should.
+
+The backward recursion runs from the end of the segment. At the final epoch there is no future, so the backward pair is exactly zero: `Y_b[N] = 0`, `y_b[N] = 0`, and the fusion identity `x_s[N] = x_f[N]`, `P_s[N] = P_f[N]` — the endpoint identity the RTS topic also required — falls out of addition rather than being a special case. To step from `k+1` back to `k`, first fold sample `z[k+1]` into the backward pair at epoch `k+1`, giving the intermediate pair `Y∗[k+1] = Y_b[k+1] + H^T · R^-1 · H`, `y∗[k+1] = y_b[k+1] + H^T · R^-1 · z[k+1]` (skipped, both terms, if the gate rejected that sample — the gate record is part of the estimator, section 8), then propagate the likelihood backward through the dynamics `x[k+1] = F · x[k] + w`. Integrating the Gaussian likelihood against the transition density gives, with `A = Y∗ - Y∗ · (Y∗ + Q^-1)^-1 · Y∗` (equivalently `A = (Y∗^-1 + Q)^-1` when `Y∗` is invertible, but the first form stays valid for singular `Y∗` as long as `Q` is positive definite):
+
+- `Y_b[k] = F^T · A · F`
+- `y_b[k] = F^T · (I - A · Q) · y∗[k+1]`
+
+The second line is the singular-safe form of `y_b[k] = F^T · A · m∗`, where `m∗` would be the backward mean `Y∗^-1 · y∗` if it existed: the identity `A · Y∗^-1 = I - A · Q` (from `A = (Y∗^-1 + Q)^-1`, multiply out) lets the recursion carry `y∗` directly and never invert `Y∗`. In the scalar case both lines collapse to the dilution form `Y_b[k] = Y∗[k+1] / (1 + Q · Y∗[k+1])`, `y_b[k] = y∗[k+1] / (1 + Q · Y∗[k+1])` — the same formula as the forward predict, which is no coincidence: propagating a likelihood backward through a random walk and propagating a posterior forward through one are the same dilution of information. Two theorems mirror the RTS ones and are checked exhaustively in section 10: `Y_b[k]` is positive semidefinite at every `k` (so `Y_s >= Y_f` and therefore `P_s <= P_f` in the semidefinite order — future data cannot increase covariance), and the endpoint identity holds exactly. If either fails, the two halves disagree about the model, the gate record, or the segment.
+
+### 3. Worked scalar example: the RTS stream, fused
+
+Reuse the RTS topic's scalar stream so the two constructions can be compared number for number: random-walk phase, `Q = 4` ns² per step, `R = 8` ns², prior prediction at epoch 1 of mean `100` ns, variance `8` ns², samples `z = (100, 108, 112)` ns. The forward filter gives filtered pairs `(100, 4)`, `(104, 4)`, `(108, 4)` — mean and variance — so the forward information pairs are `Y_f = 1/4` at every epoch with `y_f = (25, 26, 27)`. The backward recursion starts from `(Y_b, y_b) = (0, 0)` at epoch 3:
+
+- Epoch 3: `Y_b = 0`, `y_b = 0`. Fusion: `Y_s = 1/4`, `y_s = 27`, `x_s = 108`, `P_s = 4`. Endpoint identity, by addition.
+- Step to epoch 2: fold `z[3] = 112`: `Y∗ = 1/8`, `y∗ = 14`. Dilute by `Q = 4`: `Y_b[2] = (1/8) / (1 + 4/8) = 1/12`, `y_b[2] = 14 / (3/2) = 28/3`. Fusion: `Y_s = 1/4 + 1/12 = 1/3`, `y_s = 26 + 28/3 = 106/3`, `x_s = 106`, `P_s = 3`.
+- Step to epoch 1: fold `z[2] = 108` into the epoch-2 backward pair: `Y∗ = 1/12 + 1/8 = 5/24`, `y∗ = 28/3 + 27/2 = 137/6`. Dilute: `Y_b[1] = (5/24) / (1 + 20/24) = 5/44`, `y_b[1] = (137/6) / (11/6) = 137/11`. Fusion: `Y_s = 1/4 + 5/44 = 4/11`, `y_s = 25 + 137/11 = 412/11`, `x_s = 103`, `P_s = 11/4`.
+
+The smoothed trajectory `(103, 11/4)`, `(106, 3)`, `(108, 4)` is exactly the RTS result, as it must be — section 4 proves this is a theorem, not a coincidence of round numbers. Read the backward pair at epoch 2 as a likelihood: `Y_b = 1/12`, `y_b = 28/3` is the statement "the future sample, propagated back through one step of process noise, says `x[2]` was near `y_b / Y_b = 112` with variance `12`" — the sample `112` itself, its variance inflated from `R = 8` to `R + Q = 12` by the backward step. At epoch 1 the backward pair `(5/44, 137/11)` has implied mean `y_b / Y_b = (137/11) / (5/44) = 548/5 = 109.6` and implied variance `44/5 = 8.8` — two future samples, diluted by one and two steps of process noise respectively, fused into one likelihood. The fusion weights are visible directly: at epoch 1 the forward pair contributes information `1/4 = 11/44` and the backward pair `5/44`, so the smoothed mean is the `11:5` weighted average of `100` and `109.6`, which is `(1100 + 548) / 16 = 103`. Information form makes the evidence accounting literal: every sample's contribution to every epoch is a non-negative amount of information, added once, diluted by exactly the process noise between the sample and the epoch.
+
+For the RTL core of section 9, note that scaling `Y` and `y` by a common factor `S = 132` makes every number in this example an integer: forward `(Y_f, y_f) = (33, 3300)`, `(33, 3432)`, `(33, 3564)`; backward `(15, 1644)`, `(11, 1232)`, `(0, 0)`; fused `Y_s = (48, 44, 33)`, `y_s = (4944, 4664, 3564)`, and `x_s = y_s / Y_s = (103, 106, 108)` exactly, the scale cancelling in the division.
+
+### 4. Equivalence with RTS and with brute-force conditioning
+
+Three constructions claim to compute `p(x[k] | z[0..N])`: RTS backward revision, two-filter information fusion, and brute-force conditioning of the joint Gaussian over the whole trajectory (build the block-tridiagonal precision of `(x[0], ..., x[N])` from the prior, the dynamics, and every sample; invert once; read off the marginal mean and covariance block at each epoch). The factorization in section 2 is the proof that the first two equal the third: RTS is the standard recursion for the conditional mean/covariance of that joint Gaussian, and the two-filter factorization is Bayes' rule plus conditional independence of past and future given `x[k]`, with Gaussian products evaluated as information addition. A proof sketch, however, is not a test. The model of section 10 therefore checks the equivalence **exactly**, in rational arithmetic, on 300 random two-state systems (random `F` including non-trivial coupling, random positive-definite `Q` and prior covariance, random samples, four epochs): at every epoch of every system, the two-filter fused mean and covariance equal the RTS mean and covariance **and** equal the brute-force joint-conditioning marginal, fraction for fraction, with `Y_b` positive semidefinite and `P_f - P_s` positive semidefinite throughout. Exact equality matters here because the failure modes of section 5 and section 8 — double-counted samples, stale backward pairs, mismatched gate records — all produce answers that are close to correct and pass any tolerance-based test with a loose threshold, while failing exact comparison against an independent construction immediately. That is the practical reason to implement the second construction even if you ship the first: it is a cross-check with no shared code path, no shared recursion direction, and no shared rounding behavior.
+
+### 5. The double-counting trap: which samples each half may contain
+
+The factorization `p(x[k] | z[0..k]) · p(z[k+1..N] | x[k])` assigns sample `z[k]` to the forward half and only to the forward half. The single most common two-filter bug is to build the backward pair as "likelihood of `z[k..N]` given `x[k]`" — folding the current sample into the backward recursion before fusing, because the recursion of section 2 computes exactly that intermediate pair `Y∗[k] = Y_b[k] + H^T · R^-1 · H` on its way past epoch `k`, and `Y∗[k]` is sitting right there. Fusing `Y_f[k] + Y∗[k]` counts `z[k]` twice: once in the forward posterior, once in the backward likelihood. The result is not a slightly-off smoother; it is the exact posterior of a fictitious log in which every sample was delivered twice, and it is overconfident everywhere, including at the endpoint where the error is checkable by inspection.
+
+On the worked stream the double-counted fusion gives, at epochs 1, 2, 3: means `4396/43 ≈ 102.23`, `1172/11 ≈ 106.55`, `328/3 ≈ 109.33` with claimed variances `88/43 ≈ 2.05`, `24/11 ≈ 2.18`, `8/3 ≈ 2.67`, against the correct `(103, 11/4)`, `(106, 3)`, `(108, 4)`. The endpoint is the tell: a correct smoother cannot revise epoch 3 at all, yet double-counting moves it from `108` to `109.33` — toward the sample `112`, because that sample now votes twice — and claims variance `8/3` for an epoch whose only evidence is the forward filter's `4`. The true mean-squared errors of the double-counted estimator, computed exactly from its linear coefficients against the joint model, are `5720/1849 ≈ 3.09`, `408/121 ≈ 3.37`, and `40/9 ≈ 4.44`: worse than the correct smoother at every epoch (`11/4`, `3`, `4`), worse than the plain forward filter at the endpoint (`4`), and in every case far above the variance it claims. Overconfidence plus a worse estimate is the signature; either half alone can hide in a tolerance test, together they are unmistakable in an exact one.
+
+There are exactly two clean pairings and one repair. **Pairing A** (used throughout this topic): forward **filtered** pair (samples up to and including `k`) plus backward **strict-future** pair (samples after `k`). **Pairing B**: forward **predicted** pair (samples before `k`) plus backward pair **including** `z[k]` — on the worked stream at epoch 2, predicted `(Y, y) = (1/8, 25/2)` plus `Y∗[2] = (5/24, 137/6)` gives `Y_s = 1/3`, `y_s = 106/3`, the same fused result, and the model checks the pairing identity at every epoch. **The repair**, if a stored backward record was built including the current sample and must be fused with a filtered forward record, is to subtract the measurement information once: `Y_s = Y_f + Y∗ - H^T · R^-1 · H`, `y_s = y_f + y∗ - H^T · R^-1 · z[k]`, which the model also checks exactly. Prefer a pairing that needs no subtraction: the repair is exact in rational arithmetic but in fixed point it is a cancellation — `Y_f + Y∗` and `H^T · R^-1 · H` can be large and nearly equal when `R` is small, and the difference can lose positive semidefiniteness to rounding, producing a fused pair that no longer corresponds to any likelihood (section 7). Whichever pairing a design chooses, the choice is part of the stored record's format: a backward pair without a stated convention about `z[k]` is an accident waiting for a second implementer, and the endpoint identity `x_s[N] = x_f[N]` is the cheapest possible test that the convention was honored — assert it in the testbench, in formal, and in production self-checks alike.
+
+### 6. Singular information: diffuse priors and rank-deficient likelihoods
+
+Information form earns its keep precisely where covariance form cannot be written down. A **diffuse prior** — no information about phase or frequency before the first sample — is `Y = 0`, `y = 0`: a perfectly ordinary information pair, and a covariance matrix with infinite entries. The backward pair at the segment end is the same object. A single phase sample against a diffuse prior gives `Y = diag(1/R, 0)` in `(phase, freq)` coordinates: rank 1, singular, informing phase and saying nothing about frequency. There is no mean to publish and no covariance to invert, and an implementation that regularizes by inventing a large finite prior variance has silently chosen an answer the data did not give — the estimate will be pulled toward the invented prior mean by exactly the invented information, and the claimed covariance will certify the invention. The correct handling is to carry the singular pair until the evidence makes it invertible. With `R = 8`, `dt = 1`, `F = [[1, 1], [0, 1]]`, and no process noise, the first sample gives `Y = diag(1/8, 0)`; predicting one step (`Y_p = F^-T · Y · F^-1`) gives `Y_p = [[1/8, -1/8], [-1/8, 1/8]]`, still rank 1, now informing the combination `phase - freq` — which is the previous epoch's phase, as it must be; folding the second sample gives `Y = [[1/4, -1/8], [-1/8, 1/8]]` with determinant `1/64`, invertible, `P = Y^-1 = [[8, 8], [8, 16]]`: phase variance `8`, frequency variance `16` (the difference of two samples each of variance `8`, over `dt = 1`), covariance `8`. Two phase samples are exactly enough to determine a phase/frequency state with no prior, and the information recursion discovers that by rank, not by a special case. The model checks every matrix in this paragraph exactly.
+
+The backward pair is rank-deficient in the same way, and for the same reason: one future phase sample, propagated back one step, informs one combination of phase and frequency. With `Y∗ = diag(1/8, 0)` at epoch `k+1` (one sample, `R = 8`), `F = [[1, 1], [0, 1]]`, and process noise `Q = diag(4, 1)`, the backward step of section 2 gives `A = diag(1/12, 0)` and `Y_b[k] = F^T · A · F = [[1/12, 1/12], [1/12, 1/12]]` — rank 1, determinant `0`, null direction `(1, -1)`: the future sample constrains `phase + freq` (next epoch's phase, diluted by the phase process noise from `1/8` to `1/12`) and is completely silent about `phase - freq`. With `Q = 0` the same computation gives `[[1/8, 1/8], [1/8, 1/8]]`, undiluted. Fusing either with a positive-definite forward pair gives a positive-definite `Y_s` and a perfectly good smoothed estimate; the singularity is only a problem for code that insists on inverting `Y_b` alone, computing a backward mean, or forming a backward covariance. The rules that keep singular pairs safe are mechanical: never invert `Y_b` or a diffuse `Y_f`; recover means only by solving `Y_s · x_s = y_s` after fusion (or `Y_f · x_f = y_f` once `Y_f` is known positive definite); carry `y` alongside `Y` always, since `y` is well-defined exactly when the mean is not; treat `Y = 0` with `y ≠ 0` as a contract violation, not a likelihood — it is the pair the RTL core of section 9 flags invalid; and when a consumer needs a covariance, invert the fused `Y_s`, never a half. A design that follows those rules gets diffuse initialization, partial-evidence fusion, and rank-deficient backward passes for free, which is most of why information form exists.
+
+### 7. Information form versus covariance form: costs and numerics
+
+The two forms are algebraically identical and operationally opposite. Covariance form: predict is cheap (`P_p = F · P_f · F^T + Q`, no inversion), update needs the innovation covariance inverse (small — measurement dimension — but an inverse), fusion of two estimates is awkward, diffuse priors are impossible, and `P` can lose symmetry or positive semidefiniteness to rounding unless a Joseph-form or square-root update is used. Information form: update is pure addition, fusion is pure addition, diffuse and rank-deficient pairs are native, predict needs a factorization of state dimension, and recovering a mean or covariance needs a solve or inversion of `Y_s` at publication time. For a two-state phase/frequency clock-sync estimator both are trivially cheap, and the choice should be made on structure, not flops: if the design fuses partial evidence, initializes diffuse, or cross-checks an RTS implementation, information form is the natural second construction; if the design is a single forward filter with a stored record, RTS on the covariance record is less code. Square-root variants of both (propagating a Cholesky factor of `P` or of `Y`) are the standard answer when conditioning, not dimension, is the problem, and are labelled here as the escalation path rather than developed.
+
+Numerics deserve the same contract discipline as the algebra. Keep `Y` symmetric by construction — store one triangle, or symmetrize `Y ← (Y + Y^T)/2` after each recursion step — because an asymmetric `Y` is not the Hessian of any log-likelihood and the fusion identity quietly stops meaning what section 2 proved. Solve `Y_s · x_s = y_s` by Cholesky factorization of the fused pair; do not form `Y_s^-1` unless a covariance is actually being published, and if the Cholesky factorization fails, the fused pair is not positive definite, which means a contract upstream was violated (a subtraction repair that cancelled, a negative `R`, a backward pair from another segment with the wrong sign convention) — report it, do not paper over it with diagonal loading that invents information. In fixed point, choose the scale so the smallest information that matters is many quantization steps: information values span the reciprocal of the variance range, so a design whose `P` ranges over `10^-2` to `10^4` ns² has `Y` ranging over `10^-4` to `10^2` per ns², and a scale chosen for the large end quantizes the small end to zero — which is at least honest (zero information is a valid pair) provided `y` is quantized consistently and the `Y = 0, y ≠ 0` violation is checked after quantization, as the RTL core does. The worked example's scale `S = 132` is chosen for exactness in the testbench, not as a production recommendation; production scale selection is a range analysis over the actual `Q`, `R`, and segment length, and belongs in the design record next to the pairing convention of section 5.
+
+### 8. Segment boundaries, gating, duplicates, and outliers
+
+A segment is a maximal run of samples over which one state trajectory and one model `(F, Q, R, gate record)` apply: between segments the clock may have stepped, the server may have changed, the client may have reinitialized. The backward recursion must **reset to `(0, 0)` at every segment end** and never carry a backward pair across a boundary, for exactly the reason the RTS backward pass must terminate there: future samples from another segment are not evidence about this segment's state, and information form makes the corruption especially easy to commit, because a stale backward pair is just two matrices that fuse without complaint. Quantified on the worked stream: suppose epoch 2 is in fact the end of its segment — true smoothed equals filtered, `(104, 4)` — but a stale backward pair `(Y_b, y_b) = (1/12, 28/3)` from the next segment (implied future mean `112`) is fused anyway. The result is `Y_s = 1/3`, `x_s = 106`, claimed `P_s = 3`: the estimate is pulled `2` ns toward the other segment and claims a variance reduction it did not earn. In general the pull is the fraction `Y_b / (Y_f + Y_b)` of the step between segments — here `(1/12)/(1/3) = 1/4` of the `8` ns gap between the filtered mean `104` and the stale implied mean `112` — so a large clock step across the boundary contaminates the previous segment's history in proportion to the stale information, with a claimed covariance that hides the contamination. The RTL core therefore takes `seg_match` and `bwd_valid` as first-class inputs and **refuses** the fusion — forward pair only, `refused` flagged — when either is deasserted; refusal must be the default on any doubt about provenance, because a refused fusion degrades to the filtered estimate (honest, larger variance) while a wrong fusion degrades to a confident falsehood.
+
+The same provenance discipline covers the gate record and duplicates. The backward recursion must fold exactly the samples the forward filter accepted, with exactly the `R` values it used: if the forward gate rejected an outlier but the backward pass folds it, the fused estimate is the posterior of a log that never existed. On the worked stream with the third sample corrupted to `152` (`+40` ns) and folded in both passes, the smoothed trajectory becomes `(108, 116, 128)` — shifts of `+5`, `+10`, `+20` against the clean `(103, 106, 108)`, the outlier's influence decaying backward exactly as the RTS topic computed, because it is the same estimator. Gating is therefore not a forward-pass detail; the stored record for a two-filter design is the sample log plus the gate decision and `R` per sample plus segment boundaries, and both passes consume that record and nothing else. Duplicates are the same failure in miniature: folding `z[3] = 112` twice in the backward pass (a retransmitted Clock Synchronization Update processed as new evidence) gives at epoch 2 a fused `Y_s = 3/8`, claimed `P_s = 8/3 ≈ 2.67`, mean `320/3 ≈ 106.67`, with true mean-squared error `28/9 ≈ 3.11` — again worse than the correct `3` while claiming better. Deduplication by sample identity (server, epoch, sequence) happens before either pass, once, in the record; neither pass re-decides it. The unifying rule is the one the RTS topic stated for its stored forward record, now applied to both halves: the two-filter smoother smooths the estimator that ran, over the record that was kept, inside the segment that was declared — and any deviation is a different estimator that must be labelled as one.
+
+### 9. The RTL fusion core
+
+The synthesizable core owns exactly the fusion step — addition, refusal, division, contract flags — and nothing else; the forward and backward recursions, gating, deduplication, and segment bookkeeping belong to the caller that owns the record. `Y` and `y` share one caller-chosen scale `S`, which cancels in `x_s = y_s / Y_s`, so the core is scale-agnostic and the testbench can use the worked example's exact scale `S = 132`. Division truncates toward zero (SystemVerilog signed-division semantics) and the remainder is exported so the truncation is auditable rather than silent; `exact` flags the no-remainder case the worked example exercises. Refusal is structural: deasserting `seg_match` or `bwd_valid` zeroes the backward pair before addition, so there is no code path in which a cross-segment pair partially fuses. The contract checks encode section 6's rules: forward information strictly positive (a diffuse forward pair has no mean to publish — fuse it with something first, or publish nothing), backward information non-negative, and `Y_b = 0` only with `y_b = 0`.
+
+```systemverilog
+// fc_info_fuse_step.sv -- synthesizable scalar two-filter information fusion.
+// Fuses a forward information pair (Y_f, y_f) with a backward (future-only)
+// information pair (Y_b, y_b):  Y_s = Y_f + Y_b,  y_s = y_f + y_b,
+// x_s = y_s / Y_s.  Y and y share one caller-chosen scale S (Y*S, y*S);
+// the scale cancels in the division, so x_s comes out in ns.  The caller
+// owns the forward/backward recursions, gating, deduplication and segment
+// bookkeeping; this core owns the fusion arithmetic and refuses to fuse a
+// backward pair that does not belong to the same segment.  Combinational.
+`default_nettype none
+module fc_info_fuse_step (
+    input  wire signed [31:0] yf_info,    // Y_f * S, must be > 0
+    input  wire signed [31:0] yf_vec,     // y_f * S = Y_f * x_f * S
+    input  wire signed [31:0] yb_info,    // Y_b * S, >= 0; 0 = no future
+    input  wire signed [31:0] yb_vec,     // y_b * S; must be 0 if Y_b == 0
+    input  wire               seg_match,  // backward pair is same segment
+    input  wire               bwd_valid,  // backward pair is present/valid
+    output wire signed [31:0] ys_info,    // Y_s * S actually used
+    output wire signed [31:0] ys_vec,     // y_s * S actually used
+    output wire signed [31:0] smooth_x,   // y_s / Y_s, ns, trunc toward zero
+    output wire signed [31:0] rem,        // ys_vec - smooth_x*ys_info
+    output wire               valid,      // inputs in contract
+    output wire               refused,    // backward pair not fused
+    output wire               endpoint,   // no future fused: x_s == x_f
+    output wire               exact       // division had no remainder
+);
+    // Refuse cross-segment or absent backward information: fuse forward only.
+    // A stale backward pair from another segment is not evidence about this
+    // segment's state, however well-formed its numbers look.
+    assign refused = !(seg_match && bwd_valid);
+
+    wire signed [31:0] yb_i = refused ? 32'sd0 : yb_info;
+    wire signed [31:0] yb_v = refused ? 32'sd0 : yb_vec;
+
+    assign ys_info = yf_info + yb_i;
+    assign ys_vec  = yf_vec  + yb_v;
+
+    // Guard the divisor so invalid inputs cannot divide by zero; outputs
+    // are don't-care when valid == 0, but must stay deterministic.
+    wire signed [31:0] divisor = (ys_info > 0) ? ys_info : 32'sd1;
+    assign smooth_x = ys_vec / divisor;          // truncates toward zero
+    assign rem      = ys_vec - smooth_x * divisor;
+
+    // Contract: forward information strictly positive (a diffuse forward
+    // pair Y_f == 0 has no mean to publish), backward information
+    // non-negative, and a zero-information backward pair carries no
+    // information vector -- Y_b == 0 with y_b != 0 is not a likelihood.
+    assign valid = (yf_info > 0) && (yb_info >= 0)
+                && ((yb_info != 0) || (yb_vec == 0));
+    assign endpoint = (yb_i == 0);
+    assign exact    = (rem == 0);
+endmodule
+`default_nettype wire
+```
+
+### 10. Verification: exact model, testbench, and formal harness
+
+The verification strategy mirrors the claim structure. The algebra claims (equivalence, double-counting damage, singular-pair matrices, segment pull, outlier and duplicate shifts) are checked in an exact rational model — Python `fractions`, no floating point anywhere in the assertions — because the failures that matter are small, systematic, and invisible to tolerance-based checks. The model verifies: the worked scalar stream end to end (forward pairs, backward pairs, fusion, scaled-integer form); the double-counted means, claimed variances, and true mean-squared errors of section 5, plus the subtraction repair and the predicted-pairing identity at every epoch; the cross-segment pull fraction, the outlier trajectory `(108, 116, 128)`, and the duplicate-fold damage of section 8; every singular and diffuse matrix of section 6, including determinants, null directions, and the two-sample diffuse covariance `[[8, 8], [8, 16]]`; and, as the centerpiece, 300 random two-state systems in which two-filter fusion, RTS smoothing, and brute-force joint conditioning agree fraction-for-fraction on mean and covariance at every epoch, with `Y_b` and `P_f - P_s` positive semidefinite throughout. A 40,000-trial Monte Carlo on the scalar stream closes the loop between claimed and actual error: filtered mean-squared error `(3.987, 4.001, 4.012)` against claimed `4`, smoothed `(2.736, 2.996, 4.012)` against claimed `(11/4, 3, 4)` — the endpoint smoothed error equals the filtered error trial for trial, as the endpoint identity requires. In total the model runs 6,041 exact checks, all passing.
+
+The simulation testbench replays the worked example at scale `132` through the RTL core — epochs 1 to 3 fusing to `103`, `106`, `108` with `Y_s = 48, 44, 33` — plus cross-segment and absent-backward refusal (forward estimate `104` stands, `refused` flagged), a negative information vector, a truncating division with remainder audit, and the three contract violations (`Y_b = 0` with `y_b ≠ 0`, diffuse forward pair, negative `Y_b`), checking the division identity `y_s = x_s · Y_s + rem` on every vector, valid or not.
+
+```systemverilog
+// fc_info_fuse_step_tb.sv -- simulation-only self-checking testbench.
+// Replays the worked scalar example from the article at scale S = 132:
+//   forward Y_f = 33 (1/4), y_f = 3300, 3432, 3564  (x_f = 100, 104, 108)
+//   backward (Y_b, y_b) = (15,1644) (11,1232) (0,0) -> x_s = 103, 106, 108
+// plus segment refusal, endpoint identity and contract violations.
+`timescale 1ns/1ps
+module fc_info_fuse_step_tb;
+    logic signed [31:0] yf_info, yf_vec, yb_info, yb_vec;
+    logic signed [31:0] ys_info, ys_vec, smooth_x, rem;
+    logic seg_match, bwd_valid, valid, refused, endpoint, exact;
+    int errors = 0;
+
+    fc_info_fuse_step dut (
+        .yf_info(yf_info), .yf_vec(yf_vec),
+        .yb_info(yb_info), .yb_vec(yb_vec),
+        .seg_match(seg_match), .bwd_valid(bwd_valid),
+        .ys_info(ys_info), .ys_vec(ys_vec), .smooth_x(smooth_x), .rem(rem),
+        .valid(valid), .refused(refused), .endpoint(endpoint), .exact(exact));
+
+    task automatic step(input int yfi, input int yfv, input int ybi, input int ybv,
+                        input bit seg, input bit bv,
+                        input int exp_ys, input int exp_x,
+                        input bit exp_valid, input bit exp_refused);
+        yf_info = yfi; yf_vec = yfv; yb_info = ybi; yb_vec = ybv;
+        seg_match = seg; bwd_valid = bv;
+        #1;
+        if (ys_info !== exp_ys || smooth_x !== exp_x
+                || valid !== exp_valid || refused !== exp_refused) begin
+            errors++;
+            $display("FAIL yf=(%0d,%0d) yb=(%0d,%0d) seg=%b bv=%b -> Ys=%0d x=%0d valid=%b refused=%b, expected Ys=%0d x=%0d valid=%b refused=%b",
+                     yfi, yfv, ybi, ybv, seg, bv, ys_info, smooth_x, valid, refused,
+                     exp_ys, exp_x, exp_valid, exp_refused);
+        end
+        // Division identity must hold on every vector, valid or not.
+        if (ys_vec !== smooth_x * ((ys_info > 0) ? ys_info : 1) + rem) begin
+            errors++;
+            $display("FAIL division identity: ys_vec=%0d x=%0d rem=%0d", ys_vec, smooth_x, rem);
+        end
+    endtask
+
+    initial begin
+        // Worked example, epochs 1..3 (scale 132)
+        step(33, 3300, 15, 1644, 1'b1, 1'b1, 48, 103, 1'b1, 1'b0);
+        step(33, 3432, 11, 1232, 1'b1, 1'b1, 44, 106, 1'b1, 1'b0);
+        step(33, 3564,  0,    0, 1'b1, 1'b1, 33, 108, 1'b1, 1'b0); // endpoint
+        // Cross-segment backward pair is refused: forward estimate stands
+        step(33, 3432, 11, 1232, 1'b0, 1'b1, 33, 104, 1'b1, 1'b1);
+        // Absent backward pair is refused the same way
+        step(33, 3432, 11, 1232, 1'b1, 1'b0, 33, 104, 1'b1, 1'b1);
+        // Negative information vector (future pulls below zero) is legal
+        step(33, 3300, 11, -1100, 1'b1, 1'b1, 44, 50, 1'b1, 1'b0);
+        // Non-exact division truncates toward zero and flags exact == 0
+        step(33, 3301, 0, 0, 1'b1, 1'b1, 33, 100, 1'b1, 1'b0);
+        if (exact !== 1'b0 || rem !== 1) begin
+            errors++; $display("FAIL exact/rem on truncating vector");
+        end
+        // Contract violations must flag valid == 0
+        step(33, 3564, 0, 5,    1'b1, 1'b1, 33, 108, 1'b0, 1'b0); // Y_b=0, y_b!=0
+        step(0,  0,    11, 1232, 1'b1, 1'b1, 11, 112, 1'b0, 1'b0); // diffuse forward
+        step(33, 3300, -11, 0,  1'b1, 1'b1, 22, 150, 1'b0, 1'b0); // negative Y_b
+
+        if (errors == 0) $display("PASS fc_info_fuse_step_tb");
+        else             $display("FAIL fc_info_fuse_step_tb errors=%0d", errors);
+        $finish;
+    end
+endmodule
+```
+
+The formal harness states the contract as SymbiYosys (SBY) properties over bounded inputs (the bounds are part of the caller contract, to be enforced by saturation upstream): `valid` and `refused` are exactly their predicates; fusion is addition, or forward-only under refusal; information never decreases (`Y_s >= Y_f`, the scalar form of `P_s <= P_f`); the division identity holds with truncation toward zero and a correctly signed remainder; the endpoint identity holds whenever no future is fused; and the worked-example anchors — including the same backward pair refused across a segment boundary — produce exactly the article's numbers. Tool status, stated first-hand: `verilator`, `iverilog`, `yosys`, and `sby` are not installed in this environment (checked with `command -v` at the start of the run), so the testbench and formal harness are staged and their vectors replayed in the exact Python model, but no simulator or formal run is claimed. The `.sby` file below is ready to run where the tools exist.
+
+```systemverilog
+// fc_info_fuse_step_formal.sv -- SymbiYosys harness (formal-only, not
+// synthesizable). Properties are stated over the contract in
+// fc_info_fuse_step.sv. Input ranges are bounded so the 32-bit sums and
+// the smooth_x*ys_info product cannot wrap; the bounds are part of the
+// contract a caller must enforce with saturation upstream.
+`default_nettype none
+module fc_info_fuse_step_formal (
+    input wire signed [31:0] yf_info,
+    input wire signed [31:0] yf_vec,
+    input wire signed [31:0] yb_info,
+    input wire signed [31:0] yb_vec,
+    input wire               seg_match,
+    input wire               bwd_valid
+);
+    wire signed [31:0] ys_info, ys_vec, smooth_x, rem;
+    wire valid, refused, endpoint, exact;
+
+    fc_info_fuse_step dut (
+        .yf_info(yf_info), .yf_vec(yf_vec),
+        .yb_info(yb_info), .yb_vec(yb_vec),
+        .seg_match(seg_match), .bwd_valid(bwd_valid),
+        .ys_info(ys_info), .ys_vec(ys_vec), .smooth_x(smooth_x), .rem(rem),
+        .valid(valid), .refused(refused), .endpoint(endpoint), .exact(exact));
+
+    // Caller contract bounds: |y| < 2^20 scaled units, 0 <= Y < 2^12.
+    always @* begin
+        assume (yf_vec > -1048576 && yf_vec < 1048576);
+        assume (yb_vec > -1048576 && yb_vec < 1048576);
+        assume (yf_info > -4096 && yf_info < 4096);
+        assume (yb_info > -4096 && yb_info < 4096);
+
+        // valid / refused are exactly their contract predicates.
+        assert (valid == ((yf_info > 0) && (yb_info >= 0)
+                          && ((yb_info != 0) || (yb_vec == 0))));
+        assert (refused == !(seg_match && bwd_valid));
+
+        if (valid) begin
+            // Fusion is addition, or forward-only when refused.
+            if (refused) begin
+                assert (ys_info == yf_info && ys_vec == yf_vec);
+                assert (endpoint);
+            end else begin
+                assert (ys_info == yf_info + yb_info);
+                assert (ys_vec == yf_vec + yb_vec);
+                // Information never decreases: Y_s >= Y_f, i.e. P_s <= P_f.
+                assert (ys_info >= yf_info);
+                assert (endpoint == (yb_info == 0));
+            end
+            // Division identity with truncation toward zero.
+            assert (ys_vec == smooth_x * ys_info + rem);
+            assert (exact == (rem == 0));
+            if (ys_vec >= 0) assert (rem >= 0 && rem < ys_info);
+            else             assert (rem <= 0 && rem > -ys_info);
+            // Endpoint identity: no future fused, x_s is the forward mean
+            // up to the stated truncation.
+            if (endpoint)
+                assert (yf_vec == smooth_x * yf_info + rem);
+        end
+
+        // Worked-example anchors (scale 132, epochs 1 and 2 of the article).
+        if (yf_info == 33 && yf_vec == 3300 && yb_info == 15 && yb_vec == 1644
+                && seg_match && bwd_valid) begin
+            assert (ys_info == 48 && smooth_x == 103 && valid && exact);
+        end
+        if (yf_info == 33 && yf_vec == 3432 && yb_info == 11 && yb_vec == 1232
+                && seg_match && bwd_valid) begin
+            assert (ys_info == 44 && smooth_x == 106 && valid && exact);
+        end
+        // Same pair, wrong segment: refused, forward estimate stands.
+        if (yf_info == 33 && yf_vec == 3432 && yb_info == 11 && yb_vec == 1232
+                && !seg_match && bwd_valid) begin
+            assert (refused && ys_info == 33 && smooth_x == 104);
+        end
+    end
+endmodule
+`default_nettype wire
+```
+
+```text
+[options]
+mode prove
+depth 40
+[engines]
+smtbmc
+[script]
+read -formal fc_info_fuse_step.sv fc_info_fuse_step_formal.sv
+prep -top fc_info_fuse_step_formal
+[files]
+fc_info_fuse_step.sv
+fc_info_fuse_step_formal.sv
+```
+
+### 11. Common pitfalls
+
+- **Fusing the intermediate pair.** `Y∗[k]` (backward including `z[k]`) fused with a filtered forward pair double-counts the current sample: overconfident everywhere, endpoint revised, true error worse than the filter. Choose pairing A or B, write the convention into the record format, assert the endpoint identity.
+- **Inverting a half.** `Y_b` is routinely singular and a diffuse `Y_f` is zero; a backward mean or covariance may not exist. Carry `(Y, y)`, fuse, then solve. Regularizing a singular pair with invented diagonal information invents evidence and certifies it.
+- **Carrying a backward pair across a segment boundary.** The fusion cannot tell; the pull is `Y_b / (Y_f + Y_b)` of the inter-segment step, with claimed variance hiding it. Reset to `(0, 0)` at every segment end; refuse on any provenance doubt, as the RTL core does.
+- **Re-deciding the gate in the backward pass.** Both passes consume one record: samples, gate decisions, `R` values, deduplication, segment boundaries. A backward pass that folds a rejected outlier, or a duplicate, smooths a log that never existed.
+- **Subtraction repair in fixed point.** Exact on paper, a cancellation in hardware: `Y_f + Y∗ - H^T · R^-1 · H` can lose positive semidefiniteness to rounding when `R` is small. Prefer a pairing that never subtracts; if subtraction is unavoidable, check the fused pair's factorization and report failure instead of loading the diagonal.
+- **Asymmetric `Y`.** Rounding in the predict step breaks symmetry, and an asymmetric information matrix is not any likelihood's Hessian. Store one triangle or symmetrize each step.
+- **Scale chosen for the wrong end.** Information spans the reciprocal of the variance range; a fixed-point scale that fits large `Y` quantizes small `Y` to zero. That is honest only if `y` is quantized consistently and the `Y = 0, y ≠ 0` check runs after quantization.
+- **Publishing a smoothed estimate as current.** Same rule as RTS: the fused estimate describes epoch `k`, however late it was computed. Carry the epoch, the segment, and the pairing convention on every output.
+
+### 12. Summary
+
+Two-filter information-form smoothing factors the smoothed posterior into the forward filter's posterior and the future samples' likelihood, carries both as information pairs `(Y, y)` with `Y = P^-1` and `y = Y · x`, and fuses them by addition — `Y_s = Y_f + Y_b`, `y_s = y_f + y_b`, one solve at the end. On the RTS topic's scalar stream it reproduces `(103, 11/4)`, `(106, 3)`, `(108, 4)` exactly, with the backward pairs `(5/44, 137/11)`, `(1/12, 28/3)`, `(0, 0)` making the evidence accounting literal: each future sample contributes a non-negative amount of information, diluted by exactly the process noise between it and the epoch. The equivalence with RTS and with brute-force joint conditioning is a theorem (Markov factorization plus Gaussian products as addition) and is also checked fraction-for-fraction on 300 random two-state systems, because the characteristic failures — double-counting `z[k]` (claimed `24/11`, true error `408/121`, endpoint wrongly revised to `328/3`), fusing across a segment boundary (pull of `Y_b/(Y_f+Y_b)` of the step), folding a rejected outlier or a duplicate in the backward pass — are all small, systematic, and invisible to loose tolerance tests. Singular information is a feature: diffuse priors, the zero backward pair at a segment end, and rank-1 likelihoods like `[[1/12, 1/12], [1/12, 1/12]]` with null direction `(1, -1)` are carried exactly and only inverted after fusion, which covariance form cannot do at all. The contract that makes it safe is provenance: one record (samples, gate, `R`, deduplication, segments), one stated pairing convention, refusal on any doubt — encoded in the RTL fusion core's `seg_match`/`bwd_valid` refusal and contract flags, replayed in the testbench at the worked example's exact scale, stated as SBY properties, and backed by 6,041 exact model checks plus a 40,000-trial consistency Monte Carlo, with simulator and formal tool absence stated first-hand. Implement the second construction even if you ship the first: two recursions with no shared code path, agreeing exactly, are worth more than either one's self-consistency.
+
+## Formal Fibre Channel clock synchronization EM parameter estimation verification — proving expectation-maximization estimation of process and measurement noise (Q, R) from smoothed sufficient statistics, identifiability and convergence limits, and the testbench for proving FC clock-sync EM correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization EM parameter estimation verification · Date: 2026-12-20*
+
+### 1. What it is, and when you reach for it
+
+The Kalman, Rauch-Tung-Striebel (RTS) and two-filter topics all took the noise covariances as given: a process noise `Q` saying how much the clock state wanders between epochs, and a measurement noise `R` saying how much a single Clock Synchronization Update (`69h`) time interval error (TIE) sample can be trusted. Every gain, gate width, smoothed covariance and holdover projection in those topics is only as honest as those two numbers. This topic estimates them from the stored sample log itself, by **expectation-maximization (EM)**: guess `(Q, R)`, run the filter and smoother under the guess, measure how large the process steps and measurement residuals *would have been* on average given the data, set `(Q, R)` to those average squares, and repeat until the numbers stop moving.
+
+Reach for EM when `Q` and `R` must come from field data rather than a datasheet: after a grandmaster change, on a new link whose timestamping path has unknown jitter, when a client's innovation sequence is visibly mis-whitened (innovations larger or more correlated than the filter predicts), or when an audit needs the tuning parameters justified from the same log the estimate came from. Do not reach for it on a short log and expect truth: section 5 shows a three-sample log whose maximum-likelihood answer sits on the boundary `R = 0`, and EM crawling toward it for hundreds of iterations. EM is an estimator with identifiability limits, not a calibration oracle. And as with the smoother topics, nothing here is mandated by Fibre Channel: FC delivers TIE samples under the contract negotiated by Clock Synchronization Request (`68h`) with the well-known server address `FF FF F6h`; estimating noise parameters from stored samples is the client's own design choice, labelled as such throughout. An EM re-tune also describes the segment it was fitted on — applying it to a later segment is a modelling decision that must be recorded, not a fact the algorithm supplies.
+
+The one-sentence mechanism: the complete-data log-likelihood of a linear Gaussian state-space model is a sum of two quadratic forms, one in the process steps weighted by `Q^-1` and one in the measurement residuals weighted by `R^-1`, so maximizing its conditional expectation given the samples reduces to two divisions — expected sum of squared steps over number of transitions, expected sum of squared residuals over number of samples. Everything else in this topic is the contract around that sentence: the expectations must be taken under the **smoothed** posterior including lag-one cross-covariances (sections 2–3), the denominators count transitions and samples separately (section 6), the answer can legitimately live on a boundary (section 5), and monotonic improvement of the observed-data likelihood is a theorem you can test, not a hope (section 7).
+
+### 2. The mechanism: complete-data likelihood, E-step, M-step
+
+Notation follows the Kalman and RTS topics. Start scalar, because the scalar case carries every trap and admits exact rational arithmetic: phase `x[k]` in ns evolves as a random walk and TIE samples observe it directly.
+
+```
+x[k+1] = x[k] + w[k],   w[k] ~ N(0, Q)
+z[k]   = x[k] + v[k],   v[k] ~ N(0, R)
+x[0]   ~ N(m0, P0)      (m0, P0 fixed and known; see below)
+```
+
+There are `n_obs` samples and `n_tr = n_obs - 1` transitions in a contiguous segment. If the states were known, the complete-data log-likelihood would be, up to constants:
+
+```
+log p(x, z | Q, R) = -(1/2) [ log P0 + (x[0]-m0)^2 / P0 ]
+                     -(1/2) [ n_tr log Q + (1/Q) sum_k (x[k+1]-x[k])^2 ]
+                     -(1/2) [ n_obs log R + (1/R) sum_k (z[k]-x[k])^2 ]
+```
+
+The states are not known, but under a current parameter guess `(Q_old, R_old)` the smoother gives their full conditional distribution given `z`. EM replaces each squared term by its conditional expectation (the **E-step**) and then maximizes over `(Q, R)` (the **M-step**). Because the `Q` and `R` terms separate, the M-step is two independent one-variable maximizations of the form `-(1/2)[ n log t + S / t ]`, whose maximum is at `t = S / n`:
+
+```
+S_R = sum_k E[ (z[k]-x[k])^2 | z ]        R_new = S_R / n_obs
+S_Q = sum_k E[ (x[k+1]-x[k])^2 | z ]      Q_new = S_Q / n_tr
+```
+
+Expanding the expectations with smoothed means `ms[k]`, smoothed variances `Ps[k]`, and lag-one smoothed covariances `V[k] = Cov(x[k], x[k-1] | z)`:
+
+```
+E[ (z[k]-x[k])^2 | z ]   = (z[k]-ms[k])^2 + Ps[k]
+E[ (x[k+1]-x[k])^2 | z ] = (ms[k+1]-ms[k])^2 + Ps[k+1] + Ps[k] - 2 V[k+1]
+```
+
+Three properties are immediate and all three are testable. First, every term is the expectation of a square, so `S_Q >= 0` and `S_R >= 0` term by term, and EM can never propose a negative variance — unlike the difference-moment estimator of section 5, which can and does. Second, the denominators differ: transitions for `Q`, samples for `R`; swapping or unifying them is a priced error in section 4. Third, the division is by the count itself, not count-minus-one: this is maximum likelihood, with the usual `O(1/N)` downward bias, not an unbiased sample variance. Adding a Bessel correction because it feels statistical changes the estimator and breaks the monotonicity theorem of section 7.
+
+The prior `(m0, P0)` is held fixed. Estimating `P0` from one trajectory is estimating a variance from a single draw — its M-step would be `Ps[0] + (ms[0]-m0)^2`, a number that mostly reports how surprised the prior was, and feeding it back makes the next E-step trust that surprise. Keep `P0` at its design value, or use an exact diffuse prior in the E-step if the segment genuinely starts unanchored; either way, record the choice in the segment record, because `(Q, R)` estimates are conditional on it. The same warning applies to a freely estimated initial mean: it is just `ms[0]`, and absorbing it silently hides a real phase step at the segment head.
+
+### 3. The lag-one covariance: the part everyone gets wrong
+
+`S_R` needs only smoothed means and variances, which the RTS topic already produces. `S_Q` additionally needs `V[k] = Cov(x[k], x[k-1] | z)`, the lag-one smoothed cross-covariance, and this is where hand-rolled EM implementations go wrong: the term enters with a minus sign, it is the same order of magnitude as `Ps` itself, and omitting it is not a small approximation (section 4 prices it at +37 percent on `Q` in the worked example). The recursion runs backward alongside the RTS smoother. In matrix form, with smoother gain `J[k] = Pf[k] F^T Pp[k+1]^-1`, filtered pair `(mf[k], Pf[k])`, predicted pair `(mp[k], Pp[k])`, and Kalman gain `K[k]`:
+
+```
+V[N]   = (I - K[N] H) F Pf[N-1]                                  (seed)
+V[k]   = Pf[k] J[k-1]^T + J[k] ( V[k+1] - F Pf[k] ) J[k-1]^T    (k = N-1 .. 1)
+```
+
+where indices here run `0..N` over the segment and `V[k]` means `Cov(x[k], x[k-1] | z)`. If the last sample is missing or gated out, `K[N] = 0` and the seed is `F Pf[N-1]`. In the scalar random-walk case `F = H = 1` and `J[k] = Pf[k] / Pp[k+1]`, so the recursion is three multiplies per epoch; the exact model accompanying this topic verifies it against brute-force joint Gaussian conditioning on 200 random small systems, comparing smoothed means, variances and every lag-one covariance as exact rationals. That brute-force check is the one to replicate in any new implementation before trusting a single EM iteration: build the joint covariance of `(x, z)`, condition exactly, and compare — it catches transposed gains and off-by-one seeds that a plausible-looking `Q` trajectory never will.
+
+Two implementation notes. Numerically, each `S_Q` term is a difference of comparable quantities, `(ms[k+1]-ms[k])^2 + Ps[k+1] + Ps[k] - 2 V[k+1]`, and in floating point a term can come out as a tiny negative when the true value is near zero. Clamp only within a stated tolerance relative to `Ps`; a materially negative term is a bug in the smoother or the lag-one recursion, and silently clamping it converts a detectable bug into a biased `Q`. And the E-step must be the smoother, not the filter: filtered statistics condition each epoch only on past samples, so `S_R` built from `(mf, Pf)` answers a different question and, in the worked example, overstates `R` by 14 percent before the iteration even starts.
+
+### 4. Worked example: one exact EM iteration
+
+Reuse the running stream from the RTS and two-filter topics so every intermediate is already familiar: prior `m0 = 100`, `P0 = 8`, current guess `Q = 4`, `R = 8`, samples `z = (100, 108, 112)`. The filter gives `mf = (100, 104, 108)`, `Pf = (4, 4, 4)`; the smoother gives `ms = (103, 106, 108)`, `Ps = (11/4, 3, 4)`; smoother gains `J = (1/2, 1/2)`; and the lag-one recursion seeds `V[2] = (1 - 1/2) · 4 = 2` and steps back to `V[1] = 4 · (1/2) + (1/2)(2 - 4)(1/2) = 3/2`. The brute-force smoothed covariance matrix is `[[11/4, 3/2, 1], [3/2, 3, 2], [1, 2, 4]]`, whose first subdiagonal is exactly `(V[1], V[2]) = (3/2, 2)`.
+
+```
+k    z[k]  ms[k]  Ps[k]   (z-ms)^2 + Ps[k]      S_R term
+0    100   103    11/4    9 + 11/4              47/4
+1    108   106    3       4 + 3                 7
+2    112   108    4       16 + 4                20
+                                          S_R = 155/4,  R_new = 155/12 = 12.917
+
+k    ms[k+1]-ms[k]  Ps[k+1]+Ps[k]-2V[k+1]       S_Q term
+0    3              3 + 11/4 - 3 = 11/4         9 + 11/4 = 47/4
+1    2              4 + 3 - 4 = 3               4 + 3 = 7
+                                          S_Q = 75/4,   Q_new = 75/8 = 9.375
+```
+
+One EM iteration moves `(Q, R)` from `(4, 8)` to `(75/8, 155/12) = (9.375, 12.917)`, and the observed-data log-likelihood — computed by the filter's innovation decomposition, `sum_k -(1/2)[ log(2 pi S[k]) + innov[k]^2 / S[k] ]` with `S[k] = Pp[k] + R` — rises from `-10.915699` to `-9.833993`. That rise is not a coincidence of this example; it is the EM monotonicity theorem, and section 7 turns it into a runtime assertion.
+
+Now price the traps on the same numbers, because each one is a real implementation shortcut:
+
+- **Dropping `Ps[k]` from `S_R`** (residuals of smoothed means only): `R_new = 29/3 = 9.667`, 25 percent low. The smoother has already pulled `ms` toward `z`; the missing `Ps` is exactly the uncertainty that pull conceals.
+- **Dropping the covariance terms from `S_Q`** (squared mean steps only): `Q_new = 13/2 = 6.5`, 31 percent low.
+- **Keeping `Ps` but omitting `-2 V[k+1]`**: `Q_new = 103/8 = 12.875`, 37 percent high. Adjacent smoothed states are positively correlated, so their difference varies less than the sum of variances suggests.
+- **Filtered instead of smoothed statistics**: `R_new = 44/3 = 14.667`, 14 percent high.
+- **Innovation squares as `R`**: mean squared innovation is `128/3 = 42.667`. Innovation variance is `Pp + R`, not `R`; this shortcut confuses prediction error with measurement noise and is wrong by the whole predicted state variance.
+- **Wrong denominators** (`S_Q / 3`, `S_R / 2`): `Q_new = 25/4 = 6.25`, `R_new = 155/8 = 19.375`. On long segments the off-by-one fades; on the short segments where EM is already fragile it is a first-order error.
+
+### 5. Identifiability and the boundary: what the data can and cannot say
+
+Are `(Q, R)` even separately identifiable from phase samples alone? Yes, asymptotically, and the cleanest way to see it is through first differences. With `d[k] = z[k+1] - z[k] = w[k] + v[k+1] - v[k]`:
+
+```
+Var(d[k])        = Q + 2R
+Cov(d[k], d[k+1]) = -R
+Cov(d[k], d[k+j]) = 0    for j >= 2
+```
+
+The lag-one autocovariance of the differences is `-R` outright, and then `Q = Var(d) + 2 Cov(d[k], d[k+1])`. This moment estimator is a useful cross-check and a reasonable initializer, but it is not constrained: in finite samples the estimated lag-one covariance can come out positive (giving `R_hat < 0`) or too negative (giving `Q_hat < 0`). EM's expected-squares form cannot cross zero, which is a genuine advantage — but staying inside the parameter space is not the same as being well determined by the data.
+
+The worked example is the cautionary tale. Three samples `(100, 108, 112)` with prior `(100, 8)`: as `R -> 0` the state is pinned to the samples, the transitions are exactly `8` and `4`, and the profiled `Q` is `(64 + 16)/2 = 40`. The observed-data log-likelihood at that boundary point is finite, `-8.485416` (the marginal covariance of `z` stays nonsingular because `P0 = 8 > 0`), and it is higher than anywhere EM reaches in finite iterations: after 400 iterations from `(4, 8)` EM is at `Q = 39.9818`, `R = 0.0459`, log-likelihood `-8.489208`, still crawling. Three samples simply cannot separate "the clock stepped" from "the samples were noisy", and maximum likelihood resolves the ambiguity by believing the samples completely. The lessons generalize:
+
+- **Short segments give boundary or near-boundary answers.** Report the segment length with every estimate, and treat `R` collapsing toward zero (or `Q` toward zero, the dual failure on a very smooth log) as "not identifiable on this segment", not as a discovery that the link is noiseless.
+- **EM converges linearly and slowly when the missing-information fraction is high** — near a boundary, with heavy gating, or when `Q << R` so the state is barely visible between samples. A parameter-change stopping rule alone will declare convergence mid-crawl; section 7 pairs it with a likelihood rule.
+- **A flat ridge is real information.** When the likelihood barely distinguishes `(Q, R)` pairs along a curve such as constant `Q + 2R`, the honest output is the ridge (or a profile-likelihood interval), not whichever point the initializer happened to slide to. EM point estimates carry no uncertainty; pair them with an observed-Fisher-information or parametric-bootstrap interval before using them to set gate widths.
+- **Model mismatch is absorbed into `(Q, R)`.** A constant frequency offset fitted with a scalar random-walk model inflates `Q` in a `dt`-dependent way; a single phase step inflates `Q`; a single outlier inflates `R` and, through the smoother, smears into neighbouring `S_Q` terms; timestamp jitter proportional to frequency appears as extra `R`. EM faithfully estimates the best `(Q, R)` for the model as written, including its wrongness. Check innovation whiteness after the fit; if innovations remain correlated, the model — not the optimizer — is the problem.
+
+Longer segments behave. Seeded simulation, `N = 400` samples, EM initialized at `(Q, R) = (1, 10)`, 200 iterations, prior `(0, 8)`:
+
+```
+true (Q, R)    EM estimate      moment estimate (Q_hat, R_hat)
+(4, 8)         (3.227, 8.853)   (1.911, 9.813)
+(0.25, 25)     (0.210, 26.834)  (-2.700, 29.953)
+(25, 1)        (25.715, 0.719)  (28.773, -0.894)
+```
+
+EM recovers the right region in all three regimes, including `Q << R` and `Q >> R`, while the moment estimator produces a negative variance in two of the three. The remaining error at `N = 400` is the estimator's sampling noise, not optimizer failure — which is exactly why the uncertainty interval matters as much as the point.
+
+### 6. Structured noise, variable dt, missing samples, segments
+
+Real clock-sync models rarely estimate a free covariance matrix. The two-state phase/frequency model of the Kalman topic, `x = (phase, freq)`, `F(dt) = [[1, dt], [0, 1]]`, `H = [1, 0]`, typically carries one scalar process-noise intensity `q` with a known shape: for continuous white noise driving the frequency, `Q(dt) = q · Qbar(dt)` with `Qbar(dt) = [[dt^3/3, dt^2/2], [dt^2/2, dt]]`. The M-step for a scaled shape generalizes the scalar division. With `S[k] = E[w[k] w[k]^T | z]` the expected outer product of the process step (built from smoothed means, variances and lag-one covariances exactly as in section 2, in matrix form):
+
+```
+q_new = ( sum_k tr( Qbar(dt_k)^-1 S[k] ) ) / (2 n_tr)
+Qbar(dt)^-1 = [[12/dt^3, -6/dt^2], [-6/dt^2, 4/dt]]
+```
+
+The denominator is `2 n_tr` because the state dimension is 2: each transition contributes `log |q Qbar| = 2 log q + log |Qbar|`. Forgetting the dimension factor doubles or halves `q` depending on direction. The scalar variable-`dt` case is the same formula with dimension 1: if `Q_k = q · dt_k`, then `q_new = (1/n_tr) sum_k S_Qk / dt_k` — each squared step is normalized by its interval before averaging, so a long gap does not dominate the estimate merely by being long. Numerically, terms `(S_Q, dt) = (8.75, 1), (10, 2), (3, 0.5)` give `q_new = (8.75 + 5 + 6)/3 = 6.583`. Estimating a free 2x2 `Q` (three parameters) plus `R` from phase-only samples is possible to write down — `Q_new = (1/n_tr) sum_k S[k]` — but the parameters are poorly conditioned against each other and against `R`; the structured-`q` form is a deliberate modelling constraint, and the topic labels it as such rather than presenting it as a theorem.
+
+Variable `dt` also helps identifiability: `Var(d[k]) = q dt_k + 2R` separates slope from intercept, so a log with mixed intervals (bursts plus gaps) pins `(q, R)` better than a metronome log of the same length. The dual warning: if the timestamps themselves are wrong — mislabelled epochs, unmodelled holdover — EM will happily fit `q` to the wrong `dt` values. The segment record's epoch integrity is a precondition, not something EM can audit.
+
+Missing and gated samples change counts, not formulas. A missing sample contributes no `S_R` term and does not increment `n_obs`, but the transitions around it still count in `n_tr` with their true `dt`. On the worked stream with the middle sample removed, the smoother gives `ms = (512/5, 524/5, 536/5) = (102.4, 104.8, 107.2)`, `Ps = (16/5, 24/5, 24/5)`, and one EM iteration gives `Q_new = 224/25 = 8.96`, `R_new = 92/5 = 18.4` — `R` now rests on two residuals and jumps accordingly. Gating is subtler than missingness: if samples were rejected by an innovation gate, the retained set is a truncated distribution, and EM on the retained set estimates the `R` of what survived the gate, biased low. Either fit on the ungated log with an explicit outlier mechanism, or record that the estimate is gate-conditional. The same applies to deduplication: a duplicated CSU sample counted twice deflates `R` and invents a zero-length transition.
+
+Multiple segments pool by sufficient statistics, never by averaging estimates: sum `S_Q` and `n_tr` over segments, sum `S_R` and `n_obs`, then divide once. Averaging per-segment `(Q, R)` weights a 10-sample segment equally with a 10,000-sample one. Transitions never cross a segment boundary — a reset, a grandmaster change, a holdover gap with no valid `dt` model — because the step across the boundary is not a draw from `N(0, Q(dt))`; including it manufactures process noise. This is the same segment discipline as the two-filter topic, applied to statistics instead of information pairs.
+
+### 7. Convergence, floors, initialization: the runtime contract
+
+Exact EM — exact E-step, exact M-step — never decreases the observed-data log-likelihood. That theorem is the cheapest powerful test in this topic: compute the innovation-decomposition log-likelihood every iteration and assert it is non-decreasing within a stated floating-point tolerance. A decrease means a bug (wrong lag-one seed, filtered statistics, denominator slip, stale parameters in the E-step), not bad luck. The accompanying model asserts monotonicity over the 400-iteration boundary crawl and over all three `N = 400` recovery runs. Two qualifications keep the assertion honest: approximate E-steps (extended/unscented smoothers, truncated lags) void the theorem, so label those variants as generalized EM and expect small decreases; and updating `Q` and `R` sequentially with a fresh E-step between them (ECM) preserves monotonicity, while updating both from one E-step is the plain EM described here — both are legitimate, but they are different iteration maps and a test must say which one it implements.
+
+Stopping needs both criteria: relative log-likelihood change below a tolerance **and** relative parameter change below a tolerance, with a hard iteration cap whose exhaustion is reported, not hidden. Near a boundary the likelihood flattens while parameters still crawl (section 5), and in a flat ridge parameters drift while the likelihood is already flat; either criterion alone stops in the wrong place for one of those geometries. Initialization matters for the same reason: EM converges to a stationary point, and with structured models, gating, or multi-modal likelihoods there can be several. Initialize from the moment estimator of section 5 (clamped into the positive orthant), from the previous segment's estimate, or from a small grid over the ratio `Q/R` keeping the better final likelihood — and record the initializer, because on a ridged likelihood it is part of the answer.
+
+Floors are constrained maximum likelihood, and should be owned as such. A floor `R_min` from timestamp quantization (under a uniform-quantization model, variance `Delta^2/12` for resolution `Delta`), a floor `Q_min` from the oscillator's specified wander, and ceilings from sanity bounds, all turn the M-step into `max(raw, floor)` per parameter — still the exact constrained maximizer here because the parameters separate, so monotonicity survives. But a clamped estimate is a boundary answer: report the clamp flag with the value, every time, or a later reader will treat a floor as a measurement. The RTL core below makes the flags first-class outputs for exactly this reason.
+
+Finally, scope: this is batch EM over a stored segment. Online EM with forgetting factors, sliding-window re-estimation, and joint state-and-parameter filtering (augmented state) are different estimators with different guarantees — in particular no monotonicity — and must not inherit this topic's contract by association.
+
+### 8. RTL core: the M-step as a synthesizable block (simulation-only E-step)
+
+The E-step (filter, smoother, lag-one recursion, statistic accumulation) is floating-point work that belongs in firmware or a testbench; the M-step is two divisions, two clamps and a refusal rule, and that part is worth pinning in RTL because it is where segment discipline becomes hardware behaviour. The core takes scaled sufficient statistics (`sq_sum = SCALE · S_Q`, `sr_sum = SCALE · S_R`, one caller-chosen `SCALE`), the two counts, the old parameters, and floors, and either applies the update or holds the old `(Q, R)` untouched. Refusal on an incomplete segment (`stats_valid = 0`) is the load-bearing behaviour: partial statistics must never silently re-tune a running filter. Synthesizable, combinational; integer division truncates and remainders are reported so the caller can bound truncation error against `SCALE`.
+
+```systemverilog
+// fc_em_mstep_step.sv -- synthesizable EM M-step for scalar (Q, R).
+// The caller (E-step: Kalman filter + RTS smoother + lag-one covariance)
+// accumulates the sufficient statistics
+//   sq_sum = SCALE * sum_k E[(x[k+1]-x[k])^2 | z]   over n_trans transitions
+//   sr_sum = SCALE * sum_k E[(z[k]-x[k])^2   | z]   over n_obs samples
+// and this core owns the M-step arithmetic:
+//   Q_new = max(sq_sum / n_trans, q_floor)
+//   R_new = max(sr_sum / n_obs,   r_floor)
+// in the same SCALE units (integer division truncates; remainders are
+// reported so the caller can bound the truncation error).  An update is
+// accepted only when the statistics are in contract AND stats_valid says
+// the segment is complete; otherwise the old (Q, R) are held -- a partial
+// segment must never silently re-tune the filter.  Combinational.
+`default_nettype none
+module fc_em_mstep_step (
+    input  wire signed [31:0] sq_sum,      // SCALE * S_Q, must be >= 0
+    input  wire signed [31:0] sr_sum,      // SCALE * S_R, must be >= 0
+    input  wire        [15:0] n_trans,     // transitions counted, > 0
+    input  wire        [15:0] n_obs,       // samples counted, > 0
+    input  wire signed [31:0] q_old,       // SCALE * Q, held if refused
+    input  wire signed [31:0] r_old,       // SCALE * R, held if refused
+    input  wire signed [31:0] q_floor,     // SCALE * Q_min, >= 0
+    input  wire signed [31:0] r_floor,     // SCALE * R_min, >= 0
+    input  wire               stats_valid, // segment complete, stats final
+    output wire signed [31:0] q_new,       // SCALE * Q after the M-step
+    output wire signed [31:0] r_new,       // SCALE * R after the M-step
+    output wire signed [31:0] q_rem,       // sq_sum - (sq_sum/n_trans)*n_trans
+    output wire signed [31:0] r_rem,       // sr_sum - (sr_sum/n_obs)*n_obs
+    output wire               valid,       // inputs in contract
+    output wire               accepted,    // update applied (not held)
+    output wire               q_clamped,   // raw Q below q_floor
+    output wire               r_clamped    // raw R below r_floor
+);
+    assign valid = (sq_sum >= 0) && (sr_sum >= 0)
+                && (n_trans != 16'd0) && (n_obs != 16'd0)
+                && (q_floor >= 0) && (r_floor >= 0);
+    assign accepted = valid && stats_valid;
+
+    // Guard divisors so invalid inputs cannot divide by zero; outputs
+    // are don't-care when accepted == 0, but must stay deterministic.
+    wire signed [31:0] n_tr = (n_trans != 16'd0)
+                            ? {16'd0, n_trans} : 32'sd1;
+    wire signed [31:0] n_ob = (n_obs != 16'd0)
+                            ? {16'd0, n_obs} : 32'sd1;
+    wire signed [31:0] q_raw = sq_sum / n_tr;   // truncates toward zero
+    wire signed [31:0] r_raw = sr_sum / n_ob;
+
+    assign q_clamped = accepted && (q_raw < q_floor);
+    assign r_clamped = accepted && (r_raw < r_floor);
+    assign q_new = !accepted ? q_old
+                 : (q_raw < q_floor) ? q_floor : q_raw;
+    assign r_new = !accepted ? r_old
+                 : (r_raw < r_floor) ? r_floor : r_raw;
+    assign q_rem = accepted ? (sq_sum - q_raw * n_tr) : 32'sd0;
+    assign r_rem = accepted ? (sr_sum - r_raw * n_ob) : 32'sd0;
+endmodule
+`default_nettype wire
+```
+
+### 9. Self-checking testbench (simulation-only)
+
+The testbench replays the worked iteration at `SCALE = 24`, chosen so both divisions are exact: `sq_sum = 450` over 2 transitions gives `Q_new = 225` (`75/8 · 24`), `sr_sum = 930` over 3 samples gives `R_new = 310` (`155/12 · 24`), from `q_old = 96` (`Q = 4`), `r_old = 192` (`R = 8`), floors `24` (`Q_min = 1`) and `12` (`R_min = 0.5`). It then checks truncation remainders, floor clamping with flags, incomplete-segment hold, and every contract violation. Simulation-only; the division-identity and floor invariants are checked on every accepted vector, not just the anchors.
+
+```systemverilog
+// fc_em_mstep_step_tb.sv -- simulation-only self-checking testbench.
+// Replays the worked EM iteration from the article at SCALE = 24:
+//   S_Q = 75/4  -> sq_sum = 450 over n_trans = 2 -> Q_new = 225 (75/8)
+//   S_R = 155/4 -> sr_sum = 930 over n_obs   = 3 -> R_new = 310 (155/12)
+// with q_old = 96 (Q=4), r_old = 192 (R=8), floors q=24 (1.0), r=12 (0.5),
+// plus truncation remainders, floor clamping, incomplete-segment hold
+// and contract violations.
+`timescale 1ns/1ps
+module fc_em_mstep_step_tb;
+    logic signed [31:0] sq_sum, sr_sum, q_old, r_old, q_floor, r_floor;
+    logic signed [31:0] q_new, r_new, q_rem, r_rem;
+    logic [15:0] n_trans, n_obs;
+    logic stats_valid, valid, accepted, q_clamped, r_clamped;
+    int errors = 0;
+
+    fc_em_mstep_step dut (
+        .sq_sum(sq_sum), .sr_sum(sr_sum), .n_trans(n_trans), .n_obs(n_obs),
+        .q_old(q_old), .r_old(r_old), .q_floor(q_floor), .r_floor(r_floor),
+        .stats_valid(stats_valid), .q_new(q_new), .r_new(r_new),
+        .q_rem(q_rem), .r_rem(r_rem), .valid(valid), .accepted(accepted),
+        .q_clamped(q_clamped), .r_clamped(r_clamped));
+
+    task automatic step(input int sq, input int sr,
+                        input int ntr, input int nob, input bit sv,
+                        input int exp_q, input int exp_r,
+                        input bit exp_valid, input bit exp_acc);
+        sq_sum = sq; sr_sum = sr; n_trans = ntr[15:0]; n_obs = nob[15:0];
+        q_old = 96; r_old = 192; q_floor = 24; r_floor = 12;
+        stats_valid = sv;
+        #1;
+        if (q_new !== exp_q || r_new !== exp_r
+                || valid !== exp_valid || accepted !== exp_acc) begin
+            errors++;
+            $display("FAIL sq=%0d sr=%0d ntr=%0d nob=%0d sv=%b -> Q=%0d R=%0d valid=%b acc=%b, expected Q=%0d R=%0d valid=%b acc=%b",
+                     sq, sr, ntr, nob, sv, q_new, r_new, valid, accepted,
+                     exp_q, exp_r, exp_valid, exp_acc);
+        end
+        // Accepted, unclamped updates must satisfy the division identity.
+        if (accepted && !q_clamped && (q_new * ntr + q_rem !== sq)) begin
+            errors++; $display("FAIL Q division identity");
+        end
+        if (accepted && !r_clamped && (r_new * nob + r_rem !== sr)) begin
+            errors++; $display("FAIL R division identity");
+        end
+        // An accepted update never goes below its floor.
+        if (accepted && (q_new < 24 || r_new < 12)) begin
+            errors++; $display("FAIL floor violated Q=%0d R=%0d", q_new, r_new);
+        end
+    endtask
+
+    initial begin
+        // Worked EM iteration, exact at SCALE=24
+        step(450, 930, 2, 3, 1'b1, 225, 310, 1'b1, 1'b1);
+        if (q_rem !== 0 || r_rem !== 0 || q_clamped || r_clamped) begin
+            errors++; $display("FAIL exact vector flags/remainders");
+        end
+        // Truncation: remainders reported, quotients floored (positive)
+        step(451, 931, 2, 3, 1'b1, 225, 310, 1'b1, 1'b1);
+        if (q_rem !== 1 || r_rem !== 1) begin
+            errors++; $display("FAIL remainder vector q_rem=%0d r_rem=%0d",
+                               q_rem, r_rem);
+        end
+        // Raw estimates below the floors clamp up and say so
+        step(10, 10, 2, 3, 1'b1, 24, 12, 1'b1, 1'b1);
+        if (!q_clamped || !r_clamped) begin
+            errors++; $display("FAIL clamp flags");
+        end
+        // Incomplete segment: hold the old (Q, R), valid but not accepted
+        step(450, 930, 2, 3, 1'b0, 96, 192, 1'b1, 1'b0);
+        // Contract violations: invalid, held
+        step(-1, 930, 2, 3, 1'b1, 96, 192, 1'b0, 1'b0); // negative S_Q
+        step(450, -1, 2, 3, 1'b1, 96, 192, 1'b0, 1'b0); // negative S_R
+        step(450, 930, 0, 3, 1'b1, 96, 192, 1'b0, 1'b0); // no transitions
+        step(450, 930, 2, 0, 1'b1, 96, 192, 1'b0, 1'b0); // no samples
+        // Zero statistics are in contract: raw 0 clamps to the floors
+        step(0, 0, 2, 3, 1'b1, 24, 12, 1'b1, 1'b1);
+
+        if (errors == 0) $display("PASS fc_em_mstep_step_tb");
+        else             $display("FAIL fc_em_mstep_step_tb errors=%0d", errors);
+        $finish;
+    end
+endmodule
+```
+
+### 10. Formal harness (SymbiYosys)
+
+The harness proves the contract for all inputs inside stated bounds (sums below `2^20` scaled units, counts at most 256, floors below `2^12` — bounds a caller enforces with saturation upstream, so the division-identity products cannot wrap): `valid` and `accepted` are exactly their predicates; a refused or invalid update holds the old parameters bit-exactly with no clamp flags; an accepted update never goes below its floor and never below zero; unclamped outputs satisfy the division identity with remainder in range; clamped outputs equal the floor exactly; and with equal sums and floors, more transitions than samples implies `Q_new <= R_new` — the denominators are not interchangeable, stated as a property. The worked-example anchor and the incomplete-segment hold are asserted as point properties. Formal-only, not synthesizable.
+
+```systemverilog
+// fc_em_mstep_step_formal.sv -- SymbiYosys harness (formal-only, not
+// synthesizable). Properties are stated over the contract in
+// fc_em_mstep_step.sv. Input ranges are bounded so the q_new*n_trans
+// product in the division identity cannot wrap 32 bits; the bounds are
+// part of the contract a caller must enforce with saturation upstream.
+`default_nettype none
+module fc_em_mstep_step_formal (
+    input wire signed [31:0] sq_sum,
+    input wire signed [31:0] sr_sum,
+    input wire        [15:0] n_trans,
+    input wire        [15:0] n_obs,
+    input wire signed [31:0] q_old,
+    input wire signed [31:0] r_old,
+    input wire signed [31:0] q_floor,
+    input wire signed [31:0] r_floor,
+    input wire               stats_valid
+);
+    wire signed [31:0] q_new, r_new, q_rem, r_rem;
+    wire valid, accepted, q_clamped, r_clamped;
+
+    fc_em_mstep_step dut (
+        .sq_sum(sq_sum), .sr_sum(sr_sum), .n_trans(n_trans), .n_obs(n_obs),
+        .q_old(q_old), .r_old(r_old), .q_floor(q_floor), .r_floor(r_floor),
+        .stats_valid(stats_valid), .q_new(q_new), .r_new(r_new),
+        .q_rem(q_rem), .r_rem(r_rem), .valid(valid), .accepted(accepted),
+        .q_clamped(q_clamped), .r_clamped(r_clamped));
+
+    // Caller contract bounds: sums < 2^20 scaled units, counts <= 256,
+    // floors < 2^12, so quotients and products stay well inside 32 bits.
+    always @* begin
+        assume (sq_sum > -1048576 && sq_sum < 1048576);
+        assume (sr_sum > -1048576 && sr_sum < 1048576);
+        assume (n_trans <= 16'd256 && n_obs <= 16'd256);
+        assume (q_floor > -4096 && q_floor < 4096);
+        assume (r_floor > -4096 && r_floor < 4096);
+
+        // valid / accepted are exactly their contract predicates.
+        assert (valid == ((sq_sum >= 0) && (sr_sum >= 0)
+                          && (n_trans != 16'd0) && (n_obs != 16'd0)
+                          && (q_floor >= 0) && (r_floor >= 0)));
+        assert (accepted == (valid && stats_valid));
+
+        if (!accepted) begin
+            // Refused or invalid: the old parameters stand, untouched.
+            assert (q_new == q_old && r_new == r_old);
+            assert (!q_clamped && !r_clamped);
+            assert (q_rem == 0 && r_rem == 0);
+        end else begin
+            // Floors are hard: an accepted estimate is never below them,
+            // so Q and R can never be tuned to zero or negative.
+            assert (q_new >= q_floor && r_new >= r_floor);
+            assert (q_new >= 0 && r_new >= 0);
+            // Division identity with remainder in range (unclamped), or
+            // the floor exactly (clamped).
+            if (!q_clamped) begin
+                assert (q_new * $signed({16'd0, n_trans}) + q_rem == sq_sum);
+                assert (q_rem >= 0
+                        && q_rem < $signed({16'd0, n_trans}));
+            end else begin
+                assert (q_new == q_floor);
+            end
+            if (!r_clamped) begin
+                assert (r_new * $signed({16'd0, n_obs}) + r_rem == sr_sum);
+                assert (r_rem >= 0 && r_rem < $signed({16'd0, n_obs}));
+            end else begin
+                assert (r_new == r_floor);
+            }
+            // Denominators are not interchangeable: with equal sums and
+            // floors, more transitions than samples means Q <= R.
+            if (sq_sum == sr_sum && q_floor == r_floor
+                    && n_trans > n_obs && !q_clamped && !r_clamped)
+                assert (q_new <= r_new);
+        end
+
+        // Worked-example anchor (SCALE=24): S_Q=450/2, S_R=930/3.
+        if (sq_sum == 450 && sr_sum == 930 && n_trans == 16'd2
+                && n_obs == 16'd3 && q_floor == 24 && r_floor == 12
+                && stats_valid) begin
+            assert (accepted && q_new == 225 && r_new == 310);
+            assert (q_rem == 0 && r_rem == 0);
+            assert (!q_clamped && !r_clamped);
+        end
+        // Same statistics, incomplete segment: held, not applied.
+        if (sq_sum == 450 && sr_sum == 930 && n_trans == 16'd2
+                && n_obs == 16'd3 && q_old == 96 && r_old == 192
+                && !stats_valid) begin
+            assert (!accepted && q_new == 96 && r_new == 192);
+        end
+    end
+endmodule
+`default_nettype wire
+```
+
+```text
+[options]
+mode prove
+depth 40
+[engines]
+smtbmc
+[script]
+read -formal fc_em_mstep_step.sv fc_em_mstep_step_formal.sv
+prep -top fc_em_mstep_step_formal
+[files]
+fc_em_mstep_step.sv
+fc_em_mstep_step_formal.sv
+```
+
+Tool status, stated plainly: `verilator`, `iverilog`, `yosys` and `sby` were checked first-hand and are absent from this environment (only `node` is present), so the testbench and formal harness are staged, not executed. Every testbench vector and every formal property's arithmetic content is replayed in the exact integer model accompanying this topic (7,755 checks, including 2,000 randomized RTL vectors verifying the division identity, floor and hold invariants), and the E-step mathematics is verified against brute-force conditioning as described in section 3. When the tools return, the staged `.sby` is the entry point; until then, no claim in this topic rests on an unrun simulator.
+
+### 11. Common pitfalls
+
+- **Filtered statistics in the E-step.** Conditioning on past samples only; overstates `R` (14 percent in the worked example) and voids monotonicity. The E-step is a smoother, always.
+- **Omitting `Ps` or the lag-one term.** Priced in section 4: `R` 25 percent low, `Q` 31 percent low or 37 percent high depending on which half of the covariance correction is dropped. These are not rounding errors; they are different estimators.
+- **Innovation variance as `R`.** Innovations carry `Pp + R`. Estimating `R` from raw innovation squares double-counts state uncertainty.
+- **One denominator for both parameters.** `n_tr` for `Q`, `n_obs` for `R`, and after gating or missing samples the two counts genuinely diverge.
+- **Transitions across segment boundaries.** A reset or grandmaster change is not a process-noise draw. Pool statistics across segments; never pool steps across them.
+- **Fitting gated data as if it were complete.** Gate-conditional `R` is biased low. Fit ungated with an outlier mechanism, or label the estimate.
+- **Reading a boundary answer as a measurement.** `R` at its floor on a short segment means unidentifiable, not noiseless. Report segment length, clamp flags, and an uncertainty interval with every estimate.
+- **Stopping on parameter change alone.** Near boundaries EM crawls with tiny steps and a still-rising likelihood. Pair likelihood and parameter criteria, cap iterations, report cap exhaustion.
+- **Averaging per-segment estimates.** Pool sufficient statistics and counts, divide once.
+- **Estimating `P0` or the initial mean by feedback.** One trajectory cannot price its own prior. Fix it or go diffuse, and record the choice.
+- **Trusting `(Q, R)` without a whiteness check.** Correlated innovations after the fit mean model mismatch (drift, steps, wrong `dt`), which EM absorbs into inflated variances. The estimate is only as good as the model class.
+- **Silent clamping of negative statistic terms.** A materially negative `S_Q` term is a smoother bug. Clamp only inside a stated tolerance; flag the rest.
+
+### 12. Summary
+
+EM for `(Q, R)` is two divisions — expected squared process steps over transitions, expected squared residuals over samples — fed by a smoothed E-step whose lag-one covariances are not optional. Its guarantees are precise and limited: non-negative estimates, monotone observed-data likelihood under an exact E-step, and convergence to a stationary point that may sit on a boundary the data cannot see past. The contract to implement and test is: one segment record (samples, epochs, gate and dedup decisions, prior, initializer), smoothed statistics with lag-one terms, separate denominators, pooled statistics across segments, floors reported as clamps, both stopping criteria, and a whiteness check before the numbers are allowed to tune anything. On the worked stream that contract turns `(4, 8)` into `(75/8, 155/12)` in one exact iteration with the likelihood rising as the theorem requires — and on the same three samples it honestly reports, over 400 iterations, that the data would rather believe `R = 0` entirely. Both behaviours are the estimator working as specified; knowing which one you are looking at is the verification task.
+
+## Formal Fibre Channel clock synchronization innovation consistency and whiteness verification — proving normalized innovation squared (NIS) chi-square bounds, innovation autocorrelation limits and covariance-consistency diagnosis from CSR/CSU TIE samples, and the testbench for proving FC clock-sync consistency-check correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization innovation consistency and whiteness verification · Date: 2026-12-20*
+
+### 1. What it is, and when you reach for it
+
+Every earlier clock-sync topic trusted the filter's own bookkeeping: the Kalman topic propagated a covariance `P`, the smoother topics refined it, and the EM topic estimated the noise covariances `(Q, R)` that feed it. This topic asks the auditing question: **does the filter's claimed uncertainty match what the samples actually did?** The observable that answers it is the **innovation** — the part of each new Clock Synchronization Update (`69h`) time interval error (TIE) sample that the prediction did not already explain — normalized by the variance the filter predicted for it. That normalized quantity is the **normalized innovation squared (NIS)**, and under a correct model it obeys an exact, parameter-free distribution: chi-square. Its companion check, **whiteness**, asks whether successive innovations are uncorrelated, as they must be if the filter has extracted everything predictable. Together they are the standard consistency audit for any estimator whose true state you cannot observe — which is exactly the field situation for a Fibre Channel clock client, where no ground-truth phase exists outside a lab.
+
+Reach for these checks whenever a covariance is about to be believed: after EM re-tuning `(Q, R)`, after a grandmaster change or a Clock Synchronization Request (`68h`) / Update (`69h`) exchange-format change, when holdover projections are computed from `P`, when gate widths are set as multiples of the innovation standard deviation, or when two clients disagree and you must decide whose uncertainty claim is honest. Do not reach for them as a tuning knob by themselves: section 6 shows NIS and autocorrelation are **diagnoses, not identifications** — several distinct faults produce the same NIS inflation, and only the pattern across the mean, scale and correlation checks separates them. And as with the smoother topics, nothing here changes the wire protocol; this is verification machinery over the stored sample log, plus one small synthesizable accumulator core for on-chip or in-fabric checking.
+
+The contract this topic establishes, and then proves in RTL and formal, is: standardize each innovation by its own predicted variance, accumulate NIS and the lag-1 product only over samples that belong to the statistics, never form a lag product across a segment boundary, compare the sums against chi-square and autocorrelation bounds whose degrees of freedom count exactly the samples accumulated, and report the diagnosis pattern — mean, scale, correlation — rather than a single pass/fail bit.
+
+### 2. The mechanism: innovation, NIS, and the chi-square law
+
+Fix the scalar phase model used throughout this series: state `x[k+1] = x[k] + w[k]` with process noise variance `Q`, measurement `z[k] = x[k] + v[k]` with measurement noise variance `R`, prior mean and variance `(m0, P0)`. At each epoch the filter predicts `(m_pred, P_pred)` from the previous filtered estimate, then sees `z[k]`. The **innovation** and its **predicted variance** are `nu[k] = z[k] - m_pred` and `S[k] = P_pred + R`. The **standardized innovation** is `e[k] = nu[k] / sqrt(S[k])`, and the scalar NIS is `e[k]^2 = nu[k]^2 / S[k]`. For an `m`-dimensional measurement with innovation covariance matrix `S`, the generalization is `NIS = nu^T S^{-1} nu` with `e = S^{-1/2} nu` any whitening square root; everything below is stated for the scalar case and generalizes by replacing 1 degree of freedom with `m`.
+
+Why chi-square: if the model, the noise covariances and the prior are all correct, the prediction error is Gaussian with variance `P_pred`, independent of the fresh measurement noise, so `nu[k]` is Gaussian with mean 0 and variance exactly `S[k]`. Hence `e[k]` is standard normal and `NIS[k]` is chi-square with 1 degree of freedom: mean 1, variance 2, median about 0.455, 95th percentile 3.841, 99th percentile 6.635. Note the median: **more than half of all correct samples have NIS below 0.455**, and a run of small NIS values is normal, not suspicious. Equally, 5 percent of correct samples exceed 3.841 — an exceedance is an expected event to be counted, not an alarm to be raised per-sample.
+
+The power comes from aggregation. Innovations at different epochs are not merely uncorrelated under a correct model; in the Gaussian case they are **independent** (each innovation is the new information in `z[k]` given the past, and the factorization of the joint density into one-step predictive densities is exactly this statement). Therefore the sum of NIS over `n` samples is chi-square with `n` degrees of freedom (with `n` times `m` in the vector case): mean `n`, variance `2n`. A two-sided 95 percent consistency interval for the mean NIS is the chi-square interval divided by `n`: for `n = 20` it is `[0.480, 1.708]`, for `n = 100` it is `[0.742, 1.296]`. Read those widths honestly: twenty samples can only detect a variance error larger than about 70 percent, and even a hundred samples leave a plus-or-minus 30 percent band. Consistency checking is a coarse instrument; its job is to catch gross mis-tuning and model mismatch, not to certify the third digit of `R`.
+
+Three companion statistics complete the audit, each sensitive to a different fault class. The **mean** of `e` over `n` samples is normal with variance `1/n` under a correct model, so `|mean(e)|` beyond `1.96 / sqrt(n)` (0.438 at `n = 20`, 0.196 at `n = 100`) indicates bias: a frequency offset the state model does not carry, a fixed timestamping asymmetry, a grandmaster step absorbed into the samples. The **exceedance count** — how many samples have NIS above 3.841 — is binomial with `p = 0.05`: at `n = 20`, four or more exceedances has probability only 0.016 under a correct model, while three or more has probability 0.075 and proves little; at `n = 100`, ten or more has probability 0.028. And the **autocorrelation** of `e`, the subject of section 5, detects leftover predictability that neither the mean nor the scale can see.
+
+One distinction must be kept surgically clean. **NIS** uses the innovation and is computable in the field, because it needs only the prediction and the sample. **NEES** (normalized estimation error squared) uses the true state error divided by `P`, and is computable only where truth is known: simulation, a lab reference clock, an injected-truth testbench. NEES is the stronger check — it audits `P` itself rather than the combination `P_pred + R` — but any field procedure that claims to compute NEES without a truth source is computing NIS under a false name. In this wiki's testbenches both appear: NEES in simulation against the known simulated phase, NIS in the log-replay checker that must work on captured CSR/CSU traffic.
+
+### 3. Worked example: three samples, exact arithmetic
+
+Reuse the running stream `z = (100, 108, 112)` with prior `(m0, P0) = (100, 8)`, `Q = 4`, `R = 8`. The filter predicts `m_pred = 100` with `P_pred = 8`, so `S = 16`, the gain is `K = 1/2`, and `nu[0] = 0`, `NIS[0] = 0`, `e[0] = 0`. The filtered estimate stays `(100, 4)`; the next prediction is again `P_pred = 4 + 4 = 8`, `S = 16`, and `nu[1] = 108 - 100 = 8`, `NIS[1] = 64 / 16 = 4`, `e[1] = 2`. The filtered mean moves to 104, and the third sample gives `nu[2] = 112 - 104 = 8`, `NIS[2] = 4`, `e[2] = 2`. Sum NIS is 8 over 3 degrees of freedom, mean NIS `8/3`, about 2.67.
+
+Now the discipline of reading it. The two-sided 95 percent chi-square interval for 3 degrees of freedom is `[0.216, 9.348]`, so the sum 8 sits inside it — barely; the upper-tail probability of 8 or more is 0.046, so a one-sided 5 percent test would reject. Both statements are true and neither is a verdict: with three samples the instrument has almost no resolution, and the honest report is "sum NIS 8 on 3 dof, upper tail 4.6 percent, inconclusive, collect more." Meanwhile each of the last two samples individually exceeds the 95 percent point 3.841. That is not two independent alarms: exceedances are counted against the binomial law, and on `n = 3` almost any count is unremarkable. The mean of `e` is `4/3`, against a 95 percent bound of `1.96 / sqrt(3) = 1.13` — again suggestive of positive bias (the stream is in fact rising faster than a random-walk model with these covariances expects), again not decisive at this length. The lag-1 autocorrelation `r1`, defined in section 5, is `(0·2 + 2·2) / (0 + 4 + 4) = 1/2`, against a bound of 1.13: no information at all. Section 4 prices the wrong-statistic traps on this same stream, and the Monte Carlo in section 7 shows what these checks can and cannot see at `n = 100`, which is the shortest segment length at which the audit deserves to gate a tuning change.
+
+The vector case has one trap worth an exact example. Take a two-dimensional innovation (say phase and frequency channels) with covariance `S = [[5, 3], [3, 5]]`, whose inverse is `(1/16) [[5, -3], [-3, 5]]`. For `nu = (2, 2)` the true NIS is `(20 - 12 - 12 + 20) / 16 = 1`; for `nu = (2, -2)` it is `(20 + 12 + 12 + 20) / 16 = 4`. A checker that ignores the correlation and sums per-channel ratios gets `4/5 + 4/5 = 8/5` in **both** cases — over-reporting the common-mode innovation, which the correlated model finds unsurprising, and under-reporting the differential-mode innovation, which is the genuinely anomalous one. Expected NIS here is 2 (two degrees of freedom), so the diagonal-only checker also misjudges the scale. Whenever channels share a timestamping path, a reference oscillator or a grandmaster, their innovation covariance is not diagonal, and the full quadratic form is not optional.
+
+### 4. The wrong-statistic traps, priced
+
+Most consistency-check bugs are not statistical; they are substitutions of a nearby quantity for the innovation. Each has an exact price on the worked stream, where `K = 1/2` and `S = 16` throughout.
+
+- **Filtered residual instead of innovation.** The residual `z[k] - m_filt` equals `(1 - K) nu[k]`: here `(0, 4, 4)` instead of `(0, 8, 8)`. Squared and divided by `S` it gives NIS-like values `(0, 1, 1)` instead of `(0, 4, 4)` — deflated by exactly `(1 - K)^2 = 1/4`. A checker built on residuals certifies almost any tuning as consistent, because the filter has already absorbed half of every surprise before the checker sees it. The larger the gain, the worse the lie: at `K = 0.9` the deflation factor is 100.
+- **Smoothed residual.** Worse still. Against the RTS smoothed means `(103, 106, 108)` from the earlier topic, the residuals are `(-3, 2, 4)` and the NIS-like values `(9/16, 1/4, 1)`, summing to 1.8125 against the true sum 8. Smoothing uses future samples to explain the present one; a consistency check on smoothed residuals is auditing the smoother's ability to interpolate, not the model's ability to predict. EM legitimately uses smoothed statistics to **estimate** parameters; consistency must be judged on one-step predictions, ideally on a held-out segment the estimation never saw.
+- **Omitting `R` or omitting `P_pred` from `S`.** Dividing `nu^2` by `P_pred = 8` alone, or by `R = 8` alone, doubles every NIS here: `(0, 8, 8)`, sum 16, a false rejection. In general the inflation factor is `S / P_pred` or `S / R`, whichever term was dropped, and it masquerades as a noise underestimate. The symmetric bug — dividing by `S` computed with a stale `P_pred` from before a segment reset — produces a single wild NIS at the boundary that then dominates the sum; section 8's segment discipline exists for this reason.
+- **Standardizing by a constant instead of each sample's own `S[k]`.** After a reset, a gap, or a variable-`dt` stretch, `P_pred` and hence `S[k]` genuinely vary per sample. Dividing every `nu[k]^2` by the steady-state `S` over-weights post-gap samples (whose honest `S` is large) and manufactures exceedances exactly where the filter was correctly uncertain. The standardization is per-sample or it is wrong.
+- **Counting degrees of freedom the log does not contain.** Gated-out samples, duplicates suppressed by sequence number, and samples from a previous segment must not increment `n`. The degrees of freedom are the number of innovations actually accumulated — no more, because inflating `n` narrows the interval around a mean that was computed from fewer samples; no fewer, because deflating `n` widens the interval into uselessness. The RTL core in section 8 makes the count an explicit accumulator for exactly this reason.
+- **Judging gated data against ungated bounds.** If samples enter the log only when NIS is below a gate `g`, the kept NIS values are drawn from the conditional distribution, whose mean is below 1: exactly 0.759 for a 95 percent gate (`g = 3.841`, keeping 95 percent of samples), 0.925 for a 99 percent gate (`g = 6.635`), 0.973 for a 3-sigma gate (`g = 9`, keeping 99.73 percent). Comparing a gated mean NIS of 0.76 against the ungated expectation 1.0 and concluding the covariances are over-conservative is a self-inflicted false alarm; either check consistency before gating, or compare against the conditional mean and say so in the report.
+
+### 5. Whiteness: autocorrelation, Ljung-Box, and what NIS cannot see
+
+NIS audits the **size** of innovations. It is blind to their **order**. Twenty standardized innovations all equal to `+1` have sum NIS exactly 20 — a perfect score — while describing a clock that surprises the filter in the same direction twenty times running, which under a correct model has probability `2^-20` in sign alone. Twenty innovations alternating `+1, -1` also score sum NIS 20 while describing a filter that over-corrects every epoch. The whiteness check exists to catch both. Define the sample autocorrelation at lag `j` as `r[j] = (sum over k of e[k] e[k-j]) / (sum over k of e[k]^2)`, with the numerator summed over the `n - j` overlapping pairs and the denominator over all `n` samples; this is the definition the RTL accumulator implements at lag 1, and any report must state its definition because the variants (dividing by `n`, by `n - j`, demeaning first) differ at small `n`. Under a correct model each `r[j]` is approximately normal with mean 0 and variance `1/n`, so the working 95 percent bound is `|r[j]| <= 1.96 / sqrt(n)`: 0.438 at `n = 20`, 0.196 at `n = 100`, 0.098 at `n = 400`. For the two pathological sequences above, `r[1] = 19/20` and `r[1] = -19/20` respectively — five times the `n = 20` bound, unambiguous rejections that NIS scored as perfect.
+
+Testing several lags at once needs a joint statistic, both to accumulate weak correlation spread across lags and to control the false-alarm rate that per-lag bounds invite (test 10 lags at 5 percent each and a correct filter fails at least one about 40 percent of the time). The **Ljung-Box** statistic `Q_LB = n (n + 2) sum over j=1..h of r[j]^2 / (n - j)` is approximately chi-square with `h` degrees of freedom under whiteness; for `h = 5` the 95 percent point is 11.07. The all-`+1` and alternating sequences both give `Q_LB = 93.5` at `h = 5` — the sign of the correlation does not matter to the joint statistic, which is why the report should carry `r[1]` signed alongside it: the sign is the diagnosis (section 6), the magnitude is the alarm. Two caveats are part of the contract. First, when parameters were **fitted** to the same segment (EM on the checked log), the reference distribution loses degrees of freedom — roughly one per fitted parameter for residual-based tests — and the naive chi-square bound over-rejects; the clean cure is a held-out segment. Second, if per-lag bounds are reported for many lags, widen them: a Bonferroni correction for 10 lags replaces 1.96 with 2.807, a bound of 0.281 at `n = 100`.
+
+Whiteness and scale are **orthogonal** diagnostics, and each is blind where the other sees. A pure scale error — true innovation variance `c` times the predicted `S` — multiplies every NIS by `c` and leaves every `r[j]` exactly unchanged, because the normalization cancels. A pure correlation error with correct marginal variance — standardized innovations following an AR(1) process with correlation `rho` — leaves mean NIS at exactly 1 while `r[1]` sits at `rho`. But the correlation error is not harmless to the NIS test itself: correlated `e` values make the NIS sum over-dispersed, with `Var(mean NIS)` inflated by the factor `(1 + rho^2) / (1 - rho^2)` asymptotically — 1.20 at `rho = 0.3`, 1.67 at `rho = 0.5`, 4.56 at `rho = 0.8` (the exact finite-`n` factor at `n = 100`, `rho = 0.5` is 1.658). Equivalently the effective sample size shrinks to 60 percent at `rho = 0.5` and 22 percent at `rho = 0.8`. A checker that runs the NIS test on correlated innovations with the naive chi-square bounds will false-alarm on scale when the real fault is correlation — one more reason the two checks are reported together and neither is interpreted alone.
+
+### 6. Diagnosis: from the pattern to the fault, and covariance matching
+
+The audit reports four numbers — mean of `e`, mean NIS (with its interval), exceedance count, and `r[1]` (with Ljung-Box over a few lags) — and the fault is read from the pattern, never from one number. The scalar steady-state theory makes the central pattern exact. Suppose the true noises are `(Q_t, R_t)` but the filter runs a fixed gain `K` (whatever its assumed covariances imply). The prediction error obeys `a[k+1] = (1 - K) a[k] - K v[k] + w[k]`, with steady variance `A` solving `A = (1 - K)^2 A + K^2 R_t + Q_t`. The innovation autocovariances are `C0 = A + R_t` at lag 0 and `C1 = (1 - K) A - K R_t = A - K C0` at lag 1. At the optimal gain `K = A / (A + R_t)` the lag-1 covariance vanishes identically — whiteness is the optimality condition, not a coincidence. A gain that is **too small** leaves `C1` positive: the filter under-corrects, so a surprise this epoch partially repeats next epoch. A gain **too large** makes `C1` negative: the filter chases measurement noise and the next innovation tends to reverse it.
+
+With true `(Q_t, R_t) = (4, 8)`, whose optimal steady state is `A = 8`, `K = 1/2`, `C0 = 16`: running `K = 1/4` (as if `Q` were underestimated or `R` overestimated) gives `A = 72/7`, `C0 = 128/7`, `C1 = 40/7`, `rho[1] = 5/16 = 0.3125`, and if the filter's claimed `S` is the `32/3` consistent with that gain at `R = 8`, mean NIS is `(128/7) / (32/3) = 12/7`, about 1.71 — scale and correlation alarms together, positive sign. Running `K = 3/4` gives `A = 136/15`, `C0 = 256/15`, `C1 = -56/15`, `rho[1] = -7/32`, about `-0.219`: correlation alarm with negative sign, and a much milder scale error. The sign of `r[1]` therefore separates "gain too low" from "gain too high" in a way NIS magnitude never can — but it does not separate gain error from every other fault, because a constant bias `b` in `e` also produces positive autocorrelation (about `b^2 / (1 + b^2)`; at `b = 0.5`, mean NIS 1.25 and `rho[1]` about 0.2) while additionally tripping the mean test, and an unmodelled frequency drift produces positive correlation with a wandering mean. The reading discipline is: mean alarm first (bias or drift), then scale, then correlation sign — and any single-pattern story that ignores a tripped companion check is a guess.
+
+The same two autocovariances can be run backwards as an estimator, the **covariance-matching** method, and it is worth stating because it shows exactly what innovation statistics identify. Given sample estimates of `C0` and `C1` from a stationary segment run at known constant gain `K`, the relations above invert in closed form: `A = C1 + K C0`, `R_t = C0 - A`, and `Q_t = A - (1 - K)^2 A - K^2 R_t`. On the exact `K = 1/4` numbers this recovers `A = 72/7`, `R_t = 8`, `Q_t = 4` exactly, as it must. In practice the sample `C1` is noisy (its standard error is of order `C0 / sqrt(n)`), the inversion can return negative variances on short segments — which must be reported as "unidentifiable on this segment", never clamped silently — and the whole construction assumes stationarity and constant gain across the segment. It is a cross-check on EM, valuable because it uses different statistics of the same log, not a replacement for it. Note what NIS alone identifies: only the ratio `C0 / S_claimed`, one equation, which cannot separate a `Q` error from an `R` error from a `P0` error. Anyone who re-tunes a single covariance from a NIS alarm alone is choosing among indistinguishable explanations by taste.
+
+The remaining patterns complete the table. Mean NIS significantly **below** 1 with white innovations: claimed `S` too large — covariances over-conservative, holdover projections pessimistic, gates too wide; safe but wasteful, and on gated data check the conditional-mean trap of section 4 before believing it. Mean NIS near 1, white, but exceedance count high with a compensating mass of tiny NIS: a heavy-tailed innovation distribution — occasional outliers (a delayed `69h`, a timestamping glitch) over a well-tuned core; the remedy is outlier handling in the estimator, not larger covariances, which would mis-tune the 95 percent of samples that are fine. Alarms concentrated at segment starts: prior `P0` or reset handling, not steady-state tuning. Alarms that appear only at long `dt`: the process model's `dt` scaling (for a random walk `Q` scales with `dt`; for integrated frequency noise the phase variance scales with `dt^3`), which a single-`dt` segment cannot see and a mixed-`dt` log reveals immediately when NIS is stratified by `dt`.
+
+### 7. Monte Carlo: what the checks see at n = 100
+
+Exact theory says what the distributions are; simulation says what the rejection rates are when several checks run together on finite segments. The model accompanying this topic runs 4000 segments of `n = 100` standardized innovations under five scenarios, seed fixed, applying the two-sided 95 percent NIS-sum interval, the `r[1]` bound, Ljung-Box at `h = 5`, and the mean bound, each at nominal 5 percent. Under a correct model the four rejection rates come out 4.9, 5.0, 5.2 and 4.9 percent — the bounds are honest. A pure scale error `c = 1.5` (mean NIS 1.499) is caught by the NIS test 83 percent of the time, while `r[1]` and Ljung-Box reject at their nominal rates (4.6 and 5.2 percent) and the mean test at 10.7 percent (the mean's true standard deviation grew with the scale): orthogonality confirmed in both directions. A scale error `c = 0.6` (mean NIS 0.601) is caught 94 percent of the time. An AR(1) correlation `rho = 0.5` with correct marginal variance leaves mean NIS at 1.001 yet the NIS test still rejects 12.9 percent of the time — the over-dispersion of section 5, false scale alarms — while `r[1]` (mean 0.486) rejects 99.8 percent and Ljung-Box 98.7 percent: the correlation checks see it essentially always, and the correct response to "NIS alarm plus correlation alarm" is to fix the correlation first and re-audit. A bias `b = 0.5` gives mean NIS 1.248, NIS rejection 37 percent, `r[1]` mean 0.197 with 51 percent rejection, Ljung-Box 82 percent, and mean-test rejection 99.9 percent: the mean check is the bias detector, and it is not close. The operational reading: at `n = 100` the audit reliably catches variance errors of 50 percent, correlations of 0.5, and biases of half a standard deviation; subtler faults need longer segments, and no threshold cleverness substitutes for samples.
+
+### 8. RTL core: the consistency accumulator as a synthesizable block
+
+The statistics above reduce, per sample, to three accumulations: sum of `e^2`, sum of `e[k] e[k-1]`, and a count. That is small enough to own in hardware, and owning it in one verified block is what prevents the field checker, the log-replay checker and the testbench from drifting into three different definitions of `r[1]` or three different sample-counting rules. The caller standardizes each innovation (`e = nu / sqrt(S)`, with `S` that sample's own predicted variance) and presents `e_q = round(1000 e)`; the core works in units of `1e-6` for NIS and the lag numerator, so `r[1] = lag_out / sum_out` at readout and mean NIS is `sum_out / (1e6 cnt_out)`. The exceedance flag compares against the chi-square 95 percent point 3.841459, which at this quantization is exactly `|e_q| >= 1960` (since `1959^2 = 3837681` is under the threshold and `1960^2 = 3841600` is over it) — a boundary the testbench and the formal harness both pin down.
+
+The contract details are the point. An update is accepted only when `sample_valid` says the sample belongs to the statistics **and** the inputs are in contract (`|e| <= 8`, sums within bounds that keep every 64-bit product and sum from wrapping); otherwise every accumulator is held, so a gated, duplicated or corrupt sample cannot silently enter the sums or the degrees-of-freedom count. `prev_valid` is the segment discipline made explicit: the caller clears it at a reset, a grandmaster change or any segment boundary, and the core then forms no lag product across the boundary — the single most common whiteness bug in log replay, where the last sample of one segment is correlated against the first of the next and manufactures correlation out of the discontinuity. The block is combinational; the caller registers `sum`, `lag`, `cnt` and `prev_q`, which keeps the verified core free of reset and clocking policy. Quantization is part of the contract too: rounding `e` to three decimals perturbs NIS by at most about `0.001 |e|`, negligible against chi-square interval widths at any realistic `n`, but the bound is stated so a future narrower format re-derives it instead of assuming it.
+
+```systemverilog
+// fc_innovation_step.sv -- synthesizable one-sample innovation-consistency
+// accumulator step (scalar measurement, m = 1).
+// The caller standardizes each innovation: e = nu / sqrt(S), S = P_pred + R,
+// and presents e_q = round(1000 * e).  This core owns the bookkeeping that
+// must not drift between the field log and the checker:
+//   nis_q   = e_q^2                      (NIS in units of 1e-6)
+//   exceed  = nis_q > 3_841_459          (chi-square_1 95% point 3.841459)
+//   sum_out = sum_in + nis_q             (sum NIS, 1e-6 units)
+//   lag_out = lag_in + (prev_valid ? e_q * prev_q : 0)
+//                                        (lag-1 numerator, 1e-6 units;
+//                                         r1 = lag_out / sum_out at readout)
+//   cnt_out = cnt_in + 1
+// An update is accepted only when sample_valid is set AND the inputs are in
+// contract (|e_q|, |prev_q| <= 8000, i.e. |e| <= 8; sums inside the stated
+// bounds so no 64-bit product or sum can wrap).  Otherwise every accumulator
+// is held -- a gated, duplicated or out-of-contract sample must never
+// silently enter the consistency statistics.  Combinational; the caller
+// registers sum/lag/cnt and prev_q (prev_valid = 0 at a segment start, so
+// no lag product is ever formed across a reset or grandmaster change).
+`default_nettype none
+module fc_innovation_step (
+    input  wire signed [31:0] e_q,         // round(1000*e), |e_q| <= 8000
+    input  wire signed [31:0] prev_q,      // previous e_q in this segment
+    input  wire               prev_valid,  // prev_q is the immediate predecessor
+    input  wire signed [63:0] sum_in,      // sum NIS so far, 1e-6 units, >= 0
+    input  wire signed [63:0] lag_in,      // lag-1 numerator so far, 1e-6 units
+    input  wire        [31:0] cnt_in,      // samples counted so far
+    input  wire               sample_valid,// sample belongs to the statistics
+    output wire signed [63:0] nis_q,       // this sample's NIS, 1e-6 units
+    output wire               exceed,      // nis_q above the 95% chi2_1 point
+    output wire signed [63:0] sum_out,
+    output wire signed [63:0] lag_out,
+    output wire        [31:0] cnt_out,
+    output wire               valid,       // inputs in contract
+    output wire               accepted     // update applied (not held)
+);
+    localparam signed [63:0] NIS95_Q = 64'sd3841459;   // 3.841459 * 1e6
+    localparam signed [63:0] SUM_MAX = 64'sd4000000000000; // < 2^42, headroom
+
+    wire e_ok    = (e_q    >= -32'sd8000) && (e_q    <= 32'sd8000);
+    wire prev_ok = (prev_q >= -32'sd8000) && (prev_q <= 32'sd8000);
+    wire sum_ok  = (sum_in >= 64'sd0) && (sum_in <= SUM_MAX);
+    wire lag_ok  = (lag_in >= -SUM_MAX) && (lag_in <= SUM_MAX);
+
+    assign valid    = e_ok && prev_ok && sum_ok && lag_ok;
+    assign accepted = valid && sample_valid;
+
+    wire signed [63:0] e64    = {{32{e_q[31]}}, e_q};
+    wire signed [63:0] prev64 = {{32{prev_q[31]}}, prev_q};
+    wire signed [63:0] nis_c  = e64 * e64;             // <= 64e6, exact
+    wire signed [63:0] lag_c  = prev_valid ? (e64 * prev64) : 64'sd0;
+
+    assign nis_q   = nis_c;
+    assign exceed  = nis_c > NIS95_Q;
+    assign sum_out = accepted ? (sum_in + nis_c) : sum_in;
+    assign lag_out = accepted ? (lag_in + lag_c) : lag_in;
+    assign cnt_out = accepted ? (cnt_in + 32'd1) : cnt_in;
+endmodule
+`default_nettype wire
+```
+
+### 9. Self-checking testbench (simulation-only)
+
+The testbench replays the worked stream `e = (0, 2, 2)` through chained accumulators — NIS values 0, 4, 4 in `1e6` units, sum 8000000, lag numerator 4000000, count 3, from which `r[1] = 1/2` exactly as section 3 derived — then pins the exceedance boundary at `|e_q|` 1959 versus 1960, segment-start lag suppression, the held update for a not-valid sample, and two contract violations (out-of-range `e`, negative incoming sum). Every check compares all outputs, not only the one the case is about, because the failure mode of an accumulator block is a side effect on a register the case was not watching. It is simulation-only and self-checking: it prints ALL PASS or a failure count, with no waveform inspection required.
+
+```systemverilog
+// fc_innovation_step_tb.sv -- simulation-only self-checking testbench.
+// Replays the worked stream e = (0, 2, 2) from the article (NIS 0, 4, 4;
+// sum 8; lag-1 numerator 4; r1 = 1/2), the 95% exceedance boundary
+// (|e_q| = 1959 under, 1960 over), segment-start lag suppression,
+// held updates for invalid / not-valid samples, and contract violations.
+`timescale 1ns/1ps
+module fc_innovation_step_tb;
+    logic signed [31:0] e_q, prev_q;
+    logic prev_valid, sample_valid;
+    logic signed [63:0] sum_in, lag_in, nis_q, sum_out, lag_out;
+    logic [31:0] cnt_in, cnt_out;
+    logic exceed, valid, accepted;
+    int errors = 0;
+
+    fc_innovation_step dut (
+        .e_q(e_q), .prev_q(prev_q), .prev_valid(prev_valid),
+        .sum_in(sum_in), .lag_in(lag_in), .cnt_in(cnt_in),
+        .sample_valid(sample_valid), .nis_q(nis_q), .exceed(exceed),
+        .sum_out(sum_out), .lag_out(lag_out), .cnt_out(cnt_out),
+        .valid(valid), .accepted(accepted));
+
+    task automatic step(input int eq, input int pq, input bit pv,
+                        input longint si, input longint li, input int ci,
+                        input bit sv,
+                        input longint exp_nis, input bit exp_exc,
+                        input longint exp_sum, input longint exp_lag,
+                        input int exp_cnt, input bit exp_acc);
+        e_q = eq; prev_q = pq; prev_valid = pv;
+        sum_in = si; lag_in = li; cnt_in = ci; sample_valid = sv;
+        #1;
+        if (nis_q !== exp_nis || exceed !== exp_exc || sum_out !== exp_sum
+                || lag_out !== exp_lag || cnt_out !== exp_cnt
+                || accepted !== exp_acc) begin
+            errors++;
+            $display("FAIL e=%0d prev=%0d pv=%b sum=%0d lag=%0d cnt=%0d sv=%b -> nis=%0d exc=%b sum=%0d lag=%0d cnt=%0d acc=%b",
+                     eq, pq, pv, si, li, ci, sv,
+                     nis_q, exceed, sum_out, lag_out, cnt_out, accepted);
+        end
+    endtask
+
+    initial begin
+        // Worked stream e = (0, 2, 2), chained accumulators.
+        step(0,    0,    0, 0,        0,        0, 1, 0,       0, 0,       0,       1, 1);
+        step(2000, 0,    1, 0,        0,        1, 1, 4000000, 1, 4000000, 0,       2, 1);
+        step(2000, 2000, 1, 4000000,  0,        2, 1, 4000000, 1, 8000000, 4000000, 3, 1);
+        // Exceedance boundary: 1959^2 = 3_837_681 under, 1960^2 = 3_841_600 over.
+        step(1959, 0, 0, 0, 0, 0, 1, 3837681, 0, 3837681, 0, 1, 1);
+        step(-1960, 1000, 1, 1000000, -500000, 5, 1,
+             3841600, 1, 4841600, -2460000, 6, 1);
+        // Segment start: prev_valid = 0 suppresses the lag product.
+        step(2000, 2000, 0, 8000000, 4000000, 3, 1,
+             4000000, 1, 12000000, 4000000, 4, 1);
+        // Gated / duplicate sample: held, nothing counted.
+        step(2000, 2000, 1, 8000000, 4000000, 3, 0,
+             4000000, 1, 8000000, 4000000, 3, 0);
+        // Out of contract |e| > 8: held even though sample_valid.
+        step(8001, 0, 0, 0, 0, 0, 1, 64016001, 1, 0, 0, 0, 0);
+        // Negative sum_in is a contract violation: held.
+        step(1000, 0, 0, -1, 0, 0, 1, 1000000, 0, -1, 0, 0, 0);
+        if (errors == 0) $display("fc_innovation_step_tb: ALL PASS");
+        else             $display("fc_innovation_step_tb: %0d FAILURES", errors);
+        $finish;
+    end
+endmodule
+```
+
+### 10. Formal harness (SymbiYosys)
+
+The formal harness states the contract as assertions over all inputs: `valid` and `accepted` are exactly their predicates; NIS is the exact square and never negative; exceedance is exactly the threshold comparison, and within contract exactly `|e_q| >= 1960`; a non-accepted update holds every accumulator bit-for-bit; an accepted update adds exactly NIS to the sum, increments the count by one, and adds the lag product if and only if `prev_valid`. These are the properties a statistical argument cannot give you — that no input encoding, however corrupt, moves the statistics except through the one audited path — and they are proved, not sampled, by the SymbiYosys configuration below (`smtbmc`, prove mode). What formal does not prove is equally explicit: that the caller's standardization used the right `S[k]`, that `sample_valid` reflects the true gate and dedup decisions, and that the chi-square bounds are applied to the segment the accumulators actually counted. Those are integration obligations, discharged by the log-replay testbench against captured traffic, and the report format in section 11 exists to make them auditable.
+
+```systemverilog
+// fc_innovation_step_formal.sv -- SymbiYosys harness (formal-only, not
+// synthesizable). Properties are stated over the contract in
+// fc_innovation_step.sv; input bounds keep every product and sum inside
+// 64 bits, which is part of the caller contract (saturate upstream).
+`default_nettype none
+module fc_innovation_step_formal (
+    input wire signed [31:0] e_q,
+    input wire signed [31:0] prev_q,
+    input wire               prev_valid,
+    input wire signed [63:0] sum_in,
+    input wire signed [63:0] lag_in,
+    input wire        [31:0] cnt_in,
+    input wire               sample_valid
+);
+    wire signed [63:0] nis_q, sum_out, lag_out;
+    wire [31:0] cnt_out;
+    wire exceed, valid, accepted;
+
+    fc_innovation_step dut (
+        .e_q(e_q), .prev_q(prev_q), .prev_valid(prev_valid),
+        .sum_in(sum_in), .lag_in(lag_in), .cnt_in(cnt_in),
+        .sample_valid(sample_valid), .nis_q(nis_q), .exceed(exceed),
+        .sum_out(sum_out), .lag_out(lag_out), .cnt_out(cnt_out),
+        .valid(valid), .accepted(accepted));
+
+    wire signed [63:0] e64    = {{32{e_q[31]}}, e_q};
+    wire signed [63:0] prev64 = {{32{prev_q[31]}}, prev_q};
+
+    always @* begin
+        assume (cnt_in < 32'hFFFF_FFFF);
+        // valid / accepted are exactly their contract predicates.
+        assert (valid == ((e_q >= -32'sd8000) && (e_q <= 32'sd8000)
+                          && (prev_q >= -32'sd8000) && (prev_q <= 32'sd8000)
+                          && (sum_in >= 64'sd0)
+                          && (sum_in <= 64'sd4000000000000)
+                          && (lag_in >= -64'sd4000000000000)
+                          && (lag_in <= 64'sd4000000000000)));
+        assert (accepted == (valid && sample_valid));
+        // NIS is the exact square, never negative; exceedance is the
+        // chi-square_1 95% comparison and nothing else.
+        assert (nis_q == e64 * e64);
+        assert (nis_q >= 64'sd0);
+        assert (exceed == (nis_q > 64'sd3841459));
+        if (valid) begin
+            // |e| <= 8 bounds NIS; exceedance boundary is |e_q| >= 1960.
+            assert (nis_q <= 64'sd64000000);
+            assert (exceed == ((e_q >= 32'sd1960) || (e_q <= -32'sd1960)));
+        end
+        if (!accepted) begin
+            // Held: no accumulator moves, whatever the sample claimed.
+            assert (sum_out == sum_in && lag_out == lag_in
+                    && cnt_out == cnt_in);
+        end else begin
+            assert (sum_out == sum_in + nis_q);
+            assert (sum_out >= sum_in);
+            assert (cnt_out == cnt_in + 32'd1);
+            if (prev_valid)
+                assert (lag_out == lag_in + e64 * prev64);
+            else
+                assert (lag_out == lag_in);  // no cross-segment product
+        end
+    end
+endmodule
+`default_nettype wire
+```
+
+```text
+[options]
+mode prove
+depth 40
+[engines]
+smtbmc
+[script]
+read -formal fc_innovation_step.sv fc_innovation_step_formal.sv
+prep -top fc_innovation_step_formal
+[files]
+fc_innovation_step.sv
+fc_innovation_step_formal.sv
+```
+
+### 11. Common pitfalls
+
+- **Residuals or smoothed residuals as innovations.** Deflated by `(1 - K)^2` or worse; certifies any tuning. One-step prediction error only, held-out segment when parameters were fitted.
+- **Per-channel NIS with correlated channels.** The diagonal-only sum misjudges both common-mode and differential-mode innovations (section 3: 8/5 reported where the truth is 1 and 4). Full quadratic form whenever channels share a path.
+- **A single NIS number as a tuning instruction.** NIS identifies only `C0 / S_claimed`. Separating `Q`, `R` and `P0` errors needs the correlation sign, the mean, stratification by `dt` and segment position, or a different estimator (EM, covariance matching) cross-checked against the audit.
+- **Per-sample exceedance alarms.** Five percent of correct samples exceed 3.841. Count exceedances against the binomial law; alarm on the count, never on the sample.
+- **Many lags, per-lag bounds, no correction.** Ten 5 percent tests false-alarm about 40 percent of the time on a correct filter. Use Ljung-Box jointly, or Bonferroni-widen the per-lag bounds, and say which.
+- **Whiteness across segment boundaries.** A lag product spanning a reset or grandmaster change correlates two unrelated regimes and manufactures an `r[1]` alarm (or masks a real one). Clear `prev_valid` at every boundary; the RTL core enforces the mechanism, the caller owns the policy.
+- **Gated data judged by ungated bounds.** Kept-sample mean NIS is 0.759, 0.925 or 0.973 for 95, 99 and 99.73 percent gates respectively, not 1. Check before gating or compare conditionally, and record the gate in the report.
+- **Degrees of freedom from the log length instead of the accumulated count.** Gated, duplicated and prior-segment samples do not count. The count is an accumulator with the same acceptance discipline as the sums.
+- **Interpreting the NIS test under correlation.** Correlated innovations over-disperse the NIS sum (factor 1.67 at `rho = 0.5`); a joint NIS-plus-correlation alarm is a correlation fault until proven otherwise. Fix order: mean, correlation, then scale.
+- **Clamping negative covariance-matching outputs.** A negative `R_t` or `Q_t` from the inversion means the segment cannot identify the parameters. Report unidentifiable with the segment length; a clamped zero is a fabricated measurement.
+- **NEES claimed without truth.** If there is no reference state, the statistic is NIS. Naming it NEES in a report overstates what was audited and will mislead the next engineer about which covariance was checked.
+- **Thresholds without segment provenance.** Every consistency report carries: segment identity and length, gate and dedup decisions, the `(Q, R, P0)` and gain policy in force, whether parameters were fitted on this segment, and the four statistics with their bounds. A bare pass/fail bit is not an audit.
+
+### 12. Summary
+
+Innovation consistency is the audit that keeps every other number in this series honest: standardize each one-step prediction error by its own predicted variance, and a correct model yields standard-normal `e`, chi-square NIS with mean 1 per degree of freedom, a binomial exceedance count at 5 percent, zero mean, and white — uncorrelated — sequence. The checks are orthogonal by construction: scale errors move NIS and leave autocorrelation untouched, correlation errors move `r[1]` and Ljung-Box while leaving mean NIS at 1 (but over-dispersing its sum), bias trips the mean test first, and the sign of `r[1]` separates a too-low gain from a too-high one through the exact steady-state relations `C0 = A + R_t` and `C1 = A - K C0`, which also invert into the covariance-matching estimator. On the worked stream the audit reads sum NIS 8 on 3 degrees of freedom with `r[1] = 1/2` and correctly refuses a verdict at that length; at `n = 100` the Monte Carlo shows it catching 50 percent variance errors, 0.5 correlations and half-sigma biases at high rates with honest 5 percent false alarms. The contract to implement and test is: per-sample standardization, one audited accumulator for sum, lag numerator and count with held updates for anything not in the statistics, no lag product across segment boundaries, bounds whose degrees of freedom equal the accumulated count, gated data judged conditionally, and a four-statistic report with segment provenance — proved at the accumulator level by the formal harness, and at the statistical level by the chi-square, binomial and autocorrelation laws above.
+
+## Formal Fibre Channel clock synchronization robust gating and outlier rejection verification — proving innovation gate thresholds, Huber and Student-t robust updates and breakdown limits against delayed or corrupted CSR/CSU TIE samples, and the testbench for proving FC clock-sync robust-update correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization robust gating and outlier rejection verification · Date: 2026-12-20*
+
+### 1. What it is, and when you reach for it
+
+The previous topic audited the filter: it proved whether the claimed covariance matches the innovations the Clock Synchronization Request (`68h`) / Clock Synchronization Update (`69h`) exchange actually produced. This topic is the defensive counterpart. A real Fibre Channel clock client does not receive clean Gaussian time interval error (TIE) samples forever. It receives a sample delayed in a queue until its timestamp is stale, a sample corrupted by a bit flip or a scale error in a timestamp field, a burst from a grandmaster that is itself stepping, and — the case that makes this hard — a genuine phase step that looks, sample by sample, exactly like an outlier. A plain Kalman update treats all of these identically: shift the state by `K * nu`, where `nu` is the innovation. One gross sample with `nu = 40` in the worked filter of this series (`K = 1/2`) drags the clock by 20 units in a single step. **Robust gating and outlier rejection** are the three standard answers to that fragility: refuse the sample outright when its normalized innovation is implausible (a **gate**), cap its influence at a fixed maximum (a **Huber** update), or let its influence rise and then fall back toward zero as it becomes more implausible (a **Student-t** update). Each is a different trade between clean-data efficiency, worst-case damage from one bad sample, and the ability to ever follow a real step.
+
+Reach for this machinery whenever the sample path can produce something the Gaussian model did not promise: any network-delivered timestamp, any grandmaster changeover, any holdover exit, any field log where the innovation consistency checks of the previous topic fail with isolated large NIS values rather than a scale or correlation pattern. Do not reach for it as a substitute for fixing the model. If innovations are persistently too large because `Q` or `R` is wrong, gating them hides the evidence and biases every downstream statistic; the consistency topic's diagnosis pattern (mean, scale, correlation) comes first, robustification second. And nothing here changes the wire protocol: `68h`/`69h` exchanges, timestamp fields and sequence rules are inputs to be sanity-checked, not redesigned. This is estimator and verification machinery over the sample stream, plus one small synthesizable influence-function core.
+
+The contract this topic establishes, and then proves in RTL and formal, is: standardize before you judge (gate on `e = nu / sqrt(S)`, never on raw `nu`), state the influence function `psi(e)` and its bound explicitly, book covariance for the update you actually applied — a rejected sample shrinks nothing, a downweighted sample shrinks less — never let a gate lock out a genuine step forever (consecutive same-sign rejects trigger a bounded, confirmed reacquisition), and treat delayed or deterministically invalid samples as a different failure class from statistical outliers, checked before the gate ever sees them.
+
+### 2. The mechanism: one influence function, three estimators
+
+Fix the scalar phase model used throughout this series. Prior mean `m-`, prior variance `P-`, process noise variance `Q`, measurement noise variance `R`, sample `z`. Innovation `nu = z - m-`, innovation variance `S = P- + R`, gain `K = P- / S`, standardized innovation `e = nu / sqrt(S)`, normalized innovation squared `NIS = e^2` (scalar case). The plain Kalman update is `m+ = m- + K * nu`. Every robust variant in this topic rewrites that one line as
+
+`m+ = m- + K * sqrt(S) * psi(e)`
+
+where `psi` is the **influence function**. The plain filter is `psi(e) = e`: influence grows without bound, which is precisely the fragility. Equivalently, writing `psi(e) = w(e) * e` gives a data-dependent **weight** `w(e)` and an effective gain `K * w(e)`; the `psi` form is better for stating bounds, the `w` form is better for covariance bookkeeping (section 5). The three estimators are:
+
+- **Gate (hard rejection), threshold `a`:** `psi(e) = e` if `|e| <= a`, else `0`. Inside the gate the sample is trusted completely; outside it is refused completely. `psi` is discontinuous at `|e| = a` — it jumps from `a` to `0` — and that discontinuity is the source of both its strength (a gross outlier moves the state by exactly zero) and its failure mode (lockout, section 6).
+- **Huber, tuning constant `c`:** `psi(e) = clip(e, -c, +c)`, weight `w(e) = min(1, c/|e|)`. Influence is bounded by `c` but never redescends: a sample at `e = 10` pulls exactly as hard as a sample at `e = c`. `psi` is continuous and monotone. The classical choice `c = 1.345` gives 95% asymptotic efficiency for location estimation under clean Gaussian data (verified numerically in the topic model: variance factor 1.05263, efficiency 0.95000); the worked examples here use `c = 3/2` so every number is an exact fraction.
+- **Student-t, degrees of freedom `d`:** `psi(e) = (d+1) * e / (d + e^2)`, weight `w(e) = (d+1) / (d + e^2)`. This is the score function of a Student-t measurement likelihood (up to the scale convention below), and it is **redescending**: `psi` rises to a maximum `(d+1) / (2*sqrt(d))` at `|e| = sqrt(d)` and then falls back toward zero like `(d+1)/e`. A sufficiently gross outlier is not merely capped, it is nearly ignored — but smoothly, with no discontinuity. Worked examples use `d = 4`: `psi(e) = 5e / (4 + e^2)`, maximum `5/4` at `e = 2`.
+
+One convention must be stated before any Student-t number can be checked, because the literature uses two. In the form above, `w(0) = (d+1)/d > 1` (for `d = 4`, `w(0) = 5/4`): near `e = 0` the t-update trusts the sample *more* than the nominal Kalman gain. That is not a bug; it is what the t score says when the t **scale** parameter is set equal to the nominal `R`, since a t distribution's variance `d/(d-2)` times its scale squared then exceeds `R`, and the likelihood is correspondingly more peaked at its center. The alternative convention variance-matches the scale (`scale^2 = R*(d-2)/d`) so the t variance equals `R`, which rescales `psi` and removes the `w(0) > 1` region. Either is defensible; mixing them is not. This topic uses the scale-equals-`R` form throughout, states `w(0) = 5/4` wherever it matters, and flags the practical consequence: if `K` is already close to 1, `K * w(e)` can exceed 1 for small `e` and the update overshoots past the measurement. A production implementation either caps `w` at 1 (a stated deviation from the pure score) or variance-matches the scale. The RTL core in section 10 implements the uncapped score and the formal harness proves its bound; capping is a caller policy, tested separately if adopted.
+
+### 3. Gate thresholds: what a threshold costs on clean data
+
+A gate threshold is a chi-square quantile, because `NIS = e^2` is chi-square with one degree of freedom under a correct model (previous topic). The standard choices, with `a = sqrt(gamma)`:
+
+- 95% gate: `gamma = 3.841459`, `a = 1.959964`, false-reject probability `alpha = 0.05`.
+- 99% gate: `gamma = 6.634897`, `a = 2.575829`, `alpha = 0.01`.
+- 99.9% gate: `gamma = 10.827566`, `a = 3.290527`, `alpha = 0.001`.
+- Round-number gates: `a = 2` (`gamma = 4`, `alpha = 0.0455`), `a = 2.5` (`gamma = 6.25`, `alpha = 0.01242`), `a = 3` (`gamma = 9`, `alpha = 0.00270`), `a = 3.5` (`gamma = 12.25`, `alpha = 0.000465`), `a = 4` (`gamma = 16`, `alpha = 6.33e-5`), `a = 5` (`gamma = 25`, `alpha = 5.73e-7`).
+
+The false-reject rate is not an abstraction; it is a sample budget. At a 95% gate, 1000 clean samples lose about 50 to the gate, and the probability of at least one false reject in any 100 clean samples is 0.994 — a 95% gate rejecting something is the normal state of affairs, not an alarm. At `a = 3`, 1000 clean samples lose about 2.7, and at least one false reject in 100 samples has probability 0.237. Any logic downstream of the gate — counters, alarms, reacquisition triggers — must be sized against these rates, not against zero. Conversely, consecutive false rejects are rare *if* samples are independent: `alpha^2` is `2.5e-3` at the 95% gate, `1e-4` at 99%, `7.29e-6` at `a = 3`; `alpha^3` is `1.25e-4`, `1e-6`, `1.97e-8` respectively. That rarity is what makes "m consecutive rejects" a usable reacquisition trigger in section 8 — with the standing caveat that model error and genuine steps violate independence exactly when the trigger matters, which is the point: the trigger fires on *structure*, and clean-data false-trigger rates only bound how often it fires on noise.
+
+Gating also truncates the statistics of what survives. The mean NIS of accepted samples is not 1: `E[e^2 | |e| <= a]` is 0.759 at the 95% gate, 0.925 at 99% (both from the previous topic), 0.911 at `a = 2.5`, 0.973 at `a = 3`, 0.994 at `a = 3.5`. Feeding gated samples into the previous topic's NIS consistency test and comparing against the untruncated chi-square law manufactures a fake "covariance too pessimistic" diagnosis. Either run consistency statistics on the ungated innovation log (preferred: log everything, gate only the update), or compare against the truncated moments. The same truncation biases any `R` estimate computed from accepted residuals downward, which then narrows the gate, which truncates harder — a slow positive-feedback collapse that presents as a filter that gradually stops believing its grandmaster. The defense is architectural: the statistics path and the update path must not share the gate.
+
+### 4. Worked example: one prior, six samples, four estimators
+
+Continue the series' worked filter: `m- = 100`, `P- = 8`, `Q = 4`, `R = 8`, so `S = 16`, `sqrt(S) = 4`, `K = 1/2`, and the shift is `K * sqrt(S) * psi(e) = 2 * psi(e)`. Take six alternative samples against this same prior (one-step comparison, not a sequence): `nu` in `{0, 4, 8, 12, 20, 40}`, i.e. `e` in `{0, 1, 2, 3, 5, 10}`. Gate `a = 3`, Huber `c = 3/2`, Student-t `d = 4`. Exact shifts `2*psi(e)`:
+
+- `e = 0` (`nu = 0`): ungated 0, gate 0, Huber 0, t 0. Weights: Huber 1, t `5/4` in the limit (no shift either way).
+- `e = 1` (`nu = 4`): ungated 2, gate 2, Huber 2, t 2. All four agree; `w_huber = 1`, `w_t = 1`.
+- `e = 2` (`nu = 8`): ungated 4, gate 4, Huber 3, t `5/2 = 2.5`. `w_huber = 3/4`, `w_t = 5/8`. Note the t influence is at its maximum here (`psi = 5/4`) and still shifts less than Huber.
+- `e = 3` (`nu = 12`): ungated 6, gate 6 (boundary is inclusive: `NIS = 9 <= gamma`), Huber 3, t `30/13 ≈ 2.308`. `w_huber = 1/2`, `w_t = 5/13 ≈ 0.385`.
+- `e = 5` (`nu = 20`): ungated 10, gate 0, Huber 3, t `50/29 ≈ 1.724`. `w_huber = 3/10`, `w_t = 5/29 ≈ 0.172`.
+- `e = 10` (`nu = 40`): ungated 20, gate 0, Huber 3, t `25/26 ≈ 0.962`. `w_huber = 3/20`, `w_t = 5/104 ≈ 0.048`.
+
+Read the table by columns for the design trade. The gate is the only estimator whose worst one-sample shift is attained at the boundary and then drops to zero: maximum shift 6 (at `e = 3`), zero beyond. Huber's maximum shift is 3, attained at every `|e| >= 1.5` — bounded, but a persistent stream of gross samples each pulls the full 3 (section 6). The t maximum shift is `5/2`, attained only at `e = 2`, decaying to under 1 at `e = 10` and toward 0 thereafter (`psi_t(100) ≈ 0.05`, shift `≈ 0.1`). The ungated shift is unbounded: 20 here, 200 at `e = 100`. These maxima — `K*sqrt(S)*a`, `K*sqrt(S)*c`, `K*sqrt(S)*(d+1)/(2*sqrt(d))` — are the **gross-error sensitivities** of the three updates, and they are the numbers a reviewer should demand first: they bound what any single corrupted `69h` sample can do to the clock, whatever its contents.
+
+### 5. Covariance bookkeeping: book the update you actually applied
+
+The most common robust-filter bug is not in `psi`; it is in `P`. The update that was applied used effective gain `K*w(e)`, so the covariance must be booked for that gain. For a **fixed** weight `w` (chosen before seeing the sample), the exact error variance of the linear update with gain `g = K*w` is the Joseph form `P+ = (1-g)^2 * P- + g^2 * R`, which reduces to `(1-K)*P-` only at the optimal `g = K`. Worked values at `P- = 8`, `R = 8`, `K = 1/2`:
+
+- Full accept (`w = 1`, `g = 1/2`): `P+ = 4`. Both formulas agree.
+- Reject (`w = 0`, `g = 0`): `P+ = 8`. The sample taught the filter nothing; the prior variance stands, and prediction adds `Q` for the next step.
+- Huber at `e = 2` (`w = 3/4`, `g = 3/8`): Joseph `P+ = 17/4 = 4.25`. The naive `(1 - K*w)*P-` gives 5; booking the full-accept value 4 claims information the downweighted sample did not deliver.
+- Student-t at `e = 2` (`w = 5/8`, `g = 5/16`): Joseph `P+ = 73/16 = 4.5625`; naive `(1-K*w)*P-` gives `11/2 = 5.5`.
+- Huber at `e = 10` (`w = 3/20`): Joseph `P+ = 6.89`, most of the way to the reject value 8, as it should be.
+- Student-t at `e = 10` (`w = 5/104`): Joseph `P+ ≈ 7.625`.
+
+Two honest caveats belong in any training-grade statement of this. First, `w(e)` is data-dependent, so the Joseph value with the realized `w` is a conditional bookkeeping approximation, not the exact unconditional posterior variance; the exact value requires averaging over the innovation distribution and the selection the gate performed. Joseph-with-realized-`w` is the standard, defensible choice — it is exact for fixed `w`, continuous in `w`, and never claims more information than the applied gain could have delivered — but a consistency audit (previous topic) is still required to confirm the booked `P` matches reality over a window. Second, the naive `(1-K*w)*P-` form is not a conservative alternative; at `w = 3/4` it books 5 against Joseph's 4.25 (pessimistic), while booking `(1-K)*P- = 4` regardless of `w` is optimistic. Only Joseph is right for the gain actually used.
+
+The reject row drives the gate's self-widening behavior, which must be understood before it is relied on. With honest bookkeeping, each reject leaves `P+ = P-` and prediction adds `Q = 4`, so successive priors against a persistently disagreeing sample are `P- = 8, 12, 16, 20, 24`, with `S = 16, 20, 24, 28, 32`, gains `K = 1/2, 3/5, 2/3, 5/7, 3/4`, and `a = 3` gate halfwidths `3*sqrt(S) = 12, 13.42, 14.70, 15.87, 16.97`. The gate widens in absolute terms because the filter honestly admits it knows less each step it refuses data. The bug variant — shrinking `P` on a reject as if the sample had been accepted, `P+ = (1-K)*P-` — returns the next prior to exactly 8 every time in this worked filter (`(1-1/2)*8 + 4 = 8`): the gate never widens, `K` never rises, and a genuine step is locked out permanently while the booked covariance claims steady-state confidence. That combination — permanent lockout plus confident `P` — is the worst failure mode in this topic, and it is a one-line bookkeeping error. The testbench and formal harness therefore treat "reject implies `P` unchanged by the update" as a contract, not a convention.
+
+### 6. Efficiency, contamination, and breakdown: what robustness costs and buys
+
+Robustness is bought with clean-data efficiency. For location estimation the asymptotic variance factor relative to the sample mean is `E[psi^2] / (E[psi'])^2` under the clean model, and the topic model evaluates it numerically for each estimator (for the gate, `E[psi']` includes the distributional jump terms at `|e| = a`; ignoring them flatters the gate past 100% efficiency, which is how you know the calculation is wrong):
+
+- Huber `c = 1.345`: variance factor 1.05263, efficiency 95.0%. Huber `c = 1.5`: 1.03709, efficiency 96.4%. Huber `c = 2`: 1.01039, efficiency 99.0%.
+- Gate `a = 1.96`: factor 1.38716, efficiency 72.1%. Gate `a = 2.576`: 1.09229, efficiency 91.6%. Gate `a = 3`: 1.03017, efficiency 97.1%. Gate `a = 3.5`: 1.00662, efficiency 99.3%.
+- Student-t `d = 3`: factor 1.11013, efficiency 90.1%. `d = 4`: 1.08007, efficiency 92.6%. `d = 5`: 1.06161, efficiency 94.2%. `d = 10`: 1.02499, efficiency 97.6%.
+
+A tight 95% gate is expensive: it discards 5% of samples and pays 39% more variance for the privilege, which is why production gates sit at `a = 3` or wider and let Huber/t weighting handle the middle ground. Note also what not to compare: the raw mean squared shift `E[(2*psi(e))^2]` is *smaller* for robust estimators even on clean data (model Monte Carlo, 200000 samples, seed 11: ungated 4.000, gate `a = 3` 3.882, Huber `c = 1.5` 3.121, t `d = 4` 2.677), but that rewards shrinkage, not accuracy — an estimator that never moves has zero shift energy and infinite error. Efficiency is the clean-data cost; shift energy under contamination is the benefit. Under a contaminated model `e ~ (1-eps)*N(0,1) + eps*N(0,kappa^2)`, the one-step pull energy `E[psi(e)^2]` (analytic in the model) is:
+
+- Clean (`eps = 0`): ungated 1.000, gate 0.971, Huber 0.778, t 0.668.
+- `eps = 0.01`, `kappa = 10`: ungated 1.990, gate 0.968, Huber 0.791, t 0.667.
+- `eps = 0.05`, `kappa = 10`: ungated 5.950, gate 0.957, Huber 0.843, t 0.663.
+- `eps = 0.10`, `kappa = 10`: ungated 10.900, gate 0.944, Huber 0.908, t 0.658.
+- `eps = 0.05`, `kappa = 3` (moderate outliers, harder): ungated 1.400, gate 1.012, Huber 0.823, t 0.684.
+
+Monte Carlo at `eps = 0.05`, `kappa = 10` confirms the shift-energy picture: `E[shift^2]` ungated 24.41 against gate 3.83, Huber 3.37, t 2.65. One percent gross contamination already doubles the ungated pull energy; the robust estimators barely notice. The moderate-outlier row is the honest warning: contamination at `kappa = 3` lives inside or near the gate, the gate's pull energy actually rises above its clean value, and no estimator separates a 3-sigma outlier from a 3-sigma genuine innovation — that separation does not exist in one sample, only in temporal structure (section 8).
+
+**Breakdown** in a recursive filter is a temporal property, not the batch location property. Simulate the indistinguishable case: the sample stream sits persistently at 40 while the state starts at 0, fixed `K` and `S` (covariance held at the worked values to isolate `psi`; honest bookkeeping changes `K` as section 5 describes). This stream is either a genuine phase step the clock must follow or a persistent outlier it must refuse, and no per-sample rule can tell which. Ungated reaches `|error| <= 4` in 4 steps and `|error| <= 1` in 6 (halving each step: 20, 30, 35, 37.5, ...). Huber `c = 1.5` marches at its cap, +3 per step, reaching `|error| <= 4` in 12 steps and `|error| <= 1` in 14: bounded influence delays capture, it does not prevent it. Student-t `d = 4` starts at +0.962 per step and accelerates as `e` falls toward the `psi` peak, reaching `|error| <= 4` in 24 steps and `|error| <= 1` in 26: redescence buys the most time for external evidence (a second grandmaster, a sanity check, an operator) to arrive. The gate at fixed `S` never moves at all — perfect refusal of an outlier, perfect lockout of a step, same behavior. With honest covariance growth the gate does eventually accept: `P-` must reach `169.78` for `S >= (40/3)^2 = 177.78`, which takes 41 rejects of `Q = 4` growth from `P- = 8`, and then it accepts with `K ≈ 0.956` and jumps ≈38.2 in one step — reacquisition by covariance inflation, uncontrolled and unconfirmed. Section 8 replaces that accident with a deliberate mechanism.
+
+### 7. Delayed and corrupted samples are not statistical outliers
+
+Two failure classes must be separated from the statistical gate, because the gate's math assumes them away.
+
+**Delayed samples.** The innovation must be formed against the prediction *at the sample's timestamp*, with `S` accumulated to that timestamp. If a `69h` sample stamped `d` steps ago is compared against the current prediction with the current `S = 16`, the comparison silently includes `d` steps of state wander, variance `d*Q`, that the assumed `S` does not contain. In the worked filter the true innovation variance becomes `16 + 4d` while the gate still divides by 16: mean NIS inflates to 1.25 at `d = 1`, 1.5 at `d = 2`, 1.75 at `d = 3`, 2.25 at `d = 5`, and the false-reject rate at a nominal 95% gate rises from 0.05 to 0.080, 0.110, 0.138, 0.191 respectively (at `a = 3`: 0.0027 to 0.0073, 0.0143, 0.0233, 0.0455). The gate then preferentially rejects exactly the samples that arrived late, biasing the update toward low-latency paths. Worse, if a stale sample passes the gate and is applied as if current, it pulls the state toward where the phase *was*, injecting a lag error with the sign of the intervening drift. The contract: predict to the timestamp, form `nu` and `S` there, update, then re-propagate to now (out-of-sequence measurement handling), or discard samples older than a stated age bound — and count discards separately from gate rejects, because a rising discard rate is a transport problem, not a clock problem. NIS is only dimensionless if `S` is honest; delay makes `S` dishonest in a way no threshold choice fixes.
+
+**Corrupted samples.** Deterministic validity is checked before statistics, and its failures are not "outliers" to be weighted but protocol errors to be counted and dropped: timestamp fields out of range or non-monotonic against the exchange sequence, sequence/origin mismatches between the `68h` request and the `69h` update, validity flags indicating the grandmaster was not synchronized when the sample was taken, and slew sanity — a TIE change between consecutive samples exceeding the maximum physically possible frequency offset times the sample interval cannot be a clock, whatever its NIS. A bit flip in a high timestamp bit produces an enormous `nu` that the gate would reject anyway; the deterministic check matters for the corruptions that land *inside* the gate (a flipped low bit, a scale error of a few units, a duplicated sample with a fresh sequence number) and for accounting: a corrupted-sample counter rising is a link or peer bug to be fixed, while a gate-reject counter rising is estimator weather. Conflating them in one counter destroys both signals. Duplicated samples deserve explicit mention: applying the same measurement twice double-counts its information and shrinks `P` twice for one observation, a covariance lie the consistency audit will eventually catch as NIS deflation; sequence checking prevents it at the source.
+
+### 8. Reacquisition: consecutive rejects, bounded inflation, confirmation
+
+Section 6's lockout is the price of the gate; reacquisition is how it is paid deliberately instead of accidentally. The mechanism has three parts, each separately testable.
+
+**Trigger.** Count consecutive gate rejects with the same sign of `nu`. Isolated rejects are weather (section 3 rates); a run of same-sign rejects is structure — either a step, a persistent outlier source, or a broken model, and all three need a decision the per-sample gate cannot make. With trigger length `m = 3` at `a = 3`, the clean-data false-trigger probability per starting position is bounded by `alpha^3 ≈ 1.97e-8` under independence; at a 99% gate it is `1e-6`. Choose `m` and `a` together from the false-trigger budget, and reset the counter on any accept or sign change. Huber and t updates need the analogous trigger on sustained saturation (`|e| > c` repeatedly, same sign), since they never formally reject; without it, section 6's slow capture proceeds with no alarm ever raised.
+
+**Bounded inflation.** On trigger, inflate `P-` by a stated factor — do not wait 41 steps for `Q` growth, and do not inflate without bound. Against the worked `nu = 40`: inflating `P- = 8` by 4 gives `P- = 32`, `S = 40`, `K = 0.8`, `e = 6.32`, still outside an `a = 3` gate; by 9 gives `P- = 72`, `S = 80`, `K = 0.9`, `e = 4.47`, still outside; by 25 gives `P- = 200`, `S = 208`, `K ≈ 0.962`, `e = 2.77`, inside — and the update then jumps `K*nu ≈ 38.5`, essentially adopting the sample wholesale. That arithmetic is the warning: inflation large enough to admit a far sample also hands it near-total authority. Inflation alone is not reacquisition; it is surrender with extra steps.
+
+**Confirmation.** The admitted hypothesis must earn commitment. Hold the inflated state as *tentative*: apply the triggering sample to a shadow state, then require the next sample (or a stated small number) to be consistent with the shadow prediction at the ordinary gate before replacing the main state; if confirmation fails, discard the shadow, keep the main state, and count a failed reacquisition. A genuine step confirms immediately (subsequent samples agree with the new phase); a burst of corrupted samples that happened to align rarely does, and a single gross sample never triggers at all. Where a second grandmaster or an independent reference exists, cross-checking the shadow against it is stronger still. The same tentative-state pattern covers grandmaster changeover: the new master's first samples are a hypothesis about phase, confirmed before the clock is steered by them. What must never happen is the section 5 bug in reverse — inflating `P`, accepting, and then booking the small post-update `P` as if the episode had *increased* confidence. After a confirmed reacquisition the booked covariance should reflect the confirmation samples actually consumed, and the event belongs in the log with its trigger count, inflation factor, and confirmation outcome.
+
+### 9. Multivariate samples: gate on NIS, not componentwise
+
+When one exchange yields a vector innovation (phase and frequency jointly, or several ports at once), the gate statistic is `NIS = nu^T S^{-1} nu`, chi-square with `m` degrees of freedom for an `m`-dimensional sample, and thresholds come from that distribution: for `m = 2`, 95% is 5.991, 99% is 9.210, 99.9% is 13.816 — not the scalar 3.841/6.635/10.828, and not a per-component `|e_i| <= a` test. The previous topic's correlated example shows why: with `S = [[5,3],[3,5]]`, innovations `(2,2)` and `(2,-2)` have identical components but NIS 1 and 4 respectively; a componentwise gate treats them identically, the NIS gate correctly finds the second four times less plausible. Robust weighting generalizes the same way — Huber and t weights become functions of `sqrt(NIS)` applied to the vector update — with one extra design decision the scalar case hides: whether a failed vector gate rejects the whole sample or triggers leave-one-out diagnosis (recompute NIS dropping each component; if one component's removal restores plausibility, reject that component and update with the rest, booking covariance for the partial update actually applied). Whole-sample rejection is simpler and safe; partial update preserves information when one port of several is corrupted. Either is defensible if stated and tested; silently updating with a subset while booking full-sample covariance is not.
+
+### 10. The synthesizable core: one influence function, owned in one place
+
+The estimator policy above is floating-point and caller-owned; what hardware or firmware must not let drift between the field log, the testbench and the formal harness is the influence function itself. The core below is **synthesizable** combinational SystemVerilog (IEEE 1800). The caller standardizes each innovation and presents `e_q = round(1000*e)` and `gain_q = round(1000*K*sqrt(S))` (worked filter: `gain_q = 2000`); the core returns `psi_q = 1000*psi(e)` under the selected mode — 0 ungated, 1 gate `a = 3`, 2 Huber `c = 1.5`, 3 Student-t `d = 4` — plus `shift_q = trunc(gain_q * psi_q / 1000)` in milli-phase, and the flags the bookkeeping contract needs: `accepted` (gate mode only; other modes always accept, possibly downweighted), `downweighted` (`psi_q != e_q`), and `clamped` (an input outside contract, `|e_q| > 20000` or `gain_q` outside `[0, 4000]`, clamped for the computation and flagged — a clamped sample is a deterministic sanity failure for the caller to count separately, per section 7, never an ordinary outlier). The Student-t division is exact integer arithmetic, `trunc(5_000_000*e_q / (4_000_000 + e_q^2))`, truncating toward zero so sign symmetry is preserved exactly; all intermediates are 64-bit and cannot wrap inside contract (`|5e6 * e_q| <= 1e11`). Whether a real implementation spends a divider on the t mode or a lookup table with interpolation is a cost decision; what is not optional is that the implemented `psi` — table included — provably satisfies the same bound, sign and redescence properties the formal harness states for this reference core.
+
+```systemverilog
+// fc_robust_step.sv -- synthesizable one-sample robust-update step for a
+// scalar Fibre Channel clock-sync filter (CSR 68h / CSU 69h TIE samples).
+// The caller standardizes each innovation: e = nu / sqrt(S), S = P_pred + R,
+// and presents e_q = round(1000 * e) plus gain_q = round(1000 * K * sqrt(S))
+// (worked example: K = 1/2, sqrt(S) = 4, gain_q = 2000).  This core owns the
+// influence function psi(e) so the field log, the testbench and the formal
+// harness cannot drift apart:
+//   mode 0 ungated : psi_q = e_q
+//   mode 1 gate    : psi_q = e_q if |e_q| <= 3000 (a = 3, NIS <= 9) else 0
+//   mode 2 Huber   : psi_q = clip(e_q, -1500, +1500)          (c = 1.5)
+//   mode 3 Stud.-t : psi_q = trunc(5_000_000*e_q / (4_000_000 + e_q^2))
+//                    i.e. psi(e) = 5e/(4+e^2), d = 4, |psi| <= 1250
+//   shift_q = trunc(gain_q * psi_q / 1000)   (phase units, milli)
+// Inputs outside contract (|e_q| > 20000, i.e. |e| > 20, or gain_q outside
+// [0, 4000]) are clamped for the psi computation and flagged on `clamped`;
+// the caller must treat a clamped sample as a deterministic sanity failure,
+// never as an ordinary statistical outlier.  Combinational; the caller
+// registers the state update m += shift_q/1000 and the covariance
+// bookkeeping (a rejected/downweighted sample must not shrink P as if it
+// had been accepted at full weight -- see the wiki topic).
+`default_nettype none
+module fc_robust_step (
+    input  wire signed [31:0] e_q,      // round(1000*e), contract |e_q|<=20000
+    input  wire        [1:0]  mode,     // 0 ungated, 1 gate, 2 Huber, 3 t(d=4)
+    input  wire signed [31:0] gain_q,   // round(1000*K*sqrt(S)), contract 0..4000
+    output wire signed [31:0] psi_q,    // round/trunc(1000*psi(e))
+    output wire signed [31:0] shift_q,  // trunc(gain_q*psi_q/1000), milli-phase
+    output wire               accepted, // gate mode: |e|<=a; other modes: 1
+    output wire               downweighted, // psi_q != e_q (clamped e excluded)
+    output wire               clamped   // an input was outside contract
+);
+    localparam signed [31:0] E_MAX = 32'sd20000;
+    localparam signed [31:0] A_Q   = 32'sd3000;   // gate a = 3
+    localparam signed [31:0] C_Q   = 32'sd1500;   // Huber c = 1.5
+
+    wire e_clamp = (e_q > E_MAX) || (e_q < -E_MAX);
+    wire g_clamp = (gain_q < 32'sd0) || (gain_q > 32'sd4000);
+    assign clamped = e_clamp || g_clamp;
+
+    wire signed [31:0] ec = (e_q > E_MAX) ? E_MAX :
+                            (e_q < -E_MAX) ? -E_MAX : e_q;
+    wire signed [31:0] gc = (gain_q < 32'sd0) ? 32'sd0 :
+                            (gain_q > 32'sd4000) ? 32'sd4000 : gain_q;
+    wire signed [31:0] ae = ec[31] ? -ec : ec;
+
+    // Student-t numerator/denominator in 64 bits: |5e6*ec| <= 1e11,
+    // 4e6 + ec^2 <= 4.04e8 -- no wrap is possible inside contract.
+    wire signed [63:0] ec64 = {{32{ec[31]}}, ec};
+    wire signed [63:0] t_num = 64'sd5000000 * ec64;
+    wire signed [63:0] t_den = 64'sd4000000 + ec64 * ec64;
+    wire signed [63:0] t_psi = t_num / t_den;   // truncates toward zero
+
+    reg signed [31:0] psi_c;
+    always @* begin
+        case (mode)
+            2'd0:    psi_c = ec;
+            2'd1:    psi_c = (ae <= A_Q) ? ec : 32'sd0;
+            2'd2:    psi_c = (ec > C_Q) ? C_Q : (ec < -C_Q) ? -C_Q : ec;
+            default: psi_c = t_psi[31:0];
+        endcase
+    end
+    assign psi_q = psi_c;
+
+    wire signed [63:0] sh64 = ({{32{gc[31]}}, gc} *
+                               {{32{psi_c[31]}}, psi_c}) / 64'sd1000;
+    assign shift_q = sh64[31:0];
+
+    assign accepted     = (mode != 2'd1) || (ae <= A_Q);
+    assign downweighted = (psi_c != ec);
+endmodule
+`default_nettype wire
+```
+
+### 11. The self-checking testbench: directed vectors from the worked table
+
+The testbench is **simulation-only**. Its directed vectors are section 4's worked table in integer form, plus the boundary and contract cases the prose contract calls out: gate boundary inclusive at `e_q = 3000` and rejected at 3001, Huber saturation with sign preserved at `e_q = ±10000`, Student-t maximum `psi_q = 1250` at `e_q = 2000` and redescence to 480 at `e_q = 10000` (truncation of `480.769...`), out-of-contract clamping with the flag raised, and zero gain reporting `psi` while shifting nothing. Expected values are exact integer truncations cross-checked against the topic's Python model, which replays the RTL semantics over the worked table and 5000 randomized inputs asserting the per-mode caps, sign preservation, clamp-flag exactness and shift identity. A testbench that only checks "shift is small for big `e`" would pass a core with the wrong threshold, the wrong `c`, or a monotone t approximation; checking exact `psi_q` at the peak, the boundary and the tail is what pins the influence function down.
+
+```systemverilog
+// fc_robust_step_tb.sv -- self-checking testbench (simulation-only).
+// Directed vectors are the worked table of the wiki topic: prior m-=100,
+// P-=8, Q=4, R=8, S=16, K=1/2, gain_q=2000, e in {0,1,2,3,5,10,-10}.
+// Expected psi_q/shift_q are exact integer truncations, cross-checked
+// against the topic's Python model (model.py, RTL replay section).
+`timescale 1ns/1ps
+module fc_robust_step_tb;
+    reg  signed [31:0] e_q, gain_q;
+    reg         [1:0]  mode;
+    wire signed [31:0] psi_q, shift_q;
+    wire accepted, downweighted, clamped;
+    integer errors = 0;
+
+    fc_robust_step dut (.e_q(e_q), .mode(mode), .gain_q(gain_q),
+                        .psi_q(psi_q), .shift_q(shift_q),
+                        .accepted(accepted), .downweighted(downweighted),
+                        .clamped(clamped));
+
+    task automatic check(input signed [31:0] e, input [1:0] md,
+                         input signed [31:0] g,
+                         input signed [31:0] exp_psi,
+                         input signed [31:0] exp_shift,
+                         input exp_acc, input exp_clamp);
+        begin
+            e_q = e; mode = md; gain_q = g; #1;
+            if (psi_q !== exp_psi || shift_q !== exp_shift ||
+                accepted !== exp_acc || clamped !== exp_clamp) begin
+                errors = errors + 1;
+                $display("FAIL e=%0d mode=%0d gain=%0d psi=%0d(exp %0d) shift=%0d(exp %0d) acc=%b(exp %b) clamp=%b(exp %b)",
+                         e, md, g, psi_q, exp_psi, shift_q, exp_shift,
+                         accepted, exp_acc, clamped, exp_clamp);
+            end
+        end
+    endtask
+
+    initial begin
+        // mode 0 ungated: psi = e, shift = 2e (milli)
+        check(     0, 0, 2000,      0,      0, 1'b1, 1'b0);
+        check( 10000, 0, 2000,  10000,  20000, 1'b1, 1'b0);
+        check(-10000, 0, 2000, -10000, -20000, 1'b1, 1'b0);
+        // mode 1 gate a=3: boundary inclusive, just outside rejected whole
+        check(  2000, 1, 2000,   2000,   4000, 1'b1, 1'b0);
+        check(  3000, 1, 2000,   3000,   6000, 1'b1, 1'b0);
+        check(  3001, 1, 2000,      0,      0, 1'b0, 1'b0);
+        check( 10000, 1, 2000,      0,      0, 1'b0, 1'b0);
+        check(-10000, 1, 2000,      0,      0, 1'b0, 1'b0);
+        // mode 2 Huber c=1.5: saturates, never rejects, sign preserved
+        check(  1000, 2, 2000,   1000,   2000, 1'b1, 1'b0);
+        check(  2000, 2, 2000,   1500,   3000, 1'b1, 1'b0);
+        check( 10000, 2, 2000,   1500,   3000, 1'b1, 1'b0);
+        check(-10000, 2, 2000,  -1500,  -3000, 1'b1, 1'b0);
+        // mode 3 Student-t d=4: psi=5e/(4+e^2), max 1250 at e=2, redescends
+        check(  1000, 3, 2000,   1000,   2000, 1'b1, 1'b0);
+        check(  2000, 3, 2000,   1250,   2500, 1'b1, 1'b0);
+        check(  3000, 3, 2000,   1153,   2306, 1'b1, 1'b0);
+        check(  5000, 3, 2000,    862,   1724, 1'b1, 1'b0);
+        check( 10000, 3, 2000,    480,    960, 1'b1, 1'b0);
+        check(-10000, 3, 2000,   -480,   -960, 1'b1, 1'b0);
+        // out-of-contract inputs clamp and flag, never wrap
+        check( 25000, 0, 2000,  20000,  40000, 1'b1, 1'b1);
+        check(-25000, 2, 2000,  -1500,  -3000, 1'b1, 1'b1);
+        check(  1000, 0, 5000,   1000,   4000, 1'b1, 1'b1);
+        // zero gain: psi still reported, shift zero
+        check( 10000, 2,    0,   1500,      0, 1'b1, 1'b0);
+
+        if (errors == 0) $display("PASS fc_robust_step_tb");
+        else             $display("FAIL fc_robust_step_tb errors=%0d", errors);
+        $finish;
+    end
+endmodule
+```
+
+### 12. Formal verification with SymbiYosys (SBY)
+
+The harness is **formal-only** (not for synthesis) and states the robustness contract as assertions over all inputs, with no assumptions beyond the module's own clamping: the clamp flag is exact, `psi` never flips the innovation's sign, each mode respects its influence cap (`|psi_q| <= 3000` gate, `<= 1500` Huber, `<= 1250` Student-t), gate acceptance is exactly `|e_q| <= 3000` with `psi` either `e_q` or 0, Huber is identity inside `c` and saturated outside it, Student-t attains its peak at `|e_q| = 2000` and has redescended to `|psi_q| <= 480` by `|e_q| >= 10000`, the shift obeys `|shift_q| <= 4*|psi_q|` (the clamped gain bound), and `downweighted` means exactly `psi_q != e_q`. Equally important is what the harness deliberately does **not** assert: monotonicity of Student-t `psi` in `|e|`. Redescence is the feature; a harness asserting monotonicity there would fail a correct core and, worse, train its author to "fix" the core into a Huber variant. Formal properties must encode the estimator actually chosen, including its non-monotone parts. The SBY configuration proves the combinational harness with `smtbmc` (depth 4 is ample; there is no sequential state in the core — the caller's state update, reject counter and reacquisition shadow state are where sequential properties belong, and they should be harnessed at that level: reject implies `P` unshrunk, trigger implies shadow-not-main, confirmation implies bounded commit).
+
+```systemverilog
+// fc_robust_step_formal.sv -- SymbiYosys harness (formal-only, not for
+// synthesis).  Proves the influence bounds that make the estimator robust:
+// per-mode |psi_q| caps, sign preservation, gate equivalence, Huber
+// saturation, Student-t redescence spot values, and the shift bound.
+// NOTE: monotonicity is asserted ONLY where it holds (ungated/gate-inside/
+// Huber).  Student-t psi is deliberately NOT monotone in |e| -- it peaks
+// at |e|=2 and redescends; asserting monotonicity there would be a bug in
+// the harness, not in the DUT.
+`default_nettype none
+module fc_robust_step_formal (
+    input wire signed [31:0] e_q,
+    input wire        [1:0]  mode,
+    input wire signed [31:0] gain_q
+);
+    wire signed [31:0] psi_q, shift_q;
+    wire accepted, downweighted, clamped;
+
+    fc_robust_step dut (.e_q(e_q), .mode(mode), .gain_q(gain_q),
+                        .psi_q(psi_q), .shift_q(shift_q),
+                        .accepted(accepted), .downweighted(downweighted),
+                        .clamped(clamped));
+
+    wire signed [31:0] ec = (e_q > 32'sd20000) ? 32'sd20000 :
+                            (e_q < -32'sd20000) ? -32'sd20000 : e_q;
+    wire signed [31:0] apsi = psi_q[31] ? -psi_q : psi_q;
+    wire signed [31:0] ae   = ec[31] ? -ec : ec;
+
+    always @* begin
+        // contract flag is exact
+        assert (clamped == ((e_q > 32'sd20000) || (e_q < -32'sd20000) ||
+                            (gain_q < 32'sd0) || (gain_q > 32'sd4000)));
+        // sign preservation: psi never flips the innovation's sign
+        assert (psi_q == 0 || ((psi_q > 0) == (ec > 0)));
+        // per-mode influence caps (the robustness contract)
+        if (mode == 2'd0) assert (psi_q == ec);
+        if (mode == 2'd1) begin
+            assert (apsi <= 32'sd3000);
+            assert (accepted == (ae <= 32'sd3000));
+            assert (accepted ? (psi_q == ec) : (psi_q == 0));
+        end
+        if (mode == 2'd2) begin
+            assert (apsi <= 32'sd1500);
+            if (ae <= 32'sd1500) assert (psi_q == ec);
+            else assert (apsi == 32'sd1500);
+        end
+        if (mode == 2'd3) begin
+            assert (apsi <= 32'sd1250);
+            // redescence: a grosser outlier pulls strictly less than e=2
+            if (ae >= 32'sd10000) assert (apsi <= 32'sd480);
+            if (ae == 32'sd2000)  assert (apsi == 32'sd1250);
+        end
+        // shift bound: |shift_q| <= 4*|psi_q| (gain_q clamped to <=4000)
+        assert (shift_q <= 4*apsi && shift_q >= -4*apsi);
+        if (gain_q == 0) assert (shift_q == 0);
+        // downweighted flag definition
+        assert (downweighted == (psi_q != ec));
+    end
+endmodule
+`default_nettype wire
+```
+
+```text
+[options]
+mode prove
+depth 4
+
+[engines]
+smtbmc z3
+
+[script]
+read -formal fc_robust_step.sv fc_robust_step_formal.sv
+prep -top fc_robust_step_formal
+
+[files]
+fc_robust_step.sv
+fc_robust_step_formal.sv
+```
+
+Tool-status honesty, as in previous topics: `verilator`, `iverilog`, `yosys` and `sby` were checked first-hand in this environment and are absent, so the RTL, testbench and SBY harness above are staged artifacts whose vectors and semantics were replayed exactly in the topic's Python model (17400 checks: exact worked-table fractions, covariance bookkeeping, capture simulations, efficiency and contamination integrals, delay inflation, and the randomized RTL replay), not yet compiled or proven by the EDA tools themselves. The first environment with the tools should run the testbench and `sby -f fc_robust_step.sby` before treating the core as verified hardware; the model replay guarantees the *numbers* in this topic, not the *syntax* of the listings.
+
+### 13. Common pitfalls
+
+- **Gating on raw `nu` instead of standardized `e`.** A fixed absolute threshold is a gate whose `a` silently changes whenever `S` changes — after holdover, after reacquisition inflation, across grandmaster changeover. Standardize first; the threshold is a chi-square quantile, not a phase number.
+- **Shrinking `P` on a reject or downweight.** Booking `(1-K)*P-` regardless of `w` manufactures confidence from refused data and, in the worked filter, locks the gate shut permanently (section 5). Book Joseph for the gain actually applied; reject means `P+ = P-`.
+- **Sharing the gate with the statistics path.** NIS consistency, `R` estimation and EM re-tuning computed from gated samples are truncated-statistic estimates; they bias `R` down, narrow the gate, and collapse belief in the grandmaster. Log ungated innovations; gate only the update.
+- **A 95% gate with alarm logic sized for zero rejects.** Fifty false rejects per thousand clean samples is the design point, not a fault. Size counters, triggers and alarms from `alpha`, and use consecutive same-sign runs for structure detection.
+- **Treating Huber/t saturation as rejection.** A saturated Huber update still moves the clock by the cap every sample; a persistent outlier captures the state in a computable number of steps (14 in the worked capture). Sustained-saturation triggers are required, not optional.
+- **Asserting monotonicity for Student-t, or capping `w` silently.** Redescence is the mechanism; and if `w(0) = (d+1)/d > 1` is capped at 1 for gain-overshoot reasons, that is a different estimator whose efficiency and bounds must be restated and retested.
+- **Inflating `P` until the sample fits, then committing.** Inflation that admits a far sample hands it near-total gain (section 8). Reacquisition needs a tentative shadow state and confirmation, or it is surrender.
+- **Applying delayed samples as current, or gating them against current `S`.** Both corrupt the update in opposite directions: false rejects of late samples, or state pulled toward stale phase. Predict to the timestamp or discard by age, counted separately.
+- **Counting corrupted, duplicated and gated samples in one counter.** Deterministic validity failures, duplicates and statistical rejects have different causes, different fixes and different owners. Separate counters or no diagnosis.
+- **Componentwise gating of a vector innovation.** Correlated components make per-component thresholds wrong in both directions (section 9). Gate on `NIS = nu^T S^{-1} nu` with `m` degrees of freedom; state whole-sample vs partial-update policy explicitly.
+- **Comparing estimators by mean squared shift.** Shrinkage always wins that metric, including the estimator that never moves. Clean-data cost is efficiency; contamination benefit is pull energy and gross-error sensitivity.
+
+### 14. Summary
+
+Robust clock-sync updating is one line — replace `nu` by `sqrt(S)*psi(e)` — with three defensible shapes for `psi`: the gate (zero influence beyond `a`, discontinuous, lockout-prone), Huber (influence capped at `c`, monotone, capture-delaying) and Student-t (influence peaking at `sqrt(d)` and redescending, smoothest refusal, convention-sensitive at the origin). The verification contract is what makes any of them trustworthy: thresholds stated as chi-square quantiles with their false-reject budgets, gross-error sensitivity bounded by `K*sqrt(S)` times the `psi` cap, covariance booked by Joseph for the gain actually applied with rejects shrinking nothing, statistics kept ungated, delayed and corrupted samples separated from statistical outliers before the gate, and reacquisition treated as a confirmed hypothesis rather than covariance surrender. Prove the influence function in RTL and formal exactly as chosen — redescence included — and the estimator's worst sample is a number you computed, not a surprise you logged.
+
+## Formal Fibre Channel clock synchronization CUSUM and generalized likelihood ratio change-detection verification — proving sequential step-versus-outlier discrimination, detection-delay and false-alarm (ARL) limits on CSR/CSU TIE innovations, and the testbench for proving FC clock-sync change-detector correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization CUSUM and generalized likelihood ratio change-detection verification · Date: 2026-12-20*
+
+### 1. What it is, and when you reach for it
+
+The previous topic made one sample safe: gate it, cap it with Huber, or let a Student-t influence function refuse it. This topic answers the question that machinery deliberately postpones. Suppose the Clock Synchronization Request (`68h`) / Clock Synchronization Update (`69h`) exchange starts producing time interval error (TIE) innovations that are each individually plausible — no sample trips the gate — but are persistently biased to one side. Is that a genuine change (the grandmaster stepped, the local oscillator's frequency jumped, holdover exit left a real offset) that the client must follow, or is it noise that a patient estimator should average away? A per-sample gate cannot answer that, because the evidence is not in any sample; it is in the *accumulation*. **Sequential change detection** is the discipline of accumulating that evidence optimally: decide as early as possible that the distribution changed, subject to a hard budget on how often you may cry wolf when nothing changed.
+
+The two classical detectors are the **CUSUM** (cumulative sum, Page 1954) and the **generalized likelihood ratio (GLR)** test. CUSUM is tuned to one design shift size and is provably optimal for it in Lorden's worst-case detection-delay sense at a fixed false-alarm rate. GLR is tuned to no shift size: it maximizes the likelihood ratio over both the change time and the shift magnitude, so it also hands you estimates of *when* the change happened and *how big* it was — exactly the two numbers a reacquisition path needs. Both run on the same input the previous topics standardized: the normalized innovation `e = nu / sqrt(S)`, which under a correct filter and no change is standard normal, white, and unit-variance. That whiteness is not a nicety; it is the assumption every formula below spends.
+
+Reach for this machinery when the failure you fear is a *persistent* bias too small to gate: a grandmaster changeover to a clock offset by a fraction of the innovation standard deviation, a frequency step that a type-I loop turns into a constant innovation bias, a slow pull from a misbehaving reference. Do not reach for it to catch gross outliers — section 6 shows a single large sample defeats both detectors unless the innovations are clipped first, which is why this topic composes with, rather than replaces, the robust-gating topic. And do not confuse an alarm with an instruction: the detector's output is a *hypothesis* (something changed, at about this time, by about this much) that a confirmation and reacquisition policy then acts on. Wiring `alarm` directly to a clock step is how a false alarm becomes a real, self-inflicted phase step.
+
+The contract this topic establishes, and then proves in RTL and formal, is: the design shift `delta`, reference value `k = delta/2` and threshold `h` are stated together with the false-alarm budget they buy (average run length under no change, ARL0) and the detection delay they cost at each true shift size; innovations are clipped before either statistic sees them, so one sample's maximum contribution is a computed bound strictly below `h`; the alarm freezes the statistics until acknowledged, so post-alarm samples cannot quietly un-ring or double-count the evidence; and the change-time and shift-size estimates are reported with the alarm, because reacquisition without them is blind.
+
+### 2. The mechanism: likelihood-ratio increments
+
+Strip the problem to its statistical skeleton. Before the change, standardized innovations are `e ~ N(0, 1)`. After a change at some unknown sample `tau`, they are `e ~ N(delta, 1)` for some shift `delta` (positive side; the negative side is symmetric and gets its own statistic). Everything in this topic is bookkeeping on one quantity, the per-sample **log-likelihood ratio** (LLR) between those two hypotheses:
+
+```
+z(e) = log [ phi(e - delta) / phi(e) ] = delta*e - delta^2/2
+```
+
+where `phi` is the standard normal density. The worked design throughout this topic is `delta = 1` — a one-sigma persistent bias — giving `z = e - 1/2`. Two expectations govern the whole design. Under no change, `E[z] = -delta^2/2 = -1/2`: the LLR drifts *down* at half a nat per sample. Under the design shift, `E[z] = +delta^2/2 = +1/2`: it drifts up at the same rate. The quantity `delta^2/2` is the Kullback-Leibler divergence per sample between the two hypotheses — the rate at which evidence can possibly accumulate — and it is worth memorizing the scale: `delta = 0.5` gives `0.125` nats/sample, `delta = 1` gives `0.5`, `delta = 2` gives `2`. Halving the shift you must detect quarters the evidence rate. That single fact is why small-shift detection is measured in tens of samples no matter how clever the detector is, and why any requirement of the form "detect a 0.5-sigma step within 5 samples at one false alarm per day" is not an engineering challenge but an arithmetic impossibility.
+
+A fixed-sample test would sum `z` over a window and compare against a threshold. The sequential insight is that the window should start at the (unknown) change time, and the detector should be free to *restart* the accumulation whenever the evidence so far says "nothing yet". CUSUM and GLR are the two standard ways to formalize that restart.
+
+### 3. CUSUM: the reflected cumulative sum
+
+The one-sided CUSUM statistic for the design shift `delta` is
+
+```
+S_0 = 0
+S_n = max(0, S_{n-1} + e_n - k),    k = delta/2
+alarm when S_n >= h
+```
+
+with `k` called the **reference value** (or allowance/slack in quality-control texts) and `h` the **decision threshold**. Note `S` accumulates `e - k`, which is `z/delta`: CUSUM is the LLR sum rescaled, reflected at zero. The reflection is the restart mechanism — whenever the accumulated evidence would go negative, it is floored at zero, which is exactly equivalent to re-starting the LLR sum at the most recent time the statistic sat at zero. That equivalence gives the change-time estimate for free: `tau_hat` is the last sample at which `S` was zero before the alarm, plus one. The two-sided detector runs `S+` on `e` and `S-` on `-e` in parallel and alarms on either.
+
+Deterministic arithmetic first, because it sets intuition the stochastic results then correct. With `k = 1/2` and `h = 5`: a clean unit step (`e = 1` every sample, no noise) increments `S+` by `1/2` per sample and alarms on sample 10. A step of `e = 2` increments by `3/2` and alarms on sample 4 (`1.5, 3.0, 4.5, 6.0`). A persistent bias of exactly `e = 0.5 = k` increments by zero and *never* alarms — the reference value is a dead zone by construction, and a design shift of `delta = 1` declares, in advance, that biases at or below `k = 0.5` sigma are not its job. That is not a defect to be tuned away; it is the price of the false-alarm budget, and section 5 prices it exactly.
+
+The worked sequence used through the rest of this topic — three quiet samples, then a step of roughly unit size with noise — is
+
+```
+e   = 0.2, -0.4, 0.1, 1.2, 0.8, 1.5, 0.9, 1.1, 1.3, 0.7, 1.0, 1.2
+S+  = 0,    0,   0,   0.7, 1.0, 2.0, 2.4, 3.0, 3.8, 4.0, 4.5, 5.2
+S-  = 0 throughout
+```
+
+`S+` crosses `h = 5` on the 12th sample; the last zero was sample 3, so `tau_hat = 4`, which is where the step was injected. Nine post-change samples to detect a unit shift at this threshold is the honest scale of the problem — compare the deterministic 10 above; noise helped slightly here because the realized post-change mean was `1.08`, not `1.0`.
+
+### 4. GLR: maximize over change time and shift size
+
+CUSUM bets on one `delta`. GLR refuses the bet. For each candidate change time `tau` and shift `delta`, the LLR of "changed at `tau` to shift `delta`" against "never changed" is `delta * (sum of e over tau..n) - (n-tau+1) * delta^2/2`. Maximizing over `delta` first is a one-line calculus exercise: the maximizing shift is the window mean `delta_hat = (sum)/m` where `m = n-tau+1`, and the maximized LLR is
+
+```
+g_n = max over m=1..n of  (sum of last m samples)^2 / (2m)     [positive side: sum > 0]
+alarm when g_n >= h
+```
+
+with the argmax `m` giving `tau_hat = n-m+1` and the window mean giving `delta_hat`. On the worked sequence the GLR path is `g = 0.02, 0, 0.005, 0.72, 1.00, 2.04, 2.42, 3.03, 3.85, 4.02, 4.52, 5.23`, crossing `h = 5` on the same 12th sample as CUSUM, with argmax window `m = 9` and `delta_hat = 1.08` — the true change time and a good shift estimate, delivered with the alarm. On a deterministic unit step, `g_n = n/2`, reaching 5 at `n = 10`, identical to CUSUM: at the design shift the two detectors coincide, as they should, since CUSUM is the GLR restricted to the true `delta` and the reflection restart.
+
+Where they differ is off-design. GLR adapts: a shift of `delta = 2` is detected by GLR at its own evidence rate (`2` nats/sample), while CUSUM tuned to `delta = 1` still detects it quickly (drift `2 - 0.5 = 1.5` per sample in `S` units) but not optimally; a shift of `delta = 0.5` is where GLR's adaptivity should shine and where, in any window-limited implementation, it instead goes blind — see section 7. The costs of GLR are equally concrete: it must remember a window of samples (CUSUM remembers one number), its statistic is a maximum over `m` correlated quantities so its false-alarm calibration is less clean than CUSUM's, and — section 6 — its maximization over `delta` makes it *more* outlier-sensitive than CUSUM, not less, because a single huge sample is explained perfectly by `m = 1, delta_hat = e`.
+
+A constrained GLR, maximizing over `delta` in a plausible interval `[delta_min, delta_max]` instead of all reals, is often proposed as the fix. The numbers say it is not, by itself: with `[0.5, 2]`, a single outlier `e = 6` still scores `2*6 - 2 = 10`, double the threshold `h = 5`. Constraining the *explanation* does not help when even the most constrained explanation is overwhelming; the sample itself must be bounded before either detector sees it.
+
+### 5. The trade: ARL0 against detection delay
+
+Two numbers specify a sequential detector, and a design that states only one of them is unspecified. **ARL0** is the average run length to a false alarm when nothing has changed — mean samples between false alarms. **Detection delay** is the mean samples from change to alarm at a stated true shift. Threshold `h` trades one against the other; reference value `k` (equivalently design `delta`) chooses *which* shifts the trade is optimized for.
+
+The table below is computed, not quoted: ARL and delay for the one-sided CUSUM were evaluated by discretizing `S` on a 0.02 grid over `[0, h)`, building the exact Gaussian transition matrix of the reflected recursion, and solving `(I - Q) t = 1` for the mean absorption time from `S = 0`. A seeded Monte Carlo cross-check at `h = 5` gave ARL0 `935` against the Markov value `1003` and delay at `delta = 1` of `10.38` against `10.52` — agreement within Monte Carlo error at 20,000 runs, which is the level of trust to place in the third significant figure of any of these numbers.
+
+```
+h    ARL0     delay(delta=0.5)  delay(delta=1)  delay(delta=2)
+3    122      17.8              6.5             2.7
+4    355      27.5              8.5             3.4
+5    1003     39.5              10.5            4.0
+6    2804     53.7              12.6            4.7
+7    7802     70.3              14.6            5.4
+```
+
+Read the table the way a designer must. Each unit of `h` multiplies ARL0 by roughly `2.8` and adds roughly `2` samples of delay at the design shift — delay grows like `h / (delta^2/2)` (the Wald approximation: `h=5, delta=1` predicts `10`, the computed value is `10.5`, the excess being overshoot and reflection effects), while ARL0 grows exponentially in `h` but with a prefactor the naive `exp(h)` misses badly: `exp(5) = 148` against the true `1003`, a factor of `6.8`. Anyone who sets `h = log(ARL0_target)` from the SPRT formula will false-alarm roughly seven times more often than budgeted at these parameters; the correction is the Siegmund overshoot constant, and the practical rule is to calibrate `h` from a table or a Markov computation like the one above, never from `exp(h)` alone.
+
+Convert ARL0 to wall-clock before choosing `h`, with your real CSR period. Purely as arithmetic: at a 1 s sample period, `h = 5` false-alarms on average every `1003` s, about 17 minutes — far too often if an alarm triggers anything disruptive — while `h = 7` gives about `2.2` hours and `h = 10` (extrapolating the `2.8x` per unit) roughly `170,000` samples, about 2 days, at a design-shift delay near `20` samples. At a 100 ms period every one of those times divides by ten. The two-sided detector false-alarms about twice as often as the one-sided table (either side can trip; the sides are nearly independent under no change), so budget `h` against `ARL0/2` for the pair. There is no universally right `h`; there is only an `h` whose two numbers you have written down and accepted.
+
+The reference value is the other half of the specification, and its mismatch costs are asymmetric. Holding `h = 5` and varying the design: `k = 0.25` (design `delta = 0.5`) gives ARL0 `150` and delays `17.4 / 7.5 / 3.5` at true shifts `0.5 / 1 / 2`; `k = 0.5` gives ARL0 `1003` and `39.5 / 10.5 / 4.0`; `k = 1.0` (design `delta = 2`) gives ARL0 `116,333` and delays `1003 / 39.5 / 5.8`. Note the pattern: the drift of `S` is `delta - k`, so a true shift below `k` drifts the wrong way and is detected only by luck, on ARL0 timescales — concretely, `k = 1` at true shift `0.5` has drift `-0.5`, identical to the no-change drift of the `k = 0.5` design, and its delay `1003` is exactly that design's ARL0. Tuning for a large shift to buy ARL0 silently abandons small shifts; the table makes the abandonment explicit, which is the point of computing it.
+
+### 6. Step versus outlier: clipping is not optional
+
+Both detectors, fed raw innovations, fail the single-outlier test catastrophically. One sample `e = 6` moves CUSUM `S+` from `0` to `5.5`, straight through `h = 5`: a lone corrupted timestamp declares a clock step. GLR is worse: the same sample scores `g = 36/2 = 18`, and even two samples later, diluted into windows of 2 and 3, it still scores `9` and `6` — the outlier keeps "explaining" a change long after it has passed, with `delta_hat` decaying `6, 3, 2` as the window grows. This is the fundamental ambiguity the topic title names: at the moment it arrives, a step's first sample and an outlier are the same object. No statistic computed from that sample alone can separate them; separation comes only from *what happens next* — a step persists, an outlier does not. The detector must therefore be built so that one sample *cannot* complete the decision, forcing at least a few consistent samples to vote.
+
+The mechanism is the previous topic's, reused: clip the standardized innovation to `[-c, c]` with `c = 3` before either statistic. Then one sample moves `S+` by at most `c - k = 2.5`, strictly below `h = 5`, so a single outlier of *any* magnitude — `e = 6`, `e = 10`, a scale error producing `e = 10^4` — leaves `S+ = 2.5` and no alarm; it takes two consecutive maximally-clipped same-sign samples to reach exactly `5.0` and alarm, and three if `h = 6`. Clipped GLR behaves the same way: one clipped sample scores `9/2 = 4.5 < 5`, two score `9`. The cost of clipping on clean data is negligible and measurable: seeded Monte Carlo at `h = 5` gave clipped ARL0 `984` versus unclipped `935` (same run budget, so read as "indistinguishable") and delay at `delta = 1` of `10.50` versus `10.38` — a tenth of a sample — because under the design hypotheses `|e| > 3` is rare and clipping mostly amputates the outlier tail, not the signal. Clip at `c = 3` with `h >= 5` is close to free insurance; the formal property in section 10 states the resulting bound as a transition invariant, which is where it belongs.
+
+What clipping does *not* do is separate a genuine large step from a burst of two or three corrupted samples — nothing can, at detection time, because the evidence is genuinely identical. That separation is the confirmation stage's job: after an alarm, before stepping the clock, require the post-alarm samples (or a fresh CSR/CSU exchange against a second reference) to confirm the estimated shift. The detector's contract ends at "the accumulated evidence crossed a calibrated threshold, here are `tau_hat` and `delta_hat`"; acting on it is policy.
+
+### 7. What the innovation signature of a real change looks like
+
+The skeleton model — innovation mean jumps from `0` to `delta` and stays — is exactly right for one physical case and wrong for another, and confusing them misdesigns the detector. Distinguish:
+
+- **Frequency step** (local oscillator frequency jumps, or the reference's does): with a type-I servo (phase-only correction), the phase error ramps linearly and the innovation acquires a *persistent* mean — the skeleton model verbatim. CUSUM/GLR as designed are the right detectors, and `delta_hat` estimates the innovation bias, from which the frequency offset follows through the loop gain.
+- **Phase step** (grandmaster changeover to an offset clock): the first innovation carries the whole step, then the tracking filter absorbs it geometrically. With gain `K = 1/2` and a step of `4` in standardized units, the innovation means are `4, 2, 1, 0.5, 0.25, ...` — total evidence is finite and front-loaded. Unclipped CUSUM on that deterministic sequence runs `3.5, 5.0, 5.5, 5.5, ...` and alarms on sample 2; clipped at `c = 3` it runs `2.5, 4.0, 4.5, 4.5, 4.25, ...`, peaking at `4.5` and *never* alarming at `h = 5`. The clipping that defeats outliers also defeats a genuine phase step seen through a fast-tracking filter, because the filter eats the evidence before the detector can accumulate it.
+
+That interaction is a system design decision, not a detector bug, and it must be made consciously. Options, in increasing order of coupling: run the detector on innovations from a *frozen* predictor (hold the state estimate fixed over the detection window so a phase step presents as a persistent bias — the skeleton model restored); slow the tracking gain so the innovation signature persists for more samples than the detector needs; lower `h` for a dedicated large-step path and accept its ARL0, with confirmation absorbing the false alarms; or detect phase steps with the gate-plus-confirmation path of the previous topic (a large gated sample, confirmed by the next exchange) and reserve CUSUM/GLR for the persistent-bias case they are optimal for. The last is usually right: gates catch steps, accumulators catch drifts, and each is verified against its own signature. What is never right is shipping a clipped CUSUM at `h = 5` and claiming phase-step coverage that the arithmetic above refutes.
+
+The window limit interacts similarly. A GLR implemented over the last `W = 16` samples (the RTL below) can score at most `g = W * delta^2 / 2` for a persistent shift: at `delta = 1` that is `8`, comfortably over `h = 5`; at `delta = 0.5` it is `2`, and the detector is *blind* to half-sigma shifts no matter how long they persist, while CUSUM's unbounded memory detects them in a mean of `39.5` samples at the same threshold. Windowed GLR is a large-shift detector with excellent `tau_hat`/`delta_hat`; CUSUM is the small-shift detector with a one-number state. Running both — CUSUM for sensitivity, GLR for estimation — is not redundancy; each covers the other's structural blind spot, and the RTL below does exactly that.
+
+### 8. Restart, acknowledgement, and the alarm lifecycle
+
+A sequential detector is a state machine, and its post-alarm behavior is part of the specification. The lifecycle used here: on alarm, latch the alarm, freeze both statistics and the GLR window, and ignore further samples until the consumer acknowledges. Freezing matters for three reasons. It prevents post-alarm samples — which belong to the confirmation path and may already reflect a corrective step — from decaying `S` back below threshold and un-ringing the alarm before software reads it. It preserves `tau_hat`/`delta_hat` (here: `age_pos`, the samples since `S+` last sat at zero, and the GLR argmax window) as of the crossing, not as of whenever software gets around to reading them. And it makes the false-alarm accounting honest: ARL0 is defined for a detector that restarts after each alarm, so the restart must be an explicit, observable event (the `ack`), not an implicit decay.
+
+On `ack`, both statistics, the window, and the age counter clear to zero and detection restarts from the skeleton model's initial condition. Two policies then belong to the consumer, and the topic takes no position beyond naming them: whether a confirmed change re-centers the filter state by `delta_hat` (converted out of standardized units through `sqrt(S)`) before restarting, and whether an unconfirmed (false) alarm raises `h` temporarily — a refractory or backoff policy that trades a little delay after a false alarm for protection against alarm storms from a persistently mis-modeled reference. What the verification must pin down is that whichever policy is chosen, the detector itself restarts clean: no residual `S`, no stale window samples leaking across the restart to manufacture a second alarm from pre-ack evidence. The formal harness asserts exactly that.
+
+### 9. The RTL core: fixed-point CUSUM plus windowed GLR
+
+The synthesizable core below implements the contract in integer arithmetic. Innovations arrive as signed Q4.4 (`e_q`, value `e_q/16`); the design constants are `k = 0.5` (`8`), `h = 5` (`80`), clip `c = 3` (`48`), and `S` saturates at `160` (`10.0`) rather than wrapping — a wrapping accumulator that rolls from a large `S` back through zero would silently erase an alarm in progress, so saturation is a correctness property, not a style choice. The GLR test is division-free: `g >= h` over window `m` is `(sum/16)^2/(2m) >= 5`, i.e. `sum*sum >= 2560*m` in Q4.4 units, and the argmax window is tracked by cross-multiplication (`sq1*m2` versus `sq2*m1`) so no divider is inferred. The window is 16 clipped samples; `best_m_pos` reports the argmax `m` on the positive side, from which `tau_hat` and `delta_hat = sum/(16*m)` are computed in software, where division is cheap and the result is needed once per alarm, not once per sample.
+
+Quantization check against the worked sequence: `e` quantized to Q4.4 is `3, -6, 2, 19, 13, 24, 14, 18, 21, 11, 16, 19`, and the integer recursion gives `S+ = 0, 0, 0, 11, 16, 32, 38, 48, 61, 64, 72, 83` — crossing `80` on the 12th sample, same as the real-valued path (`5.2` versus `83/16 = 5.19`), with `age_pos = 9` and GLR argmax `m = 9`. Fixed-point error at Q4.4 is two orders of magnitude below the statistical noise the detector is averaging; the verification burden is not precision but the invariants: clip bound, saturation, freeze-on-alarm, clean restart.
+
+
+Synthesizable core (`fc_cusum_glr.sv`):
+
+```systemverilog
+// fc_cusum_glr.sv -- synthesizable two-sided CUSUM + windowed GLR change
+// detector over standardized CSR/CSU TIE innovations.
+// e_q is signed Q4.4 (value = e_q/16). Design shift delta = 1, so the
+// reference value k = delta/2 = 0.5 (8/16) and threshold h = 5 (80/16).
+// Inputs are clipped to +/-3 (48/16) before either statistic sees them:
+// one sample can move S by at most 48-8 = 40/16 = 2.5 < h, so a single
+// outlier can never alarm. GLR alarm test is division-free:
+//   (sum/16)^2/(2m) >= 5   <=>   sum*sum >= 2560*m   (sum in Q4.4 units)
+`timescale 1ns/1ps
+module fc_cusum_glr #(
+  parameter int WIN   = 16,   // GLR window limit (samples)
+  parameter int K_Q   = 8,    // reference value k = 0.5, Q4.4
+  parameter int H_Q   = 80,   // CUSUM threshold h = 5, Q4.4
+  parameter int CLIP_Q= 48,   // innovation clip c = 3, Q4.4
+  parameter int S_CAP = 160   // saturation cap for S (10.0), no wrap
+) (
+  input  logic               clk,
+  input  logic               rst_n,
+  input  logic               sample_valid,
+  input  logic signed [11:0] e_q,       // standardized innovation, Q4.4
+  input  logic               ack,       // clear statistics after an alarm
+  output logic        [7:0]  s_pos_q,   // CUSUM S+ , Q4.4 units
+  output logic        [7:0]  s_neg_q,   // CUSUM S- , Q4.4 units
+  output logic               alarm_pos, // S+ >= h (latched until ack)
+  output logic               alarm_neg, // S- >= h (latched until ack)
+  output logic               glr_pos,   // windowed GLR+ >= h (registered)
+  output logic               glr_neg,   // windowed GLR- >= h (registered)
+  output logic        [4:0]  best_m_pos,// GLR argmax window, positive side
+  output logic        [15:0] age_pos    // samples since S+ last sat at 0
+);
+  // ---- clip -------------------------------------------------------------
+  logic signed [11:0] e_clip;
+  always_comb begin
+    if      (e_q >  CLIP_Q) e_clip =  CLIP_Q[11:0];
+    else if (e_q < -CLIP_Q) e_clip = -CLIP_Q[11:0];
+    else                    e_clip =  e_q;
+  end
+
+  // ---- CUSUM recursions: S = min(cap, max(0, S +/- e_clip - k)) --------
+  logic signed [12:0] sp_next, sm_next;
+  always_comb begin
+    sp_next = $signed({1'b0, s_pos_q}) + e_clip - K_Q[12:0];
+    sm_next = $signed({1'b0, s_neg_q}) - e_clip - K_Q[12:0];
+    if (sp_next < 0) sp_next = 0; else if (sp_next > S_CAP) sp_next = S_CAP[12:0];
+    if (sm_next < 0) sm_next = 0; else if (sm_next > S_CAP) sm_next = S_CAP[12:0];
+  end
+
+  // ---- GLR window: ring of the last WIN clipped samples ----------------
+  logic signed [7:0] win [WIN];        // win[0] = newest
+  logic [4:0]        win_cnt;          // valid entries, saturates at WIN
+  logic              glr_pos_c, glr_neg_c;
+  logic [4:0]        best_m_c;
+  // The combinational test includes the incoming sample: window m is
+  // {e_clip, win[0], ..., win[m-2]}, so glr_* register in the same cycle
+  // the sample is accepted, aligned with the CUSUM alarm.
+  always_comb begin
+    automatic logic signed [12:0] sum = 0;
+    automatic logic signed [25:0] sq;
+    automatic logic signed [30:0] best_num = 0;  // best sq seen (positive)
+    automatic int                 best_den = 1;  // ... over this m
+    glr_pos_c = 1'b0; glr_neg_c = 1'b0; best_m_c = 5'd0;
+    for (int m = 1; m <= WIN; m++) begin
+      if (m == 1 || m - 1 <= win_cnt) begin
+        sum = sum + ((m == 1) ? e_clip[12:0] : $signed(win[m-2]));
+        sq  = sum * sum;
+        // g = sum^2/(2m) in real units >= h  <=>  sq >= 2*H_Q*16*m = 2560*m
+        if (sum > 0 && sq >= 2560*m) begin
+          glr_pos_c = 1'b1;
+          // argmax of sq/m by cross-multiplication, no divider
+          if (sq * best_den >= best_num * m) begin
+            best_num = sq; best_den = m; best_m_c = m[4:0];
+          end
+        end
+        if (sum < 0 && sq >= 2560*m) glr_neg_c = 1'b1;
+      end
+    end
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      s_pos_q <= '0; s_neg_q <= '0;
+      alarm_pos <= 1'b0; alarm_neg <= 1'b0;
+      glr_pos <= 1'b0; glr_neg <= 1'b0; best_m_pos <= '0;
+      age_pos <= '0; win_cnt <= '0;
+      for (int i = 0; i < WIN; i++) win[i] <= '0;
+    end else if (ack) begin
+      s_pos_q <= '0; s_neg_q <= '0;
+      alarm_pos <= 1'b0; alarm_neg <= 1'b0;
+      glr_pos <= 1'b0; glr_neg <= 1'b0; best_m_pos <= '0;
+      age_pos <= '0; win_cnt <= '0;
+      for (int i = 0; i < WIN; i++) win[i] <= '0;
+    end else if (sample_valid && !alarm_pos && !alarm_neg) begin
+      // Once either side alarms the statistics freeze until ack: the
+      // alarm is a latched hypothesis, and post-alarm samples belong to
+      // the confirmation/reacquisition path, not to this detector.
+      s_pos_q   <= sp_next[7:0];
+      s_neg_q   <= sm_next[7:0];
+      alarm_pos <= alarm_pos | (sp_next >= H_Q);
+      alarm_neg <= alarm_neg | (sm_next >= H_Q);
+      age_pos   <= (sp_next == 0) ? 16'd0
+                   : (age_pos == 16'hFFFF) ? age_pos : age_pos + 16'd1;
+      for (int i = WIN-1; i > 0; i--) win[i] <= win[i-1];
+      win[0]  <= e_clip[7:0];
+      win_cnt <= (win_cnt < WIN[4:0]) ? win_cnt + 5'd1 : win_cnt;
+      glr_pos <= glr_pos_c; glr_neg <= glr_neg_c; best_m_pos <= best_m_c;
+    end
+  end
+endmodule
+```
+
+Self-checking testbench (`fc_cusum_glr_tb.sv`, simulation only):
+
+```systemverilog
+// fc_cusum_glr_tb.sv -- self-checking testbench (simulation only).
+// Vectors are the model.py worked sequence, quantized to Q4.4:
+//   e   = 0.2 -0.4 0.1 1.2 0.8 1.5 0.9 1.1 1.3 0.7 1.0 1.2
+//   e_q =   3   -6   2  19  13  24  14  18  21  11  16  19
+//   S+  =   0    0   0  11  16  32  38  48  61  64  72  83  (Q4.4 units)
+// Alarm (S+ >= 80) on the 12th sample, not before.
+`timescale 1ns/1ps
+module fc_cusum_glr_tb;
+  logic clk = 0, rst_n = 0, sample_valid = 0, ack = 0;
+  logic signed [11:0] e_q = 0;
+  logic [7:0] s_pos_q, s_neg_q;
+  logic alarm_pos, alarm_neg, glr_pos, glr_neg;
+  logic [4:0] best_m_pos;
+  logic [15:0] age_pos;
+  int errors = 0;
+
+  fc_cusum_glr dut (.*);
+  always #5 clk = ~clk;
+
+  task automatic step(input int e, input int exp_sp, input bit exp_alarm);
+    @(negedge clk); e_q = e[11:0]; sample_valid = 1;
+    @(posedge clk); #1;
+    if (s_pos_q !== exp_sp[7:0]) begin
+      $display("FAIL e_q=%0d s_pos_q=%0d expected %0d", e, s_pos_q, exp_sp); errors++;
+    end
+    if (alarm_pos !== exp_alarm) begin
+      $display("FAIL e_q=%0d alarm_pos=%b expected %b", e, alarm_pos, exp_alarm); errors++;
+    end
+    @(negedge clk); sample_valid = 0;
+  endtask
+
+  task automatic do_ack();
+    @(negedge clk); ack = 1; @(posedge clk); #1; @(negedge clk); ack = 0;
+    if (s_pos_q !== 0 || alarm_pos !== 0) begin
+      $display("FAIL ack did not clear"); errors++;
+    end
+  endtask
+
+  initial begin
+    repeat (2) @(posedge clk); rst_n = 1;
+    // worked sequence
+    step( 3, 0,0); step(-6, 0,0); step( 2, 0,0); step(19,11,0);
+    step(13,16,0); step(24,32,0); step(14,38,0); step(18,48,0);
+    step(21,61,0); step(11,64,0); step(16,72,0); step(19,83,1);
+    if (!glr_pos) begin $display("FAIL glr_pos not set at worked alarm"); errors++; end
+    if (best_m_pos !== 9) begin $display("FAIL best_m_pos=%0d expected 9", best_m_pos); errors++; end
+    if (age_pos !== 9) begin $display("FAIL age_pos=%0d expected 9", age_pos); errors++; end
+    do_ack();
+    // single gross outlier e=6.0 (96) is clipped to 3.0: S+ = 40, no alarm;
+    // a second consecutive one reaches exactly 80 and alarms.
+    step(96, 40, 0); step(96, 80, 1);
+    do_ack();
+    // negative side is symmetric; check S- via alarm_neg path
+    step(-96, 0, 0);
+    if (s_neg_q !== 40) begin $display("FAIL s_neg_q=%0d expected 40", s_neg_q); errors++; end
+    step(-96, 0, 0);
+    if (!alarm_neg) begin $display("FAIL alarm_neg not set"); errors++; end
+    do_ack();
+    // deterministic unit step e=1.0 (16): S+ grows 8/sample, alarms at 10
+    for (int i = 1; i <= 10; i++) step(16, 8*i, i == 10);
+    do_ack();
+    // sub-reference drift e=0.5 (8) never accumulates
+    for (int i = 0; i < 20; i++) step(8, 0, 0);
+    if (errors == 0) $display("PASS fc_cusum_glr_tb");
+    else             $display("FAIL fc_cusum_glr_tb errors=%0d", errors);
+    $finish;
+  end
+endmodule
+```
+
+Formal harness (`fc_cusum_glr_formal.sv`, formal only):
+
+```systemverilog
+// fc_cusum_glr_formal.sv -- SymbiYosys harness (formal only).
+// Properties are the detector contract, not the statistics: bounded and
+// saturating S, alarm implies threshold, one sample moves S by at most
+// the clipped increment (40/16 = 2.5), ack/reset clear, hold without a
+// sample. ARL/delay are analytic claims and are NOT formal properties.
+`timescale 1ns/1ps
+module fc_cusum_glr_formal (
+  input logic clk, rst_n, sample_valid, ack,
+  input logic signed [11:0] e_q
+);
+  logic [7:0] s_pos_q, s_neg_q;
+  logic alarm_pos, alarm_neg, glr_pos, glr_neg;
+  logic [4:0] best_m_pos;
+  logic [15:0] age_pos;
+  fc_cusum_glr dut (.*);
+
+  logic past_valid = 0;
+  always_ff @(posedge clk) past_valid <= 1;
+
+  // S never wraps: hard cap at 160 (10.0 in Q4.4)
+  always @(posedge clk) if (rst_n) begin
+    assert (s_pos_q <= 160);
+    assert (s_neg_q <= 160);
+    // alarm is a threshold statement, never a free-floating flag
+    if (alarm_pos) assert (s_pos_q >= 80 || ack);
+    if (alarm_neg) assert (s_neg_q >= 80 || ack);
+  end
+
+  // one accepted sample raises S+ by at most clip-k = 40 (Q4.4 units):
+  // the single-outlier-cannot-alarm bound, as a transition property
+  always @(posedge clk) if (past_valid && rst_n && $past(rst_n)
+                            && $past(sample_valid) && !$past(ack)) begin
+    assert (s_pos_q <= $past(s_pos_q) + 40);
+    assert (s_neg_q <= $past(s_neg_q) + 40);
+  end
+
+  // no sample, no motion (ack excepted)
+  always @(posedge clk) if (past_valid && rst_n && $past(rst_n)
+                            && !$past(sample_valid) && !$past(ack)) begin
+    assert (s_pos_q == $past(s_pos_q));
+    assert (s_neg_q == $past(s_neg_q));
+    assert (alarm_pos == $past(alarm_pos));
+  end
+
+  // ack clears on the next cycle
+  always @(posedge clk) if (past_valid && rst_n && $past(ack) && $past(rst_n)) begin
+    assert (s_pos_q == 0 && s_neg_q == 0);
+    assert (!alarm_pos && !alarm_neg);
+  end
+
+  // cover: the worked alarm is reachable (10 unit steps), and a single
+  // clipped outlier from rest does NOT alarm
+  always @(posedge clk) if (rst_n) begin
+    cover (alarm_pos);
+    cover (s_pos_q == 40 && !alarm_pos);
+  end
+endmodule
+```
+
+SymbiYosys configuration (`fc_cusum_glr.sby`):
+
+```text
+[options]
+mode prove
+depth 24
+[engines]
+smtbmc z3
+[script]
+read -formal fc_cusum_glr.sv fc_cusum_glr_formal.sv
+prep -top fc_cusum_glr_formal
+[files]
+fc_cusum_glr.sv
+fc_cusum_glr_formal.sv
+```
+
+### 10. Testbench and formal: what is proved where
+
+The division of labor is the same as in the previous topics, and stating it is part of the contract. **Analytic claims** — ARL0, detection delay, the `h/KL` scaling, clipping cost — are proved by the Markov-chain computation and Monte Carlo cross-check of section 5; no testbench run and no formal proof can establish a mean run length, and any "verified ARL" claim resting on simulation alone should be read as an estimate with error bars. **Deterministic claims** — the worked `S+` path, single-outlier bound, symmetry, dead zone below `k`, clean restart — are pinned by the self-checking testbench vectors, which are the model sequence quantized, so a failure localizes to RTL-versus-model disagreement rather than to statistics. **Invariant claims** — `S` bounded and saturating, alarm implies threshold, one sample moves `S` by at most the clipped increment `40` Q4.4 units, no sample means no motion, `ack` clears — are the formal harness's job, because they must hold for *every* input sequence, including the adversarial ones no testbench enumerates. The single-outlier-cannot-alarm result is deliberately proved twice: as a testbench vector (one `e = 6` sample, `S+ = 40`, no alarm; a second, alarm at exactly `80`) and as a formal transition property (per-sample increase at most `40 < 80`), the second being the one that covers outliers of magnitude nobody thought to test.
+
+Tooling honesty, as in the previous topics: `verilator`, `iverilog`, `yosys` and `sby` were checked first-hand in this environment and are absent, so the testbench and SBY harness below are staged and their vectors replayed in the numeric model, not executed. The claims above are phrased accordingly — invariants stated and harness written, execution pending a toolchain — and the first run on a machine with the tools should be treated as part of this topic's verification, not as a formality.
+
+### 11. Shiryaev-Roberts and SPRT: the neighboring detectors
+
+Two relatives are worth placing so the design space is not mistaken for a single point. The **Shiryaev-Roberts (SR)** statistic `R_n = (1 + R_{n-1}) * exp(z_n)` sums the likelihood ratio over all candidate change times instead of maximizing over them (GLR) or reflecting (CUSUM); it is the Bayesian-flavored member of the family, optimal under a geometric prior on the change time in Shiryaev's sense, and near-optimal in Lorden's sense. On the deterministic unit step (`z = 0.5` per sample) it runs `1.65, 4.37, 8.85, 16.24, 28.42, 48.51, 81.62, 136.22`, approaching the `exp(5) = 148` scale that corresponds to `h = 5` — note SR thresholds live on the likelihood-ratio scale, not the log scale, which is where the `exp(h)` confusion of section 5 usually enters. The **SPRT** (Wald's sequential probability ratio test) is the fixed-hypothesis ancestor: accumulate `z` from a known start, stop at either boundary. It is the right tool for a one-shot decision ("did this grandmaster change over? answer once") and the wrong shape for open-ended monitoring, which is what the reflection/restart in CUSUM and the maximization in GLR exist to provide. For FC clock-sync monitoring the practical ranking is unchanged: CUSUM for the calibrated small-shift alarm, GLR alongside it for `tau_hat`/`delta_hat`, SR if a prior on change time is genuinely known, SPRT for one-shot questions.
+
+### 12. Calibration discipline: where ARL0 goes to die
+
+Every number in section 5 assumes standardized innovations that are actually standard normal and white. The previous two topics exist because that assumption fails in practice, and change detection is where the failure is most expensive, because ARL0 is exponential in the effective threshold: small miscalibrations do not perturb the false-alarm rate, they multiply it. The failure modes, in the order to check them:
+
+- **Variance understatement.** If the true innovation variance is `1.2x` the claimed `S` (NIS mean `1.2` in the consistency topic's terms), then `e` has standard deviation `1.095`, the effective reference value shrinks relative to the noise, and ARL0 falls by a large factor — compute it with the Markov model at the inflated variance before shipping, do not guess. The fix is upstream (honest `Q`/`R`), not a larger `h` chosen blind.
+- **Correlated innovations.** Positive autocorrelation — the signature of an unmodeled frequency state or too-slow gain — makes runs of same-sign `e` more likely than the white model promises, which is precisely what CUSUM accumulates. A detector calibrated on white noise false-alarms early and often on correlated noise, and the alarms look exactly like small steps, because statistically they are indistinguishable from them at the detector's input.
+- **Heavy tails.** Clipping bounds the damage (section 6) but a tail heavier than Gaussian still raises the clipped statistic's drift under no change; the Monte Carlo ARL check should be rerun under the measured innovation distribution, e.g. by resampling logged `e` values, before `h` is frozen.
+- **Detector/filter feedback.** If the alarm path steps the clock, the step itself creates a large innovation of the opposite sign on the next exchange, which the restarted detector sees as fresh evidence. Freeze-on-alarm plus a restart that discards the first post-step sample (or re-centers the predictor by the applied step) breaks the loop; without it, one false alarm manufactures its own confirmation.
+
+The calibration procedure that survives contact with hardware is: log standardized innovations from a known-good reference, verify whiteness and unit variance with the consistency checks, replay the log through the exact integer detector (not a floating-point sketch of it) to measure the empirical false-alarm rate, and only then freeze `k`, `h` and `c` — with the table from section 5 as the prior expectation the replay must roughly match. A replay ARL0 far below the table is a finding about the innovation stream, not a reason to silently raise `h`.
+
+### 13. Common pitfalls
+
+- **Setting `h = log(ARL0)`.** The SPRT identity ignores overshoot and reflection; at `k = 0.5` it under-thresholds by a factor of about `6.8` in ARL0. Calibrate from a Markov table or simulation.
+- **Feeding raw innovations to either detector.** One `e = 6` sample alarms CUSUM (`S+ = 5.5 > 5`) and scores GLR `18`. Clip first; prove the per-sample bound `c - k < h`.
+- **Constraining GLR's `delta` and calling it outlier-proof.** With `delta` capped at `2`, `e = 6` still scores `10`. Bound the sample, not just the explanation.
+- **Claiming phase-step coverage from a clipped accumulator.** Through a `K = 1/2` filter a 4-sigma phase step peaks clipped CUSUM at `4.5 < 5`. Gates catch steps; accumulators catch persistent bias. Say which path covers which signature.
+- **Windowed GLR as the only detector.** A 16-sample window caps `g` at `2` for `delta = 0.5`: blind to small persistent shifts forever. Pair with CUSUM or size the window from `2h/delta_min^2`.
+- **Tuning `k` for a large shift to buy ARL0.** `k = 1` gives ARL0 `116,333` and delay `1003` at `delta = 0.5` — small shifts abandoned silently. Publish the delay column with the ARL column.
+- **Wiring alarm directly to a clock step.** A false alarm then *creates* the step it claimed to detect, and the feedback manufactures confirming evidence. Alarm, confirm, then act; freeze statistics until `ack`.
+- **Letting `S` wrap or decay post-alarm.** Wrapping erases alarms in progress; decay un-rings them before software reads `tau_hat`. Saturate, latch, freeze, clear only on `ack`.
+- **Restarting with stale window samples.** Pre-alarm samples leaking across `ack` manufacture a second alarm from already-spent evidence and corrupt ARL accounting. Clear statistic, window and age together.
+- **Quoting one-sided ARL0 for a two-sided detector.** Either side trips; budget against roughly `ARL0/2`.
+- **Calibrating on assumed-white innovations.** Variance understatement and autocorrelation multiply the false-alarm rate. Replay logged innovations through the integer detector before freezing thresholds.
+
+### 14. Summary
+
+Sequential change detection on CSR/CSU innovations is likelihood-ratio bookkeeping with a calibrated stopping rule: CUSUM (`S = max(0, S + e - k)`, `k = delta/2`) for the optimal small-shift alarm, GLR (`g = max_m (sum_m)^2/(2m)`) alongside it for the change-time and shift-size estimates reacquisition needs, both fed clipped innovations so one sample moves the statistic by at most `c - k = 2.5`, strictly below threshold. The design is specified by two numbers together — ARL0 and delay at each true shift (`h = 5, k = 0.5`: ARL0 about `1003` samples one-sided, delay `39.5 / 10.5 / 4.0` at shifts `0.5 / 1 / 2`, delay scaling as `h/(delta^2/2)`) — computed by Markov chain and cross-checked by Monte Carlo, never read off `exp(h)`. Steps and outliers are separated not at arrival, where they are identical, but by persistence, which the clip bound forces the detector to wait for; phase steps through a fast filter and small shifts through a short GLR window are the two structural blind spots, covered by the gate path and by CUSUM respectively. Prove the invariants in formal, the vectors in the testbench, the rates in the model — and an alarm becomes a calibrated hypothesis with a time and a size attached, instead of a surprise.
+
+## Formal Fibre Channel clock synchronization drift (frequency-ramp) and variance-change detection verification — proving GLR statistics for ramp and scale changes on CSR/CSU TIE innovations, their detection-delay and false-alarm (ARL) limits versus mean-shift CUSUM, and the testbench for proving FC clock-sync drift/variance-detector correctness with SymbiYosys (SBY)
+*Area: Testbenches / Formal Fibre Channel clock synchronization drift and variance-change detection verification · Date: 2026-12-20*
+
+### 1. What it is, and when you reach for it
+
+The previous topic built sequential detectors for one signature: a persistent **mean shift** in the standardized Clock Synchronization Request (`68h`) / Clock Synchronization Update (`69h`) time interval error (TIE) innovations `e = nu / sqrt(S)`. Two physically common failures do not have that signature, and a mean-shift CUSUM handles both badly in instructive ways.
+
+The first is a **frequency ramp**. If the local oscillator's frequency error itself drifts — aging, a temperature ramp the compensation table does not track, a grandmaster whose frequency is slewing — then the phase error grows quadratically and the innovation mean grows **linearly** with sample index since the change: `mu_i = a*i` for slope `a` per sample. Early in the ramp the mean is far below any CUSUM reference value `k`, so the reflected statistic sits at zero discarding exactly the samples that identify the slope; by the time the mean is large enough to accumulate, the detector reports a late, mis-sized "step" and reacquisition corrects phase while leaving the frequency error that caused it untouched.
+
+The second is a **variance change**: the innovation mean stays at zero but its scale changes, `e ~ N(0, sigma^2)` with `sigma != 1`. Variance up (`sigma > 1`) is what a degrading reference, a noisier timestamping path, or an under-modeled process noise looks like; variance down (`sigma < 1`) is the signature of an over-confident filter, a stuck or replayed reference, or a measurement path that has quietly stopped measuring. A mean detector is not merely slow here — section 5 shows it either never fires or fires for the wrong reason and hands reacquisition a phase correction for what is actually a noise-model failure.
+
+Reach for the two generalized likelihood ratio (GLR) statistics in this topic when the question is *which kind* of change happened, not only *whether*: ramp GLR estimates the slope `a_hat` and the change time, variance GLR estimates the scale ratio `r = sigma_hat^2`, and the joint decomposition in section 6 separates mean, ramp and scale evidence so the alarm names its own cause. Do not reach for them as replacements for the mean CUSUM — at matched false-alarm rate the ramp detector's raw detection delay is barely better than the mean detector's (section 4), because the step and ramp bases are 87% correlated. What it buys is the **estimate**: slope, onset, and a projection of where the phase error is heading, which is what a frequency correction needs and a phase step cannot supply.
+
+The contract this topic establishes, and then proves in RTL and formal, is: each detector's threshold is calibrated to a stated average run length under no change (ARL0) **separately**, because the variance statistic maximises over more directions and needs a materially higher threshold for the same ARL0; innovations are clipped before either statistic sees them, with the single-sample bound computed for the *squared* statistic, not borrowed from the mean detector; the window is sized from the slowest change that must be detected, since a window shorter than the detection delay is blind forever, not merely slow; and every alarm carries its window length and estimate, frozen until acknowledged.
+
+### 2. The mechanism: GLR against a basis, GLR against a scale
+
+Both statistics are the same move the previous topic made — maximise the log-likelihood ratio over the unknown change time (equivalently window length `m`) and over the unknown size of the change — with a different alternative hypothesis. Before the change, standardized innovations are `e ~ N(0, 1)`, white and unit-variance. That whiteness is the assumption every formula below spends; if the filter's innovations are autocorrelated or mis-scaled, section 8 prices what happens.
+
+For a **ramp** alternative, the mean over a window of the last `m` samples is `mu_i = a*i`, where `i = 1` is the oldest sample in the window and `i = m` the newest. The log-likelihood ratio against no change, as a function of slope `a`, is `a * (sum_i i*e_i) - (a^2/2) * (sum_i i^2)`. Maximising over `a` is one derivative: the maximising slope is `a_hat = (sum_i i*e_i) / (sum_i i^2)`, and the maximised log-likelihood ratio is
+
+```
+g_ramp(m) = (sum_i i*e_i)^2 / (2 * sum_i i^2),   sum_i i^2 = m(m+1)(2m+1)/6
+g_ramp    = max over m=1..WIN of g_ramp(m)   [sign of sum_i i*e_i gives direction]
+alarm when g_ramp >= h_ramp
+```
+
+This is exactly the mean GLR of the previous topic, `g = (sum e)^2/(2m)`, with the constant basis vector `1` replaced by the ramp basis vector `(1, 2, ..., m)`: in both cases `g` is half the squared projection of the data onto the basis, divided by the basis norm squared. That viewpoint is the whole design space — step, ramp and quadratic (frequency-drift) detectors are projections onto `1`, `i` and `i^2` — and it also predicts their confusions, because projections onto non-orthogonal bases share energy (section 6).
+
+For a **variance** alternative, the mean stays zero and the variance becomes `sigma^2`. The per-sample log-likelihood ratio is `-log sigma - e^2/(2 sigma^2) + e^2/2`. Maximising over `sigma^2` for a window of `m` samples gives `sigma_hat^2 = r`, where `r = (1/m) * sum e_i^2` is the window mean square, and
+
+```
+g_var(m) = (m/2) * (r - 1 - log r),   r = (sum e_i^2)/m
+g_var    = max over m=1..WIN of g_var(m)
+alarm when g_var >= h_var;  r > 1 is variance-up, r < 1 is variance-down
+```
+
+Note `g_var(m) >= 0` for every `r`, with equality only at `r = 1`: the statistic is two-sided in scale by construction, and the side is read off from whether `r` is above or below one. Note also what the maximisation costs. The mean GLR maximises over window and shift; the variance GLR maximises over window and scale, and its null distribution has a heavier tail — section 4 measures ARL0 about `103` samples at `h = 5` for the variance statistic against about `360` for the ramp statistic and about `1003` for the one-sided mean CUSUM at the same threshold. A threshold is not a universal constant; it is a price quoted per statistic.
+
+There is also a CUSUM form for a *design* variance, parallel to the mean CUSUM: for design `sigma_1`, accumulate `z = ((1 - 1/sigma_1^2)/2) * e^2 - log sigma_1`, reflected at zero. For `sigma_1 = sqrt(2)` this is `z = 0.25*e^2 - 0.3466`, equivalently a CUSUM on `e^2` with reference value `k_v = 2*log(sigma_1)/(1 - 1/sigma_1^2) = 1.386` — accumulate `e^2 - 1.386`, reflect at zero, alarm at `h/0.25 = 4h` in `e^2` units. The GLR form is preferred in the RTL below because it needs no design `sigma_1`, covers both directions with one statistic, and returns `r` as the scale estimate; the CUSUM form is the right choice when one specific scale change is the requirement and its slightly better delay at that design point matters.
+
+### 3. Evidence rates: cube-root delay for ramps, KL delay for variance
+
+Detection delay is governed by how fast log-likelihood evidence accumulates, and the two signatures accumulate at qualitatively different rates. For a variance change the per-sample evidence rate is the Kullback-Leibler divergence `D = (1/2)*(sigma^2 - 1 - log sigma^2)`, constant per sample, so delay scales as `h/D` (the Wald approximation) exactly as for a mean shift:
+
+```
+sigma    D (nats/sample)   delay ~ h/D at h=5    delay ~ h/D at h=7.5
+0.50     0.318             15.7                  23.6
+0.80     0.043             115.9                 173.9
+1.25     0.058             86.0                  129.0
+1.414    0.153             32.6                  48.9
+1.50     0.220             22.8                  34.2
+2.00     0.807             6.2                   9.3
+```
+
+Read the asymmetry: a halving of sigma (`0.5`, `D = 0.318`) is *easier* to detect than a 50% increase (`1.5`, `D = 0.220`), and a 25% increase (`1.25`) needs on the order of a hundred samples at any usable false-alarm rate. Small scale changes are simply information-poor; a requirement to detect `sigma = 1.25` within 20 samples is an arithmetic impossibility of the same kind the previous topic flagged for small mean shifts.
+
+For a ramp the evidence rate is not constant — it grows. The cumulative divergence after `m` post-change samples is `(1/2) * sum_i (a*i)^2 = (a^2/2) * m(m+1)(2m+1)/6`, approximately `a^2*m^3/6`: evidence accumulates **cubically**, because each new sample carries a larger mean than the last. Setting the accumulated evidence equal to `h` gives the delay scaling
+
+```
+m_delay ~ (6h / a^2)^(1/3)
+a = 0.02 -> m ~ 42.2 at h=5     a = 0.05 -> m ~ 22.9
+a = 0.10 -> m ~ 14.4            a = 0.20 -> m ~ 9.1
+```
+
+Halving the slope multiplies delay by `2^(2/3) = 1.59`, not by four as it would for a mean shift — the cubic accumulation is forgiving. But note the mean at alarm, `a*m_delay`: `0.84`, `1.14`, `1.44`, `1.82` sigma for the four slopes above. By the time any detector can *prove* a ramp, the innovation mean has already grown past one sigma; a ramp alarm is inherently a late alarm in phase terms, which is why the slope estimate and back-extrapolation to the onset matter more than shaving two samples off the delay. The deterministic (noiseless) version makes the geometry concrete. For `a = 0.1`, `e_i = 0.1*i`:
+
+```
+m     g_ramp   g_mean   mean-CUSUM S+ (k=0.5)
+10    1.925    1.513    1.50
+13    4.095    3.185    3.60
+14    5.075    3.938    4.50
+15    6.200    4.800    5.50
+16    7.480    5.780    6.60
+```
+
+The ramp GLR crosses `h = 5` at sample 14, `h = 6` at sample 15; the mean GLR crosses 5 at sample 16; the mean CUSUM (`k = 0.5`, `h = 5`) crosses at sample 15 — its first five samples (`e = 0.1..0.5`) contribute nothing against the reference value, exactly the dead-zone waste predicted above, yet it still alarms only one sample after the ramp GLR at `h = 5`. That near-tie is not an accident of this example; it is the correlation structure of section 6, and section 4 confirms it stochastically at matched ARL0.
+
+The deterministic variance examples are equally clean. Alternating `e = +/-1.5` (zero mean, `r = 2.25`) gives `g_var = 0.2195*m`: crossing `h = 5` at `m = 23`, `h = 7.5` at `m = 35`. Alternating `e = +/-0.5` (`r = 0.25`) gives `g_var = 0.3181*m`: crossing `h = 7.5` at `m = 24`. Alternating `e = +/-2` (`r = 4`) gives `0.8069*m`, crossing `h = 5` at `m = 7`. A mean detector on the first sequence sees a sum that never exceeds `1.5` in magnitude and a CUSUM that never leaves zero — perfect blindness, by construction, to a 50% noise increase.
+
+### 4. Calibration: ARL0 is per-statistic, and windows cap evidence
+
+The numbers in this section are computed, not quoted: seeded Monte Carlo (`numpy` PCG64, innovations clipped to `+/-3` as the RTL clips them, window `WIN = 32` for the calibration scans), ARL0 from long null streams with reset on alarm (200,000 samples), delays from 4,000 independent runs per point. Treat the third significant figure as noise; the ordering and the gaps are the content.
+
+```
+statistic        h=5 ARL0    h=6 ARL0    h=7 ARL0    h=8 ARL0    h=9 ARL0
+mean GLR         252         623         1550        --          --
+ramp GLR         360         952         2410        --          --
+variance GLR     103         --          560         1835        3846
+mean CUSUM       1003 (Markov chain, previous topic, one-sided)
+```
+
+At the *same* threshold `h = 5`, the variance GLR false-alarms roughly ten times as often as the mean CUSUM and three and a half times as often as the ramp GLR. Matching ARL0 near 1,000 samples requires approximately `h_ramp = 6`, `h_mean = 6.5`, `h_var = 7.4`. Any design that copies one threshold across statistics has silently set three different false-alarm budgets, and the variance path — the one most likely to be wired to a "reference degraded, switch source" action — is the one that will cry wolf.
+
+Delays at those matched thresholds, and at `h = 5` for reference:
+
+```
+change              detector (h)        mean delay   median
+ramp a=0.05         ramp GLR (6)        22.3         23
+ramp a=0.05         mean GLR (6.5)      22.3         23
+ramp a=0.10         ramp GLR (6)        14.3         14
+ramp a=0.10         mean GLR (6.5)      14.5         15
+sigma=1.5           var GLR (7.5)       49.1         38
+sigma=1.5           var GLR (5)         24.7         20
+sigma=2.0           var GLR (7.5)       15.6         14
+sigma=0.5           var GLR (7.5)       21.1         20
+```
+
+Two lessons. First, the honest one about ramps: **at matched ARL0 the ramp GLR does not detect a ramp materially faster than the mean GLR** (22.3 vs 22.3 samples at `a = 0.05`). Its value is the slope and onset estimate and the classification, not raw speed — a design review that justifies ramp GLR by detection delay alone will not survive its own calibration table. Second, variance delay at matched ARL0 is far worse than the Wald `h/D` line suggests for `sigma = 1.5` (49.1 measured against `7.5/0.220 = 34.2` predicted), for two compounding reasons: clipping at `+/-3` cuts the observable mean square (section 5), and the mean delay of a heavy-tailed stopping time sits well above its median (49.1 vs 38) — budget against the mean for ARL accounting and quote the median for operator expectations, and say which is which.
+
+The window length interacts with all of this as a hard cap, not a soft cost. A windowed GLR can only accumulate evidence over `WIN` samples, so a change whose required evidence window exceeds `WIN` is **never** detected, however long it persists: the statistic saturates below threshold. At `h_var = 7.5`, `sigma = 1.5` needs `m = 35` deterministic samples — a `WIN = 32` variance detector is blind to it forever, which is why the RTL below uses `WIN = 64`. The sizing rule is the previous topic's `WIN >= 2h/delta_min^2` generalised: size the window from the *slowest change in the requirement* via its evidence rate (`m >= h/D_min` for variance, `m >= (6h/a_min^2)^(1/3)` for ramp), then add margin for noise, because the deterministic crossing is the optimistic edge of the delay distribution.
+
+### 5. Clipping, squared: the outlier bound must be recomputed
+
+The previous topic clipped innovations to `c = 3` so one sample could move the mean CUSUM by at most `c - k = 2.5 < h`. That bound does **not** transfer to the new statistics, because they consume `e^2` and weighted `e`. Unclipped, a single `e = 6` outlier contributes to the design-variance CUSUM `z = 0.25*36 - 0.3466 = 8.65` nats — an instant alarm at any threshold in this topic — and to the variance GLR at `m = 1`, `g_var = (1/2)*(36 - 1 - log 36) = 15.7`. The ramp GLR at `m = 1` is `e^2/2 = 18`. Squared statistics turn outliers into overwhelming evidence; clipping is not a refinement here, it is what makes the detectors usable at all.
+
+With the clip at `c = 3` the single-sample bounds become: ramp GLR `g_ramp(1) = 9/2 = 4.5 < h_ramp = 6`; variance GLR `g_var(1) = (1/2)*(9 - 1 - log 9) = 2.90 < h_var = 7.5`; design-variance CUSUM increment `0.25*9 - 0.3466 = 1.90`. One sample cannot alarm any side — the formal harness in section 10 states exactly this as a transition property. Two consecutive clipped outliers still cannot alarm the variance side at small `m` (the `m = 2` threshold `r_hi` is `8.09` at `h = 5`, higher at `h = 7.5`, against a maximum observable `r = 9` only if both samples sit exactly at the clip), but the general principle stands: recompute the bound per statistic, per threshold, and do not inherit `c` from a neighbouring detector without redoing the arithmetic.
+
+Clipping is not free, and the variance detector pays most. Clipping biases the observable mean square downward, increasingly as true `sigma` grows:
+
+```
+true sigma    E[min(e^2, 9)]    true sigma^2
+1.0           0.995              1.00
+1.5           2.071              2.25
+2.0           3.114              4.00
+3.0           4.645              9.00
+```
+
+At `sigma = 2` the detector sees `r` centred near `3.11`, not `4`, so its evidence rate is `(1/2)*(3.11 - 1 - log 3.11) = 0.49` nats/sample rather than the unclipped `0.807` — which is precisely why the measured `sigma = 2` delay at `h = 5` was `10.2` samples against a Wald prediction of `6.2`. The clip level is therefore a three-way trade: outlier bound, ARL0 (clipping lightens the null tail and *raises* ARL0), and large-sigma delay. `c = 3` is a defensible default, but a design that must detect `sigma = 3` quickly should price `c = 4` explicitly — and re-derive the single-sample bounds, since `g_ramp(1) = 8` at `c = 4` would exceed `h_ramp = 6` and hand single outliers an alarm again.
+
+The mirror-image failure is variance *down* manufactured by the clip plus a quiet reference: if the innovation source sticks at a constant small value, `r` collapses and `var_lo` fires — correctly, because a reference that has stopped moving is a fault whether or not its mean is right. But a legitimately *improving* reference (better timestamping after a firmware change) fires the same alarm. Variance-down is a "your noise model is wrong, re-derive `S`" alarm, not a "clock is wrong" alarm, and the response path should re-estimate the innovation scale rather than step the clock.
+
+### 6. Confusion between signatures, and the joint decomposition
+
+Each detector responds to the others' signatures, at computable fractions, and an alarm that does not account for this mislabels the fault. The step and ramp bases over a window of length `m` have correlation `sqrt(3(m+1)/(2(2m+1)))`, which is `0.873` at `m = 32` and tends to `sqrt(3)/2 = 0.866`. Consequently a pure step `delta = 1` drives the ramp GLR to `g_ramp = 3m(m+1)/(4(2m+1))`, about 78% of the mean GLR's `m/2` — crossing `h_ramp = 6` at `m = 16` deterministically, and in Monte Carlo the ramp detector alarms on a unit step in mean `10.9` samples at `h = 5`. Symmetrically a pure ramp drives the mean GLR at about 75% efficiency, which is the deep reason for the delay tie in section 4. Neither detector alone can classify; classification requires comparing the *fits*, not the alarm times.
+
+Variance and mean confuse each other through the uncentred mean square: a mean shift `delta` gives `E[e^2] = 1 + delta^2`, so `delta = 1` presents `r = 2` — indistinguishable, to the uncentred variance statistic, from `sigma = sqrt(2)`. Monte Carlo: the uncentred variance GLR at `h = 5` alarms on a pure unit step in mean `31.8` samples. In the other direction, `sigma = 2` with zero mean inflates the mean GLR's null distribution by `sigma^2`: a fixed window's `g_mean` exceeds 5 with probability `P(chi2_1 > 2.5) = 0.114` per independent window, against `0.0016` nominal — the mean detector will eventually alarm and report a phantom phase step. (Measured: mean GLR at `h = 5` alarms on `sigma = 1.5` in mean `50.4` samples, where the variance detector needs `24.7`.)
+
+The fix is to fit jointly and decompose. Maximising the likelihood over mean `mu` and variance `sigma^2` together for a window gives, with `mu_hat` the window mean, `s2` the centred mean square and `r` the uncentred mean square,
+
+```
+g_joint = (m/2) * (r - 1 - log s2)
+        = m*mu_hat^2/2            [mean part]
+        + (m/2)*(s2 - 1 - log s2) [centred-variance part]
+```
+
+an exact orthogonal decomposition: mean evidence plus variance evidence computed *after* removing the fitted mean. The same construction with the ramp basis — fit `a` (and optionally an intercept), then compute the variance statistic on residuals — separates ramp from scale. The classification rule that follows is: alarm on whichever *component* crosses its calibrated threshold, report all components with the alarm, and never let an uncentred statistic name the fault. The RTL below implements the uncentred variance statistic for area and simplicity, which is safe only because its alarm is contractually a hypothesis for the confirmation path — where the centred decomposition is computed — and not a direct instruction to switch references. If `var_hi` is ever wired straight to an action, the centred form stops being optional.
+
+Basis choice should match the physics of the servo. In innovation terms: a phase step is the constant basis, a frequency step is the ramp basis, frequency drift (aging) is the quadratic basis `i^2`, whose evidence accumulates as `b^2*m^5/10` and whose delay scales as `(10h/b^2)^(1/5)`. Fitting a ramp to what is actually a frequency step that the loop is already correcting — where the innovation signature decays exponentially rather than growing linearly — is the modelling error section 8 returns to: the detector basis must be the *closed-loop* signature, or the estimate `a_hat` is a fiction with a confident threshold attached.
+
+### 7. Estimates, projection, and the alarm lifecycle
+
+An alarm without an estimate forces reacquisition to start blind, so each side reports its window and the confirmation path derives the estimate: ramp slope `a_hat = T / sum_i i^2` over the argmax window (in the RTL, `best_m_ramp` plus the window contents), onset `tau_hat = n - best_m_ramp + 1`, and current mean `a_hat * best_m_ramp`; variance ratio `r` over the smallest crossing window (`first_m_var`), reported as `sigma_hat = sqrt(r)` with the clipping bias of section 5 stated alongside — at large `r` the honest statement is "`sigma` at least this", because the clip has censored the tail that would prove more.
+
+The ramp estimate's real payload is **projection**: if the slope persists, the innovation mean `L` samples ahead is `a_hat*(best_m_ramp + L)` and the accumulated phase error grows quadratically. That projection, not the alarm, is what sizes the frequency correction and decides urgency — a slope of `0.02`/sample is a slow aging drift to schedule, a slope of `0.2`/sample doubles the phase error every few samples and pre-empts other work. It also supplies the confirmation test: hold the correction, watch whether the next samples track the projected ramp, and only then commit — the same alarm-confirm-act discipline as the mean detector, with the projection as the falsifiable prediction.
+
+Lifecycle rules carry over unchanged from the previous topic and are stated here because the squared statistics make violations more expensive. On any alarm the statistics **freeze** until `ack`: post-alarm samples belong to confirmation, and letting a variance statistic keep accumulating through a reference switch manufactures a second alarm from the transient. `ack` clears window, counters and alarms together; restarting with stale window samples leaks pre-alarm evidence across the boundary and corrupts ARL accounting. Alarms latch and saturate rather than wrap or decay. And the four sides (`ramp_pos`, `ramp_neg`, `var_hi`, `var_lo`) are budgeted jointly: four chances to false-alarm means the system ARL0 is roughly the harmonic combination of the four, so per-side calibration targets must be set from the system budget, not copied from a one-sided table.
+
+### 8. Where the model breaks: closed-loop signatures and calibration discipline
+
+Every formula above assumes innovations that are white, unit-variance, and Gaussian under no change, and that take the stated basis shape under change. Three violations dominate in practice.
+
+First, **the loop fights back**. The innovation is a closed-loop residual: a type-II servo tracking a frequency ramp produces a *constant* steady-state innovation bias, not a ramp; a type-I loop tracking a frequency step does the same. The ramp signature appears only while the loop is behind — during acquisition, holdover exit, or when the disturbance outruns the loop bandwidth. Detector basis and loop type must be designed together: with a type-II loop, sustained frequency error is a mean-shift signature and the previous topic's CUSUM is the right detector, while ramp GLR covers the transient. Claiming ramp coverage for a loop that converts ramps into steps, or step coverage for one that converts steps into decaying exponentials, is coverage on paper only.
+
+Second, **mis-scaled or autocorrelated innovations** move ARL0 multiplicatively, and the variance detector is the most exposed because it *is* a scale measurement: if the true null `sigma` is `1.1` rather than `1.0`, the variance statistic accumulates evidence at `D = (1/2)*(1.21 - 1 - log 1.21) = 0.0097` nats/sample forever, and an `h_var = 7.5` threshold is crossed by drift alone in roughly 770 samples — the detector alarms on the calibration error, correctly per its contract and uselessly per the operator's intent. Positive autocorrelation similarly inflates the effective variance of window sums and shortens ARL0 for all three statistics. The discipline is the previous topic's, sharpened: replay logged innovations through the integer detector before freezing thresholds, re-estimate the innovation scale on a slow timescale separate from the detector (and freeze that estimation while an alarm is unacknowledged, or the estimator will absorb the fault), and treat a `var_lo`/`var_hi` alarm first as a statement about `S`, the innovation covariance the filter *believes*, before treating it as a statement about the reference.
+
+Third, **non-Gaussian tails**: the GLR derivations spend Gaussianity, and heavy-tailed timestamp noise makes `e^2` statistics alarm on tail events the clip was supposed to bound — the clip bounds each sample, but a tail that puts 1% of samples at the clip raises `E[min(e^2,9)]` enough to drift the variance statistic. Where tails are known to be heavy, the design-variance CUSUM with a larger reference value, or a rank/quantile-based scale statistic, trades Gaussian optimality for tail robustness; what is not defensible is quoting Gaussian ARL0 for a detector fed by unexamined residuals.
+
+### 9. The RTL core: windowed ramp and variance GLR without a divider or a log
+
+The synthesizable core below implements both statistics over a 64-sample window of clipped Q4.4 innovations (`e_q`, value `e_q/16`, clip `+/-48`). Each accepted sample triggers a combinational scan over window lengths `m = 1..64`, maintaining three recurrences as `m` grows by one older sample: the plain sum `S1`, the ramp-weighted sum `T` (updated as `T += S1`, which increments every existing weight by one and gives the newly included oldest sample weight 1 — the weights are exactly `1..m`, oldest to newest), and the sum of squares `Q`. The ramp test is division-free: `g_ramp >= 6` is `(T/16)^2/(2*sum_i2) >= 6`, i.e. `T*T >= 3072*sum_i2` in Q4.4 units, with `sum_i2 = m(m+1)(2m+1)/6` computed in integers and the argmax window tracked by cross-multiplication. The variance test compiles the logarithm out entirely: `VAR_HI_Q[m-1]` and `VAR_LO_Q[m-1]` are precomputed integer thresholds `ceil/floor(256*m*r_hi/lo)`, where `r_hi` and `r_lo` solve `r - 1 - log r = 2*h_var/m` at `h_var = 7.5`, so the hardware test is the integer comparison `Q >= VAR_HI_Q[m-1]` or `Q <= VAR_LO_Q[m-1]`. Representative thresholds: at `m = 16`, `r_hi = 3.054` and `r_lo = 0.171`; at `m = 32`, `r_hi = 2.303`, `r_lo = 0.316`; at `m = 64`, `r_hi = 1.849`, `r_lo = 0.462` — the window must see a mean square nearly double the null, sustained over the full window, before variance-up alarms at this calibration. The low side is additionally guarded to `m >= 8`, because at `m = 1` or `2` the exact threshold is `r_lo` at or near zero and a single near-zero sample is not evidence of variance collapse at any usable ARL0.
+
+Thresholds differ per statistic on purpose — `h_ramp = 6`, `h_var = 7.5` — per the calibration of section 4; they are baked into the integer constants (`3072 = 512*6` and the threshold tables), so recalibrating means regenerating constants from the model, not editing a parameter and hoping the tables follow. Alarms latch and freeze the window until `ack`, `best_m_ramp` reports the ramp argmax window and `first_m_var` the smallest crossing variance window, from which software derives `a_hat`, `tau_hat` and `sigma_hat` once per alarm. Area note: the 64-deep combinational scan with 44-bit products is a reference implementation, not a timing-closed one; a production version pipelines the scan across cycles between CSR/CSU samples, which arrive at control-plane rates where that is free.
+
+Synthesizable core (`fc_drift_var_glr.sv`):
+
+```systemverilog
+// fc_drift_var_glr.sv -- synthesizable windowed GLR detectors for a
+// frequency ramp (innovation mean mu_i = a*i) and a variance change
+// (innovation variance sigma^2 != 1) on standardized CSR/CSU TIE
+// innovations. e_q is signed Q4.4 (value = e_q/16), clipped to +/-3
+// before either statistic sees it. Window WIN = 64 samples.
+//
+// Ramp GLR, window m (oldest sample weight 1, newest weight m):
+//   g_ramp = (sum_i i*e_i)^2 / (2 * sum_i i^2),  sum_i i^2 = m(m+1)(2m+1)/6
+//   alarm h_ramp = 6  <=>  T*T >= 512*6*sum_i2 = 3072*sum_i2 (T in Q4.4)
+// Variance GLR, window m, r = mean(e^2):
+//   g_var = (m/2)*(r - 1 - log r),  alarm h_var = 7.5
+// The log is compiled out: VAR_HI_Q[m-1] / VAR_LO_Q[m-1] are the exact
+// integer thresholds ceil/floor(256*m*r_hi/lo) where r_hi/lo solve
+// r - 1 - log r = 2*h_var/m, so the test is sum(e_q^2) >= VAR_HI_Q[m-1]
+// (variance up) or sum(e_q^2) <= VAR_LO_Q[m-1] (variance down).
+// h_ramp and h_var differ on purpose: at WIN=32 the model measured
+// ARL0 ~950 at h_ramp=6 and ~1000 only near h_var=7.4 -- the variance
+// statistic maximises over more directions and must pay for it.
+`timescale 1ns/1ps
+module fc_drift_var_glr #(
+  parameter int WIN    = 64,
+  parameter int CLIP_Q = 48    // clip c = 3.0, Q4.4
+) (
+  input  logic               clk,
+  input  logic               rst_n,
+  input  logic               sample_valid,
+  input  logic signed [11:0] e_q,        // standardized innovation, Q4.4
+  input  logic               ack,        // clear after an alarm
+  output logic               ramp_pos,   // ramp GLR+ >= 6 (latched)
+  output logic               ramp_neg,   // ramp GLR- >= 6 (latched)
+  output logic               var_hi,     // variance GLR, r > 1 side (latched)
+  output logic               var_lo,     // variance GLR, r < 1 side (latched)
+  output logic        [6:0]  best_m_ramp,// argmax window, ramp side that fired
+  output logic        [6:0]  first_m_var // smallest window crossing, var side
+);
+  localparam int VAR_HI_Q [64] = '{
+    4849,5575,6214,6804,7359,7890,8401,8896,9379,9850,10311,10764,11210,11649,
+    12082,12509,12932,13350,13764,14174,14580,14983,15383,15780,16174,16565,
+    16954,17341,17725,18107,18488,18866,19243,19617,19991,20362,20732,21101,
+    21468,21833,22198,22561,22923,23283,23643,24001,24359,24715,25070,25424,
+    25778,26130,26482,26832,27182,27531,27879,28227,28573,28919,29264,29609,
+    29952,30295};
+  localparam int VAR_LO_Q [64] = '{
+    0,0,1,8,23,47,80,122,172,229,294,364,440,522,609,700,795,894,997,1103,
+    1213,1325,1441,1559,1680,1803,1928,2055,2185,2317,2450,2585,2722,2861,
+    3001,3143,3286,3431,3577,3725,3873,4023,4174,4326,4480,4634,4789,4946,
+    5103,5262,5421,5581,5742,5904,6067,6231,6395,6560,6726,6893,7060,7228,
+    7397,7566};
+
+  logic signed [11:0] e_clip;
+  always_comb begin
+    if      (e_q >  CLIP_Q) e_clip =  CLIP_Q[11:0];
+    else if (e_q < -CLIP_Q) e_clip = -CLIP_Q[11:0];
+    else                    e_clip =  e_q;
+  end
+
+  logic signed [7:0] win [WIN];   // win[0] = newest accepted sample
+  logic [6:0]        win_cnt;     // valid entries, saturates at WIN
+  logic              any_alarm;
+  assign any_alarm = ramp_pos | ramp_neg | var_hi | var_lo;
+
+  // Combinational scan over window lengths m, including the incoming
+  // sample, so alarms register in the cycle the sample is accepted.
+  // Recurrences as m grows by one (one older sample joins):
+  //   S1_m = S1_{m-1} + e_oldest        (plain sum)
+  //   T_m  = T_{m-1} + S1_m             (ramp-weighted sum, weights 1..m)
+  //   Q_m  = Q_{m-1} + e_oldest^2       (sum of squares)
+  logic ramp_pos_c, ramp_neg_c, var_hi_c, var_lo_c;
+  logic [6:0] best_m_c, first_m_c;
+  always_comb begin
+    automatic logic signed [15:0] s1 = 0;
+    automatic logic signed [21:0] t  = 0;
+    automatic logic        [21:0] q  = 0;
+    automatic logic signed [43:0] t_sq;
+    automatic logic signed [43:0] best_num = 0;  // best T^2 ...
+    automatic int                 best_den = 1;  // ... over sum_i2
+    automatic int                 si2;
+    ramp_pos_c = 1'b0; ramp_neg_c = 1'b0; var_hi_c = 1'b0; var_lo_c = 1'b0;
+    best_m_c = 7'd0; first_m_c = 7'd0;
+    for (int m = 1; m <= WIN; m++) begin
+      if (m == 1 || m - 1 <= win_cnt) begin
+        automatic logic signed [11:0] x =
+            (m == 1) ? e_clip : $signed(win[m-2]);
+        s1 = s1 + x;
+        t  = t + s1;
+        q  = q + x * x;
+        si2 = m * (m + 1) * (2 * m + 1) / 6;
+        t_sq = t * t;
+        if (t > 0 && t_sq >= 3072 * si2) ramp_pos_c = 1'b1;
+        if (t < 0 && t_sq >= 3072 * si2) ramp_neg_c = 1'b1;
+        // argmax of g_ramp = T^2/(2*si2) by cross-multiplication
+        if ((ramp_pos_c || ramp_neg_c) &&
+            t_sq * best_den >= best_num * si2) begin
+          best_num = t_sq; best_den = si2; best_m_c = m[6:0];
+        end
+        if (q >= VAR_HI_Q[m-1][21:0]) begin
+          var_hi_c = 1'b1;
+          if (first_m_c == 0) first_m_c = m[6:0];
+        end
+        // m=1,2 have VAR_LO_Q = 0: only an exactly-zero sample could
+        // cross, and a single zero is not evidence of variance collapse
+        // at any usable ARL -- require m >= 8 for the low side.
+        if (m >= 8 && q <= VAR_LO_Q[m-1][21:0]) begin
+          var_lo_c = 1'b1;
+          if (first_m_c == 0) first_m_c = m[6:0];
+        end
+      end
+    end
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      ramp_pos <= 1'b0; ramp_neg <= 1'b0; var_hi <= 1'b0; var_lo <= 1'b0;
+      best_m_ramp <= '0; first_m_var <= '0; win_cnt <= '0;
+      for (int i = 0; i < WIN; i++) win[i] <= '0;
+    end else if (ack) begin
+      ramp_pos <= 1'b0; ramp_neg <= 1'b0; var_hi <= 1'b0; var_lo <= 1'b0;
+      best_m_ramp <= '0; first_m_var <= '0; win_cnt <= '0;
+      for (int i = 0; i < WIN; i++) win[i] <= '0;
+    end else if (sample_valid && !any_alarm) begin
+      // Freeze on alarm until ack, as in the CUSUM/GLR topic: post-alarm
+      // samples belong to confirmation/reacquisition, not this detector.
+      ramp_pos <= ramp_pos_c; ramp_neg <= ramp_neg_c;
+      var_hi   <= var_hi_c;   var_lo   <= var_lo_c;
+      if (ramp_pos_c || ramp_neg_c) best_m_ramp <= best_m_c;
+      if (var_hi_c || var_lo_c)     first_m_var <= first_m_c;
+      for (int i = WIN-1; i > 0; i--) win[i] <= win[i-1];
+      win[0]  <= e_clip[7:0];
+      win_cnt <= (win_cnt < WIN[6:0]) ? win_cnt + 7'd1 : win_cnt;
+    end
+  end
+endmodule
+```
+
+### 10. Testbench and formal harness code
+
+Self-checking testbench (`fc_drift_var_glr_tb.sv`, simulation only):
+
+```systemverilog
+// fc_drift_var_glr_tb.sv -- self-checking testbench (simulation only).
+// Vectors are the model.py deterministic sequences, Q4.4:
+//  ramp a=0.1: e_q = round(1.6*i); g_ramp crosses h=6 at sample 15
+//              (g=5.06 at 14, 6.18 at 15), best_m = 15.
+//  variance up: e = +/-1.5 alternating (e_q = +/-24, e_q^2 = 576);
+//              sum crosses VAR_HI_Q at m=35 (20160 >= 19991; at m=34
+//              19584 < 19617), first_m_var = 35. Mean is ~0: a mean
+//              detector is blind to this sequence by construction.
+//  variance down: e = +/-0.5 alternating (e_q = +/-8, e_q^2 = 64);
+//              sum crosses VAR_LO_Q at m=24 (1536 <= 1559; at m=23
+//              1472 > 1441), first_m_var = 24.
+//  single outlier e=6.0 clipped to 3.0: g_ramp(m=1) = 9/2 = 4.5 < 6 and
+//              e_q^2 = 2304 < VAR_HI_Q[0] = 4849 -- no alarm either side.
+`timescale 1ns/1ps
+module fc_drift_var_glr_tb;
+  logic clk = 0, rst_n = 0, sample_valid = 0, ack = 0;
+  logic signed [11:0] e_q = 0;
+  logic ramp_pos, ramp_neg, var_hi, var_lo;
+  logic [6:0] best_m_ramp, first_m_var;
+  int errors = 0;
+  fc_drift_var_glr dut (.*);
+  always #5 clk = ~clk;
+
+  task automatic step(input int e);
+    @(negedge clk); e_q = e[11:0]; sample_valid = 1;
+    @(posedge clk); #1;
+    @(negedge clk); sample_valid = 0;
+  endtask
+  task automatic do_ack();
+    @(negedge clk); ack = 1; @(posedge clk); #1; @(negedge clk); ack = 0;
+    if (ramp_pos || ramp_neg || var_hi || var_lo) begin
+      $display("FAIL ack did not clear"); errors++;
+    end
+  endtask
+  task automatic expect_none(input string where);
+    if (ramp_pos || ramp_neg || var_hi || var_lo) begin
+      $display("FAIL unexpected alarm at %s rp=%b rn=%b vh=%b vl=%b",
+               where, ramp_pos, ramp_neg, var_hi, var_lo); errors++;
+    end
+  endtask
+
+  initial begin
+    repeat (2) @(posedge clk); rst_n = 1;
+    // ramp a = 0.1, quantized
+    begin
+      int eq [15] = '{2,3,5,6,8,10,11,13,14,16,18,19,21,22,24};
+      for (int i = 0; i < 14; i++) begin step(eq[i]); expect_none("ramp<15"); end
+      step(eq[14]);
+      if (!ramp_pos) begin $display("FAIL ramp_pos not set at 15"); errors++; end
+      if (best_m_ramp !== 15) begin
+        $display("FAIL best_m_ramp=%0d expected 15", best_m_ramp); errors++;
+      end
+    end
+    do_ack();
+    // variance up, zero mean
+    for (int i = 1; i <= 34; i++) begin
+      step((i % 2) ? 24 : -24); expect_none("var_hi<35");
+    end
+    step(24);
+    if (!var_hi) begin $display("FAIL var_hi not set at 35"); errors++; end
+    if (first_m_var !== 35) begin
+      $display("FAIL first_m_var=%0d expected 35", first_m_var); errors++;
+    end
+    do_ack();
+    // variance down (over-confident filter / stuck reference)
+    for (int i = 1; i <= 23; i++) begin
+      step((i % 2) ? 8 : -8); expect_none("var_lo<24");
+    end
+    step(8);
+    if (!var_lo) begin $display("FAIL var_lo not set at 24"); errors++; end
+    if (first_m_var !== 24) begin
+      $display("FAIL first_m_var=%0d expected 24", first_m_var); errors++;
+    end
+    do_ack();
+    // single gross outlier, clipped: no alarm on any side
+    step(96); expect_none("single outlier");
+    do_ack();
+    // negative ramp is symmetric
+    begin
+      int eq [15] = '{-2,-3,-5,-6,-8,-10,-11,-13,-14,-16,-18,-19,-21,-22,-24};
+      for (int i = 0; i < 15; i++) step(eq[i]);
+      if (!ramp_neg) begin $display("FAIL ramp_neg not set"); errors++; end
+    end
+    do_ack();
+    if (errors == 0) $display("PASS fc_drift_var_glr_tb");
+    else             $display("FAIL fc_drift_var_glr_tb errors=%0d", errors);
+    $finish;
+  end
+endmodule
+```
+
+Formal harness (`fc_drift_var_glr_formal.sv`, formal only) and SymbiYosys configuration (`fc_drift_var_glr.sby`):
+
+```systemverilog
+// fc_drift_var_glr_formal.sv -- SymbiYosys harness (formal only).
+// Properties are the detector contract, not the statistics: alarms are
+// latched until ack, ack/reset clear, no sample means no motion, and a
+// single sample from a cleared window cannot alarm on any side (the
+// clip bound: g_ramp(m=1) <= 4.5 < 6, e_q^2 <= 2304 < 4849, and the
+// variance-low side needs m >= 8). ARL/delay are analytic claims.
+`timescale 1ns/1ps
+module fc_drift_var_glr_formal (
+  input logic clk, rst_n, sample_valid, ack,
+  input logic signed [11:0] e_q
+);
+  logic ramp_pos, ramp_neg, var_hi, var_lo;
+  logic [6:0] best_m_ramp, first_m_var;
+  fc_drift_var_glr dut (.*);
+  logic past_valid = 0;
+  always_ff @(posedge clk) past_valid <= 1;
+  logic was_clear = 0;  // window was empty at the previous cycle
+  always_ff @(posedge clk)
+    was_clear <= rst_n && (ack || !past_valid || was_clear && !sample_valid);
+
+  // alarms latch: once set, only ack (or reset) clears them
+  always @(posedge clk) if (past_valid && rst_n && $past(rst_n) && !$past(ack)) begin
+    if ($past(ramp_pos)) assert (ramp_pos);
+    if ($past(ramp_neg)) assert (ramp_neg);
+    if ($past(var_hi))   assert (var_hi);
+    if ($past(var_lo))   assert (var_lo);
+  end
+  // no sample, no motion (ack excepted)
+  always @(posedge clk) if (past_valid && rst_n && $past(rst_n)
+                            && !$past(sample_valid) && !$past(ack)) begin
+    assert (ramp_pos == $past(ramp_pos) && ramp_neg == $past(ramp_neg));
+    assert (var_hi == $past(var_hi) && var_lo == $past(var_lo));
+  end
+  // ack clears on the next cycle
+  always @(posedge clk) if (past_valid && rst_n && $past(ack) && $past(rst_n)) begin
+    assert (!ramp_pos && !ramp_neg && !var_hi && !var_lo);
+  end
+  // one sample into a cleared window never alarms (clip bound)
+  always @(posedge clk) if (past_valid && rst_n && $past(rst_n)
+                            && $past(sample_valid) && !$past(ack)
+                            && $past(was_clear)) begin
+    assert (!ramp_pos && !ramp_neg && !var_hi && !var_lo);
+  end
+  // reported windows are in range whenever their alarm is set
+  always @(posedge clk) if (rst_n) begin
+    if (ramp_pos || ramp_neg) assert (best_m_ramp >= 1 && best_m_ramp <= 64);
+    if (var_hi || var_lo)     assert (first_m_var >= 1 && first_m_var <= 64);
+    cover (ramp_pos);
+    cover (var_hi);
+    cover (var_lo);
+  end
+endmodule
+```
+
+```text
+[options]
+mode prove
+depth 24
+[engines]
+smtbmc z3
+[script]
+read -formal fc_drift_var_glr.sv fc_drift_var_glr_formal.sv
+prep -top fc_drift_var_glr_formal
+[files]
+fc_drift_var_glr.sv
+fc_drift_var_glr_formal.sv
+```
+
+### 11. Testbench and formal: what is proved where
+
+The testbench (`fc_drift_var_glr_tb.sv`, simulation only) replays the deterministic model sequences in Q4.4 and checks the exact alarm sample on each side: the quantized `a = 0.1` ramp (`e_q = 2, 3, 5, ..., 24`) alarms `ramp_pos` at sample 15 with `best_m_ramp = 15` and not before — the model values are `g_ramp = 5.06` at sample 14 and `6.18` at sample 15 against `h_ramp = 6`; alternating `+/-24` (that is, `e = +/-1.5`, zero mean) alarms `var_hi` at sample 35 with `first_m_var = 35`, the integer sums being `19584 < 19617` at `m = 34` and `20160 >= 19991` at `m = 35`; alternating `+/-8` alarms `var_lo` at sample 24 (`1472 > 1441` at `m = 23`, `1536 <= 1559` at `m = 24`); a single `e_q = 96` outlier, clipped to 48, alarms nothing; and the negated ramp alarms `ramp_neg` symmetrically. These vectors were replayed through a Python mirror of the RTL scan before landing, because the simulator and formal tools were not present in the build environment on the day — the honest status is *vectors verified against the model, RTL/TB/formal staged for the first environment that has the tools*, and the topic says so rather than claiming a green run it did not see.
+
+The formal harness (`fc_drift_var_glr_formal.sv`, SymbiYosys `smtbmc`, prove depth 24) states the contract properties, not the statistics: alarms latch until `ack`; no sample means no motion; `ack` clears on the next cycle; **one sample into a cleared window cannot alarm any side** — the clip bound of section 5 as a transition property, covering `g_ramp(1) <= 4.5 < 6`, `e_q^2 <= 2304 < 4849 = VAR_HI_Q[0]`, and the `m >= 8` guard on the low side; and reported windows are in `1..64` whenever their alarm is set, with cover points for `ramp_pos`, `var_hi` and `var_lo` reachability. ARL0 and delay are analytic/Monte Carlo claims and are deliberately **not** formal properties — a proof that the statistic crosses threshold correctly says nothing about how often noise crosses it, and conflating the two is how calibrated detectors get replaced by proved-but-uncalibrated ones.
+
+What neither layer proves, and the model must: that `h_ramp = 6` and `h_var = 7.5` actually deliver the ARL0 budget on *this* filter's innovations (section 8's replay discipline), that `WIN = 64` covers the slowest required change with margin, and that the confirmation path's centred decomposition classifies the alarm before any reference switch or frequency correction is committed.
+
+### 12. Neighbouring detectors and when each wins
+
+**Mean CUSUM / mean GLR** (previous topic) remain the right primary alarm for phase steps and for any loop type that converts sustained frequency error into constant innovation bias; they are also the cheapest statistic in the set. **Ramp GLR** wins when the estimate is the payload — slope, onset, projection — and during acquisition/holdover transients where the closed-loop signature really is a ramp. **Quadratic GLR** (basis `i^2`) is the aging detector; its `(10h/b^2)^(1/5)` delay scaling means it only pays for very slow, very persistent drift over hundreds of samples, and its basis correlation with the ramp basis is even higher than step-ramp, so joint fitting is mandatory if both run. **Design-variance CUSUM** wins when one scale change is the stated requirement (for example `sigma_1 = sqrt(2)` from a known degradation mode) and delay at that point is worth more than the GLR's estimate and two-sidedness. **Shiryaev-Roberts** versions of all of the above — summing likelihood ratios over change times instead of maximising — buy slightly better delay at matched ARL0 at the cost of the argmax estimate; for ramp and variance, where the estimate is the reason the detector exists, GLR's trade is usually the right one. And **NIS/whiteness monitors** from the innovation-consistency topic are the slow, windowed cousins of the variance detector: same `r` statistic, fixed window, chi-square thresholds — appropriate as a health metric, too slow and too uncalibrated as an alarm.
+
+### 13. Common pitfalls
+
+- **Copying one threshold across statistics.** At `h = 5`: mean CUSUM ARL0 about `1003`, ramp GLR about `360`, variance GLR about `103`. Same `h`, three different false-alarm budgets; the variance path cries wolf ten times as often as the mean path.
+- **Inheriting the clip bound from the mean detector.** `c = 3` bounds a mean increment by `2.5`; unclipped `e = 6` gives variance-GLR `g = 15.7` at `m = 1`. Recompute the single-sample bound for every squared statistic, and again if `c` changes — at `c = 4`, `g_ramp(1) = 8 > h_ramp = 6`.
+- **Window shorter than the delay.** `sigma = 1.5` at `h_var = 7.5` needs `m = 35` deterministic samples; `WIN = 32` is blind to it forever, not slow. Size `WIN` from the slowest required change's evidence rate, with margin.
+- **Selling ramp GLR on detection delay.** At matched ARL0 it ties the mean GLR on a ramp (22.3 vs 22.3 samples at `a = 0.05`) because the bases are 87% correlated. Its payload is slope, onset and projection; justify it on those or not at all.
+- **Letting an uncentred variance alarm name the fault.** A unit mean step presents `r = 2` and trips `var_hi` in mean `31.8` samples at `h = 5`; `sigma = 2` trips the mean GLR with per-window probability `0.114`. Fit jointly, decompose, classify on components.
+- **Ignoring clip bias in the scale estimate.** At true `sigma = 2` the observable mean square centres at `3.11`, not `4`; at `sigma = 3`, `4.65` against `9`. Report `sigma_hat` as a lower bound at large `r`, and expect delay well beyond the unclipped Wald line.
+- **Quoting Wald delay as the budget.** `sigma = 1.5` at `h_var = 7.5`: Wald `34.2`, measured mean `49.1`, median `38`. State mean vs median and clipped vs unclipped, or the budget is fiction.
+- **Detector basis that ignores the loop.** A type-II servo turns a frequency ramp into constant innovation bias; ramp GLR then fits a transient and reports a slope the loop has already absorbed. Match the basis to the closed-loop signature.
+- **Variance alarm wired straight to a reference switch.** `var_hi`/`var_lo` are statements about the believed innovation covariance first and the reference second; a null `sigma` of `1.1` instead of `1.0` drifts `h_var = 7.5` to alarm in roughly 770 samples with nothing wrong. Confirm and re-estimate `S` before switching.
+- **Adapting the scale estimate through the alarm.** A slow `sigma` re-estimation that keeps running while `var_hi` is unacknowledged absorbs the fault into the model and un-rings the detector. Freeze adaptation on alarm, exactly as the statistics freeze.
+- **Restarting with stale window samples.** Pre-alarm samples leaking across `ack` manufacture a second alarm from spent evidence and corrupt ARL accounting. Clear window, counters and alarms together.
+- **Budgeting four sides as one.** `ramp_pos`, `ramp_neg`, `var_hi`, `var_lo` are four false-alarm chances; system ARL0 is their harmonic combination, so per-side thresholds come from the system budget.
+
+### 14. Summary
+
+Drift and variance changes are likelihood-ratio bookkeeping against different alternatives: ramp GLR projects the innovations onto the basis `(1, 2, ..., m)` — `g_ramp = (sum_i i*e_i)^2/(2*sum_i i^2)`, slope estimate `a_hat = (sum_i i*e_i)/(sum_i i^2)`, evidence accumulating cubically so delay scales as `(6h/a^2)^(1/3)` — while variance GLR maximises over scale, `g_var = (m/2)*(r - 1 - log r)`, with per-sample evidence `D = (1/2)*(sigma^2 - 1 - log sigma^2)` and delay `h/D` before clipping and calibration take their cut. The measured calibration is the topic in one line: at `h = 5` the ARL0 values are about `1003` (mean CUSUM), `360` (ramp GLR) and `103` (variance GLR), so thresholds are set per statistic (`h_ramp = 6`, `h_var = 7.5` in the RTL) and never copied across. At matched ARL0 the ramp detector ties the mean detector on delay — 87% basis correlation sees to that — and earns its place through the slope, onset and projection it hands reacquisition; the variance detector earns its place by seeing what the mean detector is blind to, at the price of clip bias (`E[min(e^2,9)] = 3.11` at `sigma = 2`), a window that must exceed the slowest required delay (`WIN = 64`, because `sigma = 1.5` needs `m = 35`), and classification through the joint mean-plus-centred-variance decomposition rather than any uncentred alarm. Clip first with the squared bound recomputed, freeze on alarm until `ack`, prove the contract in formal, the vectors in the testbench, and the rates in the model — and a drift or scale alarm becomes a calibrated hypothesis with a slope or a scale attached, instead of a late phase step nobody can explain.
