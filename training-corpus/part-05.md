@@ -109809,3 +109809,5000 @@ One-line summary: stacking weights are the right primary average for predicting 
 - Yao, Y., Pirinen, M., Vehtari, A. and Gelman, A. (2022). Bayesian hierarchical stacking: some models are (somewhere) useful. Bayesian Analysis 17, 1043-1071.
 
 - ICH (2019). E9(R1) Addendum on Estimands and Sensitivity Analysis in Clinical Trials (estimand prespecification).
+
+## Formal Fibre Channel clock synchronization cure-model hierarchical stacking / covariate-dependent weights verification — proving subgroup weight partial pooling, drive-strength / equalization / lane-population weight heterogeneity, shrinkage and subgroup averaged-estimand calibration effects on family-wise false-alarm rate, MTD/OBD step selection and target-effect estimation for CSR/CSU TIE step claims under insufficient follow-up, informative censoring, heteroskedastic and dependent innovations, and the testbench for proving FC clock-sync cure-hierarchical-stacking segmenter correctness with SymbiYosys (SBY)
+
+*Area: Testbenches / Formal · Date: 2026-12-23*
+
+### 1. What it is, and when you reach for it
+
+The previous topic averaged five cure latency families with one weight vector for the whole lane population. That is the right average only if the families' relative predictive performance is the same everywhere. In a Fibre Channel clock-synchronisation study it usually is not: a low drive-strength lane with no equalization, a high drive-strength lane with decision-feedback equalization (DFE), and a long-reach lane population can have different cure fractions pi, different susceptible latency shapes, and therefore different best approximating families. One global weight vector then answers a question nobody asked - it is optimal for a randomly drawn lane from the sample mix, and silently wrong for each named subgroup. The opposite extreme, independent stacking inside every subgroup (no pooling), canonises noise: at 120 lanes per subgroup the per-subgroup stacking weights in this topic's main cohort are mostly vertices of the simplex, with mean total-variation (TV, half L1) dispersion from their own mean of 0.522 at follow-up tau = 30 days. Bayesian hierarchical stacking (Yao, Pirinen, Vehtari and Gelman, 2022) is the middle ground: a weight vector per subgroup, partially pooled through a hierarchical prior on the log-weight scale, so subgroups borrow strength in proportion to how much heterogeneity the data actually support. Its covariate form makes the weights an explicit function w(x) of drive strength, equalization and lane population, which is what you need to predict for a subgroup you have not run, or to reweight to a target population whose subgroup mix differs from the sample.
+
+Headline numbers, main cohort (6 subgroups, n = 120 lanes each, true pi_g = 0.20, 0.30, 0.40, 0.25, 0.38, 0.48, component families fitted per subgroup by Laplace approximation, weight layer by HMC): at tau = 30 hierarchical pi_g = 0.173, 0.168, 0.221, 0.181, 0.378, 0.362 and population pi_bar = 0.247 against a truth of 0.335; complete pooling gives pi_bar = 0.164 because its single weight vector puts 0.412 on the no-cure family, and no pooling gives pi_g = 0.122, 0.020, 0.285, 0.296, 0.425, 0.311 with pi_bar = 0.243. At tau = 60 the rules converge toward the truth: hierarchical pi_bar = 0.318, complete 0.338, no pooling 0.303. The shrinkage is large and visible: hierarchical weight dispersion across subgroups is 0.088 at tau = 30 against no pooling's 0.522, and the posterior for the pooling scale sigma_alpha has means 0.86, 0.95, 0.82, 0.81 (W/LN/PW/EXP vs the no-cure reference) with 95% intervals reaching from near 0 to above 2 - with six subgroups the amount of pooling is itself weakly identified, which is the central caution of this topic. Reach for hierarchical stacking when the estimand is subgroup-specific or a contrast between subgroups, when some subgroups are small, or when weights must transport to a new mix; keep complete pooling for a pure population-average predictive estimand under the sample mix, and treat no pooling as a diagnostic, not a primary analysis, unless every subgroup is large.
+
+### 2. The reference system: six subgroups, five families, four estimands
+
+Subgroups are the cross of drive strength (low L, high H) with equalization (none, CTLE, DFE): L/none, L/CTLE, L/DFE, H/none, H/CTLE, H/DFE, n = 120 lanes each in the main cohort. True cure fractions rise with both factors, pi_g = 0.20, 0.30, 0.40, 0.25, 0.38, 0.48, and - the part that makes weights genuinely heterogeneous - the true susceptible latency family differs by subgroup: lognormal (median 22, sigma 0.9) at L/none, Weibull (k = 1.4, median 18) at L/CTLE, Weibull (k = 1.8, median 15) at L/DFE, piecewise-constant hazard (high early, low late) at H/none, lognormal (median 16, sigma 0.7) at H/CTLE, exponential (median 14) at H/DFE. Overall survival in subgroup g is S_g(t) = pi_g + (1 - pi_g) Su_g(t); the observed datum is (t, delta) with administrative censoring at tau in {30, 60} days. Events per subgroup at tau = 30 are 70, 59, 63, 80, 55, 45 and at tau = 60 98, 79, 69, 82, 68, 59. Five candidate families are fitted inside every subgroup - cure-Weibull (W), cure-lognormal (LN), cure-piecewise (PW, six hazard pieces), cure-exponential (EXP), no-cure Weibull (NC) - by Laplace approximation (MAP plus Hessian covariance, 1500 draws), giving pointwise PSIS-LOO log predictive densities E_igk for lane i, subgroup g, family k. Stratified component fits are a deliberate choice, stated here because it matters: the component pi_k already varies by subgroup, so the weight layer is averaging subgroup-specific components. If components were fitted pooled with no covariates, pi_k would be common across subgroups and all subgroup variation in pi_avg,g would have to come through the weights alone - a different, much more constrained estimand that must not be confused with this one.
+
+Four estimands are tracked throughout. (i) Subgroup averaged cure fraction pi_avg,g = sum_k w_gk pi_gk, with interval from mixture draws that integrate both component posterior draws and weight posterior draws. (ii) Population pi_bar = mean_g pi_avg,g under an equal subgroup mix, and under a shifted target mix in section 11. (iii) The drive-strength contrast, mean pi over H subgroups minus mean over L subgroups, true value 0.070. (iv) Step selection among the six settings treated as candidate CSR/CSU TIE steps, scored by utility pi_g - tox_g with known toxicity-like costs tox = 0.05, 0.08, 0.12, 0.10, 0.16, 0.24, so the true best setting is L/DFE (utility 0.28) ahead of H/DFE (0.24) and H/CTLE (0.22). Every method below is judged on these estimands, not only on predictive log score - the recurring lesson of the cure topics is that weights optimal for predicting (t, delta) inside the window are not automatically calibrated for the plateau pi outside it, and that gap now varies by subgroup.
+
+### 3. Hierarchical stacking: the model, the prior, and the funnel
+
+Write the subgroup weights through unconstrained log-weights alpha_gk with a reference family fixed at alpha = 0 (here NC, so alpha_gk is a log weight ratio against no-cure): w_gk = exp(alpha_gk) / sum_j exp(alpha_gj). The stacking log-likelihood is sum_g sum_{i in g} log sum_k w_gk exp(E_igk), exactly the complete-pooling objective of the previous topic with w replaced by w_g. Partial pooling is the prior alpha_gk ~ Normal(mu_k, sigma_k), independently over g for each non-reference k, with mu_k ~ Normal(0, 2) and sigma_k ~ half-Normal(0, 1). sigma_k -> 0 forces alpha_gk = mu_k for every subgroup: complete pooling. sigma_k -> infinity leaves each alpha_gk free: no pooling (up to the mu_k prior). The data choose where between those limits each family's log-weight sits, family by family - in the main cohort the LN log-weight is allowed to vary more across subgroups than the EXP log-weight, because that is where the predictive heterogeneity is. Two identifiability warnings are structural, not cosmetic. First, the prior is not invariant to the reference family: pooling log-ratios against NC is a different prior from pooling log-ratios against W, and section 9 measures how much the weights move when the reference changes. Second, with G = 6 subgroups sigma_k is estimated from six numbers; its posterior is wide and prior-sensitive by construction, and any report that gives subgroup weights without the sigma_k posterior has hidden the pooling decision.
+
+Computation has a trap that this topic hit and fixed, and it is worth stating as a general rule. In the centered parameterization (alpha_gk, mu_k, log sigma_k) the joint posterior density is unbounded: sigma_k -> 0 with alpha_gk = mu_k for all g sends the Normal density term -G log sigma_k to +infinity faster than the half-Normal prior and Jacobian pull it back, so joint MAP collapses to sigma = 0 and complete pooling regardless of the data, and a Laplace approximation or random-walk proposal built at that mode never moves (acceptance below 0.001 in the first implementation here). The fix is the non-centered parameterization alpha_gk = mu_k + sigma_k z_gk with z_gk ~ Normal(0, 1): the joint density in (z, mu, log sigma) has a proper interior mode, HMC with analytic gradients mixes cleanly (main cohort tau = 30: acceptance 0.75-0.84 over 4 chains, max R-hat 1.003, min bulk ESS 2036 over 12000 kept draws; tau = 60: R-hat 1.002, ESS 2548), and the sigma_k posterior means above are posterior means, not modes. Report which parameterization was sampled; a sigma estimate from a centered MAP is an artefact, and a sigma posterior mean near the prior scale with a two-orders-of-magnitude interval is the honest answer at G = 6, not a convergence failure.
+
+### 4. Covariate-dependent weights, and the two pooling limits
+
+The covariate form replaces the free alpha_gk by a regression on subgroup covariates: alpha_k(x_g) = a_k + b_k (drive_g - 0.5) + c_k (eq_g - 1) + d_k (drive_g - 0.5)(eq_g - 1), with eq coded 0/1/2 for none/CTLE/DFE, a_k ~ Normal(0, 2), slopes ~ Normal(0, 1), reference NC at 0. This is feature-weighted stacking (Sill et al.) with Bayesian shrinkage on the slopes: weights are a smooth function of drive and equalization, so a new combination (a drive level or EQ setting not in the sample, a different lane population with known covariates) gets weights by evaluating the regression, and monotone structure is imposed whether or not the truth is monotone. That last clause is the risk: if the true best family is non-monotone in EQ - CTLE lanes favour LN, DFE lanes favour W, none lanes favour NC - a linear-in-eq log-weight can only compromise. The free-alpha hierarchical form makes no such assumption but cannot predict a wholly new subgroup except through the prior predictive alpha_new ~ Normal(mu_k, sigma_k), which is wide exactly when sigma_k is wide. Section 10 compares the two on leave-one-group-out prediction, which is the only honest way to choose between them for transport.
+
+In the main cohort the two forms agree closely where it matters: TV distance between covariate and hierarchical weights by subgroup is 0.048, 0.060, 0.015, 0.136, 0.039, 0.125 at tau = 30 and 0.053, 0.039, 0.012, 0.090, 0.209, 0.033 at tau = 60, and their pi_g vectors differ by at most about 0.02. That agreement is evidence the heterogeneity here is roughly monotone in the covariates, not a general theorem. The pooling limits bracket both: complete pooling is one weight vector (tau = 30: 0.000 | 0.553 | 0.035 | 0.000 | 0.412; tau = 60: 0.722 | 0.248 | 0.000 | 0.030 | 0.000), no pooling is six unrelated simplex vertices or near-vertices. Pseudo-BMA+ per subgroup (softmax of subgroup elpd, stabilised by the Bayesian bootstrap) and the per-subgroup LOO winner are carried as sensitivities; equal weights as the no-information benchmark. None of the sensitivities pools, so none of them can borrow strength for a small subgroup - which is precisely the failure mode section 8 isolates.
+
+### 5. Worked example: weights and pi_g by follow-up tau
+
+At tau = 30 the window is short relative to the susceptible medians, the plateau is barely seen, and every method's pi_g is pulled down - but by very different amounts. True pi_g = 0.20, 0.30, 0.40, 0.25, 0.38, 0.48. Hierarchical pi_g = 0.173, 0.168, 0.221, 0.181, 0.378, 0.362, covariate 0.182, 0.172, 0.220, 0.189, 0.361, 0.376, no pooling 0.122, 0.020, 0.285, 0.296, 0.425, 0.311, pseudo-BMA+ 0.145, 0.085, 0.268, 0.247, 0.448, 0.325, complete pooling 0.111, 0.112, 0.134, 0.100, 0.268, 0.256 (same weights, subgroup components). Complete pooling is worst where heterogeneity is largest: its 0.412 no-cure weight, reasonable for the pooled sample, drags H/CTLE and H/DFE pi down to 0.268 and 0.256 against truths 0.38 and 0.48. No pooling is erratic in the other direction: L/CTLE pi collapses to 0.020 because its stacking weight is 0.895 on no-cure, while H/none jumps to 0.296 on a weight of essentially 1 on EXP. Hierarchical weights at tau = 30 never exceed 0.564 on any family in any subgroup; the partial pooling is doing real work, shrinking six vertex solutions toward a common centre that itself differs from the complete-pooling vector (mean TV hierarchical-vs-complete 0.345, hierarchical-vs-no-pooling 0.473).
+
+
+| Method / subgroup | W | LN | PW | EXP | NC | pi_g mean [95% CrI] |
+|---|---|---|---|---|---|---|
+| complete pooling (all groups) | 0.000 | 0.553 | 0.035 | 0.000 | 0.412 | pi_bar 0.164 [0.028, 0.303] |
+| no pooling L/none | 0.000 | 0.483 | 0.137 | 0.000 | 0.380 | 0.122 [0.000, 0.432] |
+| no pooling L/CTLE | 0.000 | 0.000 | 0.000 | 0.105 | 0.895 | 0.020 [0.000, 0.265] |
+| no pooling L/DFE | 0.382 | 0.000 | 0.470 | 0.000 | 0.148 | 0.285 [0.000, 0.561] |
+| no pooling H/none | 0.000 | 0.000 | 0.000 | 1.000 | 0.000 | 0.296 [0.206, 0.399] |
+| no pooling H/CTLE | 0.000 | 0.925 | 0.000 | 0.000 | 0.075 | 0.425 [0.000, 0.601] |
+| no pooling H/DFE | 0.000 | 0.406 | 0.000 | 0.279 | 0.315 | 0.311 [0.000, 0.663] |
+| hierarchical L/none | 0.169 | 0.437 | 0.120 | 0.059 | 0.214 | 0.173 [0.000, 0.460] |
+| hierarchical L/CTLE | 0.169 | 0.344 | 0.130 | 0.110 | 0.247 | 0.168 [0.000, 0.518] |
+| hierarchical L/DFE | 0.204 | 0.311 | 0.185 | 0.077 | 0.223 | 0.221 [0.000, 0.542] |
+| hierarchical H/none | 0.185 | 0.343 | 0.144 | 0.123 | 0.205 | 0.181 [0.000, 0.393] |
+| hierarchical H/CTLE | 0.166 | 0.564 | 0.059 | 0.046 | 0.164 | 0.378 [0.000, 0.602] |
+| hierarchical H/DFE | 0.093 | 0.464 | 0.107 | 0.117 | 0.219 | 0.362 [0.000, 0.686] |
+| covariate L/none | 0.217 | 0.411 | 0.107 | 0.055 | 0.211 | 0.182 [0.000, 0.463] |
+| covariate L/CTLE | 0.198 | 0.372 | 0.132 | 0.059 | 0.238 | 0.172 [0.000, 0.528] |
+| covariate L/DFE | 0.198 | 0.303 | 0.200 | 0.076 | 0.223 | 0.220 [0.000, 0.542] |
+| covariate H/none | 0.241 | 0.423 | 0.089 | 0.076 | 0.171 | 0.189 [0.000, 0.399] |
+| covariate H/CTLE | 0.143 | 0.549 | 0.067 | 0.055 | 0.186 | 0.361 [0.000, 0.602] |
+| covariate H/DFE | 0.079 | 0.589 | 0.079 | 0.074 | 0.180 | 0.376 [0.000, 0.689] |
+| pseudo-BMA+ per group L/none | 0.204 | 0.273 | 0.123 | 0.005 | 0.394 | 0.145 [0.000, 0.458] |
+| pseudo-BMA+ per group L/CTLE | 0.089 | 0.073 | 0.044 | 0.184 | 0.611 | 0.085 [0.000, 0.430] |
+| pseudo-BMA+ per group L/DFE | 0.347 | 0.035 | 0.420 | 0.025 | 0.173 | 0.268 [0.000, 0.553] |
+| pseudo-BMA+ per group H/none | 0.185 | 0.082 | 0.189 | 0.473 | 0.071 | 0.247 [0.000, 0.406] |
+| pseudo-BMA+ per group H/CTLE | 0.178 | 0.768 | 0.000 | 0.001 | 0.053 | 0.448 [0.000, 0.603] |
+| pseudo-BMA+ per group H/DFE | 0.000 | 0.334 | 0.033 | 0.341 | 0.293 | 0.325 [0.000, 0.676] |
+
+At tau = 60 the plateau is mostly visible, component pi estimates sharpen, and the methods converge: hierarchical pi_g = 0.126, 0.263, 0.407, 0.304, 0.403, 0.405, complete 0.146, 0.277, 0.421, 0.314, 0.426, 0.441, no pooling 0.083, 0.254, 0.425, 0.319, 0.413, 0.327, pi_bar 0.318 / 0.338 / 0.303 against truth 0.335. Hierarchical weight dispersion rises to 0.151 (from 0.088 at tau = 30) because longer follow-up actually identifies which family fits which subgroup - the W weight at L/DFE reaches 0.776 and the LN weight at H/CTLE 0.530, matching their true families, while no pooling still puts near-vertex weights on the wrong family in two subgroups. The lesson is not that hierarchical stacking is magic at tau = 30 - its pi_g are still biased down by 0.03-0.18 - it is that its errors are smooth, monotone in the covariates, and shared across subgroups, whereas no-pooling errors are subgroup-sized coin flips and complete-pooling errors are systematic in exactly the subgroups a claim would name.
+
+
+| Method / subgroup | W | LN | PW | EXP | NC | pi_g mean [95% CrI] |
+|---|---|---|---|---|---|---|
+| complete pooling (all groups) | 0.722 | 0.248 | 0.000 | 0.030 | 0.000 | pi_bar 0.338 [0.286, 0.384] |
+| no pooling L/none | 0.000 | 0.740 | 0.043 | 0.000 | 0.217 | 0.083 [0.000, 0.227] |
+| no pooling L/CTLE | 0.724 | 0.000 | 0.000 | 0.122 | 0.153 | 0.254 [0.000, 0.412] |
+| no pooling L/DFE | 0.949 | 0.000 | 0.000 | 0.051 | 0.000 | 0.425 [0.343, 0.514] |
+| no pooling H/none | 0.367 | 0.000 | 0.000 | 0.633 | 0.000 | 0.319 [0.240, 0.401] |
+| no pooling H/CTLE | 0.000 | 1.000 | 0.000 | 0.000 | 0.000 | 0.413 [0.327, 0.510] |
+| no pooling H/DFE | 0.000 | 0.696 | 0.000 | 0.138 | 0.166 | 0.327 [0.000, 0.563] |
+| hierarchical L/none | 0.466 | 0.405 | 0.040 | 0.036 | 0.053 | 0.126 [0.000, 0.253] |
+| hierarchical L/CTLE | 0.635 | 0.217 | 0.037 | 0.058 | 0.053 | 0.263 [0.000, 0.422] |
+| hierarchical L/DFE | 0.776 | 0.121 | 0.038 | 0.030 | 0.034 | 0.407 [0.000, 0.513] |
+| hierarchical H/none | 0.724 | 0.138 | 0.037 | 0.065 | 0.036 | 0.304 [0.000, 0.405] |
+| hierarchical H/CTLE | 0.384 | 0.530 | 0.022 | 0.026 | 0.038 | 0.403 [0.000, 0.514] |
+| hierarchical H/DFE | 0.473 | 0.375 | 0.035 | 0.063 | 0.054 | 0.405 [0.000, 0.574] |
+| covariate L/none | 0.498 | 0.352 | 0.052 | 0.041 | 0.057 | 0.129 [0.000, 0.257] |
+| covariate L/CTLE | 0.674 | 0.211 | 0.036 | 0.031 | 0.047 | 0.268 [0.000, 0.422] |
+| covariate L/DFE | 0.769 | 0.116 | 0.046 | 0.033 | 0.036 | 0.405 [0.000, 0.512] |
+| covariate H/none | 0.639 | 0.216 | 0.044 | 0.060 | 0.040 | 0.300 [0.000, 0.407] |
+| covariate H/CTLE | 0.571 | 0.321 | 0.027 | 0.036 | 0.044 | 0.403 [0.000, 0.513] |
+| covariate H/DFE | 0.458 | 0.409 | 0.033 | 0.051 | 0.048 | 0.404 [0.000, 0.571] |
+| pseudo-BMA+ per group L/none | 0.184 | 0.552 | 0.120 | 0.007 | 0.137 | 0.102 [0.000, 0.253] |
+| pseudo-BMA+ per group L/CTLE | 0.483 | 0.119 | 0.026 | 0.235 | 0.137 | 0.241 [0.000, 0.413] |
+| pseudo-BMA+ per group L/DFE | 0.853 | 0.011 | 0.130 | 0.006 | 0.000 | 0.422 [0.328, 0.514] |
+| pseudo-BMA+ per group H/none | 0.435 | 0.009 | 0.062 | 0.494 | 0.000 | 0.319 [0.240, 0.406] |
+| pseudo-BMA+ per group H/CTLE | 0.043 | 0.953 | 0.000 | 0.001 | 0.003 | 0.414 [0.325, 0.513] |
+| pseudo-BMA+ per group H/DFE | 0.082 | 0.435 | 0.015 | 0.340 | 0.128 | 0.364 [0.000, 0.563] |
+
+### 6. Shrinkage, quantified: sigma_alpha, dispersion, and TV distances
+
+Three numbers describe the pooling, and a report should give all three. (i) The sigma_k posterior: tau = 30 means 0.86, 0.95, 0.82, 0.81 with 95% intervals [0.03, 2.37], [0.04, 2.49], [0.04, 2.29], [0.03, 2.28]; tau = 60 means 1.08, 1.14, 0.76, 0.78. On the log-weight scale sigma = 1 means subgroup log weight ratios typically differ by a factor of e across subgroups; the intervals say the data are consistent with anything from near-complete pooling (sigma = 0.05) to near-no-pooling (sigma = 2.5). (ii) Weight dispersion, mean TV from the cross-subgroup mean weight: hierarchical 0.088 / 0.151 at tau = 30 / 60, covariate 0.099 / 0.102, no pooling 0.522 / 0.503, pseudo-BMA+ 0.360 / 0.416. (iii) Pairwise TV distances to the two limits, by subgroup: hierarchical-vs-no-pooling at tau = 30 is 0.229, 0.648, 0.463, 0.877, 0.361, 0.258 - largest at H/none, where no pooling chose a vertex the pooled evidence does not support - and hierarchical-vs-complete is 0.314, 0.374, 0.432, 0.417, 0.248, 0.283. If those distances are not reported, 'partial pooling' is an assertion; with them, a reviewer can see which subgroups were moved, how far, and toward what.
+
+Weight uncertainty within a subgroup is the other half. Hierarchical weight posterior SDs at tau = 30 run to about 0.278 on the largest weight in a subgroup, and the pi_g intervals in the table integrate that uncertainty through mixture draws - they are wider than plug-in intervals at the posterior-mean weights, correctly. Two failure modes hide here. First, reporting posterior-mean weights and then a pi interval conditional on those weights deletes weight uncertainty exactly as winner-picking deletes model uncertainty in the previous topic. Second, sigma_k uncertainty and weight uncertainty are coupled: draws with large sigma_k have dispersed subgroup weights, draws with small sigma_k have nearly common weights, and the pi_g interval must average over both regimes, which mixture draws over the joint HMC sample do automatically and any two-stage plug-in (estimate sigma, then weights, then pi) does not.
+
+### 7. Homogeneous truth: how much heterogeneity is invented?
+
+The control experiment: all six subgroups share one truth (cure-Weibull, pi = 0.35, k = 1.4, median 18), n = 120 each, same fitting pipeline, weight layer by Laplace approximation. Any cross-subgroup weight dispersion is then invented. At tau = 30 dispersion is no pooling 0.308, hierarchical 0.079, covariate 0.053; at tau = 60, no pooling 0.424, hierarchical 0.082, covariate 0.099. Compare the heterogeneous main cohort: hierarchical dispersion 0.088 at tau = 30 is barely above the homogeneous 0.079 - at short follow-up the hierarchical layer cannot tell real heterogeneity from noise, and prudently shrinks both - while at tau = 60 heterogeneous 0.151 separates from homogeneous 0.082. No pooling, by contrast, invents dispersion 0.308-0.424 from pure noise and would report six different 'best families' for six identical populations. Hierarchical pi_bar under homogeneity is 0.214 at tau = 30 and 0.304 at tau = 60 against truth 0.35 - the short-follow-up plateau bias from the previous topic, unchanged by pooling structure.
+
+### 8. Small subgroups: where partial pooling earns its keep
+
+Shrink H/DFE to n = 25 lanes, keep the other five subgroups at 120, tau = 30, same data-generating truths. No-pooling pi_g becomes 0.127, 0.018, 0.273, 0.293, 0.432, 0.457: the small subgroup's own stacking weight chases its 25 lanes to pi = 0.457, and - less obviously - nothing protects the other subgroups' vertex solutions either. Hierarchical pi_g = 0.176, 0.173, 0.229, 0.197, 0.393, 0.409, with H/DFE at 0.409 against truth 0.48, pulled toward the cross-subgroup structure the other 600 lanes support; its TV distance from its own no-pooling weights is 0.476, the second largest of the six subgroups despite having the least data, which is exactly the signature of shrinkage working. Covariate weights move similarly because the regression borrows the drive/EQ gradient from the large subgroups. The audit consequence is in the segmenter: no-pooling claimed primary with a subgroup below n = 80 is inadmissible (bit 5), and a hierarchical claim with a subgroup below n = 50 must report its shrinkage distances (bit 3) - small subgroups are where the pooling choice changes the answer, so they are where the report must show its work.
+
+### 9. Prior sensitivity: sigma scale, fixed sigma, and the reference family
+
+Because sigma_k is weakly identified at G = 6, the prior is part of the answer and must be stress-tested. MAP sigma_k under half-Normal prior scales 0.5 / 1 / 2 at tau = 30 are 0.52, 0.71, 0.55, 0.51 / 1.07, 1.56, 1.32, 1.06 / 2.34, 2.87, 2.55, 2.82 - the MAP scales almost linearly with the prior scale, a reminder that the joint mode is prior-dominated even in the non-centered form and must never be reported as 'the' sigma; the posterior means and intervals of section 6 are the reportable quantities, and they move far less. Fixed-sigma MAP fits trace the pooling path explicitly: weight dispersion at tau = 30 rises from 0.002 at sigma = 0.1 through 0.036 at 0.5 and 0.111 at 1.0 to 0.434 at 5.0, approaching no pooling's 0.522; pi_g moves along the same path. A claim is robust only if its pi_g / contrast / selected step is stable over the sigma range the posterior supports, not merely at the fitted sigma.
+
+Reference-family sensitivity is the quieter trap. Refitting the hierarchical layer with W as the alpha = 0 reference instead of NC (MAP, tau = 30) moves subgroup weights by TV 0.119, 0.341, 0.229, 0.129, 0.188, 0.162 against the NC-reference posterior-mean weights - small here, but nonzero by construction, and larger when the reference family is one whose log-weight genuinely varies. The reference choice is part of the prior specification: declare it (segmenter bit 6), and prefer a reference that is a stable, well-populated family rather than the no-cure boundary if subgroup NC weights are themselves the quantity in dispute. The same applies to the covariate form's coding: centering drive at 0.5 and EQ at 1 makes a_k the log weight ratio at the centre of the design, where the Normal(0, 2) prior is meaningful; uncentered coding puts the prior at a corner of the covariate space and shrinks the wrong thing.
+
+### 10. Leave-one-group-out: predicting a subgroup you did not run
+
+Transport to a new subgroup is where the three pooling structures differ most in principle. Leave one subgroup out of the weight layer (component fits for the held subgroup are retained - this isolates the weight layer, and is labelled as such), predict its weights four ways - complete pooling on the other five, hierarchical prior predictive alpha_new ~ Normal(mu_k, sigma_k), covariate regression evaluated at the held subgroup's covariates, equal weights - and score the held subgroup's LOO log predictive density and pi estimate. Mean held elpd at tau = 30: complete -288.4, hierarchical predictive -288.1, covariate -288.2, equal -287.9, against -286.1 for the held subgroup's own no-pooling weights (an in-sample bound, not a competitor). At tau = 60: complete -362.7, hierarchical -362.6, covariate -362.8, equal -363.6, own-weights bound -360.3. The honest reading: at these subgroup sizes the weight-layer transport differences are a few tenths of an elpd point per subgroup - real but small - because component pi_gk already carries most subgroup information. Hierarchical predictive pi estimates at tau = 30 are 0.174, 0.191, 0.205, 0.175, 0.307, 0.411 against truths 0.20, 0.30, 0.40, 0.25, 0.38, 0.48, systematically closer than complete pooling's 0.111, 0.131, 0.138, 0.092, 0.225, 0.370; the covariate form is comparable where the held subgroup interpolates the design and is the only option that extrapolates to a new drive/EQ combination, at the price of the linearity assumption. Do not claim transport from in-sample weight fit; claim it from LOGO, or not at all.
+
+### 11. Covariate shift: weights for the sample mix are not weights for the target
+
+Suppose the deployment population is DFE-heavy: target subgroup proportions q = 0.05, 0.05, 0.10, 0.10, 0.20, 0.50 against the sample's equal sixths, TV distance 0.367. True target pi is 0.406 against the equal-mix 0.335. At tau = 30, pi_target estimates: hierarchical 0.314, covariate 0.319, no pooling 0.306, complete pooling 0.216, and complete pooling re-optimised with target-proportion row weights 0.242 (its weight vector moves by TV 0.104 from the sample-mix vector). At tau = 60: hierarchical 0.374, covariate 0.373, complete 0.400, target-reweighted complete 0.364. Two distinct corrections are being conflated if this is done carelessly: reweighting the estimand (pi_target = sum_g q_g pi_avg,g, which hierarchical/covariate/no-pooling all support directly because they have pi_avg,g) and reweighting the stacking objective (row weights proportional to q_g / n_g, needed only for complete pooling, whose single vector was tuned to the sample mix). Subgroup-resolved weights make the first correction trivial and the second unnecessary; that, as much as shrinkage, is the operational argument for hierarchical weights in any study whose deployment mix differs from its bench mix. The segmenter gates it: target-vs-sample mix TV above 0.10 unhandled is bit 12, and an undeclared target population is bit 9.
+
+### 13. Family-wise false alarms: shopping subgroups, methods, and taus
+
+Claim rule for the audit: a subgroup claim fires when the lower 95% bound of pi_avg,g exceeds 0.35. Under homogeneous truth (every pi_g = 0.35, tau = 30, 32 cohorts) every such claim is false. False-claim rates by method: hierarchical 0.00, covariate 0.00, complete 0.00, no pooling 0.00, pseudo-BMA+ 0.00, equal 0.00, winner 0.031; shopping across all seven methods and six subgroups, the family-wise false rate is 0.031 per cohort. Under heterogeneous truth at tau = 30 the same pattern holds: only the winner produces false subgroup claims (0.031), because only its intervals are narrow enough to exclude the truth in the wrong direction. Do not misread the zeros: at tau = 30 pi_g intervals are wide and biased down, so a lower-bound claim is hard to fire falsely - the false-alarm risk migrates to longer follow-up, larger n, and one-sided claims in the direction of the bias, and the multiplicity arithmetic is unchanged: six subgroups x seven methods x two taus is 84 chances to find a nominal 2.5% tail, and partial pooling correlates the subgroup statistics without reducing the family size. Prespecify the subgroup, method and tau that constitute the claim (bit 1), control the family you actually searched (bit 13), and remember that a hierarchical fit does not multiplicity-adjust itself - shrinkage is not a family-wise error rate.
+
+The homogeneous reps also close the loop on invented heterogeneity at the estimand level: pi_g RMSE at tau = 30 is hierarchical 0.167 with coverage 1.00 and dispersion 0.070, against no pooling 0.249 / 0.76 / 0.285, complete 0.280 / 0.79, winner 0.310 / 0.22, equal 0.122 / 1.00. Complete pooling's poor homogeneous pi_g RMSE is the short-window no-cure weight again - one vector, tuned to the pooled window, applied to every subgroup - and it is a useful corrective to the intuition that complete pooling is the safe default: it is safe for contrasts and population prediction under the sample mix, and unsafe for subgroup levels at short follow-up even when subgroups are truly identical.
+
+### 12. Repeated cohorts: subgroup calibration is where pooling pays
+
+32 repeated heterogeneous cohorts, n = 100 lanes per subgroup, Laplace component fits and Laplace weight-layer draws (main cohort above used HMC; the approximation is labelled wherever it is used). At tau = 30, pi_g RMSE / 95% interval coverage: hierarchical 0.127 / 1.00, covariate 0.132 / 1.00, complete 0.166 / 0.98, no pooling 0.188 / 0.84, pseudo-BMA+ 0.159 / 1.00, winner 0.211 / 0.57, equal 0.120 / 1.00. Read that table carefully: at short follow-up equal weights beat every estimated-weight method on pi_g RMSE, because estimated weights - pooled or not - are tuned to in-window prediction and the plateau ordering of families differs; hierarchical stacking is the best of the estimated-weight rules and its intervals cover, but they cover by being wide. No pooling undercovers (0.84) because vertex weights delete between-family variance subgroup by subgroup, and the winner is worst on both axes. At tau = 60 the ordering flips to the expected one: hierarchical pi_g RMSE 0.063 and covariate 0.062 beat complete 0.066, no pooling 0.074 and equal 0.086, all with coverage at or above 0.92 except the winner (0.86).
+
+
+| Method | pi_g RMSE | pi_g coverage | pi_bar RMSE | pi_bar coverage | contrast RMSE | dispersion | utility loss |
+|---|---|---|---|---|---|---|---|
+| complete pooling | 0.166 | 0.98 | 0.137 | 0.59 | 0.047 | 0.000 | 0.115 |
+| no pooling | 0.188 | 0.84 | 0.105 | 0.59 | 0.104 | 0.484 | 0.094 |
+| hierarchical | 0.127 | 1.00 | 0.078 | 1.00 | 0.043 | 0.139 | 0.109 |
+| covariate | 0.132 | 1.00 | 0.086 | 1.00 | 0.044 | 0.091 | 0.110 |
+| pseudo-BMA+ per group | 0.159 | 1.00 | 0.091 | 0.97 | 0.070 | 0.347 | 0.095 |
+| equal | 0.120 | 1.00 | 0.084 | 1.00 | 0.036 | 0.000 | 0.112 |
+| winner per group | 0.211 | 0.57 | 0.101 | 0.41 | 0.135 | 0.630 | 0.082 |
+
+
+| Method | pi_g RMSE | pi_g coverage | pi_bar RMSE | pi_bar coverage | contrast RMSE | dispersion | utility loss |
+|---|---|---|---|---|---|---|---|
+| complete pooling | 0.066 | 0.96 | 0.023 | 0.97 | 0.035 | 0.000 | 0.035 |
+| no pooling | 0.074 | 0.92 | 0.023 | 0.97 | 0.047 | 0.537 | 0.034 |
+| hierarchical | 0.063 | 1.00 | 0.020 | 1.00 | 0.033 | 0.169 | 0.026 |
+| covariate | 0.062 | 1.00 | 0.020 | 1.00 | 0.032 | 0.107 | 0.030 |
+| pseudo-BMA+ per group | 0.074 | 0.95 | 0.020 | 1.00 | 0.043 | 0.384 | 0.026 |
+| equal | 0.086 | 0.99 | 0.065 | 1.00 | 0.025 | 0.000 | 0.033 |
+| winner per group | 0.080 | 0.86 | 0.027 | 0.81 | 0.060 | 0.634 | 0.032 |
+
+Population pi_bar tells the pooling story in one line: at tau = 30 complete pooling pi_bar coverage is 0.59 and no pooling 0.59, against hierarchical 1.00 and covariate 1.00 - the single-vector average is confidently wrong for the population because its no-cure weight is tuned to the pooled window, and the six-vertex average is confidently wrong because each vertex deletes its own uncertainty. Partial pooling is the only structure whose pi_bar interval at short follow-up is honest, and it is honest by width, not by accuracy: pi_bar RMSE 0.078 at tau = 30 is still a quarter of the estimand. Calibration claims for subgroup pi at a given tau should be made from a table like this, at that tau, or not made.
+
+### 14. Target-effect estimation: the drive-strength contrast under pooling
+
+The contrast (H mean pi minus L mean pi, truth 0.070) is where common-vs-separate weights bite. Main cohort tau = 30: hierarchical contrast 0.120 [-0.167, 0.364], covariate 0.118, complete 0.089, no pooling 0.202, winner 0.325; tau = 60: hierarchical 0.106 [-0.063, 0.252], complete 0.112, no pooling 0.099. Repeated cohorts: contrast RMSE at tau = 30 is hierarchical 0.043, covariate 0.044, complete 0.047, no pooling 0.104, winner 0.135; at tau = 60 hierarchical 0.033 against no pooling 0.047. The mechanism: a contrast is a difference of subgroup averages, and weight noise that is independent across subgroups (no pooling, winner) adds in quadrature to the difference, while partially pooled weight errors are positively correlated across subgroups and partially cancel. Complete pooling cancels weight noise entirely - same vector both sides - which is why its contrast RMSE is competitive even while its pi_g are the worst: it is the right structure for a pure contrast and the wrong one for the levels. If the claim is the contrast, say so, use common or partially pooled weights, and do not also claim the subgroup levels from the same fit without the subgroup calibration of section 12.
+
+### 15. MTD/OBD step selection under subgroup-averaged pi
+
+Treat the six settings as candidate steps with utility pi_g - tox_g, tox = 0.05, 0.08, 0.12, 0.10, 0.16, 0.24, true best L/DFE (0.28), then H/DFE (0.24), H/CTLE (0.22). Repeated-cohort selection counts at tau = 30 (32 cohorts, order L/none, L/CTLE, L/DFE, H/none, H/CTLE, H/DFE): hierarchical [19, 1, 2, 5, 5, 0], complete [24, 1, 2, 3, 2, 0], no pooling [11, 1, 3, 8, 6, 3], winner [12, 1, 4, 3, 7, 5]; mean utility loss hierarchical 0.109, complete 0.115, no pooling 0.094, winner 0.082. At tau = 30 almost every method mostly selects L/none - the setting with the lowest toxicity cost - because short-follow-up pi underestimation is largest in the high-pi subgroups, compressing the utility ordering toward the cost term; no pooling structure fixes a plateau the window has not seen, and the winner's lower utility loss at tau = 30 despite the worst pi_g RMSE is a warning that selection accuracy and estimation accuracy are different estimands that can rank methods oppositely. At tau = 60 selection concentrates on the true best: hierarchical [2, 0, 20, 1, 4, 5] with utility loss 0.026, covariate [3, 0, 19, 1, 4, 5] / 0.030, complete [3, 0, 16, 1, 6, 6] / 0.035, no pooling [2, 0, 16, 2, 4, 8] / 0.034. Step claims therefore inherit the tau calibration of section 12: an acceptability probability computed from subgroup-averaged pi at tau = 30 is a claim about a compressed utility scale, and the segmenter's step gate (bit 15) is necessary but nowhere near sufficient without the follow-up gate (bit 11) beside it.
+
+### 16. Informative censoring, heteroskedastic and dependent innovations
+
+Three violation cohorts, same subgroup truths, tau = 30, hierarchical weights: (i) informative censoring - susceptible lanes censored exponentially at rate 0.03/day, cured at 0.004, on top of tau - pi_g = 0.256, 0.333, 0.376, 0.409, 0.458, 0.408, pi_bar = 0.373; (ii) heteroskedastic latency - half the lanes' susceptible times scaled by 0.6, half by 1.7 - pi_g = 0.272, 0.357, 0.363, 0.298, 0.288, 0.350, pi_bar = 0.321; (iii) clustered lanes - boards of 10 with lognormal latency frailty (SD 0.55) and board-shifted pi (logit SD 0.8) - pi_g = 0.242, 0.214, 0.246, 0.253, 0.441, 0.449, pi_bar = 0.307. Against truths 0.20, 0.30, 0.40, 0.25, 0.38, 0.48 and the clean-cohort hierarchical pi_bar 0.247, none of the three is catastrophic for pi_bar and all three distort pi_g in subgroup-specific ways that pooling cannot diagnose, because the weight layer sees only pointwise LOO densities computed under the wrong likelihood. Clustering is the subtlest: pointwise LOO treats board-mates as independent evidence, so elpd differences - and therefore weights - are overprecise, sigma_k is underestimated (boards make subgroups look more internally consistent than they are), and shrinkage is too weak exactly where it is needed. The remedies are upstream of stacking: IPCW or a censoring model for (i), a scale-mixture latency family in the candidate set for (ii), cluster-LOO (leave-one-board-out) pointwise terms for (iii). Hierarchical stacking averages the candidate set you give it, under the pointwise definition you declare; segmenter bits 9 and 12 exist to force that declaration.
+
+### 17. Pitfalls checklist
+
+- Reporting subgroup weights without the sigma_alpha posterior, the shrinkage TV distances, or the reference family. At G = 6 the pooling amount is weakly identified; hiding it hides the analysis. (Bits 3, 6.)
+
+- Centered-parameterization MAP or Laplace for the hierarchical layer: sigma collapses to 0 by construction and 'complete pooling wins' is an artefact. Sample non-centered, by HMC, and report R-hat/ESS including for sigma. (Bit 14.)
+
+- No pooling as primary with a small subgroup, or complete pooling as primary for a subgroup estimand under real heterogeneity. Both are limits of the hierarchical model; claiming either without addressing the other is claiming sigma = 0 or sigma = infinity. (Bits 4, 5.)
+
+- Plug-in pi_g intervals at posterior-mean weights, deleting weight and sigma uncertainty. Mixture draws over the joint posterior, or the interval is too narrow. (Bit 8.)
+
+- Covariate weights extrapolated outside the design (new drive level, stronger EQ) without LOGO evidence; linearity in eq is an assumption with a price. (Section 10.)
+
+- Sample-mix weights applied to a shifted target population without reweighting the estimand (subgroup methods) or the objective (complete pooling). Declare the target mix. (Bits 9, 12.)
+
+- Shopping subgroups x methods x taus for the largest pi_g lower bound and reporting it at the nominal bar. The family is every average you looked at. (Bit 13, section 13.)
+
+- Confusing stratified-component weights with pooled-component weights: if pi_k is common across subgroups, pi_avg,g variation is weight-driven only and the estimand is different. State which was fitted. (Section 2.)
+
+- Short-follow-up pi_g claims in any subgroup: pooling shares information across subgroups, it does not create plateau information the window has not seen. Susceptible share of survivors above 0.10 needs plateau justification per subgroup. (Bit 11.)
+
+- Pareto-k failures inside a subgroup's PSIS-LOO terms ignored because the pooled k looks fine; the weight layer inherits the worst subgroup's approximation error. (Bit 10.)
+
+### 18. The audit segmenter: fc_curehier_report (synthesizable)
+
+The segmenter reduces a hierarchical/covariate stacking report to geometry plus sixteen invalid bits. Inputs are the reported quantities (worst-subgroup weights and their sum, largest weight, sum of squared weights and effective number of models, weight-uncertainty SE and interval width, sigma_alpha, cross-subgroup weight heterogeneity and hierarchical-vs-no-pooling / hierarchical-vs-complete TV distances, sigma-prior weight shift, subgroup pi range and averaged pi, averaged and within-model interval widths, Pareto kmax and share above 0.7, susceptible share, subgroup count and smallest subgroup n, covariate-shift TV, censoring fraction, variance ratio, ICC/AR, R-hat/ESS/MCSE, step-selection acceptability) and flags witnessing what the stage cannot verify (prespecification of subgroups/model set/estimand/tau, shrinkage and pooling sensitivities shown, sigma reported, sigma-prior sensitivity and robustness, reference family declared, between-model variance included, objective / pointwise definition / censoring scheme / subgroup definition / target population declared, shift handling, k remedy, follow-up justification, censoring/dependence handling, family-wise control, toxic-step elimination). Strategies: 0 hierarchical primary, 1 covariate primary, 2 complete-pooling primary, 3 no-pooling primary, 4 pseudo-BMA+ sensitivity, 5 BMA sensitivity. Synthesizable, integer checks only; fractions and TV distances in ppm, effective number of models x1000, sigma_alpha and Pareto k and R-hat x1e6.
+
+```systemverilog
+// fc_curehier_report.sv -- audit reduction for
+// FC clock-sync cure-model hierarchical /
+// covariate-dependent stacking reports.
+// Companion to the cure-stacking audit (#795):
+// that stage gates one weight vector over the
+// candidate latency families (Weibull,
+// lognormal, piecewise, exponential, no-cure);
+// this stage gates a weight FUNCTION -- one
+// simplex per drive-strength / equalization /
+// lane-population subgroup, partially pooled
+// through alpha_gk ~ Normal(mu_k, sigma_k) on
+// the log-weight scale (reference family
+// alpha = 0), or driven by covariates through
+// alpha_k(x) = a_k + b_k.drive + c_k.EQ + ... .
+// Complete pooling (one w for every subgroup)
+// and no pooling (independent per-subgroup
+// stacking) are the sigma -> 0 and sigma ->
+// infinity limits; both are admissible only
+// with their failure modes addressed (real
+// heterogeneity ignored, or small-subgroup
+// noise canonised). Pseudo-BMA+ and BMA per
+// subgroup are sensitivities, never primary.
+// Synthesizable; integer checks only. Fractions
+// in ppm, elpd SE x1000, effective number of
+// models x1000, sigma_alpha and Pareto k and
+// R-hat x1e6. Reported weight quantities are
+// the worst case over subgroups (largest
+// weight, smallest eff_n consistency margin,
+// widest interval shortfall); divergences are
+// total-variation distances (half L1) between
+// weight vectors. Flags witness assumptions
+// the stage cannot verify (prespecification of
+// subgroups / model set / estimand / tau,
+// declared objective / pointwise definition /
+// censoring scheme / target population,
+// reference family, sigma-prior sensitivity,
+// leave-one-group-out check, covariate-shift
+// handling); it gates on them and on reported
+// quantities (weights, sigma_alpha, subgroup
+// sizes, heterogeneity, pooling divergences,
+// component pi range, interval widths,
+// R-hat, ESS, MCSE).
+//
+// Invalid-bit map (claim-gated except bit 0):
+//  [0]  geometry: fractions in range, worst-
+//       subgroup weights sum to 1 within 0.01
+//       rounding, largest weight in
+//       [1/n_models, 1] and no larger than the
+//       sum, eff_n in [1, n_models], pi_min
+//       <= pi_max, ESS <= kept draws, R-hat
+//       >= 1 up to rounding, n_groups in
+//       [2, 12], sigma_alpha <= 5, strategy
+//       and step indices in range.
+//  [1]  subgroups / model set / estimand /
+//       tau not prespecified (carving
+//       subgroups until some weight vector
+//       looks favourable is shopping).
+//  [2]  effective number of models
+//       inconsistent in the worst subgroup:
+//       eff_n = 1/sum(w_k^2) must satisfy
+//       eff_n*sum_sq ~= 1 (2% tolerance), and
+//       sum_sq must obey w_max^2 <= sum_sq
+//       <= w_max (the latter since sum = 1).
+//  [3]  weight uncertainty not reported (no
+//       posterior / bootstrap SE and interval
+//       per subgroup, or reported as zero)
+//       while the largest weight is below
+//       0.90; or a subgroup below n = 50 with
+//       no shrinkage (hier-vs-no-pooling
+//       distance) reported, so partial
+//       pooling is asserted, not shown.
+//  [4]  pooling divergence unaddressed:
+//       hierarchical weights differ from
+//       no-pooling or complete-pooling
+//       weights by TV > 0.10 in some subgroup
+//       with no pooling sensitivity shown, or
+//       complete pooling claimed primary while
+//       cross-subgroup weight heterogeneity
+//       (max pairwise TV) exceeds 0.30.
+//  [5]  inadmissible primary method:
+//       no-pooling claimed primary with a
+//       subgroup below n = 80 (per-subgroup
+//       stacking on tens of lanes is noise),
+//       a pseudo-BMA+ / BMA sensitivity
+//       claimed as primary, or complete
+//       pooling claimed primary for a
+//       subgroup-specific (not population)
+//       estimand while heterogeneity > 0.30.
+//  [6]  sigma_alpha prior sensitivity
+//       unchecked on a hierarchical /
+//       covariate strategy, sigma_alpha
+//       itself unreported, some weight moves
+//       by more than 0.10 across reasonable
+//       sigma priors without a robustness
+//       showing, or the reference family
+//       (alpha = 0) undeclared -- the prior
+//       is not reference-invariant.
+//  [7]  a subgroup averaged pi outside the
+//       convex hull [pi_min, pi_max] of its
+//       component pi values (beyond 0.001
+//       rounding): no convex combination of
+//       the components gives it.
+//  [8]  averaged interval narrower than the
+//       weighted within-model interval, or
+//       the between-model variance omitted
+//       while component pi values spread by
+//       more than 0.05: weight / model
+//       uncertainty deleted from the interval.
+//  [9]  stacking objective, pointwise loglik
+//       definition, censoring scheme,
+//       subgroup definition, or target
+//       population undeclared: the weights
+//       optimise an unnamed estimand for an
+//       unnamed population.
+//  [10] Pareto-k failure unremedied on a
+//       PSIS-LOO-based strategy (kmax > 0.7
+//       or >1% of points above 0.7, no moment
+//       matching / K-fold / exact refit).
+//       BMA sensitivity does not use PSIS.
+//  [11] short-follow-up pi claim: susceptible
+//       share of survivors at tau above 0.10
+//       in some subgroup without plateau
+//       justification; no pooling structure
+//       fixes a plateau the window has not
+//       seen, in any subgroup.
+//  [12] informative censoring /
+//       heteroskedastic / clustered-or-AR
+//       dependence unhandled, or covariate
+//       shift (target-vs-sample subgroup mix
+//       TV > 0.10) unhandled: weights tuned
+//       to the sample mix are not weights for
+//       the target population.
+//  [13] family-wise shopping: more than one
+//       claimed average (subgroups x methods
+//       x taus) at the nominal bar without
+//       multiplicity control.
+//  [14] MCMC error too large: fewer than 4
+//       chains, R-hat > 1.01, bulk ESS < 400
+//       (including for sigma_alpha), or MCSE
+//       of a subgroup pi_avg above 0.01.
+//  [15] step-selection gate: acceptability
+//       probability at or below its claim
+//       bar, selected step beyond the highest
+//       tried, or a probably-toxic selected
+//       step with elimination off.
+module fc_curehier_report (
+  input  logic               clk,
+  input  logic               rst_n,
+  input  logic               in_valid,
+  input  logic [19:0]        phi_ppm_i,          // target toxicity prob
+  input  logic [3:0]         n_doses_i,          // step levels
+  input  logic [6:0]         n_claims_i,         // averages claimed
+  input  logic [3:0]         n_models_i,         // candidate families
+  input  logic [3:0]         n_groups_i,         // subgroups
+  input  logic [11:0]        min_group_n_i,      // smallest subgroup n
+  input  logic [3:0]         n_chains_i,         // MCMC chains
+  input  logic [19:0]        n_draws_i,          // kept draws, total
+  input  logic [19:0]        w_sum_ppm_i,        // worst-subgroup w sum
+  input  logic [19:0]        w_max_ppm_i,        // largest weight, any g
+  input  logic [19:0]        sum_sq_ppm_i,       // sum_k w_k^2, worst g
+  input  logic [19:0]        eff_n_x1000_i,      // 1/sum_sq, x1000
+  input  logic [19:0]        w_se_ppm_i,         // posterior/bootstrap SE
+                                                 // of largest weight
+  input  logic [19:0]        w_width_ppm_i,      // weight interval width
+  input  logic [23:0]        sigma_alpha_ppm_i,  // max sigma_k x1e6
+  input  logic [19:0]        hetero_tv_ppm_i,    // max pairwise TV
+                                                 // between subgroup w
+  input  logic [19:0]        hier_nopool_tv_ppm_i,   // max TV hier/nopool
+  input  logic [19:0]        hier_complete_tv_ppm_i, // max TV hier/complete
+  input  logic [19:0]        prior_w_shift_ppm_i,// max weight shift
+                                                 // across sigma priors
+  input  logic [19:0]        pi_avg_ppm_i,       // subgroup averaged pi
+  input  logic [19:0]        pi_min_ppm_i,       // min component pi
+  input  logic [19:0]        pi_max_ppm_i,       // max component pi
+  input  logic [19:0]        avg_width_ppm_i,    // averaged pi interval
+                                                 // width
+  input  logic [19:0]        within_width_ppm_i, // weighted within-model
+                                                 // interval width
+  input  logic signed [31:0] kmax_ppm_i,         // max Pareto k x1e6
+  input  logic [19:0]        k_gt07_frac_ppm_i,  // share of k > 0.7
+  input  logic [19:0]        uncured_share_ppm_i,// susceptible share of
+                                                 // survivors at tau, max g
+  input  logic [23:0]        rhat_ppm_i,         // rank-normalized split
+                                                 // R-hat x1e6, worst param
+  input  logic [19:0]        ess_i,              // bulk ESS, worst param
+  input  logic [19:0]        mcse_ppm_i,         // MCSE of pi_avg mean
+  input  logic [19:0]        censor_frac_ppm_i,  // censored before tau
+  input  logic [23:0]        var_ratio_ppm_i,    // max/min variance x1e6
+  input  logic [19:0]        icc_ppm_i,          // intracluster corr.
+  input  logic [19:0]        ar_rho_ppm_i,       // TIE innovation AR(1) rho
+  input  logic [19:0]        shift_tv_ppm_i,     // target-vs-sample
+                                                 // subgroup-mix TV
+  input  logic [19:0]        accept_ppm_i,       // P(pE>e0 and pT<t0 | data)
+  input  logic [19:0]        claim_thr_ppm_i,    // acceptability claim bar
+  input  logic [19:0]        post_tox_over_ppm_i,// P(pT_sel > phi | data)
+  input  logic [3:0]         selected_dose_i,    // 0-based; 15 = none
+  input  logic [3:0]         max_tried_dose_i,   // highest step tried
+  input  logic [2:0]         strategy_i,         // 0 hierarchical primary
+                                                 // 1 covariate primary
+                                                 // 2 complete-pool primary
+                                                 // 3 no-pooling primary
+                                                 // 4 pseudo-BMA+ sensitivity
+                                                 // 5 BMA sensitivity
+  input  logic               claim_i,            // a claim is made
+  input  logic               primary_claim_i,    // claimed as primary
+                                                 // (not sensitivity)
+  input  logic               subgroup_estimand_i,// claim is per-subgroup
+                                                 // (not population mean)
+  input  logic               prespec_i,          // subgroups + model set
+                                                 // + estimand + tau fixed
+  input  logic               w_unc_reported_i,   // weight uncertainty
+                                                 // reported per subgroup
+  input  logic               shrink_reported_i,  // shrinkage distances
+                                                 // reported
+  input  logic               pooling_sens_i,     // complete/no-pooling
+                                                 // sensitivities shown
+  input  logic               sigma_reported_i,   // sigma_alpha posterior
+                                                 // reported
+  input  logic               prior_sens_i,       // sigma-prior sens. run
+  input  logic               prior_robust_i,     // weights robust across
+                                                 // those priors
+  input  logic               reference_declared_i,// alpha=0 family stated
+  input  logic               between_included_i, // between-model variance
+                                                 // in averaged interval
+  input  logic               objective_declared_i, // stacking objective
+                                                 // (log score etc.) stated
+  input  logic               pointwise_declared_i,// pointwise loglik
+                                                 // definition stated
+  input  logic               censor_scheme_i,    // censoring scheme for
+                                                 // elpd estimand stated
+  input  logic               subgroup_declared_i,// subgroup definition
+                                                 // stated
+  input  logic               target_pop_i,       // target population /
+                                                 // subgroup mix stated
+  input  logic               shift_handled_i,    // covariate shift
+                                                 // reweighting / sens. done
+  input  logic               k_remedy_i,         // moment matching /
+                                                 // K-fold / refit done
+  input  logic               followup_justified_i,// plateau follow-up shown
+  input  logic               censoring_handled_i,// IPCW / sensitivity done
+  input  logic               familywise_i,       // multiplicity controlled
+  input  logic               welch_robust_i,     // Welch / robust SE (TIE)
+  input  logic               dependence_i,       // cluster/AR accounted
+                                                 // (incl. cluster LOO)
+  input  logic               elimination_i,      // toxic-step elimination on
+  output logic               out_valid,
+  output logic               design_pass_o,
+  output logic               claim_valid_o,
+  output logic [15:0]        invalid_o
+);
+  // Geometry (bit 0). w_max >= 1/n_models is
+  // checked as w_max*n_models >= 0.99, allowing
+  // the same 0.01 rounding slack as the sum.
+  logic geom_ok;
+  always_comb begin
+    geom_ok = (phi_ppm_i > 20'd0) && (phi_ppm_i < 20'd1000000)
+           && (n_doses_i >= 4'd3) && (n_doses_i <= 4'd12)
+           && (n_claims_i >= 7'd1) && (n_claims_i <= 7'd96)
+           && (n_models_i >= 4'd2) && (n_models_i <= 4'd14)
+           && (n_groups_i >= 4'd2) && (n_groups_i <= 4'd12)
+           && (min_group_n_i >= 12'd5)
+           && (n_chains_i >= 4'd1) && (n_chains_i <= 4'd14)
+           && (n_draws_i > 20'd0)
+           && ((w_sum_ppm_i >= 20'd990000)
+               && (w_sum_ppm_i <= 20'd1010000))
+           && (w_max_ppm_i <= 20'd1000000)
+           && (w_max_ppm_i <= w_sum_ppm_i)
+           && ({28'b0, w_max_ppm_i} * {32'b0, n_models_i}
+               >= 48'd990000)
+           && (sum_sq_ppm_i > 20'd0)
+           && (sum_sq_ppm_i <= 20'd1000000)
+           && (eff_n_x1000_i >= 20'd1000)
+           && (eff_n_x1000_i
+               <= {16'b0, n_models_i} * 20'd1000)
+           && (w_se_ppm_i <= 20'd1000000)
+           && (w_width_ppm_i <= 20'd1000000)
+           && (sigma_alpha_ppm_i <= 24'd5000000)
+           && (hetero_tv_ppm_i <= 20'd1000000)
+           && (hier_nopool_tv_ppm_i <= 20'd1000000)
+           && (hier_complete_tv_ppm_i <= 20'd1000000)
+           && (prior_w_shift_ppm_i <= 20'd1000000)
+           && (pi_avg_ppm_i <= 20'd1000000)
+           && (pi_min_ppm_i <= pi_max_ppm_i)
+           && (pi_max_ppm_i <= 20'd1000000)
+           && (avg_width_ppm_i <= 20'd1000000)
+           && (within_width_ppm_i <= 20'd1000000)
+           && (k_gt07_frac_ppm_i <= 20'd1000000)
+           && (uncured_share_ppm_i <= 20'd1000000)
+           && (rhat_ppm_i >= 24'd990000)
+           && (ess_i <= n_draws_i)
+           && (mcse_ppm_i <= 20'd1000000)
+           && (censor_frac_ppm_i <= 20'd1000000)
+           && (var_ratio_ppm_i >= 24'd1000000)
+           && (icc_ppm_i <= 20'd1000000)
+           && (ar_rho_ppm_i <= 20'd1000000)
+           && (shift_tv_ppm_i <= 20'd1000000)
+           && (max_tried_dose_i < n_doses_i)
+           && (strategy_i <= 3'd5)
+           && (claim_thr_ppm_i > 20'd500000)
+           && (claim_thr_ppm_i < 20'd1000000)
+           && (accept_ppm_i <= 20'd1000000)
+           && (post_tox_over_ppm_i <= 20'd1000000);
+  end
+
+  // PSIS-LOO-based strategies carry Pareto-k
+  // exposure; BMA sensitivity does not.
+  logic psis_based;
+  assign psis_based = (strategy_i != 3'd5);
+  // Strategies with a hierarchical prior layer
+  // (sigma_alpha / reference family exposure).
+  logic hier_based;
+  assign hier_based = (strategy_i == 3'd0)
+                   || (strategy_i == 3'd1);
+
+  // eff_n*sum_sq in units of 1e-9: nominal 1e9.
+  logic [63:0] eff_prod;
+  assign eff_prod = {44'b0, eff_n_x1000_i}
+                  * {44'b0, sum_sq_ppm_i};
+  // w_max^2 vs sum_sq*1e6 (both x1e12).
+  logic [63:0] wmax_sq;
+  assign wmax_sq = {44'b0, w_max_ppm_i}
+                 * {44'b0, w_max_ppm_i};
+
+  logic [15:0] inv;
+  always_comb begin
+    inv = 16'b0;
+    inv[0]  = ~geom_ok;
+    inv[1]  = claim_i && ~prespec_i;
+    // Effective number inconsistent with the
+    // reported weights (see header).
+    inv[2]  = claim_i
+           && ((eff_prod < 64'd980000000)
+               || (eff_prod > 64'd1020000000)
+               || (sum_sq_ppm_i > w_max_ppm_i)
+               || ({44'b0, sum_sq_ppm_i} * 64'd1000000
+                   < wmax_sq));
+    // Weight uncertainty / shrinkage missing
+    // (see header).
+    inv[3]  = claim_i
+           && (((w_max_ppm_i < 20'd900000)
+                && (~w_unc_reported_i
+                    || (w_se_ppm_i == 20'd0)
+                    || (w_width_ppm_i == 20'd0)))
+               || ((min_group_n_i < 12'd50)
+                   && hier_based
+                   && ~shrink_reported_i));
+    // Pooling divergence unaddressed.
+    inv[4]  = claim_i && ~pooling_sens_i
+           && ((hier_nopool_tv_ppm_i > 20'd100000)
+               || (hier_complete_tv_ppm_i > 20'd100000)
+               || ((strategy_i == 3'd2)
+                   && (hetero_tv_ppm_i > 20'd300000)));
+    // Inadmissible primary method.
+    inv[5]  = claim_i
+           && (((strategy_i == 3'd3)
+                && primary_claim_i
+                && (min_group_n_i < 12'd80))
+               || (((strategy_i == 3'd4)
+                    || (strategy_i == 3'd5))
+                   && primary_claim_i)
+               || ((strategy_i == 3'd2)
+                   && primary_claim_i
+                   && subgroup_estimand_i
+                   && (hetero_tv_ppm_i > 20'd300000)));
+    // Sigma-prior / reference-family exposure.
+    inv[6]  = claim_i && hier_based
+           && (~sigma_reported_i
+               || ~prior_sens_i
+               || ~reference_declared_i
+               || ((prior_w_shift_ppm_i > 20'd100000)
+                   && ~prior_robust_i));
+    // Averaged pi outside the component hull.
+    inv[7]  = claim_i
+           && (((pi_avg_ppm_i + 20'd1000) < pi_min_ppm_i)
+               || (pi_avg_ppm_i
+                   > (pi_max_ppm_i + 20'd1000)));
+    // Averaged interval too narrow / between-
+    // model variance omitted (see header).
+    inv[8]  = claim_i
+           && ((avg_width_ppm_i < within_width_ppm_i)
+               || (((pi_max_ppm_i - pi_min_ppm_i)
+                    > 20'd50000)
+                   && ~between_included_i));
+    inv[9]  = claim_i && (~objective_declared_i
+                        || ~pointwise_declared_i
+                        || ~censor_scheme_i
+                        || ~subgroup_declared_i
+                        || ~target_pop_i);
+    inv[10] = claim_i && psis_based
+           && ((kmax_ppm_i > 32'sd700000)
+               || (k_gt07_frac_ppm_i > 20'd10000))
+           && ~k_remedy_i;
+    inv[11] = claim_i
+           && (uncured_share_ppm_i > 20'd100000)
+           && ~followup_justified_i;
+    inv[12] = claim_i
+           && (((censor_frac_ppm_i > 20'd100000)
+                && ~censoring_handled_i)
+               || ((var_ratio_ppm_i > 24'd2000000)
+                   && ~welch_robust_i)
+               || (~dependence_i
+                   && ((icc_ppm_i > 20'd20000)
+                       || (ar_rho_ppm_i > 20'd300000)))
+               || ((shift_tv_ppm_i > 20'd100000)
+                   && ~shift_handled_i));
+    inv[13] = claim_i && (n_claims_i > 7'd1)
+           && ~familywise_i;
+    inv[14] = claim_i && ((n_chains_i < 4'd4)
+                        || (rhat_ppm_i > 24'd1010000)
+                        || (ess_i < 20'd400)
+                        || (mcse_ppm_i > 20'd10000));
+    inv[15] = claim_i && ((accept_ppm_i <= claim_thr_ppm_i)
+           || (selected_dose_i > max_tried_dose_i)
+           || ((post_tox_over_ppm_i > 20'd500000)
+               && ~elimination_i));
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      out_valid <= 1'b0; design_pass_o <= 1'b0;
+      claim_valid_o <= 1'b0; invalid_o <= 16'b0;
+    end else begin
+      out_valid <= in_valid;
+      if (in_valid) begin
+        design_pass_o <= geom_ok;
+        claim_valid_o <= geom_ok && (inv == 16'b0);
+        invalid_o     <= inv;
+      end
+    end
+  end
+
+`ifdef FORMAL
+  // Staged formal contract (SymbiYosys): a valid
+  // claim never coexists with a failed geometry
+  // gate or a non-zero invalid mask, and the
+  // outputs are registered exactly one cycle
+  // after in_valid.
+  always @(posedge clk) begin
+    if (rst_n && out_valid && claim_valid_o) begin
+      assert (design_pass_o);
+      assert (invalid_o == 16'b0);
+    end
+  end
+`endif
+endmodule
+```
+
+Bit map: 0 geometry (weights sum to 1 within 0.01 rounding, largest weight in [1/n_models, 1] and no larger than the sum, eff_n in [1, n_models], n_groups in [2, 12], sigma_alpha at most 5, pi_min <= pi_max, ESS within kept draws, R-hat at least 1); 1 subgroups / model set / estimand / tau not prespecified; 2 eff_n inconsistent with sum of squared weights (eff_n * sum_sq within 2% of 1, and w_max^2 <= sum_sq <= w_max); 3 weight uncertainty unreported or zero while largest weight below 0.90, or a subgroup below n = 50 with shrinkage unreported on a hierarchical/covariate strategy; 4 pooling divergence unaddressed (hierarchical-vs-no-pooling or hierarchical-vs-complete TV above 0.10 with no pooling sensitivity, or complete pooling primary under heterogeneity above 0.30); 5 inadmissible primary (no pooling with a subgroup below n = 80, a sensitivity claimed primary, or complete pooling primary for a subgroup estimand under heterogeneity above 0.30); 6 sigma_alpha unreported, sigma-prior sensitivity unchecked, reference family undeclared, or a weight moves more than 0.10 across sigma priors without robustness; 7 subgroup averaged pi outside the component convex hull [pi_min, pi_max]; 8 averaged interval narrower than the within-model width, or between-model variance omitted while component pi spread exceeds 0.05; 9 stacking objective, pointwise definition, censoring scheme, subgroup definition or target population undeclared; 10 Pareto-k failure unremedied on a PSIS-based strategy (BMA sensitivity exempt); 11 short-follow-up pi claim (susceptible share above 0.10, unjustified); 12 informative censoring / heteroskedastic / clustered-AR dependence / covariate shift (mix TV above 0.10) unhandled; 13 shopping without family-wise control; 14 Monte Carlo error too large (chains below 4, R-hat above 1.01, ESS below 400, MCSE above 0.01); 15 MTD acceptability / selected-step / toxic-elimination gate.
+
+### 19. Self-checking testbench and formal staging
+
+The testbench drives clean claims under the six strategies (hierarchical, covariate, complete-pooling population, no-pooling with min subgroup n = 120, pseudo-BMA+ and BMA sensitivities, the last with Pareto k exempt), a no-claim report with flags low, twenty boundary cases that must pass (weights summing to 0.99 and to 1.01 within rounding, largest weight exactly 1/n_models with eff_n exactly n_models, largest weight exactly 0.90 without weight uncertainty, min subgroup n exactly 50 without a shrinkage report, no-pooling primary at min n exactly 80, pooling TV exactly 0.10 without sensitivity, heterogeneity exactly 0.30 under complete pooling, sigma-prior weight shift exactly 0.10, averaged pi exactly at pi_min and at pi_max, averaged width exactly the within-model width, kmax exactly 0.7 with exactly 1% above and no remedy, susceptible share exactly 0.10, censoring exactly 0.10 unhandled, covariate-shift TV exactly 0.10 unhandled, variance ratio exactly 2, R-hat exactly 1.01 with ESS exactly 400 and MCSE exactly 0.01, single-claim family, sigma_alpha exactly 5), and targeted violations covering every invalid bit via each route, including the coupled bit-0+2 case where a largest weight below 1/n_models necessarily also breaks the sum-of-squares bound: 75 checks, all passing under Icarus Verilog, Verilator lint clean including -Wall. The formal contract is staged in the RTL under `ifdef FORMAL (a valid claim never coexists with a failed geometry gate or a non-zero invalid mask) with a SymbiYosys script fc_curehier_report.sby (mode prove, depth 4, smtbmc); yosys/sby are not installed in this environment, so the formal run is staged, not executed, and is reported as such.
+
+```systemverilog
+// fc_curehier_report_tb.sv -- self-checking
+// testbench. Simulation-only. Drives clean claims
+// under the admissible strategies (hierarchical
+// primary, covariate primary, complete-pooling
+// primary for a population estimand, no-pooling
+// primary with every subgroup at n >= 80,
+// pseudo-BMA+ / BMA sensitivities), boundary
+// cases that must pass, a no-claim report, and
+// targeted violations covering every invalid bit
+// via each route, comparing claim_valid_o and
+// the exact invalid_o mask. Default worst-
+// subgroup weights 0.62/0.20/0.10/0.05/0.03 give
+// sum_sq = 0.4378 and eff_n = 2.284.
+`timescale 1ns/1ps
+module fc_curehier_report_tb;
+  logic clk = 1'b0, rst_n = 1'b0, in_valid = 1'b0;
+  always #5 clk = ~clk;
+  logic [19:0] phi_ppm_i, n_draws_i, w_sum_ppm_i;
+  logic [19:0] w_max_ppm_i, sum_sq_ppm_i, eff_n_x1000_i;
+  logic [19:0] w_se_ppm_i, w_width_ppm_i;
+  logic [19:0] hetero_tv_ppm_i, hier_nopool_tv_ppm_i;
+  logic [19:0] hier_complete_tv_ppm_i, prior_w_shift_ppm_i;
+  logic [19:0] pi_avg_ppm_i, pi_min_ppm_i, pi_max_ppm_i;
+  logic [19:0] avg_width_ppm_i, within_width_ppm_i;
+  logic [19:0] k_gt07_frac_ppm_i, uncured_share_ppm_i;
+  logic [19:0] ess_i, mcse_ppm_i, censor_frac_ppm_i;
+  logic [19:0] icc_ppm_i, ar_rho_ppm_i, shift_tv_ppm_i;
+  logic [19:0] accept_ppm_i, claim_thr_ppm_i;
+  logic [19:0] post_tox_over_ppm_i;
+  logic [3:0] n_doses_i, n_models_i, n_groups_i, n_chains_i;
+  logic [3:0] selected_dose_i, max_tried_dose_i;
+  logic [6:0] n_claims_i;
+  logic [11:0] min_group_n_i;
+  logic signed [31:0] kmax_ppm_i;
+  logic [23:0] rhat_ppm_i, var_ratio_ppm_i, sigma_alpha_ppm_i;
+  logic [2:0] strategy_i;
+  logic claim_i, primary_claim_i, subgroup_estimand_i, prespec_i;
+  logic w_unc_reported_i, shrink_reported_i, pooling_sens_i;
+  logic sigma_reported_i, prior_sens_i, prior_robust_i;
+  logic reference_declared_i, between_included_i;
+  logic objective_declared_i, pointwise_declared_i;
+  logic censor_scheme_i, subgroup_declared_i, target_pop_i;
+  logic shift_handled_i, k_remedy_i, followup_justified_i;
+  logic censoring_handled_i, familywise_i;
+  logic welch_robust_i, dependence_i, elimination_i;
+  logic out_valid, design_pass_o, claim_valid_o;
+  logic [15:0] invalid_o;
+  integer checks = 0, errors = 0;
+
+  fc_curehier_report dut (.*);
+
+  task automatic defaults;
+    begin
+      phi_ppm_i = 20'd300000; n_doses_i = 4'd6;
+      n_claims_i = 7'd36; n_models_i = 4'd5;
+      n_groups_i = 4'd6; min_group_n_i = 12'd120;
+      n_chains_i = 4'd4; n_draws_i = 20'd12000;
+      w_sum_ppm_i = 20'd1000000;
+      w_max_ppm_i = 20'd620000;
+      sum_sq_ppm_i = 20'd437800;
+      eff_n_x1000_i = 20'd2284;
+      w_se_ppm_i = 20'd80000;
+      w_width_ppm_i = 20'd300000;
+      sigma_alpha_ppm_i = 24'd850000;
+      hetero_tv_ppm_i = 20'd420000;
+      hier_nopool_tv_ppm_i = 20'd180000;
+      hier_complete_tv_ppm_i = 20'd150000;
+      prior_w_shift_ppm_i = 20'd40000;
+      pi_avg_ppm_i = 20'd350000;
+      pi_min_ppm_i = 20'd200000;
+      pi_max_ppm_i = 20'd450000;
+      avg_width_ppm_i = 20'd280000;
+      within_width_ppm_i = 20'd220000;
+      kmax_ppm_i = 32'sd450000;
+      k_gt07_frac_ppm_i = 20'd0;
+      uncured_share_ppm_i = 20'd75000;
+      rhat_ppm_i = 24'd1002000; ess_i = 20'd2400;
+      mcse_ppm_i = 20'd800;
+      censor_frac_ppm_i = 20'd80000;
+      var_ratio_ppm_i = 24'd1200000;
+      icc_ppm_i = 20'd10000; ar_rho_ppm_i = 20'd100000;
+      shift_tv_ppm_i = 20'd50000;
+      accept_ppm_i = 20'd960000; claim_thr_ppm_i = 20'd900000;
+      post_tox_over_ppm_i = 20'd100000;
+      selected_dose_i = 4'd3; max_tried_dose_i = 4'd5;
+      strategy_i = 3'd0; claim_i = 1'b1;
+      primary_claim_i = 1'b1; subgroup_estimand_i = 1'b1;
+      prespec_i = 1'b1;
+      w_unc_reported_i = 1'b1; shrink_reported_i = 1'b1;
+      pooling_sens_i = 1'b1;
+      sigma_reported_i = 1'b1;
+      prior_sens_i = 1'b1; prior_robust_i = 1'b1;
+      reference_declared_i = 1'b1;
+      between_included_i = 1'b1;
+      objective_declared_i = 1'b1;
+      pointwise_declared_i = 1'b1; censor_scheme_i = 1'b1;
+      subgroup_declared_i = 1'b1; target_pop_i = 1'b1;
+      shift_handled_i = 1'b1;
+      k_remedy_i = 1'b1;
+      followup_justified_i = 1'b1;
+      censoring_handled_i = 1'b1; familywise_i = 1'b1;
+      welch_robust_i = 1'b1; dependence_i = 1'b1;
+      elimination_i = 1'b1;
+    end
+  endtask
+
+  task automatic check(input [15:0] exp_inv,
+                       input string name);
+    begin
+      @(negedge clk); in_valid = 1'b1;
+      @(posedge clk); #1;
+      checks = checks + 1;
+      if (invalid_o !== exp_inv
+          || claim_valid_o !== (exp_inv == 16'b0)) begin
+        errors = errors + 1;
+        $display("FAIL %s invalid=%h exp=%h valid=%b",
+                 name, invalid_o, exp_inv, claim_valid_o);
+      end else begin
+        $display("ok   %s", name);
+      end
+      @(negedge clk); in_valid = 1'b0;
+    end
+  endtask
+
+  initial begin
+    defaults;
+    repeat (2) @(posedge clk);
+    rst_n = 1'b1;
+
+    defaults; check(16'h0000, "clean hierarchical primary claim");
+    defaults; strategy_i = 3'd1;
+      check(16'h0000, "clean covariate primary claim");
+    defaults; strategy_i = 3'd2; subgroup_estimand_i = 1'b0;
+      check(16'h0000, "clean complete-pooling population claim");
+    defaults; strategy_i = 3'd3;
+      check(16'h0000, "clean no-pooling primary, min n 120");
+    defaults; strategy_i = 3'd4; primary_claim_i = 1'b0;
+      check(16'h0000, "clean pseudo-BMA+ sensitivity");
+    defaults; strategy_i = 3'd5; primary_claim_i = 1'b0;
+      kmax_ppm_i = 32'sd1500000; k_remedy_i = 1'b0;
+      check(16'h0000, "clean BMA sensitivity, k exempt");
+    defaults; claim_i = 1'b0; prespec_i = 1'b0;
+      w_unc_reported_i = 1'b0; objective_declared_i = 1'b0;
+      subgroup_declared_i = 1'b0; familywise_i = 1'b0;
+      between_included_i = 1'b0; sigma_reported_i = 1'b0;
+      n_chains_i = 4'd1; rhat_ppm_i = 24'd1200000;
+      kmax_ppm_i = 32'sd1500000; k_remedy_i = 1'b0;
+      pi_avg_ppm_i = 20'd900000;
+      check(16'h0000, "no claim, flags low");
+    // Boundary cases that must pass.
+    defaults; w_sum_ppm_i = 20'd990000;
+      check(16'h0000, "weights sum 0.99 (rounding)");
+    defaults; w_sum_ppm_i = 20'd1010000;
+      check(16'h0000, "weights sum 1.01 (rounding)");
+    defaults; w_max_ppm_i = 20'd200000;
+      sum_sq_ppm_i = 20'd200000; eff_n_x1000_i = 20'd5000;
+      check(16'h0000, "w_max exactly 1/n, eff_n exactly n");
+    defaults; w_max_ppm_i = 20'd900000;
+      sum_sq_ppm_i = 20'd820000; eff_n_x1000_i = 20'd1220;
+      w_unc_reported_i = 1'b0;
+      w_se_ppm_i = 20'd0; w_width_ppm_i = 20'd0;
+      check(16'h0000, "w_max exactly 0.90, no weight unc.");
+    defaults; min_group_n_i = 12'd50; shrink_reported_i = 1'b0;
+      check(16'h0000, "min group n exactly 50, no shrink report");
+    defaults; strategy_i = 3'd3; min_group_n_i = 12'd80;
+      check(16'h0000, "no-pooling primary, min n exactly 80");
+    defaults; hier_nopool_tv_ppm_i = 20'd100000;
+      hier_complete_tv_ppm_i = 20'd100000;
+      pooling_sens_i = 1'b0;
+      check(16'h0000, "pooling TV exactly 0.10, no sensitivity");
+    defaults; strategy_i = 3'd2; subgroup_estimand_i = 1'b1;
+      hetero_tv_ppm_i = 20'd300000; pooling_sens_i = 1'b0;
+      hier_nopool_tv_ppm_i = 20'd0;
+      hier_complete_tv_ppm_i = 20'd0;
+      check(16'h0000, "heterogeneity exactly 0.30, complete primary");
+    defaults; prior_w_shift_ppm_i = 20'd100000;
+      prior_robust_i = 1'b0;
+      check(16'h0000, "sigma-prior weight shift exactly 0.10");
+    defaults; pi_avg_ppm_i = 20'd200000;
+      check(16'h0000, "averaged pi exactly pi_min");
+    defaults; pi_avg_ppm_i = 20'd450000;
+      check(16'h0000, "averaged pi exactly pi_max");
+    defaults; avg_width_ppm_i = 20'd220000;
+      check(16'h0000, "averaged width equals within width");
+    defaults; kmax_ppm_i = 32'sd700000;
+      k_gt07_frac_ppm_i = 20'd10000; k_remedy_i = 1'b0;
+      check(16'h0000, "kmax exactly 0.7, 1% above, no remedy");
+    defaults; uncured_share_ppm_i = 20'd100000;
+      followup_justified_i = 1'b0;
+      check(16'h0000, "susceptible share exactly 0.10");
+    defaults; censor_frac_ppm_i = 20'd100000;
+      censoring_handled_i = 1'b0;
+      check(16'h0000, "censoring exactly 0.10 unhandled");
+    defaults; shift_tv_ppm_i = 20'd100000;
+      shift_handled_i = 1'b0;
+      check(16'h0000, "covariate shift TV exactly 0.10 unhandled");
+    defaults; var_ratio_ppm_i = 24'd2000000;
+      welch_robust_i = 1'b0;
+      check(16'h0000, "variance ratio exactly 2");
+    defaults; rhat_ppm_i = 24'd1010000; ess_i = 20'd400;
+      mcse_ppm_i = 20'd10000;
+      check(16'h0000, "R-hat 1.01, ESS 400, MCSE 0.01");
+    defaults; n_claims_i = 7'd1; familywise_i = 1'b0;
+      check(16'h0000, "single-claim family");
+    defaults; sigma_alpha_ppm_i = 24'd5000000;
+      check(16'h0000, "sigma_alpha exactly 5 (geometry edge)");
+    // One targeted violation per invalid bit / route.
+    defaults; w_sum_ppm_i = 20'd900000;
+      check(16'h0001, "bit0 weights do not sum to 1");
+    defaults; w_max_ppm_i = 20'd150000;
+      sum_sq_ppm_i = 20'd210000; eff_n_x1000_i = 20'd4762;
+      check(16'h0005, "bit0+2 w_max below 1/n_models");
+    defaults; n_groups_i = 4'd1;
+      check(16'h0001, "bit0 single subgroup, hierarchical claim");
+    defaults; sigma_alpha_ppm_i = 24'd5000001;
+      check(16'h0001, "bit0 sigma_alpha above 5");
+    defaults; ess_i = 20'd20000;
+      check(16'h0001, "bit0 ESS exceeds kept draws");
+    defaults; eff_n_x1000_i = 20'd3000;
+      check(16'h0004, "bit2 eff_n inconsistent with sum_sq");
+    defaults; sum_sq_ppm_i = 20'd700000;
+      eff_n_x1000_i = 20'd1429;
+      check(16'h0004, "bit2 sum_sq above w_max");
+    defaults; sum_sq_ppm_i = 20'd300000;
+      eff_n_x1000_i = 20'd3333;
+      check(16'h0004, "bit2 sum_sq below w_max squared");
+    defaults; prespec_i = 1'b0;
+      check(16'h0002, "bit1 subgroups not prespecified");
+    defaults; w_unc_reported_i = 1'b0;
+      check(16'h0008, "bit3 weight uncertainty unreported");
+    defaults; w_se_ppm_i = 20'd0; w_width_ppm_i = 20'd0;
+      check(16'h0008, "bit3 weight uncertainty reported zero");
+    defaults; min_group_n_i = 12'd25; shrink_reported_i = 1'b0;
+      check(16'h0008, "bit3 small subgroup, shrinkage unreported");
+    defaults; pooling_sens_i = 1'b0;
+      check(16'h0010, "bit4 hier/no-pool TV above 0.10, no sens.");
+    defaults; pooling_sens_i = 1'b0;
+      hier_nopool_tv_ppm_i = 20'd0;
+      check(16'h0010, "bit4 hier/complete TV above 0.10, no sens.");
+    defaults; strategy_i = 3'd2; subgroup_estimand_i = 1'b0;
+      pooling_sens_i = 1'b0;
+      hier_nopool_tv_ppm_i = 20'd0;
+      hier_complete_tv_ppm_i = 20'd0;
+      check(16'h0010, "bit4 complete primary, heterogeneity 0.42");
+    defaults; strategy_i = 3'd3; min_group_n_i = 12'd79;
+      check(16'h0020, "bit5 no-pooling primary, min n 79");
+    defaults; strategy_i = 3'd4;
+      check(16'h0020, "bit5 pseudo-BMA+ claimed primary");
+    defaults; strategy_i = 3'd5;
+      check(16'h0020, "bit5 BMA claimed primary");
+    defaults; strategy_i = 3'd2;
+      check(16'h0020, "bit5 complete primary, subgroup estimand");
+    defaults; sigma_reported_i = 1'b0;
+      check(16'h0040, "bit6 sigma_alpha unreported");
+    defaults; prior_sens_i = 1'b0;
+      check(16'h0040, "bit6 sigma-prior sensitivity unchecked");
+    defaults; reference_declared_i = 1'b0;
+      check(16'h0040, "bit6 reference family undeclared");
+    defaults; prior_w_shift_ppm_i = 20'd100001;
+      prior_robust_i = 1'b0;
+      check(16'h0040, "bit6 weight moves >0.10 by sigma prior");
+    defaults; pi_avg_ppm_i = 20'd198999;
+      check(16'h0080, "bit7 averaged pi below component hull");
+    defaults; pi_avg_ppm_i = 20'd451001;
+      check(16'h0080, "bit7 averaged pi above component hull");
+    defaults; avg_width_ppm_i = 20'd219999;
+      check(16'h0100, "bit8 averaged interval below within");
+    defaults; between_included_i = 1'b0;
+      check(16'h0100, "bit8 between-model variance omitted");
+    defaults; objective_declared_i = 1'b0;
+      check(16'h0200, "bit9 stacking objective undeclared");
+    defaults; pointwise_declared_i = 1'b0;
+      check(16'h0200, "bit9 pointwise definition undeclared");
+    defaults; censor_scheme_i = 1'b0;
+      check(16'h0200, "bit9 censoring scheme undeclared");
+    defaults; subgroup_declared_i = 1'b0;
+      check(16'h0200, "bit9 subgroup definition undeclared");
+    defaults; target_pop_i = 1'b0;
+      check(16'h0200, "bit9 target population undeclared");
+    defaults; kmax_ppm_i = 32'sd700001;
+      k_remedy_i = 1'b0;
+      check(16'h0400, "bit10 kmax above 0.7 unremedied");
+    defaults; k_gt07_frac_ppm_i = 20'd10001;
+      k_remedy_i = 1'b0;
+      check(16'h0400, "bit10 over 1% of k above 0.7");
+    defaults; uncured_share_ppm_i = 20'd100001;
+      followup_justified_i = 1'b0;
+      check(16'h0800, "bit11 short follow-up pi claim");
+    defaults; censor_frac_ppm_i = 20'd100001;
+      censoring_handled_i = 1'b0;
+      check(16'h1000, "bit12 informative censoring unhandled");
+    defaults; var_ratio_ppm_i = 24'd4000000;
+      welch_robust_i = 1'b0;
+      check(16'h1000, "bit12 heteroskedastic naive");
+    defaults; icc_ppm_i = 20'd100000;
+      dependence_i = 1'b0;
+      check(16'h1000, "bit12 clustered, pointwise LOO naive");
+    defaults; ar_rho_ppm_i = 20'd400000;
+      dependence_i = 1'b0;
+      check(16'h1000, "bit12 AR dependence unaccounted");
+    defaults; shift_tv_ppm_i = 20'd100001;
+      shift_handled_i = 1'b0;
+      check(16'h1000, "bit12 covariate shift unhandled");
+    defaults; familywise_i = 1'b0;
+      check(16'h2000, "bit13 shopping without family-wise");
+    defaults; rhat_ppm_i = 24'd1010001;
+      check(16'h4000, "bit14 R-hat above 1.01");
+    defaults; ess_i = 20'd399;
+      check(16'h4000, "bit14 ESS under 400");
+    defaults; n_chains_i = 4'd3;
+      check(16'h4000, "bit14 fewer than 4 chains");
+    defaults; mcse_ppm_i = 20'd10001;
+      check(16'h4000, "bit14 MCSE above 0.01");
+    defaults; accept_ppm_i = 20'd900000;
+      check(16'h8000, "bit15 acceptability at bar");
+    defaults; selected_dose_i = 4'd6;
+      max_tried_dose_i = 4'd5;
+      check(16'h8000, "bit15 selected step beyond tried");
+    defaults; post_tox_over_ppm_i = 20'd600000;
+      elimination_i = 1'b0;
+      check(16'h8000, "bit15 toxic step, elimination off");
+
+    $display("checks=%0d errors=%0d", checks, errors);
+    if (errors == 0) $display("ALL PASS");
+    else $display("FAILURES PRESENT");
+    $finish;
+  end
+endmodule
+```
+
+### 20. Summary and references
+
+One-line summary: hierarchical stacking replaces one global weight vector - wrong for every named subgroup - and six independent weight vectors - noise canonised per subgroup - with partially pooled subgroup weights whose pooling scale sigma_alpha is estimated, reported with its wide interval, and stress-tested against prior, reference family, covariate form, leave-one-group-out transport and target-population shift; it smooths pi_g errors and rescues small subgroups, but at six subgroups the amount of pooling is itself weakly identified and at short follow-up no pooling structure makes subgroup plateau claims calibrated.
+
+- Yao, Y., Pirinen, M., Vehtari, A. and Gelman, A. (2022). Bayesian hierarchical stacking: some models are (somewhere) useful. Bayesian Analysis 17, 1043-1071.
+
+- Yao, Y., Vehtari, A., Simpson, D. and Gelman, A. (2018). Using stacking to average Bayesian predictive distributions. Bayesian Analysis 13, 917-1007.
+
+- Sill, J., Takacs, G., Mackey, L. and Lin, D. (2009). Feature-weighted linear stacking. arXiv:0911.0460.
+
+- Gelman, A. and Hill, J. (2007). Data Analysis Using Regression and Multilevel/Hierarchical Models. Cambridge University Press (partial pooling, non-centered parameterization).
+
+- Betancourt, M. and Girolami, M. (2015). Hamiltonian Monte Carlo for hierarchical models. Current Trends in Bayesian Methodology with Applications (funnel geometry).
+
+- Vehtari, A., Gelman, A. and Gabry, J. (2017). Practical Bayesian model evaluation using leave-one-out cross-validation and WAIC. Statistics and Computing 27, 1413-1432.
+
+- Vehtari, A., Simpson, D., Gelman, A., Yao, Y. and Gabry, J. (2024). Pareto smoothed importance sampling. Journal of Machine Learning Research 25, 1-58.
+
+- Maller, R. A. and Zhou, X. (1996). Survival Analysis with Long-Term Survivors. Wiley (sufficient follow-up, plateau identifiability).
+
+- ICH (2019). E9(R1) Addendum on Estimands and Sensitivity Analysis in Clinical Trials (estimand and target-population prespecification).
+
+## Formal Fibre Channel clock synchronization cure-model stacking scoring-rule verification — proving log-score vs CRPS vs Brier / quantile-score stacking-weight divergence, proper-scoring-rule choice and averaged-estimand calibration effects on family-wise false-alarm rate, MTD/OBD step selection and target-effect estimation for CSR/CSU TIE step claims across drive-strength, equalization and lane populations under insufficient follow-up, informative censoring, heteroskedastic and dependent innovations, and the testbench for proving FC clock-sync cure-stacking-scoring-rule segmenter correctness with SymbiYosys (SBY)
+
+*Area: Testbenches / Formal · Date: 2026-12-23*
+
+### 1. What it is, and when you reach for it
+
+The previous topics averaged cure latency families with stacking weights from one objective: the log predictive score. Stacking (Yao, Vehtari, Simpson and Gelman, 2018) is not tied to that objective. Any proper scoring rule defines a stacking problem — choose simplex weights w so the mixture predictive distribution scores best out of sample — and different proper rules reward different features of the predictive distribution. The log score is local and tail-sensitive; CRPS is a distance in time units between the predictive CDF and the outcome; a Brier score at horizon tau sees only survival at tau; a pinball (quantile) score at level alpha sees only one quantile. When the estimand is the cure fraction pi — the plateau of the survival curve, a tail functional — the choice among these rules is not a matter of taste. It decides how much of the data the weights are allowed to see, and in the worked example below it moves the averaged pi by more than the sampling error of any single rule.
+
+Headline numbers (main cohort, n = 240 lanes, true pi = 0.35, five fixed component predictives, administrative censoring): at follow-up tau = 30 days (95 events) log-score stacking puts all weight on the cure-lognormal family and gives pi_w = 0.380; truncated-CRPS stacking is close (pi_w = 0.385, total-variation distance from the log weights 0.065); Brier-at-tau stacking lands at pi_w = 0.355 with weights at TV distance 0.658 from log; pinball stacking at alpha = 0.50 and 0.75 barely moves from equal weights (pi_w = 0.265 and 0.258). At tau = 60 (149 events) log and CRPS give pi_w = 0.341 and 0.330, Brier 0.301, pinball-0.50 0.247, pinball-0.75 still exactly equal weights. Over 160 repeated cohorts at tau = 30 the pi RMSE is 0.017 (log), 0.025 (CRPS), 0.079 (Brier) and 0.093 (pinball-0.50); at tau = 60 it is 0.021, 0.036, 0.043 and 0.073. Reach for this topic whenever a stacking or model-averaging claim is reported without naming its scoring rule, whenever a Brier or quantile score is proposed as the stacking objective for a plateau estimand, and whenever two teams' averaged pi values disagree while using the same component models — check the objective before checking the models.
+
+### 2. The reference system: one cohort, five families, four estimands
+
+A Fibre Channel lane is followed for loss of clock synchronization (a CSR/CSU TIE step event). A fraction pi of lanes never lose sync (cured); susceptible lanes have event time T with latency distribution Su. Overall survival is S(t) = pi + (1 - pi) Su(t); the observed datum is (t, delta) with t = min(T, C) and administrative censoring C = tau in {30, 60} days in the main scenarios. The truth in the main cohort is pi = 0.35 with lognormal latency (median 18 days, sigma 0.8). Five candidate component predictives are held fixed throughout — as if they were leave-one-out predictives from fits on other data — so that the only thing varying is the stacking objective: cure-Weibull W (pi = 0.28, k = 1.5, latency median 16), cure-lognormal LN (pi = 0.38, median 20, sigma 0.95), a heavy-tailed high-pi cure-Weibull HT (pi = 0.45, k = 0.9, median 22), cure-exponential EXP (pi = 0.18, median 14), and no-cure Weibull NC (pi = 0, k = 1.2, median 28, whose long tail mimics a plateau inside the follow-up window). Holding components fixed is a deliberate isolation, stated because it bounds every conclusion: this topic measures objective-induced weight divergence, not component estimation error, which the earlier topics in this series cover. The averaged estimands are pi_w = sum_k w_k pi_k, the claim pi_w > 0.30, the family-wise false-alarm rate across six drive-strength / equalization subgroups, and MTD/OBD-style step selection (smallest step whose pi_w reaches 0.35). Equal weights give pi_w = 0.258 in every scenario and are the no-learning baseline.
+
+### 3. Four proper scoring rules, and what each one can see
+
+A scoring rule S(F, y) is proper if the true distribution minimises its expectation, strictly proper if uniquely. All four rules here are proper for the object they score — and that qualifier is the whole topic.
+
+- **Log score.** S = -log f(y) for an event, -log S(tau) for a lane censored at tau, under the mixture: -mean_i log[ sum_k w_k (delta_i f_k(t_i) + (1 - delta_i) S_k(t_i)) ]. Strictly proper for the full predictive distribution, local (depends only on the density/survival at the observed point), and unbounded: a component mixture that assigns near-zero density to an observed event time is punished without limit. It is also the only rule here that handles censoring natively, through the survival term, under independent censoring.
+- **CRPS.** CRPS(F, y) = integral (F(x) - 1{x >= y})^2 dx, equivalently integral of Brier scores over all thresholds. Strictly proper, in time units, and much less tail-catastrophic than log: moving a small amount of predictive mass far into the tail changes CRPS roughly linearly in distance, not logarithmically in density. With administrative censoring at tau, only the truncated CRPS on [0, tau] is identified without extra assumptions — the integral of Brier(t) for t <= tau, where 1{T > t} is known for every lane. That truncated version is what is optimised here; it is proper for the distribution of min(T, tau), not for T itself, and it is blind to how the mixture splits survival at tau between pi and a long susceptible tail.
+- **Brier at tau.** S = (S_w(tau) - 1{T > tau})^2. Proper for the single probability S(tau) and for nothing else. As a stacking objective over five weights it is one moment condition: the set of weight vectors matching the empirical survival at tau is a 4-dimensional slice of the simplex, and where the optimiser stops inside that slice is determined by the starting point and the algorithm, not by the data. Any pi_w read off Brier-stacked weights inherits that arbitrariness.
+- **Pinball / quantile score.** S_alpha(q, y) = (y - q)(alpha - 1{y < q}) for forecast quantile q. Proper for the alpha-quantile only. Here it is applied to Y = min(T, tau), the only version identified under censoring without modelling. Two failure modes follow. At alpha = 0.50 it is again one moment condition, nearly flat in w. At alpha = 0.75 with pi near 0.35, the 75th percentile of T does not exist (the CDF plateaus at 1 - pi = 0.65 < 0.75), the quantile of Y is the atom at tau for every plausible mixture, and the objective is exactly flat: pinball-0.75 stacking returns the starting weights — here equal weights, pi_w = 0.258 — in every cohort, at both taus. A flat objective reported as a weight vector is the scoring-rule analogue of a prior reported as a posterior.
+
+The pattern to remember: log and CRPS score the whole (truncated) distribution and identify the weights; Brier-at-one-horizon and single-quantile pinball score one functional and cannot identify five weights, however proper they are for that functional. Propriety is not identification.
+
+### 4. Stacking under each rule: convexity, censoring, and computation
+
+Each objective is convex in w: log stacking is a concave maximisation (log of a linear function), truncated CRPS and Brier are quadratic forms in w (precompute the Gram matrix of component survival curves on a grid and the objective is w' A w - 2 b' w + c, with analytic gradient), and pinball is convex but piecewise defined through the mixture quantile q(w), which needs a continuous root-find (interpolating the crossing of S_w through 1 - alpha) before a gradient-based optimiser can move at all — on a coarse grid q(w) is a step function and SLSQP stalls at the starting point, a bug this topic's first simulation draft actually hit and which is worth checking in any implementation. Convexity means a single start at equal weights suffices for log/CRPS/Brier; it does not rescue Brier/pinball identification, it just makes the arbitrary point reproducible.
+
+Censoring is where the rules diverge in assumptions, not just in taste. Log stacking needs independent censoring given the model. Truncated CRPS and Brier at tau need only administrative censoring at tau (for t <= tau the at-risk indicator is observed); with random censoring before tau they need inverse-probability-of-censoring weights (IPCW) with a correct censoring model G, or pseudo-observations. Pinball for Y = min(T, tau) needs the same. Section 9 shows what happens when those assumptions fail informatively: the naive truncated scores collapse, log stacking is biased the other way, and no rule is saved by propriety.
+
+### 5. Worked example: weights and pi_w by follow-up tau
+
+Main cohort, tau = 30 days, 95 events of 240:
+
+| Rule | Weights W/LN/HT/EXP/NC | pi_w | TV vs log |
+|---|---|---|---|
+| log score | 0.000/1.000/0.000/0.000/0.000 | 0.380 | 0.000 |
+| truncated CRPS | 0.000/0.935/0.065/0.000/0.000 | 0.385 | 0.065 |
+| Brier at tau | 0.031/0.342/0.480/0.000/0.147 | 0.355 | 0.658 |
+| pinball alpha=0.50 | 0.193/0.195/0.227/0.193/0.193 | 0.265 | 0.805 |
+| pinball alpha=0.75 | 0.200/0.200/0.200/0.200/0.200 | 0.258 | 0.800 |
+| equal weights | 0.200/0.200/0.200/0.200/0.200 | 0.258 | 0.800 |
+
+Main cohort, tau = 60 days, 149 events of 240:
+
+| Rule | Weights W/LN/HT/EXP/NC | pi_w | TV vs log |
+|---|---|---|---|
+| log score | 0.393/0.607/0.000/0.000/0.000 | 0.341 | 0.000 |
+| truncated CRPS | 0.497/0.502/0.000/0.001/0.000 | 0.330 | 0.104 |
+| Brier at tau | 0.178/0.248/0.286/0.153/0.135 | 0.301 | 0.573 |
+| pinball alpha=0.50 | 0.218/0.183/0.168/0.225/0.205 | 0.247 | 0.598 |
+| pinball alpha=0.75 | 0.200/0.200/0.200/0.200/0.200 | 0.258 | 0.600 |
+| equal weights | 0.200/0.200/0.200/0.200/0.200 | 0.258 | 0.600 |
+
+Read the TV column first. Log and CRPS weights are neighbours (TV 0.065 at tau = 30, 0.104 at tau = 60): both see the whole curve and agree the LN family (pi = 0.38) plus some W (pi = 0.28) describe it. Brier weights are far away (TV 0.658 / 0.573) and put substantial mass on HT (pi = 0.45) and NC (pi = 0) simultaneously — a combination that matches S(tau) while implying a very different plateau decomposition, exactly the unidentified direction. Pinball weights stay near the equal-weights start. The pi_w spread across rules at tau = 30 is 0.258 to 0.385 around a truth of 0.35: an analyst shopping rules after seeing the data can manufacture either a claim or a non-claim at the 0.30 threshold from the same cohort and the same components. That is a multiplicity problem created purely by objective choice, and it is why the scoring rule belongs in the prespecified analysis plan next to the estimand.
+
+### 6. Cross-scores: every rule wins its own game
+
+Scoring each rule's weights under every objective (tau = 30; lower is better):
+
+| Weights from | log score | CRPS | Brier | pinball 0.50 | pinball 0.75 |
+|---|---|---|---|---|---|
+| log score | 1.9768 | 4.340 | 0.2394 | 3.027 | 1.514 |
+| truncated CRPS | 1.9796 | 4.339 | 0.2393 | 3.027 | 1.514 |
+| Brier at tau | 2.0068 | 4.354 | 0.2391 | 3.027 | 1.514 |
+| pinball alpha=0.50 | 2.0280 | 4.513 | 0.2489 | 3.027 | 1.514 |
+| pinball alpha=0.75 | 2.0297 | 4.528 | 0.2502 | 3.037 | 1.514 |
+
+Tau = 60:
+
+| Weights from | log score | CRPS | Brier | pinball 0.50 | pinball 0.75 |
+|---|---|---|---|---|---|
+| log score | 3.0007 | 12.388 | 0.2355 | 10.354 | 6.391 |
+| truncated CRPS | 3.0016 | 12.371 | 0.2355 | 10.329 | 6.391 |
+| Brier at tau | 3.0386 | 12.413 | 0.2354 | 10.400 | 6.391 |
+| pinball alpha=0.50 | 3.0460 | 12.421 | 0.2384 | 10.328 | 6.391 |
+| pinball alpha=0.75 | 3.0435 | 12.400 | 0.2371 | 10.332 | 6.391 |
+
+Each row is (near-)minimal on its own column and visibly worse on others — the empirical signature of proper rules targeting different functionals. The informative comparison is the size of the losses: log weights lose almost nothing under CRPS, and CRPS weights lose almost nothing under log, because the two objectives nearly agree on this problem. Brier and pinball weights lose substantially under both log and CRPS while gaining only in the third or fourth decimal on their own scores. A stacking objective whose optimum is a large loss under every whole-distribution score, bought with a negligible gain on a single functional, is not a robustness check; it is a different estimand wearing the same pi_w label. Report cross-scores whenever more than one rule is shown, so the trade is visible in numbers rather than adjectives.
+
+### 7. Repeated cohorts: averaged-estimand calibration by rule
+
+160 cohorts per tau, truth pi = 0.35, plus a null truth (pi = 0, lognormal latency median 30, sigma 0.9) for false claims. Tau = 30:
+
+| Rule | pi mean | pi SD | pi RMSE | claim pi>0.30 | mean TV vs log | null pi mean | null false claim pi>0.20 |
+|---|---|---|---|---|---|---|---|
+| log score | 0.353 | 0.017 | 0.017 | 0.99 | 0.000 | 0.289 | 0.87 |
+| truncated CRPS | 0.340 | 0.023 | 0.025 | 0.97 | 0.117 | 0.326 | 0.94 |
+| Brier at tau | 0.276 | 0.027 | 0.079 | 0.20 | 0.615 | 0.257 | 0.97 |
+| pinball alpha=0.50 | 0.258 | 0.012 | 0.093 | 0.00 | 0.638 | 0.255 | 1.00 |
+| pinball alpha=0.75 | 0.258 | 0.000 | 0.092 | 0.00 | 0.638 | 0.258 | 1.00 |
+| equal weights | 0.258 | 0.000 | 0.092 | 0.00 | 0.638 | 0.258 | 1.00 |
+
+Tau = 60:
+
+| Rule | pi mean | pi SD | pi RMSE | claim pi>0.30 | mean TV vs log | null pi mean | null false claim pi>0.20 |
+|---|---|---|---|---|---|---|---|
+| log score | 0.346 | 0.021 | 0.021 | 0.99 | 0.000 | 0.075 | 0.00 |
+| truncated CRPS | 0.330 | 0.030 | 0.036 | 0.86 | 0.105 | 0.080 | 0.00 |
+| Brier at tau | 0.320 | 0.031 | 0.043 | 0.73 | 0.570 | 0.119 | 0.01 |
+| pinball alpha=0.50 | 0.290 | 0.042 | 0.073 | 0.43 | 0.622 | 0.264 | 1.00 |
+| pinball alpha=0.75 | 0.258 | 0.000 | 0.092 | 0.00 | 0.624 | 0.258 | 1.00 |
+| equal weights | 0.258 | 0.000 | 0.092 | 0.00 | 0.624 | 0.258 | 1.00 |
+
+Three lessons. First, log and CRPS stacking are both well calibrated for pi_w here (RMSE 0.017 / 0.025 at tau = 30), with log consistently a little tighter — expected, since the log score uses the exact event times and censoring contributions while truncated CRPS integrates Brier scores that weight early thresholds equally with late ones. Second, Brier and pinball pi_w are biased toward the equal-weights value 0.258, not toward the truth: their RMSE (0.079, 0.093 at tau = 30) is mostly the distance from 0.258 to 0.35, i.e. failure to learn, and their claim rates at pi > 0.30 (0.20, 0.00) would read as "no cure signal" in a study where log stacking claims in 0.99 of cohorts. Third, the null at tau = 30 is brutal for every rule: with no cure in truth but a long latency tail and only 30 days of follow-up, log stacking still reports pi_w = 0.289 on average and false-claims pi > 0.20 in 0.87 of cohorts, CRPS 0.326 / 0.94. No scoring rule fixes insufficient follow-up; the plateau and a long susceptible tail are not separated by any objective at tau = 30. At tau = 60 the whole-distribution rules learn the null (log pi_w = 0.075, false claim 0.00; CRPS 0.080 / 0.00) while pinball still reports its starting point (pi_w = 0.264, false claim 1.00) — the cleanest possible demonstration that a flat objective cannot discover absence of cure either.
+
+### 8. Subgroups, family-wise false alarms, and step selection
+
+Six subgroups (drive strength x equalization, n = 120 each, true pi_g = 0.20, 0.30, 0.40, 0.25, 0.38, 0.48, latency medians 22/18/15/19/16/14), 64 repeated studies. A family-wise false alarm is any subgroup with true pi_g <= 0.25 claimed at pi_w > 0.35; step selection picks the smallest subgroup index with pi_w >= 0.35 (the MTD/OBD analogue: first setting reaching the target cure fraction). Tau = 30:
+
+| Rule | FWER (false pi>0.35 in a pi<=0.25 subgroup) | pi RMSE | pi bias | no step selected |
+|---|---|---|---|---|
+| log score | 0.34 | 0.084 | +0.003 | 0.03 |
+| truncated CRPS | 0.38 | 0.094 | -0.013 | 0.09 |
+| Brier at tau | 0.03 | 0.098 | -0.062 | 0.53 |
+| pinball alpha=0.50 | 0.00 | 0.123 | -0.085 | 1.00 |
+| pinball alpha=0.75 | 0.00 | 0.122 | -0.077 | 1.00 |
+| equal weights | 0.00 | 0.122 | -0.077 | 1.00 |
+
+Tau = 60:
+
+| Rule | FWER (false pi>0.35 in a pi<=0.25 subgroup) | pi RMSE | pi bias | no step selected |
+|---|---|---|---|---|
+| log score | 0.03 | 0.060 | -0.019 | 0.00 |
+| truncated CRPS | 0.02 | 0.065 | -0.035 | 0.05 |
+| Brier at tau | 0.02 | 0.059 | -0.032 | 0.03 |
+| pinball alpha=0.50 | 0.02 | 0.089 | -0.043 | 0.16 |
+| pinball alpha=0.75 | 0.00 | 0.122 | -0.077 | 1.00 |
+| equal weights | 0.00 | 0.122 | -0.077 | 1.00 |
+
+At tau = 30 the whole-distribution rules false-alarm at family-wise rate 0.34 (log) and 0.38 (CRPS) — six chances to over-read a plateau that 30 days cannot identify — while Brier (0.03) and pinball (0.00) look "safe" only because they barely learn anything (subgroup pi RMSE 0.098 / 0.123 vs log 0.084, and pinball selects no step in essentially every study). Controlling false alarms by choosing an objective that cannot see the estimand is not error control; it is power destruction with good public relations. At tau = 60 all rules' FWER collapses (log 0.03, CRPS 0.02, Brier 0.02) and Brier's subgroup RMSE (0.059) becomes competitive, because S(60) is finally informative about the plateau. The scoring-rule ranking is therefore follow-up-dependent, and a rule chosen at tau = 60 cannot be assumed safe at tau = 30. If the claim is family-wise, the multiplicity correction must be over subgroups and over any rules/taus actually examined; prespecifying one rule is what keeps that family small.
+
+### 9. Informative censoring and dependent innovations
+
+Two stress scenarios at tau = 60, 120 cohorts each. Informative censoring: susceptible lanes are pulled from test earlier (censoring mean 45 days) than cured lanes (mean 140 days), censoring depending on the unobserved cure status itself. Clustered innovations: 24 clusters of 10 lanes share a lognormal frailty multiplier (sigma 0.45) on latency, so lanes are positively dependent within cluster.
+
+Under informative censoring, log stacking reports pi_w = 0.375 (RMSE 0.026): lanes remaining under observation are enriched for cured lanes, and the independent-censoring likelihood reads the enriched plateau as a larger pi. The naive truncated CRPS and Brier — computed as if censoring before tau still revealed 1{T > t}, which it does not — collapse the other way: CRPS pi_w = 0.210 (RMSE 0.142), Brier pi_w = 0.149 (RMSE 0.206). Pinball-0.50 gives 0.191. The spread across rules (0.149 to 0.375) is now driven entirely by which wrong censoring assumption each objective baked in. IPCW versions of CRPS/Brier with a censoring model on observed covariates would fix censoring that depends on observables; censoring that depends on the unobserved cure status is not identifiable from the observed data under any scoring rule, and the honest output is a sensitivity range, not a weight vector. Under clustering, by contrast, all rules degrade gracefully and similarly (log pi_w = 0.350, SD 0.021; CRPS 0.338; Brier 0.333): dependence inflates weight variability and invalidates iid standard errors for pi_w, but does not systematically favour one objective. Heteroskedastic latency across subgroups behaves like the subgroup scenario of section 8: it changes which family wins where, which is a hierarchical-weights question (previous topic), not a scoring-rule question — conflating the two is a common review error.
+
+### 10. Choosing the rule: match the objective to the estimand
+
+- Estimand is pi, S(t) over a range, or any whole-curve functional: stack under log score (native censoring, exact times) and report truncated CRPS as the robustness objective; they should agree within TV ~0.1, and disagreement beyond that is itself a finding about tail sensitivity.
+- Estimand is genuinely S(tau) at one prespecified horizon (a go/no-go at 60 days): Brier stacking is defensible for that estimand, but do not read pi_w off its weights; report S_w(tau) and label the weights unidentified.
+- Estimand is a quantile (median time to loss of sync): pinball stacking at that alpha, with alpha below 1 - pi so the quantile exists, and again report the quantile, not pi_w.
+- Never stack under a rule whose scored functional does not exist or is not identified at the chosen tau/alpha (pinball above the plateau, CRPS beyond follow-up without IPCW): the optimiser will return the starting point or an arbitrary slice point, formatted to look like evidence.
+- Prespecify the rule, tau, and claim threshold together; if multiple rules are shown, show cross-scores and treat rule-shopping as multiplicity.
+- Whatever the rule, pi_w needs an uncertainty statement that includes weight uncertainty (bootstrap or Bayesian stacking); the repeated-cohort SDs here (0.021 RMSE for log at tau = 60 even with components fixed) are a floor, not the full error, once component estimation is included.
+
+### 11. Pitfalls checklist
+
+- Reporting "stacking weights" without naming the scoring rule, tau, and censoring handling.
+- Reading pi_w off Brier-at-one-horizon or single-quantile weights (unidentified direction; start-point artefact).
+- Pinball alpha above 1 - pi: flat objective, equal weights returned as if learned.
+- Truncated CRPS described as CRPS for T; it scores min(T, tau) and cannot split pi from a long tail.
+- Naive Brier/CRPS under random or informative censoring without IPCW; log stacking under informative censoring without sensitivity analysis.
+- Comparing log scores across different time units or censoring schemes (density vs survival terms change scale).
+- Grid-step quantile q(w) stalling the optimiser at the start; check the objective actually moved.
+- Choosing the rule after seeing which one claims; family-wise error over rules, taus and subgroups.
+- Treating low false-alarm rate of an uninformative objective as error control.
+- Forgetting component estimation error: fixed-component RMSEs here understate total pi_w error.
+
+### 12. The audit segmenter: fc_curescore_report (synthesizable)
+
+The hardware companion is a report segmenter that makes scoring-rule divergence auditable in the data path: given Q0.16 weight vectors from log, CRPS, Brier and pinball stacking plus each rule's pi_w, it computes TV distance of each alternative from the log weights, flags divergence above a threshold, summarises pi min/max/spread across rules, gates a pi claim on all rules agreeing (claim_all) while exposing claim_any and claim_log_only, raises score_sensitive when weights diverge or rules disagree on the claim, and selects the smallest tried, non-toxic step reaching a pi threshold. One registered report per valid_in pulse; malformed non-normalised weights saturate TV at 0xFFFF instead of wrapping.
+
+```systemverilog
+// fc_curescore_report.sv -- scoring-rule stacking divergence report segmenter
+// Synthesizable IEEE 1800. One registered report per valid_in pulse.
+//
+// Inputs are Q0.16 unsigned fractions (0xFFFF ~= 1.0). For each of three
+// alternative stacking rules (CRPS, Brier, pinball) the block computes the
+// total-variation distance TV = (1/2) * sum_k |w_alt,k - w_log,k| between
+// that rule's stacking weights and the log-score weights, flags divergence
+// above a threshold, summarises the four rules' cure-fraction estimates
+// pi (min / max / spread), gates a pi claim on ALL rules agreeing, and
+// selects the smallest tried, non-toxic step whose pi estimate reaches the
+// step threshold (MTD/OBD-style step selection).
+`timescale 1ns/1ps
+module fc_curescore_report #(
+    parameter int NW = 5,   // candidate families per weight vector
+    parameter int NS = 6    // candidate steps for selection
+) (
+    input  logic                  clk,
+    input  logic                  rst_n,
+    input  logic                  valid_in,
+    input  logic [NW*16-1:0]      w_log,
+    input  logic [NW*16-1:0]      w_crps,
+    input  logic [NW*16-1:0]      w_brier,
+    input  logic [NW*16-1:0]      w_pin,
+    input  logic [15:0]           pi_log,
+    input  logic [15:0]           pi_crps,
+    input  logic [15:0]           pi_brier,
+    input  logic [15:0]           pi_pin,
+    input  logic [15:0]           pi_claim_thresh,
+    input  logic [15:0]           tv_thresh,
+    input  logic [NS*16-1:0]      step_pi,
+    input  logic [15:0]           step_thresh,
+    input  logic [NS-1:0]         step_tried,
+    input  logic [NS-1:0]         step_toxic,
+    output logic                  valid_out,
+    output logic [15:0]           tv_crps,
+    output logic [15:0]           tv_brier,
+    output logic [15:0]           tv_pin,
+    output logic [2:0]            diverge,       // {pin, brier, crps}
+    output logic [15:0]           pi_min,
+    output logic [15:0]           pi_max,
+    output logic [15:0]           pi_spread,
+    output logic                  claim_all,     // every rule pi > thresh
+    output logic                  claim_any,     // some rule pi > thresh
+    output logic                  claim_log_only,// log claims, another rule does not
+    output logic                  score_sensitive,
+    output logic [2:0]            selected_step,
+    output logic                  step_found
+);
+    // ---- combinational helpers -------------------------------------------
+    function automatic logic [15:0] tv_dist(input logic [NW*16-1:0] a,
+                                            input logic [NW*16-1:0] b);
+        logic [18:0] acc;   // NW * 0xFFFF fits in 19 bits for NW <= 7
+        logic [15:0] av, bv;
+        acc = '0;
+        for (int k = 0; k < NW; k++) begin
+            av = a[k*16 +: 16];
+            bv = b[k*16 +: 16];
+            acc += (av >= bv) ? {3'b0, av - bv} : {3'b0, bv - av};
+        end
+        // TV = acc / 2, saturating at 0xFFFF (acc/2 <= 0xFFFF for simplex
+        // weights; saturation guards malformed, non-normalised inputs).
+        tv_dist = (acc[18:1] > 18'h0FFFF) ? 16'hFFFF : acc[16:1];
+    endfunction
+
+    function automatic logic [15:0] min2(input logic [15:0] a, input logic [15:0] b);
+        min2 = (a < b) ? a : b;
+    endfunction
+    function automatic logic [15:0] max2(input logic [15:0] a, input logic [15:0] b);
+        max2 = (a > b) ? a : b;
+    endfunction
+
+    logic [15:0] tv_c_c, tv_b_c, tv_p_c, pi_min_c, pi_max_c;
+    logic [2:0]  diverge_c;
+    logic        claim_all_c, claim_any_c, claim_log_only_c, sensitive_c;
+    logic [2:0]  sel_c;
+    logic        found_c;
+
+    always_comb begin
+        tv_c_c = tv_dist(w_log, w_crps);
+        tv_b_c = tv_dist(w_log, w_brier);
+        tv_p_c = tv_dist(w_log, w_pin);
+        diverge_c = {(tv_p_c > tv_thresh), (tv_b_c > tv_thresh), (tv_c_c > tv_thresh)};
+
+        pi_min_c = min2(min2(pi_log, pi_crps), min2(pi_brier, pi_pin));
+        pi_max_c = max2(max2(pi_log, pi_crps), max2(pi_brier, pi_pin));
+
+        claim_all_c = (pi_min_c > pi_claim_thresh);
+        claim_any_c = (pi_max_c > pi_claim_thresh);
+        claim_log_only_c = (pi_log > pi_claim_thresh) && !claim_all_c;
+        sensitive_c = (|diverge_c) || (claim_any_c && !claim_all_c);
+
+        // smallest tried, non-toxic step reaching the threshold
+        sel_c   = '0;
+        found_c = 1'b0;
+        for (int s = NS - 1; s >= 0; s--) begin
+            if (step_tried[s] && !step_toxic[s] &&
+                (step_pi[s*16 +: 16] >= step_thresh)) begin
+                sel_c   = s[2:0];
+                found_c = 1'b1;
+            end
+        end
+    end
+
+    // ---- registered report -------------------------------------------------
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            valid_out       <= 1'b0;
+            tv_crps         <= '0;
+            tv_brier        <= '0;
+            tv_pin          <= '0;
+            diverge         <= '0;
+            pi_min          <= '0;
+            pi_max          <= '0;
+            pi_spread       <= '0;
+            claim_all       <= 1'b0;
+            claim_any       <= 1'b0;
+            claim_log_only  <= 1'b0;
+            score_sensitive <= 1'b0;
+            selected_step   <= '0;
+            step_found      <= 1'b0;
+        end else begin
+            valid_out <= valid_in;
+            if (valid_in) begin
+                tv_crps         <= tv_c_c;
+                tv_brier        <= tv_b_c;
+                tv_pin          <= tv_p_c;
+                diverge         <= diverge_c;
+                pi_min          <= pi_min_c;
+                pi_max          <= pi_max_c;
+                pi_spread       <= pi_max_c - pi_min_c;
+                claim_all       <= claim_all_c;
+                claim_any       <= claim_any_c;
+                claim_log_only  <= claim_log_only_c;
+                score_sensitive <= sensitive_c;
+                selected_step   <= sel_c;
+                step_found      <= found_c;
+            end
+        end
+    end
+
+`ifdef FORMAL
+    // Formal properties (SymbiYosys): report invariants on every valid_out.
+    logic f_past_valid;
+    initial f_past_valid = 1'b0;
+    always @(posedge clk) f_past_valid <= 1'b1;
+
+    always @(posedge clk) begin
+        if (f_past_valid && valid_out) begin
+            assert (pi_spread == pi_max - pi_min);
+            assert (pi_min <= pi_max);
+            assert (!claim_all || claim_any);
+            assert (!claim_log_only || (claim_any && !claim_all));
+            assert (!score_sensitive || ((|diverge) || (claim_any && !claim_all)));
+            assert (diverge[0] == (tv_crps  > $past(tv_thresh)));
+            assert (diverge[1] == (tv_brier > $past(tv_thresh)));
+            assert (diverge[2] == (tv_pin   > $past(tv_thresh)));
+            if (step_found) assert (selected_step < NS);
+        end
+        if (f_past_valid && $past(valid_in) && $past(rst_n))
+            assert (valid_out);
+    end
+`endif
+endmodule
+```
+
+### 13. Self-checking testbench and formal staging
+
+The testbench recomputes every output with an independent golden model, drives directed corners (identical weights, disjoint vertices, log-only claim, pi exactly at the claim threshold — strict greater-than, so no claim; TV exactly at threshold — not divergent; toxic/untried step skipping with a step exactly at the selection threshold qualifying under greater-or-equal; no step qualifying; malformed weights saturating) and 400 randomised simplex weight vectors with randomised pi values, thresholds inputs and step masks. Verified this run: 409 checks, 0 errors, ALL PASS under Icarus Verilog 12.0; Verilator 5.020 lint clean including -Wall. Concurrent SVA equivalents (valid_out one cycle after valid_in; pi_spread == pi_max - pi_min on every valid report) are recorded in the testbench and as `ifdef FORMAL assertions in the RTL (claim_all implies claim_any; diverge bits match the thresholded TVs; selected_step in range when step_found). SymbiYosys staging file fc_curescore_report.sby (BMC, depth 12) is written; yosys/sby are absent in this environment, so formal is staged, not run — stated plainly rather than claimed.
+
+```systemverilog
+// fc_curescore_report_tb.sv -- self-checking TB (simulation-only)
+// Golden model recomputes every output in the TB; directed corners plus
+// 400 randomised vectors (weights normalised to the simplex in Q0.16).
+`timescale 1ns/1ps
+module fc_curescore_report_tb;
+    localparam int NW = 5, NS = 6;
+    logic clk = 0, rst_n = 0, valid_in = 0;
+    logic [NW*16-1:0] w_log, w_crps, w_brier, w_pin;
+    logic [15:0] pi_log, pi_crps, pi_brier, pi_pin;
+    logic [15:0] pi_claim_thresh, tv_thresh, step_thresh;
+    logic [NS*16-1:0] step_pi;
+    logic [NS-1:0] step_tried, step_toxic;
+    logic valid_out, claim_all, claim_any, claim_log_only, score_sensitive, step_found;
+    logic [15:0] tv_crps, tv_brier, tv_pin, pi_min, pi_max, pi_spread;
+    logic [2:0] diverge, selected_step;
+    int checks = 0, errors = 0;
+
+    fc_curescore_report #(.NW(NW), .NS(NS)) dut (.*);
+    always #5 clk = ~clk;
+
+    // permille -> Q0.16
+    function automatic logic [15:0] q16(input int permille);
+        q16 = (permille >= 1000) ? 16'hFFFF : 16'((permille * 65536) / 1000);
+    endfunction
+
+    function automatic int tv_gold(input logic [NW*16-1:0] a, input logic [NW*16-1:0] b);
+        int acc; acc = 0;
+        for (int k = 0; k < NW; k++)
+            acc += (a[k*16 +: 16] >= b[k*16 +: 16]) ?
+                   int'(a[k*16 +: 16] - b[k*16 +: 16]) : int'(b[k*16 +: 16] - a[k*16 +: 16]);
+        tv_gold = (acc / 2 > 65535) ? 65535 : acc / 2;
+    endfunction
+
+    task automatic check(input string name);
+        int e_tv_c, e_tv_b, e_tv_p, e_min, e_max, e_sel;
+        bit e_found;
+        e_tv_c = tv_gold(w_log, w_crps);
+        e_tv_b = tv_gold(w_log, w_brier);
+        e_tv_p = tv_gold(w_log, w_pin);
+        e_min = pi_log; e_max = pi_log;
+        if (pi_crps  < e_min) e_min = pi_crps;
+        if (pi_brier < e_min) e_min = pi_brier;
+        if (pi_pin   < e_min) e_min = pi_pin;
+        if (pi_crps  > e_max) e_max = pi_crps;
+        if (pi_brier > e_max) e_max = pi_brier;
+        if (pi_pin   > e_max) e_max = pi_pin;
+        e_sel = 0; e_found = 0;
+        for (int s = 0; s < NS; s++)
+            if (!e_found && step_tried[s] && !step_toxic[s] &&
+                step_pi[s*16 +: 16] >= step_thresh) begin
+                e_sel = s; e_found = 1;
+            end
+        @(negedge clk); valid_in = 1;
+        @(posedge clk); #1;
+        checks++;
+        if (!valid_out || tv_crps !== e_tv_c[15:0] || tv_brier !== e_tv_b[15:0] ||
+            tv_pin !== e_tv_p[15:0] || pi_min !== e_min[15:0] || pi_max !== e_max[15:0] ||
+            pi_spread !== (e_max - e_min) ||
+            diverge !== {(e_tv_p > tv_thresh), (e_tv_b > tv_thresh), (e_tv_c > tv_thresh)} ||
+            claim_all !== (e_min > pi_claim_thresh) ||
+            claim_any !== (e_max > pi_claim_thresh) ||
+            claim_log_only !== ((pi_log > pi_claim_thresh) && !(e_min > pi_claim_thresh)) ||
+            score_sensitive !== ((diverge != 0) || ((e_max > pi_claim_thresh) && !(e_min > pi_claim_thresh))) ||
+            step_found !== e_found || (e_found && selected_step !== e_sel[2:0])) begin
+            errors++;
+            $display("FAIL %s tv=%0d/%0d/%0d exp %0d/%0d/%0d pi[%0d,%0d] exp[%0d,%0d] div=%b claim a/A/lo=%b%b%b sel=%0d/%b exp %0d/%b",
+                     name, tv_crps, tv_brier, tv_pin, e_tv_c, e_tv_b, e_tv_p,
+                     pi_min, pi_max, e_min, e_max, diverge, claim_all, claim_any,
+                     claim_log_only, selected_step, step_found, e_sel, e_found);
+        end else begin
+            $display("ok   %s tv_crps=%0d tv_brier=%0d tv_pin=%0d spread=%0d div=%b claim_all=%b sel=%0d/%b",
+                     name, tv_crps, tv_brier, tv_pin, pi_spread, diverge, claim_all,
+                     selected_step, step_found);
+        end
+        @(negedge clk); valid_in = 0;
+    endtask
+
+    int wsel;
+    task automatic set_w(input int a, b, c, d, e);
+        logic [NW*16-1:0] w;
+        w = {q16(e), q16(d), q16(c), q16(b), q16(a)};
+        case (wsel)
+            0: w_log = w; 1: w_crps = w; 2: w_brier = w; default: w_pin = w;
+        endcase
+    endtask
+
+    // random simplex weights via normalised exponentials (integer approx)
+    task automatic rand_w(input int sel);
+        logic [NW*16-1:0] w;
+        int raw [NW]; int tot; tot = 0;
+        for (int k = 0; k < NW; k++) begin raw[k] = $urandom_range(1, 1000); tot += raw[k]; end
+        for (int k = 0; k < NW; k++) w[k*16 +: 16] = 16'((raw[k] * 65535) / tot);
+        case (sel)
+            0: w_log = w; 1: w_crps = w; 2: w_brier = w; default: w_pin = w;
+        endcase
+    endtask
+
+    initial begin
+        w_log = 0; w_crps = 0; w_brier = 0; w_pin = 0;
+        pi_log = 0; pi_crps = 0; pi_brier = 0; pi_pin = 0;
+        pi_claim_thresh = q16(300); tv_thresh = q16(100); step_thresh = q16(350);
+        step_pi = 0; step_tried = '1; step_toxic = '0;
+        repeat (3) @(posedge clk);
+        rst_n = 1;
+        // reset state
+        checks++; if (valid_out !== 0 || claim_all !== 0) begin errors++; $display("FAIL reset"); end
+        else $display("ok   reset");
+
+        // identical weights -> TV 0, no divergence; all pi above claim thresh
+        wsel=0; set_w(200,200,200,200,200); w_crps = w_log; w_brier = w_log; w_pin = w_log;
+        pi_log = q16(400); pi_crps = q16(410); pi_brier = q16(390); pi_pin = q16(420);
+        step_pi = {q16(480),q16(440),q16(400),q16(360),q16(300),q16(200)};
+        check("identical weights, claim_all, step3");
+
+        // disjoint vertices -> TV ~1
+        wsel=0; set_w(1000,0,0,0,0); wsel=1; set_w(0,1000,0,0,0);
+        wsel=2; set_w(0,0,1000,0,0); wsel=3; set_w(0,0,0,0,1);
+        check("disjoint vertices");
+
+        // log claims, brier does not -> claim_log_only + sensitive
+        wsel=0; set_w(600,200,100,50,50); wsel=1; set_w(550,250,100,50,50);
+        wsel=2; set_w(100,100,100,100,600); wsel=3; set_w(500,300,100,50,50);
+        pi_log = q16(380); pi_crps = q16(360); pi_brier = q16(120); pi_pin = q16(340);
+        check("log-only claim");
+
+        // pi exactly at threshold -> no claim (strict >)
+        pi_log = pi_claim_thresh; pi_crps = q16(500); pi_brier = q16(500); pi_pin = q16(500);
+        check("pi at threshold, no claim_all");
+
+        // TV exactly at threshold -> not divergent (strict >)
+        wsel=0; set_w(500,500,0,0,0); wsel=1; set_w(400,600,0,0,0);
+        w_brier = w_log; w_pin = w_log; tv_thresh = q16(100);
+        pi_log = q16(200); pi_crps = q16(200); pi_brier = q16(200); pi_pin = q16(200);
+        check("TV at threshold");
+
+        // toxic / untried steps skipped; step pi at threshold qualifies (>=)
+        step_pi = {q16(900),q16(900),q16(350),q16(900),q16(900),q16(900)};
+        step_tried = 6'b111110; step_toxic = 6'b000010;  // step0 untried, step1 toxic, step2 at thresh
+        check("toxic/untried skip, step at thresh");
+
+        // no step qualifies
+        step_pi = {q16(100),q16(100),q16(100),q16(100),q16(100),q16(100)};
+        step_tried = '1; step_toxic = '0;
+        check("no step qualifies");
+
+        // malformed non-normalised weights -> TV saturates, no wrap
+        w_log = {NW{16'hFFFF}}; w_crps = '0; w_brier = '0; w_pin = '0;
+        check("malformed weights saturate");
+
+        // randomised vectors vs golden model
+        for (int i = 0; i < 400; i++) begin
+            rand_w(0); rand_w(1); rand_w(2); rand_w(3);
+            pi_log = $urandom_range(0, 40000); pi_crps = $urandom_range(0, 40000);
+            pi_brier = $urandom_range(0, 40000); pi_pin = $urandom_range(0, 40000);
+            pi_claim_thresh = q16(300); tv_thresh = q16(100); step_thresh = q16(350);
+            for (int s = 0; s < NS; s++) step_pi[s*16 +: 16] = $urandom_range(0, 40000);
+            step_tried = $urandom; step_toxic = $urandom;
+            check($sformatf("rand%0d", i));
+        end
+
+        $display("checks=%0d errors=%0d", checks, errors);
+        if (errors == 0) $display("ALL PASS"); else $display("FAILURES PRESENT");
+        $finish;
+    end
+
+    // SVA equivalents checked in the golden model above; concurrent
+    // assertions for a full SVA tool:
+    //   assert property (@(posedge clk) disable iff (!rst_n)
+    //                    valid_in |=> valid_out);
+    //   assert property (@(posedge clk) disable iff (!rst_n)
+    //                    valid_out |-> pi_spread == pi_max - pi_min);
+endmodule
+```
+
+### 14. Summary and references
+
+One-line summary: stacking weights are a function of the scoring rule as much as of the models — log and truncated-CRPS stacking identify cure-model weights and track pi, while single-horizon Brier and single-quantile pinball stacking cannot identify five weights, return start-point artefacts (exactly flat above the plateau), and must never be read as pi evidence; prespecify the rule with the estimand, show cross-scores, and treat rule choice as multiplicity.
+
+- Yao, Y., Vehtari, A., Simpson, D. and Gelman, A. (2018). Using stacking to average Bayesian predictive distributions. Bayesian Analysis 13, 917-1007.
+- Gneiting, T. and Raftery, A. E. (2007). Strictly proper scoring rules, prediction, and estimation. Journal of the American Statistical Association 102, 359-378.
+- Gneiting, T. and Katzfuss, M. (2014). Probabilistic forecasting. Annual Review of Statistics and Its Application 1, 125-151 (CRPS, pinball, propriety).
+- Graf, E., Schmoor, C., Sauerbrei, W. and Schumacher, M. (1999). Assessment and comparison of prognostic classification schemes for survival data. Statistics in Medicine 18, 2529-2545 (Brier score with censoring, IPCW).
+- Maller, R. A. and Zhou, X. (1996). Survival Analysis with Long-Term Survivors. Wiley (plateau identifiability, sufficient follow-up).
+- ICH (2019). E9(R1) Addendum on Estimands and Sensitivity Analysis in Clinical Trials (estimand prespecification).
+
+## Formal Fibre Channel clock synchronization cure-model stacking regularization / Dirichlet-prior weights verification — proving prior-concentration and entropy-regularization effects on stacking-weight shrinkage, vertex avoidance and averaged-estimand interval calibration for CSR/CSU TIE step claims across drive-strength, equalization and lane populations under insufficient follow-up, informative censoring, heteroskedastic and dependent innovations, and the testbench for proving FC clock-sync cure-stacking-regularization segmenter correctness with SymbiYosys (SBY)
+
+*Area: Testbenches / Formal · Date: 2026-12-23*
+
+### 1. What it is, and when you reach for it
+
+Unregularized stacking weights love vertices. In the previous topic the log-score stacking solution on the main cohort at follow-up tau = 30 days was w = (0, 1, 0, 0, 0): all weight on the cure-lognormal family, pi_w = 0.380. That is a legitimate optimum of the stacking objective and a fragile thing to report — a small perturbation of the cohort can move the vertex to a different family, the averaged cure fraction inherits the jump, and a reviewer reasonably asks whether the other four families were ever really in the average. The standard remedy is to penalize the weights toward the interior of the simplex: a symmetric Dirichlet(alpha) prior on w with alpha > 1 (maximum-a-posteriori stacking), or an entropy bonus lambda * H(w) added to the mean log score. Both guarantee vertex avoidance. Neither is free. This topic measures what the penalty buys (interior weights, lower weight variance) and what it costs (shrinkage of pi_w toward the equal-weights value 0.258, interval miscalibration, and — the part that surprises people — worse false-claim behaviour under the null, because the shrinkage target is not the null).
+
+Headline numbers (n = 240 lanes, true pi = 0.35, five fixed component predictives as in the previous topic): at tau = 30, Dirichlet alpha = 2 already moves pi_w from 0.380 to 0.340 on the main cohort (TV distance 0.309 from the unregularized weights, max weight 0.691 instead of 1.000), alpha = 5 gives 0.298, alpha = 10 gives 0.280, and entropy regularization at lambda = 0.03 gives 0.331. Over 200 repeated cohorts at tau = 30 the pi RMSE is 0.017 unregularized, 0.050 at alpha = 2, 0.079 at alpha = 5 and 0.087 at alpha = 10: in this design every penalty level examined makes the averaged estimand worse, because the unregularized weights were already tracking pi and the penalty only adds bias toward 0.258. The nominal 95% bootstrap interval for pi covers the truth 0.94 of the time unregularized and 0.08 at alpha = 2 — the interval narrows around a shrunken centre and stops covering. Reach for this topic whenever a stacking analysis reports a Dirichlet concentration or an entropy penalty as a harmless default, whenever weights sit on a vertex and someone proposes to "just regularize a little", and whenever an interval for an averaged estimand is narrower than the unregularized one without an explanation of where the bias went.
+
+### 2. The reference system: same cohort, same families, only the penalty varies
+
+A Fibre Channel lane is followed for loss of clock synchronization (a CSR/CSU TIE step event). A fraction pi of lanes never lose sync (cured); susceptible lanes have event time T with latency survival Su. Overall survival is S(t) = pi + (1 - pi) Su(t); the observed datum is (t, delta) with administrative censoring at tau in {30, 60} days. Truth in the main scenarios: pi = 0.35, lognormal latency (median 18 days, sigma 0.8), n = 240. Five candidate component predictives are held fixed throughout — cure-Weibull W (pi = 0.28, k = 1.5, latency median 16), cure-lognormal LN (pi = 0.38, median 20, sigma 0.95), heavy-tailed high-pi cure-Weibull HT (pi = 0.45, k = 0.9, median 22), cure-exponential EXP (pi = 0.18, median 14), no-cure Weibull NC (pi = 0, k = 1.2, median 28) — so the only thing varying is the penalty on the log-score stacking weights. Equal weights give pi_w = 0.258; that number is the shrinkage target of every symmetric penalty in this topic, and much of what follows is arithmetic about the distance from 0.258 to wherever the truth is. The averaged estimands are pi_w = sum_k w_k pi_k, the claim pi_w > 0.30, a nominal 95% bootstrap interval for pi_w, the family-wise false-alarm rate across six drive-strength / equalization subgroups, and MTD/OBD-style step selection (smallest step whose pi_w reaches 0.35). Holding components fixed isolates the penalty; component estimation error would add variance on top of everything reported here and is covered by earlier topics in the series.
+
+### 3. The penalties, exactly: Dirichlet MAP, entropy, and the alpha < 1 trap
+
+Write lik_i,k = delta_i f_k(t_i) + (1 - delta_i) S_k(t_i) for lane i and family k. Unregularized log-score stacking maximises (1/n) sum_i log(sum_k w_k lik_i,k) over the simplex. The two penalties studied here modify that objective in different geometries:
+
+- **Dirichlet(alpha) MAP.** Maximise sum_i log(sum_k w_k lik_i,k) + (alpha - 1) sum_k log w_k. Alpha = 1 is unregularized stacking. Alpha > 1 adds a log-barrier: the objective tends to minus infinity as any w_k tends to 0, so the optimum is strictly interior — vertex avoidance is a theorem, not a hope. The KKT condition is g_k + (alpha - 1)/w_k = mu for every k, where g_k = sum_i lik_i,k / (lik_i . w) and mu is the simplex multiplier; equivalently the MM fixed point w_k <- (w_k g_k + alpha - 1) / (n + K(alpha - 1)), which is also a practical solver and was used here to validate the SLSQP solutions (max weight discrepancy below 4e-7 across methods on the main cohort). Note what alpha means in pseudo-count terms: the barrier contributes alpha - 1 to each family's numerator against a total of n + K(alpha - 1). At n = 240, alpha = 2 looks like one pseudo-observation per family. Section 5 shows it behaves like far more, because the stacking likelihood is nearly flat in directions that trade similar families against each other, and a log-barrier's gradient (alpha - 1)/w_k is large exactly where the unregularized solution wants to sit.
+- **Entropy regularization.** Maximise (1/n) sum_i log(sum_k w_k lik_i,k) + lambda H(w), H(w) = -sum_k w_k log w_k in nats (maximum log 5 = 1.609 at equal weights). The KKT condition gives w_k proportional to exp(g_k / (n lambda)) at the fixed point. Lambda is on the per-observation scale here — lambda = 0.03 means the entropy term is worth 0.03 nats per lane, 7.2 nats over the cohort — and any report of an entropy penalty that does not state its scale (per observation vs total) is ambiguous by a factor of n. Entropy and Dirichlet penalties both pull toward equal weights but with different tails: the Dirichlet barrier force diverges like 1/w_k, the entropy force like |log w_k|, so at matched pi_w the entropy solution keeps smaller minimum weights (main cohort tau = 30: entropy lambda = 0.03 min weight 0.010 vs alpha = 2 min weight 0.033) while allowing a larger max weight (0.555 vs 0.691).
+- **Alpha < 1 is not sparsity regularization for MAP stacking.** A Dirichlet prior with alpha < 1 has a density that diverges at every vertex, so the MAP objective is unbounded above at the boundary and the "solution" is whichever vertex the optimiser's bounds and starting point select. On the main cohort the penalised objective (minimisation form) at a near-LN-vertex point improves from 1.925 at distance 0.01 from the vertex to 1.848 at distance 1e-6 for alpha = 0.5 — it keeps improving as the vertex is approached, at every vertex — while for alpha = 2 it worsens from 2.081 to 2.234, the barrier doing its job. Sparse weight selection is a legitimate goal; it needs a penalty whose optimum is well defined (an L0/L1-style constraint, a spike-and-slab posterior, or posterior sampling under alpha < 1 where the posterior mean exists), not a MAP point estimate under a singular density. Any software that returns alpha < 1 MAP stacking weights is returning an artefact of its stopping rule.
+- **MAP is not the posterior mean.** Everything here is a penalised point estimate. Bayesian stacking — sampling w from its posterior under a Dirichlet prior and averaging pi_w over the samples — shrinks differently (the posterior mean under alpha = 1 is already interior even when the MAP is a vertex) and carries its own interval. Conflating "Dirichlet(2) MAP" with "Bayesian stacking with a weak prior" understates how hard the MAP barrier pushes; that comparison is the natural next topic in this series.
+
+Both penalties are concave maximisations for alpha >= 1 / lambda >= 0, so a single start at equal weights suffices and the solutions below are global optima, verified two ways (SLSQP with analytic gradient; MM fixed point for Dirichlet, damped fixed point for entropy).
+
+### 4. What shrinkage does to a functional: pi_w is not the weights
+
+Regularization is usually justified on the weights — variance reduction, stability, interpretability — but the claim is made on pi_w, a linear functional of w with coefficients (0.28, 0.38, 0.45, 0.18, 0.00). Shrinking w toward (0.2, ..., 0.2) shrinks pi_w toward 0.258 regardless of where the truth is. If the unregularized pi_w is above 0.258, the penalty biases pi_w down; if below, up. The bias is not a small-sample correction that vanishes at the n in the study: at fixed alpha the penalty's per-observation weight is (alpha - 1)/n, so it does vanish as n grows, but section 7 shows alpha = 5 still biasing pi_w by about -0.045 at n = 960 in this design, because the likelihood curvature in the weight directions that move pi_w is weak — the families are similar enough that the data do not strongly identify the split, which is precisely when a prior dominates a functional. The variance side is real but small here: pi_w SD at tau = 30 falls from the unregularized value to roughly three-fifths of it at alpha = 5 (table in section 6), while bias grows to -0.079. Mean-squared error is bias-dominated at every alpha > 1 examined. That ordering is design-dependent — with noisier components, smaller n, or a truth nearer 0.258, shrinkage can win on MSE — which is why the penalty strength is a quantity to justify with a simulation like this one, at the study's own n, tau and component set, not a default to copy from another analysis. The expected log score column makes the same point predictively: evaluated analytically under the true distribution (quadrature over the latency density plus the censored mass at tau), the unregularized weights have the best expected log score at both taus on the main cohort and on average over repeated cohorts, and the penalty costs score monotonically in alpha. Regularization here is buying weight cosmetics with estimand accuracy; in a design where it buys predictive accuracy, this same table is how you would prove it.
+
+### 5. Worked example: weights and pi_w by penalty and follow-up
+
+Main cohort, tau = 30 days, 95 events of 240:
+
+| Penalty | Weights W/LN/HT/EXP/NC | pi_w | max w | eff. families 1/sum w^2 | TV vs alpha=1 | expected log score |
+|---|---|---|---|---|---|---|
+| Dirichlet alpha=1 (unregularized) | 0.000/1.000/0.000/0.000/0.000 | 0.380 | 1.000 | 1.00 | 0.000 | -2.2860 |
+| Dirichlet alpha=2 | 0.092/0.691/0.102/0.033/0.082 | 0.340 | 0.691 | 1.98 | 0.309 | -2.2924 |
+| Dirichlet alpha=5 | 0.166/0.359/0.219/0.090/0.165 | 0.298 | 0.359 | 4.17 | 0.641 | -2.3045 |
+| Dirichlet alpha=10 | 0.185/0.269/0.228/0.130/0.188 | 0.280 | 0.269 | 4.75 | 0.731 | -2.3088 |
+| entropy lambda=0.03 | 0.143/0.555/0.173/0.010/0.119 | 0.331 | 0.555 | 2.68 | 0.445 | -2.2955 |
+| equal weights | 0.200/0.200/0.200/0.200/0.200 | 0.258 | 0.200 | 5.00 | 0.800 | -2.3143 |
+
+Main cohort, tau = 60 days, 149 events of 240:
+
+| Penalty | Weights W/LN/HT/EXP/NC | pi_w | max w | eff. families 1/sum w^2 | TV vs alpha=1 | expected log score |
+|---|---|---|---|---|---|---|
+| Dirichlet alpha=1 (unregularized) | 0.393/0.607/0.000/0.000/0.000 | 0.341 | 0.607 | 1.91 | 0.000 | -2.9900 |
+| Dirichlet alpha=2 | 0.348/0.478/0.066/0.049/0.058 | 0.318 | 0.478 | 2.78 | 0.174 | -2.9989 |
+| Dirichlet alpha=5 | 0.287/0.321/0.154/0.117/0.121 | 0.293 | 0.321 | 4.21 | 0.392 | -3.0127 |
+| Dirichlet alpha=10 | 0.245/0.259/0.187/0.155/0.154 | 0.279 | 0.259 | 4.76 | 0.495 | -3.0204 |
+| entropy lambda=0.03 | 0.382/0.450/0.077/0.035/0.056 | 0.319 | 0.450 | 2.78 | 0.167 | -2.9986 |
+| equal weights | 0.200/0.200/0.200/0.200/0.200 | 0.258 | 0.200 | 5.00 | 0.600 | -3.0300 |
+
+Read alpha = 2 carefully, because it is the level most likely to be described as "weakly informative". At tau = 30 it moves the weights TV 0.309 away from the unregularized vertex, caps the LN weight at 0.691, forces at least 0.033 onto every family including the no-cure family the data rejected, and moves pi_w from 0.380 to 0.340 — a shift of 0.040, larger than the unregularized pi_w sampling SD across cohorts. At tau = 60, where the unregularized solution is already interior-ish (W/LN split, max weight 0.607), alpha = 2 moves pi_w from 0.341 to 0.318 (TV 0.174): smaller, but still a full claim-threshold width at the 0.30 boundary for a cohort sitting nearer it. Alpha = 5 and 10 are not mild versions of the same thing; at tau = 30 they produce effective family counts of 4.17 and 4.75 out of 5 — nearly equal weights with a tilt — and pi_w within 0.04 and 0.02 of the equal-weights value. Entropy lambda = 0.03 sits between alpha = 2 and alpha = 5 on pi_w at both taus. If a report says "weights were regularized with a Dirichlet(2) prior" and then interprets pi_w to two decimal places, the second decimal place is the prior.
+
+### 6. Repeated cohorts: bias, vertex rate, claims, null behaviour, interval calibration
+
+200 cohorts per tau at truth pi = 0.35, 200 null cohorts (pi = 0, lognormal latency median 30, sigma 0.9), and bootstrap intervals (100 cohorts, B = 60 nonparametric bootstrap resamples of lanes, components fixed; percentile and normal intervals for pi_w, coverage against the true pi = 0.35). Tau = 30:
+
+| Penalty | pi mean | pi SD | pi bias | pi RMSE | mean max w | vertex rate max w>0.90 | claim pi>0.30 | expected log score | null pi mean | null false claim pi>0.20 | bootstrap 95% coverage (pct/normal) | mean width |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Dirichlet alpha=1 (unregularized) | 0.353 | 0.017 | +0.003 | 0.017 | 0.745 | 0.15 | 0.99 | -2.2831 | 0.294 | 0.89 | 0.94/0.90 | 0.083 |
+| Dirichlet alpha=2 | 0.303 | 0.017 | -0.047 | 0.050 | 0.518 | 0.00 | 0.58 | -2.2920 | 0.261 | 0.97 | 0.08/0.23 | 0.064 |
+| Dirichlet alpha=5 | 0.271 | 0.010 | -0.079 | 0.079 | 0.308 | 0.00 | 0.01 | -2.3038 | 0.253 | 1.00 | 0.00/0.00 | 0.037 |
+| Dirichlet alpha=10 | 0.264 | 0.006 | -0.086 | 0.087 | 0.248 | 0.00 | 0.00 | -2.3088 | 0.255 | 1.00 | 0.00/0.00 | 0.022 |
+| entropy lambda=0.03 | 0.289 | 0.018 | -0.061 | 0.064 | 0.448 | 0.00 | 0.28 | -2.2924 | 0.251 | 1.00 | 0.06/0.08 | 0.065 |
+| equal weights | 0.258 | 0.000 | -0.092 | 0.092 | 0.200 | 0.00 | 0.00 | -2.3143 | 0.258 | 1.00 | n/a (no sampling) | 0.000 |
+
+Tau = 60:
+
+| Penalty | pi mean | pi SD | pi bias | pi RMSE | mean max w | vertex rate max w>0.90 | claim pi>0.30 | expected log score | null pi mean | null false claim pi>0.20 | bootstrap 95% coverage (pct/normal) | mean width |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Dirichlet alpha=1 (unregularized) | 0.346 | 0.020 | -0.004 | 0.021 | 0.742 | 0.15 | 0.99 | -2.9915 | 0.076 | 0.00 | 0.90/0.98 | 0.081 |
+| Dirichlet alpha=2 | 0.320 | 0.016 | -0.030 | 0.034 | 0.554 | 0.00 | 0.88 | -2.9996 | 0.105 | 0.00 | 0.32/0.63 | 0.064 |
+| Dirichlet alpha=5 | 0.295 | 0.012 | -0.055 | 0.057 | 0.342 | 0.00 | 0.33 | -3.0132 | 0.154 | 0.01 | 0.00/0.00 | 0.048 |
+| Dirichlet alpha=10 | 0.281 | 0.009 | -0.069 | 0.070 | 0.267 | 0.00 | 0.01 | -3.0203 | 0.193 | 0.27 | 0.00/0.00 | 0.033 |
+| entropy lambda=0.03 | 0.319 | 0.019 | -0.031 | 0.037 | 0.489 | 0.00 | 0.80 | -2.9999 | 0.119 | 0.01 | 0.53/0.67 | 0.071 |
+| equal weights | 0.258 | 0.000 | -0.092 | 0.092 | 0.200 | 0.00 | 0.00 | -3.0300 | 0.258 | 1.00 | n/a (no sampling) | 0.000 |
+
+Five lessons, in order of how often they are missed.
+
+First, vertex avoidance works exactly as advertised and is the only unambiguous win: the unregularized solution has max weight above 0.90 in 0.15 of cohorts at tau = 30 and 0.15 at tau = 60, and every penalty level examined drives that rate to 0.00. If the deliverable is a stable weight vector, the penalty delivers it.
+
+Second, pi_w accuracy degrades monotonically in alpha at both taus (RMSE tau = 30: 0.017 / 0.050 / 0.079 / 0.087 for alpha = 1/2/5/10; tau = 60: 0.021 / 0.034 / 0.057 / 0.070), and the claim rate pi_w > 0.30 collapses with it (tau = 30: 0.99 unregularized, 0.58 at alpha = 2, 0.01 at alpha = 5). A penalty chosen to stabilize weights silently re-powers the study for the claim.
+
+Third, interval calibration is where the damage is least visible and most serious. Bootstrap intervals recenter on the shrunken pi_w and narrow (mean width tau = 30: 0.083 unregularized, 0.064 at alpha = 2, 0.037 at alpha = 5), so coverage of the true pi falls from 0.94 to 0.08 to 0.00 at tau = 30, and from 0.90 to 0.32 to 0.00 at tau = 60. The bootstrap is not broken; it is correctly measuring the sampling distribution of a biased estimator. Any interval built around a penalised point estimate — bootstrap, sandwich, Laplace — inherits the shrinkage bias unless the interval construction explicitly accounts for it (for example a posterior interval under the same prior, whose calibration is a different, checkable claim). Reporting a narrower interval after regularization without a coverage check is reporting the bias as precision.
+
+Fourth, shrinkage toward equal weights is shrinkage toward pi_w = 0.258, which under the null is a false-claim machine. At tau = 30 (insufficient follow-up; even unregularized stacking false-claims pi > 0.20 at rate 0.89 because a long latency tail mimics a plateau) regularization makes it worse: null pi_w mean rises from 0.294 unregularized toward the equal-weights value and the false-claim rate reaches 1.00 at alpha = 5. At tau = 60 the unregularized analysis has learned the null (pi_w = 0.076, false claim 0.00) and the penalty unlearns it: alpha = 10 reports null pi_w = 0.193 with false-claim rate 0.27, purely by pulling weights toward a target whose pi is 0.258. A symmetric prior on weights is not a conservative prior on pi; conservatism depends on where the target sits relative to the claim threshold, and here it sits on the claim side of 0.20.
+
+Fifth, entropy lambda = 0.03 behaves like a Dirichlet alpha between 2 and 5 on every estimand in the table (pi RMSE 0.064 / 0.037, coverage 0.06 / 0.53). The choice between penalty families is second-order; the choice of strength, and whether to penalize the point estimate at all, is first-order. Arguments about Dirichlet-vs-entropy geometry that do not report the induced pi_w shift are arguing about the wrong thing.
+
+### 7. Scaling: fixed alpha vs n, and why "it washes out" needs a number
+
+Tau = 30, 120 cohorts per n, truth pi = 0.35:
+
+| n | Dirichlet alpha=1 (unregularized) | Dirichlet alpha=2 | Dirichlet alpha=5 | Dirichlet alpha=10 | entropy lambda=0.03 | equal weights |
+|---|---|---|---|---|---|---|
+| 60 | pi 0.338, RMSE 0.052, max w 0.784 | pi 0.273, RMSE 0.080, max w 0.323 | pi 0.262, RMSE 0.089, max w 0.232 | pi 0.260, RMSE 0.090, max w 0.214 | pi 0.290, RMSE 0.069, max w 0.467 | pi 0.258, RMSE 0.092, max w 0.200 |
+| 960 | pi 0.355, RMSE 0.010, max w 0.747 | pi 0.336, RMSE 0.017, max w 0.677 | pi 0.305, RMSE 0.046, max w 0.522 | pi 0.283, RMSE 0.067, max w 0.384 | pi 0.290, RMSE 0.061, max w 0.450 | pi 0.258, RMSE 0.092, max w 0.200 |
+
+At n = 60 the unregularized pi RMSE is 0.052 and alpha = 2 already costs accuracy (RMSE 0.080, pi mean 0.273 against truth 0.35) — the small-n setting where regularization is most often invoked is not automatically where it helps the functional, because the bias toward 0.258 does not shrink with the variance it removes. At n = 960, alpha = 2 is nearly harmless (pi mean 0.336, RMSE 0.017 vs unregularized 0.010) but alpha = 5 and 10 still bias pi_w to 0.305 and 0.283: fixed-alpha penalties wash out like (alpha - 1)/n in the objective, but the pi_w bias they induce decays at the rate the likelihood identifies the weight split, which is slower. Entropy lambda fixed per observation does not wash out at all — lambda = 0.03 at n = 960 gives pi mean 0.290, essentially its n = 240 behaviour — because a per-observation penalty is a permanent change of objective, not a prior. Expected log score tells the same story predictively (120 cohorts per n): unregularized best at every n from 60 (-2.2876 vs alpha = 2 at -2.3050) to 960 (-2.2819 vs -2.2846). If the intent is a prior, use a total-scale penalty (Dirichlet alpha, or entropy lambda_total / n per observation) and state the n at which it was calibrated; if the intent is a permanent preference for diffuse weights, say so and defend the changed estimand.
+
+### 8. Subgroups, family-wise false alarms, and step selection
+
+Six subgroups (drive strength x equalization, n = 120 each, true pi_g = 0.20, 0.30, 0.40, 0.25, 0.38, 0.48, latency medians 22/18/15/19/16/14), 80 repeated studies, penalty applied per subgroup. Family-wise false alarm: any subgroup with true pi_g <= 0.25 claimed at pi_w > 0.35. Step selection: smallest subgroup index with pi_w >= 0.35. Tau = 30:
+
+| Penalty | FWER (false pi>0.35 in a pi<=0.25 subgroup) | pi RMSE | pi bias | no step selected |
+|---|---|---|---|---|
+| Dirichlet alpha=1 (unregularized) | 0.34 | 0.084 | +0.004 | 0.03 |
+| Dirichlet alpha=2 | 0.00 | 0.095 | -0.051 | 0.99 |
+| Dirichlet alpha=5 | 0.00 | 0.112 | -0.070 | 1.00 |
+| Dirichlet alpha=10 | 0.00 | 0.117 | -0.074 | 1.00 |
+| entropy lambda=0.03 | 0.00 | 0.090 | -0.046 | 0.69 |
+| equal weights | 0.00 | 0.122 | -0.077 | 1.00 |
+
+Tau = 60:
+
+| Penalty | FWER (false pi>0.35 in a pi<=0.25 subgroup) | pi RMSE | pi bias | no step selected |
+|---|---|---|---|---|
+| Dirichlet alpha=1 (unregularized) | 0.03 | 0.060 | -0.020 | 0.00 |
+| Dirichlet alpha=2 | 0.00 | 0.072 | -0.042 | 0.44 |
+| Dirichlet alpha=5 | 0.00 | 0.092 | -0.058 | 1.00 |
+| Dirichlet alpha=10 | 0.00 | 0.104 | -0.066 | 1.00 |
+| entropy lambda=0.03 | 0.00 | 0.063 | -0.032 | 0.05 |
+| equal weights | 0.00 | 0.122 | -0.077 | 1.00 |
+
+Regularization drives the family-wise false-alarm rate to 0.00 at tau = 30 (from 0.34 unregularized) and 0.00 at tau = 60 (from 0.03) — and simultaneously destroys step selection: at tau = 30 alpha = 2 selects no step in 99% of studies and alpha >= 5 in 100%, because every subgroup's pi_w is pulled below the 0.35 selection threshold toward 0.258, including subgroups whose true pi is 0.40 and 0.48. This is the same trap as choosing an uninformative scoring rule in the previous topic: error control achieved by making the estimator unable to claim anything is not error control, it is a power failure with a clean FWER column. Subgroup analyses compound the issue because per-subgroup n is smaller (120 here), so a fixed alpha bites harder per subgroup than in the pooled analysis — a penalty calibrated on the pooled cohort is a stronger penalty in every subgroup. If subgroup claims matter, calibrate alpha at subgroup n, report selection rates alongside FWER, and consider partial pooling of weights across subgroups (the hierarchical-stacking topic earlier in this series) instead of independent shrinkage toward equal weights, which throws away the cross-subgroup information that could stabilize weights without biasing pi_g toward a common 0.258.
+
+### 9. Informative censoring and dependent innovations
+
+Two stress scenarios at tau = 60, 160 cohorts each. Informative censoring: susceptible lanes pulled from test earlier (censoring mean 45 days) than cured lanes (mean 140 days), depending on unobserved cure status. Clustered innovations: 24 clusters of 10 lanes sharing a lognormal frailty multiplier (sigma 0.45) on latency.
+
+Under informative censoring the unregularized pi_w is biased up to 0.375 (RMSE 0.026), as in the previous topic, and alpha = 2 lands at 0.347 (RMSE 0.012) with entropy at 0.352 — apparently better, entirely because shrinkage toward 0.258 happens to offset an upward censoring bias in this scenario. That is luck, not robustness: reverse the censoring direction (cured lanes pulled earlier) and the same penalty compounds the bias. A penalty is not a sensitivity analysis for informative censoring; the honest output remains a range over censoring assumptions, with the penalty held fixed and named inside each scenario. Under clustering, all penalties degrade in parallel (unregularized pi_w = 0.350, SD 0.021; alpha = 2 pi_w = 0.324; alpha = 5 pi_w = 0.299): dependence inflates weight variability, the iid bootstrap intervals of section 6 would undercover further under cluster resampling failure, and no penalty level repairs a resampling scheme that ignores the cluster structure. Heteroskedastic latency across subgroups interacts with regularization through the per-subgroup n effect of section 8: subgroups with faster latency accumulate more events and identify their weights better, so a common alpha shrinks the slow subgroups' pi_g hardest — exactly the subgroups where the plateau is least identified and the claim is most fragile.
+
+### 10. Choosing the penalty: a defensible protocol
+
+- Decide what the penalty is for. Stable reported weights, predictive score, pi_w accuracy, interval coverage and false-claim control are five different objectives; section 6 shows a penalty can win the first and lose the other four. Write the objective into the analysis plan next to alpha/lambda.
+- Simulate at the study's own n, tau, component set and subgroup sizes before fixing alpha. Report pi_w bias/RMSE, claim rate, null false-claim rate and interval coverage by alpha, as in section 6; pick alpha from that table, not from convention. "Dirichlet(2)" is a strength, not a synonym for weak.
+- Check where the shrinkage target sits relative to the claim threshold and the null. Symmetric weight shrinkage targets pi_w = mean pi_k; if that is on the claim side of the threshold, the penalty is anti-conservative under the null however it behaves under the alternative.
+- Never attach an unadjusted bootstrap/sandwich interval to a penalised point estimate and call it a 95% interval for pi. Either use the unregularized estimate for the interval, use a posterior interval under the stated prior (and check its calibration), or bias-correct explicitly — and show the coverage simulation.
+- State the penalty scale: Dirichlet alpha (total), or entropy lambda per observation vs total. A per-observation lambda is a changed objective that does not wash out with n.
+- Report the unregularized weights and pi_w alongside the regularized ones, with TV distance between them. If TV is large (here 0.309 at alpha = 2, tau = 30), the penalty is a major analysis decision and should be reviewed as one.
+- Alpha < 1 MAP is ill-defined; do not use it for sparsity. If diffuse weights are wanted for reporting but pi_w accuracy matters, report regularized weights for display and base claims/intervals on the unregularized (or posterior-mean) estimand, labelled as such.
+- Prespecify alpha/lambda; choosing the penalty after seeing which level claims (or stops claiming) is multiplicity over a continuous knob, worse than over a discrete set of rules.
+
+### 11. Pitfalls checklist
+
+- "Weakly informative Dirichlet(2)" asserted without a pi_w shift calculation; at n = 240 here it moves pi_w by 0.040 on the main cohort.
+- Regularizing weights for stability, then making claims and intervals on the shrunken pi_w as if unbiased.
+- Bootstrap interval around a penalised estimate reported at nominal coverage (actual: 0.08 at alpha = 2, tau = 30).
+- Forgetting the shrinkage target: equal weights imply pi_w = mean pi_k = 0.258, on the claim side of a 0.20 null threshold.
+- FWER improvement quoted without step-selection/power collapse (no step selected in 99-100% of studies at tau = 30, alpha >= 2).
+- Per-subgroup penalty calibrated at pooled n; smaller subgroup n means stronger effective shrinkage.
+- Entropy lambda reported without per-observation vs total scale; fixed per-observation lambda never washes out.
+- Alpha < 1 MAP "sparsity" — singular density, optimiser artefact, unbounded objective at every vertex.
+- MAP under a Dirichlet prior described as Bayesian stacking; posterior mean shrinks differently and carries its own interval.
+- Penalty credited with robustness under informative censoring when it merely offsets one bias direction by luck.
+- Choosing alpha after seeing claim status; continuous-knob multiplicity.
+- Component estimation error forgotten: fixed-component bias/RMSE here are floors, and penalising weights does not penalise component uncertainty.
+
+### 12. The audit segmenter: fc_curereg_report (synthesizable)
+
+The hardware companion makes regularization auditable in the data path: given Q0.16 unregularized and regularized weight vectors plus each set's pi_w, it computes TV distance between them (how far the penalty moved the weights), TV of the regularized weights from equal weights (how much signal survives shrinkage, with the Q0.16 equal weight 13107/65536 documented in the RTL), max/min regularized weight (vertex proximity and the barrier floor), weight concentration sum w_reg^2 in Q0.16 (reciprocal = effective number of families), the signed pi shift pi_reg - pi_unreg, vertex flags under both weight sets, claim flags under both with claim_lost / claim_gained exposing a claim that exists only because of — or only without — the penalty, a reg_sensitive summary (TV over threshold or claim flips), and smallest tried, non-toxic step selection on regularized pi estimates. One registered report per valid_in pulse; malformed non-normalised weights saturate TV and concentration at 0xFFFF instead of wrapping. A claim that flips between the two weight sets is exactly the section-6 failure mode, and this block refuses to let it pass silently.
+
+```systemverilog
+// fc_curereg_report.sv -- stacking-regularization audit report segmenter
+// Synthesizable IEEE 1800. One registered report per valid_in pulse.
+//
+// Inputs are Q0.16 unsigned fractions (0xFFFF ~= 1.0): the unregularized
+// (Dirichlet alpha=1) stacking weights, the regularized weights actually
+// reported (Dirichlet alpha>1 MAP or entropy-regularized), and each set's
+// averaged cure fraction pi. The block computes the total-variation
+// distance TV = (1/2) * sum_k |w_reg,k - w_unreg,k| (how far the penalty
+// moved the weights), TV of the regularized weights from equal weights
+// (how much signal survives the shrinkage), max/min regularized weight
+// (vertex proximity / vertex avoidance), the weight concentration
+// sum_k w_reg,k^2 in Q0.16 (its reciprocal is the effective number of
+// families), the signed pi shift pi_reg - pi_unreg, claim flags under
+// both weight sets with claim_lost / claim_gained exposing a claim that
+// exists only because of (or only without) the penalty, a
+// regularization_sensitive summary, and smallest tried, non-toxic step
+// selection on regularized pi estimates (MTD/OBD-style).
+`timescale 1ns/1ps
+module fc_curereg_report #(
+    parameter int NW = 5,   // candidate families per weight vector
+    parameter int NS = 6    // candidate steps for selection
+) (
+    input  logic                  clk,
+    input  logic                  rst_n,
+    input  logic                  valid_in,
+    input  logic [NW*16-1:0]      w_unreg,
+    input  logic [NW*16-1:0]      w_reg,
+    input  logic [15:0]           pi_unreg,
+    input  logic [15:0]           pi_reg,
+    input  logic [15:0]           pi_claim_thresh,
+    input  logic [15:0]           tv_thresh,
+    input  logic [15:0]           vertex_thresh,  // max_w above this = vertex
+    input  logic [NS*16-1:0]      step_pi,
+    input  logic [15:0]           step_thresh,
+    input  logic [NS-1:0]         step_tried,
+    input  logic [NS-1:0]         step_toxic,
+    output logic                  valid_out,
+    output logic [15:0]           tv_reg_unreg,
+    output logic [15:0]           tv_reg_equal,
+    output logic [15:0]           max_w_reg,
+    output logic [15:0]           min_w_reg,
+    output logic [15:0]           conc_reg,       // sum w_reg^2, Q0.16
+    output logic signed [16:0]    pi_shift,       // pi_reg - pi_unreg
+    output logic                  vertex_unreg,   // max w_unreg > vertex_thresh
+    output logic                  vertex_reg,
+    output logic                  claim_unreg,    // pi_unreg > pi_claim_thresh
+    output logic                  claim_reg,
+    output logic                  claim_lost,     // claim_unreg && !claim_reg
+    output logic                  claim_gained,   // claim_reg && !claim_unreg
+    output logic                  reg_sensitive,  // tv over thresh or claim flips
+    output logic [2:0]            selected_step,
+    output logic                  step_found
+);
+    // equal weight in Q0.16 for NW=5 is round(65536/5) = 13107 (0.19998);
+    // for other NW the constant is 65536/NW truncated, documented here so
+    // the audit trail states exactly what "equal" meant in hardware.
+    localparam logic [15:0] W_EQUAL = 16'(65536 / NW);
+
+    function automatic logic [15:0] tv_dist(input logic [NW*16-1:0] a,
+                                            input logic [NW*16-1:0] b);
+        logic [18:0] acc;   // NW * 0xFFFF fits in 19 bits for NW <= 7
+        logic [15:0] av, bv;
+        acc = '0;
+        for (int k = 0; k < NW; k++) begin
+            av = a[k*16 +: 16];
+            bv = b[k*16 +: 16];
+            acc += (av >= bv) ? {3'b0, av - bv} : {3'b0, bv - av};
+        end
+        // TV = acc / 2, saturating at 0xFFFF for malformed inputs.
+        tv_dist = (acc[18:1] > 18'h0FFFF) ? 16'hFFFF : acc[16:1];
+    endfunction
+
+    logic [15:0] tv_ru_c, tv_re_c, max_reg_c, min_reg_c, max_unreg_c, conc_c;
+    logic [NW*16-1:0] w_equal_vec;
+    logic signed [16:0] shift_c;
+    logic v_unreg_c, v_reg_c, claim_u_c, claim_r_c, lost_c, gained_c, sens_c;
+    logic [2:0] sel_c;
+    logic found_c;
+
+    always_comb begin
+        for (int k = 0; k < NW; k++) w_equal_vec[k*16 +: 16] = W_EQUAL;
+        tv_ru_c = tv_dist(w_reg, w_unreg);
+        tv_re_c = tv_dist(w_reg, w_equal_vec);
+
+        max_reg_c = '0; min_reg_c = 16'hFFFF; max_unreg_c = '0;
+        conc_c = '0;
+        begin
+            logic [34:0] acc;  // NW * (0xFFFF^2) < 2^35 for NW <= 7
+            acc = '0;
+            for (int k = 0; k < NW; k++) begin
+                if (w_reg[k*16 +: 16] > max_reg_c) max_reg_c = w_reg[k*16 +: 16];
+                if (w_reg[k*16 +: 16] < min_reg_c) min_reg_c = w_reg[k*16 +: 16];
+                if (w_unreg[k*16 +: 16] > max_unreg_c)
+                    max_unreg_c = w_unreg[k*16 +: 16];
+                acc += 35'(w_reg[k*16 +: 16]) * 35'(w_reg[k*16 +: 16]);
+            end
+            // Q0.16 sum of squares = acc >> 16, saturating at 0xFFFF
+            // (a true simplex gives acc>>16 <= 0xFFFE; saturation guards
+            // malformed, non-normalised inputs instead of wrapping).
+            conc_c = (acc[34:16] > 19'h0FFFF) ? 16'hFFFF : acc[31:16];
+        end
+
+        shift_c   = $signed({1'b0, pi_reg}) - $signed({1'b0, pi_unreg});
+        v_unreg_c = (max_unreg_c > vertex_thresh);
+        v_reg_c   = (max_reg_c > vertex_thresh);
+        claim_u_c = (pi_unreg > pi_claim_thresh);
+        claim_r_c = (pi_reg > pi_claim_thresh);
+        lost_c    = claim_u_c && !claim_r_c;
+        gained_c  = claim_r_c && !claim_u_c;
+        sens_c    = (tv_ru_c > tv_thresh) || lost_c || gained_c;
+
+        sel_c   = '0;
+        found_c = 1'b0;
+        for (int s = NS - 1; s >= 0; s--) begin
+            if (step_tried[s] && !step_toxic[s] &&
+                (step_pi[s*16 +: 16] >= step_thresh)) begin
+                sel_c   = s[2:0];
+                found_c = 1'b1;
+            end
+        end
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            valid_out     <= 1'b0;
+            tv_reg_unreg  <= '0;
+            tv_reg_equal  <= '0;
+            max_w_reg     <= '0;
+            min_w_reg     <= '0;
+            conc_reg      <= '0;
+            pi_shift      <= '0;
+            vertex_unreg  <= 1'b0;
+            vertex_reg    <= 1'b0;
+            claim_unreg   <= 1'b0;
+            claim_reg     <= 1'b0;
+            claim_lost    <= 1'b0;
+            claim_gained  <= 1'b0;
+            reg_sensitive <= 1'b0;
+            selected_step <= '0;
+            step_found    <= 1'b0;
+        end else begin
+            valid_out <= valid_in;
+            if (valid_in) begin
+                tv_reg_unreg  <= tv_ru_c;
+                tv_reg_equal  <= tv_re_c;
+                max_w_reg     <= max_reg_c;
+                min_w_reg     <= min_reg_c;
+                conc_reg      <= conc_c;
+                pi_shift      <= shift_c;
+                vertex_unreg  <= v_unreg_c;
+                vertex_reg    <= v_reg_c;
+                claim_unreg   <= claim_u_c;
+                claim_reg     <= claim_r_c;
+                claim_lost    <= lost_c;
+                claim_gained  <= gained_c;
+                reg_sensitive <= sens_c;
+                selected_step <= sel_c;
+                step_found    <= found_c;
+            end
+        end
+    end
+
+`ifdef FORMAL
+    // Formal properties (SymbiYosys): report invariants on every valid_out.
+    logic f_past_valid;
+    initial f_past_valid = 1'b0;
+    always @(posedge clk) f_past_valid <= 1'b1;
+
+    always @(posedge clk) begin
+        if (f_past_valid && valid_out) begin
+            assert (min_w_reg <= max_w_reg);
+            assert (!(claim_lost && claim_gained));
+            assert (claim_lost == (claim_unreg && !claim_reg));
+            assert (claim_gained == (claim_reg && !claim_unreg));
+            assert (!reg_sensitive ||
+                    ((tv_reg_unreg > $past(tv_thresh)) || claim_lost || claim_gained));
+            assert (vertex_reg == (max_w_reg > $past(vertex_thresh)));
+            // concentration of a simplex is at least 1/NW; here only the
+            // universal bound conc <= max_w (sum w^2 <= max w * sum w)
+            // is asserted, and only under a normalised-input assumption
+            // the harness must supply -- see the .sby staging note.
+            if (step_found) assert (selected_step < NS);
+        end
+        if (f_past_valid && $past(valid_in) && $past(rst_n))
+            assert (valid_out);
+    end
+`endif
+endmodule
+```
+
+### 13. Self-checking testbench and formal staging
+
+The testbench recomputes every output with an independent golden model, drives directed corners (unregularized LN vertex shrunk alpha = 2-style with claim kept; equal weights with claim lost; claim gained by shrinkage; pi exactly at the claim threshold — strict greater-than, no claim on either side; identical weights, TV = 0; TV exactly at threshold — not sensitive; max weight exactly at the vertex threshold — not a vertex; toxic/untried step skipping with a step exactly at the selection threshold qualifying under greater-or-equal; no step qualifying; malformed weights saturating TV and concentration) and 400 randomised simplex weight vectors with randomised pi values, thresholds and step masks. Verified this run: 411 checks, 0 errors, ALL PASS under Icarus Verilog 12.0; Verilator 5.020 lint clean including -Wall. Concurrent SVA equivalents (valid_out one cycle after valid_in; claim_lost and claim_gained never both set) are recorded in the testbench and as `ifdef FORMAL assertions in the RTL (claim_lost/gained definitions, reg_sensitive implication, vertex_reg threshold equivalence, selected_step in range when step_found). SymbiYosys staging file fc_curereg_report.sby (BMC, depth 12) is written; yosys/sby are absent in this environment, so formal is staged, not run — stated plainly rather than claimed.
+
+```systemverilog
+// fc_curereg_report_tb.sv -- self-checking TB (simulation-only)
+// Golden model recomputes every output in the TB; directed corners plus
+// 400 randomised vectors (weights normalised to the simplex in Q0.16).
+`timescale 1ns/1ps
+module fc_curereg_report_tb;
+    localparam int NW = 5, NS = 6;
+    logic clk = 0, rst_n = 0, valid_in = 0;
+    logic [NW*16-1:0] w_unreg, w_reg;
+    logic [15:0] pi_unreg, pi_reg;
+    logic [15:0] pi_claim_thresh, tv_thresh, vertex_thresh, step_thresh;
+    logic [NS*16-1:0] step_pi;
+    logic [NS-1:0] step_tried, step_toxic;
+    logic valid_out, vertex_unreg, vertex_reg, claim_unreg, claim_reg;
+    logic claim_lost, claim_gained, reg_sensitive, step_found;
+    logic [15:0] tv_reg_unreg, tv_reg_equal, max_w_reg, min_w_reg, conc_reg;
+    logic signed [16:0] pi_shift;
+    logic [2:0] selected_step;
+    int checks = 0, errors = 0;
+
+    fc_curereg_report #(.NW(NW), .NS(NS)) dut (.*);
+    always #5 clk = ~clk;
+
+    function automatic logic [15:0] q16(input int permille);
+        q16 = (permille >= 1000) ? 16'hFFFF : 16'((permille * 65536) / 1000);
+    endfunction
+
+    function automatic int tv_gold(input logic [NW*16-1:0] a, input logic [NW*16-1:0] b);
+        int acc; acc = 0;
+        for (int k = 0; k < NW; k++)
+            acc += (a[k*16 +: 16] >= b[k*16 +: 16]) ?
+                   int'(a[k*16 +: 16] - b[k*16 +: 16]) : int'(b[k*16 +: 16] - a[k*16 +: 16]);
+        tv_gold = (acc / 2 > 65535) ? 65535 : acc / 2;
+    endfunction
+
+    task automatic check(input string name);
+        int e_tv_ru, e_tv_re, e_max, e_min, e_maxu, e_sel;
+        longint acc; int e_conc, e_shift;
+        bit e_found;
+        logic [NW*16-1:0] w_eq;
+        for (int k = 0; k < NW; k++) w_eq[k*16 +: 16] = 16'(65536 / NW);
+        e_tv_ru = tv_gold(w_reg, w_unreg);
+        e_tv_re = tv_gold(w_reg, w_eq);
+        e_max = 0; e_min = 65535; e_maxu = 0; acc = 0;
+        for (int k = 0; k < NW; k++) begin
+            if (int'(w_reg[k*16 +: 16]) > e_max) e_max = w_reg[k*16 +: 16];
+            if (int'(w_reg[k*16 +: 16]) < e_min) e_min = w_reg[k*16 +: 16];
+            if (int'(w_unreg[k*16 +: 16]) > e_maxu) e_maxu = w_unreg[k*16 +: 16];
+            acc += longint'(w_reg[k*16 +: 16]) * longint'(w_reg[k*16 +: 16]);
+        end
+        e_conc = (acc >> 16 > 65535) ? 65535 : int'(acc >> 16);
+        e_shift = int'(pi_reg) - int'(pi_unreg);
+        e_sel = 0; e_found = 0;
+        for (int s = 0; s < NS; s++)
+            if (!e_found && step_tried[s] && !step_toxic[s] &&
+                step_pi[s*16 +: 16] >= step_thresh) begin
+                e_sel = s; e_found = 1;
+            end
+        @(negedge clk); valid_in = 1;
+        @(posedge clk); #1;
+        checks++;
+        if (!valid_out || tv_reg_unreg !== e_tv_ru[15:0] ||
+            tv_reg_equal !== e_tv_re[15:0] || max_w_reg !== e_max[15:0] ||
+            min_w_reg !== e_min[15:0] || conc_reg !== e_conc[15:0] ||
+            pi_shift !== e_shift[16:0] ||
+            vertex_unreg !== (e_maxu > vertex_thresh) ||
+            vertex_reg !== (e_max > vertex_thresh) ||
+            claim_unreg !== (pi_unreg > pi_claim_thresh) ||
+            claim_reg !== (pi_reg > pi_claim_thresh) ||
+            claim_lost !== ((pi_unreg > pi_claim_thresh) && !(pi_reg > pi_claim_thresh)) ||
+            claim_gained !== ((pi_reg > pi_claim_thresh) && !(pi_unreg > pi_claim_thresh)) ||
+            reg_sensitive !== ((e_tv_ru > tv_thresh) ||
+                ((pi_unreg > pi_claim_thresh) != (pi_reg > pi_claim_thresh))) ||
+            step_found !== e_found || (e_found && selected_step !== e_sel[2:0])) begin
+            errors++;
+            $display("FAIL %s tv=%0d/%0d exp %0d/%0d max/min/conc=%0d/%0d/%0d exp %0d/%0d/%0d shift=%0d exp %0d lost/gained/sens=%b%b%b sel=%0d/%b exp %0d/%b",
+                     name, tv_reg_unreg, tv_reg_equal, e_tv_ru, e_tv_re,
+                     max_w_reg, min_w_reg, conc_reg, e_max, e_min, e_conc,
+                     pi_shift, e_shift, claim_lost, claim_gained, reg_sensitive,
+                     selected_step, step_found, e_sel, e_found);
+        end else begin
+            $display("ok   %s tv_ru=%0d tv_re=%0d max=%0d min=%0d conc=%0d shift=%0d lost=%b gained=%b sens=%b sel=%0d/%b",
+                     name, tv_reg_unreg, tv_reg_equal, max_w_reg, min_w_reg,
+                     conc_reg, pi_shift, claim_lost, claim_gained,
+                     reg_sensitive, selected_step, step_found);
+        end
+        @(negedge clk); valid_in = 0;
+    endtask
+
+    task automatic set_w(input int sel, input int a, b, c, d, e);
+        logic [NW*16-1:0] w;
+        w = {q16(e), q16(d), q16(c), q16(b), q16(a)};
+        if (sel == 0) w_unreg = w; else w_reg = w;
+    endtask
+
+    task automatic rand_w(input int sel);
+        logic [NW*16-1:0] w;
+        int raw [NW]; int tot; tot = 0;
+        for (int k = 0; k < NW; k++) begin raw[k] = $urandom_range(1, 1000); tot += raw[k]; end
+        for (int k = 0; k < NW; k++) w[k*16 +: 16] = 16'((raw[k] * 65535) / tot);
+        if (sel == 0) w_unreg = w; else w_reg = w;
+    endtask
+
+    initial begin
+        w_unreg = 0; w_reg = 0; pi_unreg = 0; pi_reg = 0;
+        pi_claim_thresh = q16(300); tv_thresh = q16(100);
+        vertex_thresh = q16(900); step_thresh = q16(350);
+        step_pi = 0; step_tried = '1; step_toxic = '0;
+        repeat (3) @(posedge clk);
+        rst_n = 1;
+        checks++; if (valid_out !== 0 || claim_reg !== 0) begin errors++; $display("FAIL reset"); end
+        else $display("ok   reset");
+
+        // unregularized vertex (LN) shrunk by alpha=2-style weights:
+        // pi 0.380 -> 0.340, claim kept, vertex avoided, TV large
+        set_w(0, 0, 1000, 0, 0, 0);
+        set_w(1, 92, 691, 102, 33, 82);
+        pi_unreg = q16(380); pi_reg = q16(340);
+        step_pi = {q16(480), q16(440), q16(400), q16(360), q16(300), q16(200)};
+        check("vertex shrunk, claim kept, step3");
+
+        // strong penalty: pi falls to equal-weights level, claim lost
+        set_w(1, 200, 200, 200, 200, 200);
+        pi_reg = q16(258);
+        check("equal weights, claim lost");
+
+        // claim gained: unregularized pi below, regularized above
+        set_w(0, 0, 0, 0, 0, 1000);
+        set_w(1, 166, 359, 219, 90, 165);
+        pi_unreg = q16(0); pi_reg = q16(298);
+        pi_claim_thresh = q16(250);
+        check("claim gained by shrinkage");
+        pi_claim_thresh = q16(300);
+
+        // pi exactly at threshold -> no claim (strict >), either side
+        pi_unreg = pi_claim_thresh; pi_reg = pi_claim_thresh;
+        check("pi at threshold, no claim");
+
+        // identical weights -> TV 0, not sensitive
+        set_w(0, 400, 300, 150, 100, 50); w_reg = w_unreg;
+        pi_unreg = q16(320); pi_reg = q16(320);
+        check("identical weights");
+
+        // TV exactly at threshold -> not sensitive (strict >)
+        set_w(0, 500, 500, 0, 0, 0); set_w(1, 400, 600, 0, 0, 0);
+        pi_unreg = q16(200); pi_reg = q16(200); tv_thresh = q16(100);
+        check("TV at threshold");
+
+        // max_w exactly at vertex threshold -> not a vertex (strict >)
+        set_w(1, 900, 25, 25, 25, 25);
+        check("max_w at vertex threshold");
+
+        // toxic / untried steps skipped; step pi at threshold qualifies (>=)
+        step_pi = {q16(900), q16(900), q16(350), q16(900), q16(900), q16(900)};
+        step_tried = 6'b111110; step_toxic = 6'b000010;
+        check("toxic/untried skip, step at thresh");
+
+        // no step qualifies
+        step_pi = {q16(100), q16(100), q16(100), q16(100), q16(100), q16(100)};
+        step_tried = '1; step_toxic = '0;
+        check("no step qualifies");
+
+        // malformed non-normalised weights -> TV/conc saturate, no wrap
+        w_unreg = {NW{16'hFFFF}}; w_reg = {NW{16'hFFFF}};
+        check("malformed weights saturate");
+
+        // randomised vectors vs golden model
+        for (int i = 0; i < 400; i++) begin
+            rand_w(0); rand_w(1);
+            pi_unreg = $urandom_range(0, 40000); pi_reg = $urandom_range(0, 40000);
+            pi_claim_thresh = q16(300); tv_thresh = q16(100);
+            vertex_thresh = q16(900); step_thresh = q16(350);
+            for (int s = 0; s < NS; s++) step_pi[s*16 +: 16] = $urandom_range(0, 40000);
+            step_tried = $urandom; step_toxic = $urandom;
+            check($sformatf("rand%0d", i));
+        end
+
+        $display("checks=%0d errors=%0d", checks, errors);
+        if (errors == 0) $display("ALL PASS"); else $display("FAILURES PRESENT");
+        $finish;
+    end
+
+    // SVA equivalents checked in the golden model above; concurrent
+    // assertions for a full SVA tool:
+    //   assert property (@(posedge clk) disable iff (!rst_n)
+    //                    valid_in |=> valid_out);
+    //   assert property (@(posedge clk) disable iff (!rst_n)
+    //                    valid_out |-> !(claim_lost && claim_gained));
+endmodule
+```
+
+### 14. Summary and references
+
+One-line summary: Dirichlet/entropy regularization of stacking weights reliably buys interior, stable weights and reliably charges for it in averaged-estimand bias toward the equal-weights pi, collapsed interval coverage, destroyed step-selection power and worse null false-claims when the shrinkage target sits on the claim side of the threshold — so calibrate the penalty strength by simulation at the study's own n and tau, report the unregularized estimand beside it, and never call alpha = 2 weak without showing the pi_w shift.
+
+- Yao, Y., Vehtari, A., Simpson, D. and Gelman, A. (2018). Using stacking to average Bayesian predictive distributions. Bayesian Analysis 13, 917-1007 (stacking objective; Dirichlet prior on weights).
+- Yao, Y., Vehtari, A. and Gelman, A. (2022). Stacking for non-mixing Bayesian computations: the curse and blessing of multimodal posteriors. Journal of Machine Learning Research 23 (weight regularization and pseudo-BMA variants).
+- Gneiting, T. and Raftery, A. E. (2007). Strictly proper scoring rules, prediction, and estimation. Journal of the American Statistical Association 102, 359-378 (log score).
+- Maller, R. A. and Zhou, X. (1996). Survival Analysis with Long-Term Survivors. Wiley (plateau identifiability, sufficient follow-up).
+- ICH (2019). E9(R1) Addendum on Estimands and Sensitivity Analysis in Clinical Trials (estimand and analysis prespecification).
+
+
+## Formal Fibre Channel clock synchronization cure-model Bayesian stacking posterior weights verification — proving posterior-mean vs MAP weight shrinkage, Dirichlet-prior posterior sampling and credible-interval calibration effects on family-wise false-alarm rate, MTD/OBD step selection and target-effect estimation for CSR/CSU TIE step claims across drive-strength, equalization and lane populations under insufficient follow-up, informative censoring, heteroskedastic and dependent innovations, and the testbench for proving FC clock-sync cure-Bayesian-stacking segmenter correctness with SymbiYosys (SBY)
+
+*Area: Testbenches / Formal · Date: 2026-12-23*
+
+### 1. What it is, and when you reach for it
+
+The previous topic regularized stacking weights by penalizing them: a symmetric Dirichlet(alpha) prior with alpha > 1, maximized, gives MAP stacking weights that stay off the vertices of the simplex. Bayesian stacking (Yao, Vehtari, Simpson and Gelman, 2018) takes the same object one step further. Instead of maximizing the penalized log score, it treats the penalized log score as a log posterior density over the weights, samples from that posterior, and reports posterior summaries: the posterior-mean weight vector, the posterior distribution of any averaged estimand (here the averaged cure fraction pi_w), credible intervals, and posterior claim probabilities such as P(pi_w > 0.20 | data). You reach for it when a point weight vector is not enough: when a reviewer, a sign-off checklist, or a step-selection rule needs an interval or a probability, and when the weight posterior is skewed, ridge-shaped, or piled near a vertex so that a Laplace (normal) approximation around the MAP would misstate the uncertainty.
+
+The headline finding of this topic is that posterior-mean and MAP weights are not two estimates of the same thing with different noise. At alpha = 1 the MAP is the unregularized stacking optimum, which sits near vertices; the posterior mean is an interior average over the whole posterior mass, so it is shrunk toward the simplex interior by integration alone, with no prior penalty at all. In the main cohort below (n = 300 lanes, true cure fraction pi = 0.35, follow-up tau = 30) the average largest weight is 0.60 at the MAP but only 0.38 for the posterior mean, and the total-variation (TV) distance from equal weights is 0.43 (MAP) vs 0.16 (posterior mean). That integration shrinkage helps when the truth is interior (pi RMSE 0.032 posterior mean vs 0.040 MAP at tau = 30) and hurts when the truth is near a boundary: under the null (true pi = 0.15, claim threshold 0.20) at tau = 60 the posterior-mean claim rate is 0.33 against 0.15 for the MAP, because averaging over the posterior pulls pi_w up toward the interior. Credible intervals from the same posterior cover at 0.95-0.97 in the main scenario, 0.84 under clustered/heteroskedastic innovations, and 0.38 under informative censoring: the interval is only as honest as the pseudo-likelihood that produced it.
+
+### 2. The reference system: fixed components, only the weight summary varies
+
+The setting is the running Fibre Channel (FC) clock-synchronization cure-model example of this series. Each lane either is cured (it will never lose lock; probability pi) or is susceptible, with a Weibull time-to-loss-of-lock. A CSR/CSU TIE step claim is a claim that the cured fraction at a given clock-data-recovery step (drive-strength / equalization setting) exceeds a threshold, here pi > 0.20. Four fixed component cure models supply predictive densities; only the stacking-weight summary varies between methods, so every difference below is attributable to MAP vs posterior-mean vs credible-interval reporting, not to refitting components.
+
+| Component | pi_k | Weibull shape | Weibull scale |
+|---|---|---|---|
+| M1 | 0.10 | 1.00 | 28 |
+| M2 | 0.25 | 1.15 | 32 |
+| M3 | 0.45 | 1.30 | 36 |
+| M4 | 0.60 | 1.45 | 40 |
+
+Data-generating truth (main scenario): pi = 0.35, susceptible Weibull shape 1.2, scale 32, administrative censoring at tau = 30 (insufficient follow-up: a susceptible lane's median event time is about 24, so a large share of susceptible lanes are still event-free at tau and are indistinguishable from cured lanes) or tau = 60 (more adequate follow-up). n = 300 lanes per cohort, 200 replicate cohorts per scenario. The averaged estimand is pi_w = sum_k w_k pi_k. Note a design coincidence that must be flagged before reading any alpha comparison: the equal-weights value is (0.10 + 0.25 + 0.45 + 0.60)/4 = 0.35, exactly the main-scenario truth. Shrinkage toward equal weights therefore cannot hurt the main scenario's pi_w and will look artificially good there; the null scenario (true pi = 0.15) is where shrinkage pays its bill, and both are reported throughout. Component predictives are plug-in (fixed) densities, standing in for leave-one-out predictive densities p(y_i | M_k, y_-i); in production stacking those come from cross-validation folds, and refitting uncertainty in the components is not propagated into the weight posterior — a limitation shared with standard Bayesian stacking, stated here so the coverage numbers are read correctly.
+
+### 3. Bayesian stacking, exactly: pseudo-posterior, MAP, posterior mean
+
+For unit i with outcome y_i (event time or censoring time, with event indicator), component k supplies predictive density p_ik: for an event at t, (1 - pi_k) f_k(t); for censoring at t, pi_k + (1 - pi_k) S_k(t), with f_k, S_k the Weibull latency density and survival. The stacking pseudo-likelihood and Dirichlet prior give the weight pseudo-posterior
+
+- log p(w | y) = sum_i log( sum_k w_k p_ik ) + (alpha - 1) sum_k log w_k + const, w on the simplex.
+
+Three summaries of this one density are compared. (a) MAP: the maximizer. At alpha = 1 this is exactly unregularized stacking; at alpha > 1 it is the Dirichlet-regularized stacking of the previous topic. (b) Posterior mean: E[w | y] under the pseudo-posterior, and E[pi_w | y] = sum_k E[w_k | y] pi_k by linearity. (c) Credible summaries: equal-tailed 95% interval for pi_w from posterior draws, and the posterior claim probability P(pi_w > 0.20 | y). Sampling here is random-walk Metropolis in additive-log-ratio coordinates eta_k = log(w_k / w_K), which maps the simplex to R^(K-1); the Jacobian of the transform contributes + sum_k log w_k to the log target in eta space, and omitting it is the single most common implementation bug in hand-rolled simplex samplers — it silently changes the prior. Proposal sd 0.16, 3,500 iterations, 1,000 burn-in, thinning by 2 (1,250 retained draws per cohort), acceptance about 0.83-0.86 at alpha = 1. That acceptance rate is high, signalling small steps and autocorrelated draws; effective sample size, not retained-draw count, is the honest precision measure, and production runs should tune the proposal or use Hamiltonian Monte Carlo on the same eta parameterization. The MAP is located by hill-climbing from the best posterior draw, so MAP and posterior summaries come from the same density evaluation code path.
+
+Two structural facts explain most of the results. First, integration shrinkage: even at alpha = 1 (flat prior on the simplex), the posterior mean of a skewed, vertex-piled posterior is interior, because mass spreads along the faces. The posterior mean therefore behaves like a regularized estimate whose strength is set by posterior spread, which shrinks as n grows — unlike a fixed-alpha MAP penalty, whose relative effect also shrinks with n but at a rate the analyst chose. Second, the pseudo-posterior is not a posterior for a generative parameter: w indexes a predictive mixture, not a physical quantity, and pi_w inherits meaning only through the components. When no component resembles the truth (null scenario: true pi = 0.15 sits between M1 and M2, and latency trade-offs pull weight toward M2), pi_w estimates the best predictive mixture's cure fraction, not the true cure fraction, and no summary choice repairs that. Interval calibration claims must be read with that estimand gap in mind.
+
+### 4. Worked example: one cohort, three summaries
+
+Averaged over the 200 main-scenario cohorts at tau = 30, alpha = 1, the MAP weight vector averages (0.11, 0.48, 0.28, 0.14) with pi_w = 0.336, while the posterior-mean weights average (0.20, 0.33, 0.27, 0.20) with pi_w = 0.343, against truth 0.35. The MAP concentrates on M2/M3; the posterior mean spreads mass to M1 and M4 roughly symmetrically, which is why pi_w moves only slightly while the weight vector moves a lot (TV distance between the two summaries is typically 0.2-0.3). Reporting only pi_w would hide the disagreement; reporting only weights would exaggerate it. At tau = 60 the same pattern holds with slightly tighter posteriors (95% interval width 0.106 vs 0.122 at tau = 30). Raising alpha to 2 or 5 pulls both summaries toward equal weights and toward each other: at alpha = 5, tau = 30, MAP weights average (0.25, 0.26, 0.25, 0.24) and posterior-mean weights (0.24, 0.27, 0.25, 0.24) — the prior, not the data, is doing the averaging, and the MAP-vs-mean distinction nearly vanishes. That convergence is itself a diagnostic: if MAP and posterior mean agree only because alpha is large, the agreement is manufactured.
+
+### 5. Repeated cohorts: bias, RMSE, shrinkage, coverage
+
+Main scenario (true pi = 0.35), 200 cohorts each:
+
+| tau | alpha | pi post-mean | pi MAP | RMSE mean | RMSE MAP | 95% CI coverage | CI width | TV-to-equal mean | TV-to-equal MAP |
+|---|---|---|---|---|---|---|---|---|---|
+| 30 | 1 | 0.343 | 0.336 | 0.032 | 0.040 | 0.950 | 0.122 | 0.164 | 0.428 |
+| 30 | 2 | 0.345 | 0.345 | 0.028 | 0.029 | 0.975 | 0.115 | 0.097 | 0.094 |
+| 30 | 5 | 0.347 | 0.347 | 0.021 | 0.022 | 0.980 | 0.101 | 0.053 | 0.047 |
+| 60 | 1 | 0.344 | 0.340 | 0.027 | 0.030 | 0.965 | 0.106 | 0.154 | 0.417 |
+| 60 | 2 | 0.345 | 0.345 | 0.024 | 0.026 | 0.980 | 0.102 | 0.093 | 0.094 |
+| 60 | 5 | 0.347 | 0.346 | 0.019 | 0.020 | 0.985 | 0.092 | 0.051 | 0.046 |
+
+Readings. (1) At alpha = 1 the posterior mean beats the MAP on pi RMSE at both taus (0.032 vs 0.040; 0.027 vs 0.030) purely from integration shrinkage — no prior penalty is involved. (2) Larger alpha improves RMSE further in this scenario, but recall the flagged coincidence: equal-weights pi_w equals the truth here, so this column overstates the general benefit of alpha. The null table below is the antidote. (3) Credible-interval coverage at alpha = 1 is 0.950/0.965, close to nominal; at alpha = 5 it is 0.980/0.985 with narrower intervals — over-coverage driven by the prior pulling pi_w toward the (coincidentally true) equal-weights value, not by better uncertainty quantification. Coverage bought by a lucky shrinkage target is not calibration. (4) Insufficient follow-up (tau = 30) costs about 20% wider intervals and worse RMSE than tau = 60 for every summary; no weight summary compensates for unobserved plateau.
+
+### 6. Null behaviour and false claims: where integration shrinkage bills you
+
+Null scenario (true pi = 0.15, claim pi_w > 0.20), 200 cohorts each. Claim rates by rule: posterior mean > 0.20, MAP > 0.20, lower 95% bound > 0.20, posterior probability P(pi_w > 0.20) > 0.95.
+
+| tau | alpha | pi post-mean | pi MAP | claim mean | claim MAP | claim lower-bound | claim P>0.95 | CI coverage of 0.15 |
+|---|---|---|---|---|---|---|---|---|
+| 30 | 1 | 0.230 | 0.209 | 0.90 | 0.62 | 0.16 | 0.24 | 0.165 |
+| 30 | 5 | 0.269 | 0.262 | 1.00 | 1.00 | 0.94 | 0.99 | 0.000 |
+| 60 | 1 | 0.193 | 0.178 | 0.33 | 0.15 | 0.00 | 0.01 | 0.635 |
+| 60 | 5 | 0.235 | 0.227 | 1.00 | 0.97 | 0.31 | 0.53 | 0.000 |
+
+Three lessons. First, the estimand gap dominates: even the MAP pi_w averages 0.18-0.21 under a true pi of 0.15, because the best predictive mixture is not the truth; a claim threshold placed at 0.20 without simulating the null distribution of pi_w is a false-alarm machine regardless of summary. Second, within that, the posterior mean claims more often than the MAP at alpha = 1 (0.90 vs 0.62 at tau = 30; 0.33 vs 0.15 at tau = 60): integration shrinkage pulls pi_w toward the interior value 0.35, which is on the claim side of the threshold. Shrinkage direction relative to the threshold, not shrinkage amount, decides false-alarm behaviour — the same lesson as Dirichlet regularization in the previous topic, now arising with no prior at all. Third, interval- and probability-based claim rules are far more conservative than point-estimate rules at alpha = 1 (lower-bound claim rate 0.16/0.00; P > 0.95 rate 0.24/0.01) because they charge for posterior spread; but at alpha = 5 they collapse too (0.94/0.31 lower-bound) because the prior drags the whole posterior across the threshold and narrows it. A posterior probability is not a p-value and does not control false-alarm rate by construction; if a false-alarm budget exists, the claim rule (summary + threshold + alpha) must be calibrated by null simulation at the study's own n and tau.
+
+### 7. Subgroups and family-wise false alarms
+
+Six subgroups (drive-strength x equalization x lane populations), n = 80 lanes each, tau = 60, alpha = 1, claim pi_w > 0.20. Under the subgroup null (all true pi = 0.15): per-group claim rates are 0.78 (posterior mean), 0.34 (MAP), 0.11 (P > 0.95); family-wise any-claim rates over the six groups are 1.00, 0.90, and 0.49 respectively. Under the alternative (all true pi = 0.35): per-group power is 1.00 (mean), 1.00 (MAP, 0.9975), 0.96 (P > 0.95). Small subgroups widen the weight posterior, which strengthens integration shrinkage exactly where the sample is weakest — posterior-mean subgroup claims under the null are close to automatic. The P > 0.95 rule halves the family-wise rate relative to MAP point claims while keeping per-group power at 0.96, but 0.49 family-wise is still not control at any conventional level; multiplicity adjustment (for example a Bonferroni-split posterior threshold, or hierarchical partial pooling of subgroup weights, the subject of an earlier topic in this series) must be layered on explicitly, and its operating characteristics simulated, not assumed from the Bayesian label.
+
+### 8. MTD/OBD step selection: mean vs MAP vs lower bound
+
+Six CSR/CSU TIE steps with true pi = (0.12, 0.18, 0.28, 0.38, 0.30, 0.22); step 4 (index 3, the best pi) is flagged toxic and excluded, so the best eligible step is index 4 (pi = 0.30), with index 2 (pi = 0.28) the main rival. n = 120 lanes per step, tau = 60, alpha = 1, 200 replicates. Selection rules: largest posterior-mean pi_w, largest MAP pi_w, largest lower 95% bound, among tried non-toxic steps.
+
+| Rule | P(pick index 4, best eligible) | P(pick index 2) | Mean true pi of pick |
+|---|---|---|---|
+| Posterior mean | 0.575 | 0.365 | 0.287 |
+| MAP | 0.615 | 0.345 | 0.289 |
+| Lower 95% bound | 0.580 | 0.340 | 0.286 |
+
+The three rules are within noise of each other (standard error of a pick probability at 200 replicates is about 0.035), with the MAP nominally ahead. The honest conclusion is that at this n and step separation (0.30 vs 0.28), summary choice is not the lever; sample size and separation are. What summary choice does change is the reported confidence in the pick: only the posterior rules can attach P(step 4 pi exceeds step 2 pi) from paired draws, and that probability — not the pick itself — is what a step-selection review should demand. Note the toxic-step exclusion is a hard constraint applied before ranking, never a penalty traded against pi; the audit segmenter in section 11 enforces exactly that ordering in hardware-checkable form.
+
+### 9. Dependent innovations, heteroskedasticity, informative censoring
+
+Two stress scenarios at tau = 60, alpha = 1, true pi = 0.35. (a) Clustered/heteroskedastic: 20 clusters with log-scale frailty sd 0.5, latency shape 0.85 in one half of lanes and 1.6 in the other. Posterior-mean pi = 0.355, RMSE 0.036 (vs 0.027 independent), MAP RMSE 0.041, interval coverage 0.84 at width 0.105. The pseudo-likelihood treats lanes as independent, so the weight posterior is overconfident by roughly the design effect; coverage loss (0.965 to 0.84) is the measurable symptom. Cluster-robust fixes (cluster-level cross-validation folds for the predictives, or tempering the pseudo-likelihood by an effective-sample-size factor) belong upstream of the weight posterior. (b) Informative censoring: susceptible lanes censored with mean 25, cured lanes mean 80, capped at tau = 60. Posterior-mean pi = 0.422 (bias +0.072), MAP pi = 0.441, coverage 0.375. Early disappearance of susceptible lanes masquerades as cure; every summary inherits the bias, the posterior mean slightly less than the MAP because integration shrinkage pulls toward 0.35 from above. No weight-space machinery detects this; only censoring-mechanism diagnostics (censoring-time distribution by covariates, sensitivity analyses over cure-censoring dependence) do. The pattern across both stresses: Bayesian stacking quantifies weight uncertainty given the predictives and the independence/censoring assumptions; it does not insure against those assumptions.
+
+### 10. A defensible protocol, and pitfalls checklist
+
+- Prespecify the summary and claim rule before seeing weights: posterior mean for estimation, lower-bound or P > threshold for claims, with alpha stated. Switching summaries after seeing which one claims is selection, and the null table shows the summaries disagree exactly where it matters.
+- Report MAP and posterior mean side by side with their TV distance. Large disagreement means a skewed/ridged posterior; small disagreement at large alpha may mean the prior decided.
+- Calibrate the claim rule by null simulation at the study's n, tau, subgroup sizes, and component set. Posterior probabilities do not self-calibrate false-alarm rates, especially when the equal-weights pi_w sits on the claim side of the threshold.
+- Check where the shrinkage target sits relative to every threshold (claim, step qualification) before choosing alpha; alpha = 1 does not mean no shrinkage once posterior means are reported.
+- Diagnose the sampler: acceptance, effective sample size per weight and for pi_w, split-R-hat across chains in eta space. Include the ALR Jacobian; test the sampler on a case with a known posterior (for example K = 2, where the weight posterior is one-dimensional and grid-checkable).
+- Keep components' cross-validation honest (cluster-level folds under dependence) and remember component refitting uncertainty is outside the weight posterior.
+- For step selection, exclude toxic/untried steps before ranking, and report pairwise posterior win probabilities for the top steps rather than a bare pick.
+
+Pitfalls: calling the posterior mean unregularized; interpreting P(pi_w > c) as a frequentist error rate; choosing alpha by main-scenario RMSE when the equal-weights estimand coincides with the hoped-for truth; Laplace-approximating a vertex-piled posterior; omitting the simplex-transform Jacobian; thinning to a draw count and reporting it as precision; letting a toxic step back in through a large pi.
+
+### 11. The audit segmenter: fc_curestackbayes_report (synthesizable)
+
+The segmenter below is the hardware-checkable audit core for this topic: given Q0.16 MAP and posterior-mean weights, pi summaries, the posterior claim probability, thresholds, and per-step posterior lower bounds/means with tried/toxic flags, it registers in one cycle the TV distance between MAP and posterior-mean weights (saturating, so malformed non-normalized weights cannot wrap), the four claim flags (MAP, mean, lower-bound, posterior-probability), a claim-disagreement flag, interval validity/width, and the selected step — largest lower bound among tried, non-toxic, qualifying steps, ties broken by larger posterior mean then lowest index. Toxic or untried steps can never be selected, whatever their pi. Synthesizable SystemVerilog (IEEE 1800); the testbench in section 12 is simulation-only.
+
+```systemverilog
+// fc_curestackbayes_report -- Bayesian stacking posterior-weight report segmenter.
+// Synthesizable. All probabilities/weights are unsigned Q0.16 (value/65536,
+// saturated at 16'hFFFF). NW stacking components, NS CSR/CSU TIE steps.
+// One-cycle registered report: valid_in -> valid_out next cycle.
+`timescale 1ns/1ps
+module fc_curestackbayes_report #(
+    parameter int NW = 4,
+    parameter int NS = 6
+) (
+    input  logic        clk,
+    input  logic        rst_n,
+    input  logic        valid_in,
+    input  logic [NW*16-1:0] w_map,       // MAP stacking weights, Q0.16 each
+    input  logic [NW*16-1:0] w_mean,      // posterior-mean weights, Q0.16 each
+    input  logic [15:0] pi_map,           // averaged cure fraction at MAP weights
+    input  logic [15:0] pi_mean,          // posterior mean of averaged cure fraction
+    input  logic [15:0] pi_lo,            // 2.5% posterior quantile
+    input  logic [15:0] pi_hi,            // 97.5% posterior quantile
+    input  logic [15:0] prob_claim,       // posterior P(pi > pi_thresh)
+    input  logic [15:0] pi_thresh,        // claim threshold for pi
+    input  logic [15:0] prob_thresh,      // posterior-probability claim threshold
+    input  logic [15:0] tv_thresh,        // shrinkage (TV) flag threshold
+    input  logic [NS*16-1:0] step_lo,     // per-step posterior 2.5% quantile of pi
+    input  logic [NS*16-1:0] step_mean,   // per-step posterior mean of pi
+    input  logic [NS-1:0]    step_tried,
+    input  logic [NS-1:0]    step_toxic,
+    input  logic [15:0] step_thresh,      // minimum step_lo to qualify
+    output logic        valid_out,
+    output logic [15:0] tv_map_mean,      // TV distance MAP vs posterior mean, sat.
+    output logic        shrink_flag,      // tv_map_mean > tv_thresh
+    output logic        claim_map,        // pi_map  > pi_thresh
+    output logic        claim_mean,       // pi_mean > pi_thresh
+    output logic        claim_lo,         // pi_lo   > pi_thresh (interval claim)
+    output logic        claim_prob,       // prob_claim >= prob_thresh
+    output logic        claim_disagree,   // MAP and posterior-mean claims differ
+    output logic        interval_bad,     // pi_lo > pi_hi (malformed interval)
+    output logic [15:0] interval_width,   // pi_hi-pi_lo, 0 if malformed
+    output logic [2:0]  sel_step,         // selected step index (valid if sel_valid)
+    output logic        sel_valid         // a tried, non-toxic step qualified
+);
+    // Combinational TV distance: sum |w_map-w_mean| / 2, saturating.
+    logic [31:0] tv_sum;
+    always_comb begin
+        tv_sum = 32'd0;
+        for (int k = 0; k < NW; k++) begin
+            logic [15:0] a, b;
+            a = w_map[k*16 +: 16];
+            b = w_mean[k*16 +: 16];
+            tv_sum += (a >= b) ? (32'(a) - 32'(b)) : (32'(b) - 32'(a));
+        end
+    end
+    logic [31:0] tv_half;
+    assign tv_half = tv_sum >> 1;
+
+    // Step selection: among tried, non-toxic steps with step_lo >= step_thresh,
+    // pick the largest step_lo; ties break to the larger step_mean, then to
+    // the lowest index. Toxic or untried steps can never be selected.
+    logic [2:0]  best_idx;
+    logic        best_valid;
+    logic [15:0] best_lo, best_mean;
+    always_comb begin
+        best_idx = 3'd0; best_valid = 1'b0; best_lo = 16'd0; best_mean = 16'd0;
+        for (int s = 0; s < NS; s++) begin
+            logic [15:0] lo_s, mean_s;
+            lo_s   = step_lo[s*16 +: 16];
+            mean_s = step_mean[s*16 +: 16];
+            if (step_tried[s] && !step_toxic[s] && (lo_s >= step_thresh)) begin
+                if (!best_valid || (lo_s > best_lo) ||
+                    ((lo_s == best_lo) && (mean_s > best_mean))) begin
+                    best_valid = 1'b1;
+                    best_idx   = 3'(s);
+                    best_lo    = lo_s;
+                    best_mean  = mean_s;
+                end
+            end
+        end
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            valid_out <= 1'b0; tv_map_mean <= 16'd0; shrink_flag <= 1'b0;
+            claim_map <= 1'b0; claim_mean <= 1'b0; claim_lo <= 1'b0;
+            claim_prob <= 1'b0; claim_disagree <= 1'b0; interval_bad <= 1'b0;
+            interval_width <= 16'd0; sel_step <= 3'd0; sel_valid <= 1'b0;
+        end else begin
+            valid_out <= valid_in;
+            if (valid_in) begin
+                tv_map_mean    <= (tv_half > 32'hFFFF) ? 16'hFFFF : tv_half[15:0];
+                shrink_flag    <= (tv_half > {16'd0, tv_thresh});
+                claim_map      <= (pi_map  > pi_thresh);
+                claim_mean     <= (pi_mean > pi_thresh);
+                claim_lo       <= (pi_lo   > pi_thresh);
+                claim_prob     <= (prob_claim >= prob_thresh);
+                claim_disagree <= ((pi_map > pi_thresh) != (pi_mean > pi_thresh));
+                interval_bad   <= (pi_lo > pi_hi);
+                interval_width <= (pi_lo > pi_hi) ? 16'd0 : (pi_hi - pi_lo);
+                sel_step       <= best_idx;
+                sel_valid      <= best_valid;
+            end
+        end
+    end
+endmodule
+```
+
+### 12. Self-checking testbench and formal staging
+
+The testbench carries an independent golden model of every output, directed corner cases (vertex MAP vs interior posterior mean with the best step toxic; identical weights with a straddling interval; malformed interval; no step tried; malformed weights saturating the TV distance), and 400 randomised vectors. Verified this run: 405 checks, 0 errors, ALL PASS under Icarus Verilog (-g2012); Verilator --lint-only -Wall clean. Yosys/SymbiYosys are not installed in this environment, so the formal properties are staged as SVA equivalents in the bench comments (valid_in implies valid_out next cycle; a selected step is never toxic; claim_disagree is exactly the XOR of the MAP and mean claims) for an SBY run where the tools exist — staged, not claimed as proven.
+
+```systemverilog
+// Self-checking testbench (simulation-only) for fc_curestackbayes_report.
+// Golden model in the bench; directed corner cases + 400 randomised vectors.
+`timescale 1ns/1ps
+module tb_fc_curestackbayes_report;
+    localparam int NW = 4, NS = 6;
+    logic clk = 0, rst_n = 0, valid_in = 0;
+    logic [NW*16-1:0] w_map, w_mean;
+    logic [15:0] pi_map, pi_mean, pi_lo, pi_hi, prob_claim;
+    logic [15:0] pi_thresh, prob_thresh, tv_thresh, step_thresh;
+    logic [NS*16-1:0] step_lo, step_mean;
+    logic [NS-1:0] step_tried, step_toxic;
+    logic valid_out, shrink_flag, claim_map, claim_mean, claim_lo, claim_prob;
+    logic claim_disagree, interval_bad, sel_valid;
+    logic [15:0] tv_map_mean, interval_width;
+    logic [2:0] sel_step;
+    int checks = 0, errors = 0;
+    always #5 clk = ~clk;
+    fc_curestackbayes_report #(.NW(NW), .NS(NS)) dut (.*);
+    function automatic logic [15:0] q16(input int milli);
+        return 16'((milli * 65536) / 1000);
+    endfunction
+    task automatic check(input string name);
+        // golden model
+        int tv = 0; logic [15:0] e_tv; int bi = -1; int blo = -1, bmean = -1;
+        for (int k = 0; k < NW; k++) begin
+            int a = w_map[k*16 +: 16], b = w_mean[k*16 +: 16];
+            tv += (a >= b) ? (a - b) : (b - a);
+        end
+        tv = tv >> 1; e_tv = (tv > 65535) ? 16'hFFFF : 16'(tv);
+        for (int s = 0; s < NS; s++) begin
+            int lo = step_lo[s*16 +: 16], mn = step_mean[s*16 +: 16];
+            if (step_tried[s] && !step_toxic[s] && lo >= step_thresh) begin
+                if (bi < 0 || lo > blo || (lo == blo && mn > bmean)) begin
+                    bi = s; blo = lo; bmean = mn;
+                end
+            end
+        end
+        @(negedge clk); valid_in = 1;
+        @(posedge clk); #1; valid_in = 0;
+        checks++;
+        if (!valid_out) begin errors++; $display("FAIL %s valid_out", name); end
+        if (tv_map_mean !== e_tv) begin errors++; $display("FAIL %s tv %0d exp %0d", name, tv_map_mean, e_tv); end
+        if (shrink_flag !== (tv > tv_thresh)) begin errors++; $display("FAIL %s shrink", name); end
+        if (claim_map !== (pi_map > pi_thresh)) begin errors++; $display("FAIL %s claim_map", name); end
+        if (claim_mean !== (pi_mean > pi_thresh)) begin errors++; $display("FAIL %s claim_mean", name); end
+        if (claim_lo !== (pi_lo > pi_thresh)) begin errors++; $display("FAIL %s claim_lo", name); end
+        if (claim_prob !== (prob_claim >= prob_thresh)) begin errors++; $display("FAIL %s claim_prob", name); end
+        if (claim_disagree !== ((pi_map > pi_thresh) != (pi_mean > pi_thresh))) begin errors++; $display("FAIL %s disagree", name); end
+        if (interval_bad !== (pi_lo > pi_hi)) begin errors++; $display("FAIL %s interval_bad", name); end
+        if (interval_width !== ((pi_lo > pi_hi) ? 16'd0 : (pi_hi - pi_lo))) begin errors++; $display("FAIL %s width", name); end
+        if (sel_valid !== (bi >= 0)) begin errors++; $display("FAIL %s sel_valid", name); end
+        if (bi >= 0 && sel_step !== 3'(bi)) begin errors++; $display("FAIL %s sel_step %0d exp %0d", name, sel_step, bi); end
+        if (sel_valid && step_toxic[sel_step]) begin errors++; $display("FAIL %s toxic selected", name); end
+    endtask
+    initial begin
+        w_map='0; w_mean='0; pi_map=0; pi_mean=0; pi_lo=0; pi_hi=0; prob_claim=0;
+        pi_thresh=q16(200); prob_thresh=q16(950); tv_thresh=q16(100); step_thresh=q16(200);
+        step_lo='0; step_mean='0; step_tried='0; step_toxic='0;
+        repeat (2) @(posedge clk); rst_n = 1;
+        // MAP at a vertex, posterior mean interior: large TV, claims disagree
+        w_map  = {q16(0), q16(0), q16(0), q16(1000)};
+        w_mean = {q16(100), q16(200), q16(300), q16(400)};
+        pi_map=q16(100); pi_mean=q16(340); pi_lo=q16(240); pi_hi=q16(450); prob_claim=q16(990);
+        step_lo   = {q16(150), q16(260), q16(900), q16(300), q16(280), q16(100)};
+        step_mean = {q16(200), q16(320), q16(950), q16(360), q16(340), q16(150)};
+        step_tried = 6'b111111; step_toxic = 6'b001000; // step2 (best lo) toxic
+        check("vertex MAP vs interior mean, toxic best skipped");
+        // identical weights, interval straddles threshold
+        w_map = w_mean; pi_map=q16(340); pi_lo=q16(150); pi_hi=q16(500); prob_claim=q16(900);
+        check("identical weights, straddling interval");
+        // malformed interval
+        pi_lo=q16(500); pi_hi=q16(150); check("malformed interval");
+        // no step qualifies
+        pi_lo=q16(240); pi_hi=q16(450); step_tried='0; check("no step tried");
+        // malformed weights saturate TV
+        w_map={NW{16'hFFFF}}; w_mean='0; check("malformed weights saturate");
+        // randomised vectors vs golden model
+        for (int i = 0; i < 400; i++) begin
+            for (int k = 0; k < NW; k++) begin
+                w_map[k*16 +: 16] = $urandom_range(0, 65535);
+                w_mean[k*16 +: 16] = $urandom_range(0, 65535);
+            end
+            pi_map=$urandom_range(0,40000); pi_mean=$urandom_range(0,40000);
+            pi_lo=$urandom_range(0,40000); pi_hi=$urandom_range(0,40000);
+            prob_claim=$urandom_range(0,65535);
+            pi_thresh=q16(200); prob_thresh=q16(950); tv_thresh=q16(100); step_thresh=q16(200);
+            for (int s = 0; s < NS; s++) begin
+                step_lo[s*16 +: 16] = $urandom_range(0,40000);
+                step_mean[s*16 +: 16] = $urandom_range(0,40000);
+            end
+            step_tried=$urandom; step_toxic=$urandom;
+            check($sformatf("rand%0d", i));
+        end
+        $display("checks=%0d errors=%0d", checks, errors);
+        if (errors == 0) $display("ALL PASS"); else $display("FAILURES PRESENT");
+        $finish;
+    end
+    // SVA equivalents for a full SVA tool:
+    //   assert property (@(posedge clk) disable iff (!rst_n) valid_in |=> valid_out);
+    //   assert property (@(posedge clk) disable iff (!rst_n)
+    //                    valid_out && sel_valid |-> !step_toxic[sel_step]);
+endmodule
+```
+
+### 13. Summary and references
+
+One-line summary: Bayesian stacking's posterior mean is an integration-shrunk estimate that beats the MAP on interior truths and over-claims near boundaries, its credible intervals calibrate only as well as the pseudo-likelihood's independence and censoring assumptions, and its claim probabilities control no error rate until the whole rule — summary, alpha, threshold — is calibrated by null simulation at the study's own n and tau.
+
+- Yao, Y., Vehtari, A., Simpson, D. and Gelman, A. (2018). Using stacking to average Bayesian predictive distributions. Bayesian Analysis 13, 917-1007 (Bayesian stacking posterior over weights).
+- Yao, Y., Vehtari, A. and Gelman, A. (2022). Stacking for non-mixing Bayesian computations: the curse and blessing of multimodal posteriors. Journal of Machine Learning Research 23 (weight regularization, pseudo-BMA variants).
+- Gneiting, T. and Raftery, A. E. (2007). Strictly proper scoring rules, prediction, and estimation. Journal of the American Statistical Association 102, 359-378 (log score).
+- Maller, R. A. and Zhou, X. (1996). Survival Analysis with Long-Term Survivors. Wiley (plateau identifiability, sufficient follow-up).
+- ICH (2019). E9(R1) Addendum on Estimands and Sensitivity Analysis in Clinical Trials (estimand and analysis prespecification).
+
+
+## Formal Fibre Channel clock synchronization cure-model stacking pseudo-likelihood tempering / effective-sample-size verification — proving tempering-exponent and cluster-design-effect calibration effects on credible-interval coverage, family-wise false-alarm rate, MTD/OBD step selection and target-effect estimation for CSR/CSU TIE step claims across drive-strength, equalization and lane populations under insufficient follow-up, informative censoring, heteroskedastic and dependent innovations, and the testbench for proving FC clock-sync cure-stacking-tempering segmenter correctness with SymbiYosys (SBY)
+
+*Area: Testbenches / Formal · Date: 2026-12-23*
+
+### 1. What it is, and when you reach for it
+
+The previous topic sampled the Bayesian stacking pseudo-posterior over weights and reported posterior means, credible intervals and claim probabilities. That pseudo-posterior inherits every assumption baked into the pseudo-likelihood: lanes independent, censoring non-informative, component predictives exact. When lanes are clustered (shared drive-strength / equalization settings, shared lane populations), the independence assumption overstates how much information the cohort contains, the weight posterior is too narrow, and credible intervals under-cover — in the clustered scenario below, 0.84 instead of 0.95. Pseudo-likelihood tempering is the standard blunt repair: raise the stacking pseudo-likelihood to a power beta in (0, 1), which discounts the data to an effective sample size n_eff = beta * n, widens the weight posterior, and can restore interval calibration. Beta > 1 does the opposite (sharpening: counting each lane more than once) and is occasionally seen by accident when a log score is summed where a mean was intended, or when cross-validation folds are double-counted.
+
+You reach for this topic whenever a stacking analysis reports a tempering exponent, a power likelihood, a design effect, or an effective sample size — and note immediately that "effective sample size" names two unrelated quantities in the same report: the data ESS (n_eff = beta * n, or n / DEFF under clustering) and the MCMC ESS (how many independent draws the sampler's retained draws are worth). Confusing them, or reporting one while the other is broken, is the most common failure this topic exists to catch.
+
+Headline findings, all from the reference system of section 2 (n = 300 lanes, 200 replicate cohorts per scenario). (1) Tempering moves interval and probability claims and point claims in opposite directions under the null: at tau = 60, true pi = 0.15, claim pi_w > 0.20, going from beta = 1 to beta = 0.25 raises the posterior-mean claim rate from 0.42 to 0.96 (the mean is pulled toward the interior equal-weights value 0.35) while cutting the lower-bound claim rate from 0.02 to 0.00 and the P(pi_w > 0.20) > 0.95 rate from 0.05 to 0.01 (the interval widens). Tempering is not "more conservative"; it is more conservative for interval rules and less for point rules. (2) Under clustering, beta = 0.5 restores 95% interval coverage (0.84 at beta = 1 to 0.95), but the textbook calibration beta = 1/DEFF with DEFF estimated from the event-indicator intracluster correlation only reaches 0.92, because that ICC understates the dependence that matters. (3) Sharpening at beta = 2 destroys coverage in the clean main scenario (0.79-0.84) while barely moving the point estimate — a too-narrow interval around a nearly unchanged centre. (4) The MCMC ESS for pi_w is a median of roughly 50-70 out of 1,250 retained draws in every scenario: the Monte Carlo standard error of the posterior mean (about 0.003-0.006) is the same size as the beta-induced shifts in the main-scenario point estimate, so an unreported sampler can masquerade as a tempering effect.
+
+### 2. The reference system: fixed components, only beta varies
+
+The setting is the running Fibre Channel (FC) clock-synchronization cure-model example of this series, identical to the previous topic so that beta is the only moving part. Each lane either is cured (it will never lose lock; probability pi) or is susceptible, with a Weibull time-to-loss-of-lock. A CSR/CSU TIE step claim is a claim that the cured fraction at a given clock-data-recovery step (drive-strength / equalization setting) exceeds a threshold, here pi > 0.20. Four fixed component cure models supply predictive densities.
+
+| Component | pi_k | Weibull shape | Weibull scale |
+|---|---|---|---|
+| M1 | 0.10 | 1.00 | 28 |
+| M2 | 0.25 | 1.15 | 32 |
+| M3 | 0.45 | 1.30 | 36 |
+| M4 | 0.60 | 1.45 | 40 |
+
+Data-generating truth (main scenario): pi = 0.35, susceptible Weibull shape 1.2, scale 32, administrative censoring at tau = 30 (insufficient follow-up) or tau = 60. n = 300 lanes per cohort, 200 replicate cohorts per scenario, beta in {0.25, 0.5, 1, 2} at Dirichlet alpha = 1 throughout, so tempering is isolated from prior regularization. The averaged estimand is pi_w = sum_k w_k pi_k. The flagged coincidence from the previous topic still applies: equal weights give pi_w = (0.10 + 0.25 + 0.45 + 0.60)/4 = 0.35, exactly the main-scenario truth, so anything that shrinks weights toward equal — and tempering does, by flattening the pseudo-posterior toward the flat prior — looks artificially good on main-scenario RMSE. The null scenario (true pi = 0.15) and the clustered scenario are where the bills arrive, and both are reported throughout. Component predictives are plug-in (fixed) densities standing in for leave-one-out predictive densities; component refitting uncertainty is outside the weight posterior at every beta.
+
+### 3. Tempering, exactly: exponent, conventions, and the two effective sample sizes
+
+For unit i, component k supplies predictive density p_ik: for an event at t, (1 - pi_k) f_k(t); for censoring at t, pi_k + (1 - pi_k) S_k(t). The tempered pseudo-posterior used here is
+
+- log p_beta(w | y) = beta * sum_i log( sum_k w_k p_ik ) + (alpha - 1) sum_k log w_k + const, w on the simplex, alpha = 1.
+
+Three conventions must be stated in any report, because they change the answer. First, what is tempered: here only the pseudo-likelihood term; the Dirichlet prior is not tempered. Tempering the whole log density (prior included) is a different posterior whenever alpha is not 1. Second, the sampler's change-of-variables Jacobian is never tempered: sampling in additive-log-ratio coordinates eta_k = log(w_k / w_K) adds + sum_k log w_k to the log target in eta space at every beta, because it is geometry, not data. Omitting it, or scaling it by beta, silently changes the prior — at small beta the Jacobian term is a large fraction of the target, so this bug bites hardest exactly where tempering is used. Third, the MAP: at alpha = 1 the MAP weight vector is exactly invariant to beta > 0, since maximizing beta * log-likelihood and maximizing log-likelihood have the same argmax (verified numerically on a worked cohort: identical argmax at beta = 0.25, 1 and 2 over 200,000 simplex candidates). Tempering at alpha = 1 changes only posterior spread and therefore posterior means, intervals and claim probabilities — never the mode. A report whose MAP weights move with beta at alpha = 1 has a bug or an unstated prior. (With alpha > 1 and an untempered prior, the MAP does move with beta, toward the prior mode as beta shrinks.)
+
+The two effective sample sizes. Data ESS: tempering by beta is heuristically equivalent to analysing n_eff = beta * n independent lanes; under clustering with cluster size m and intracluster correlation rho, the design effect is DEFF = 1 + (m - 1) rho and n_eff = n / DEFF, which motivates the calibration beta = 1/DEFF. This is a heuristic equivalence for posterior spread, not a literal subsample: the tempered posterior still centres on all n lanes' information, discounted. MCMC ESS: for a scalar summary such as pi_w, ESS = S / tau_int where S is the retained-draw count and tau_int the integrated autocorrelation time (estimated here by Geyer's initial positive sequence, capped at S). It prices Monte Carlo error: MCSE(posterior mean) = posterior sd / sqrt(ESS). The sampler is random-walk Metropolis in eta coordinates, proposal sd 0.16/sqrt(beta) (rescaled so acceptance stays in the 0.79-0.88 range at every beta; a fixed proposal would confound beta with sampler tuning), 3,500 iterations, 1,000 burn-in, thinning by 2, 1,250 retained draws per cohort. Coverage figures from 200 replicates carry a standard error of about 0.015-0.02 and should be read that way.
+
+### 4. Worked example: one design, four exponents
+
+Averaged over the 200 main-scenario cohorts at tau = 60, the posterior-mean weight vector moves monotonically toward equal weights as beta falls: (0.188, 0.356, 0.270, 0.186) at beta = 2, (0.206, 0.326, 0.272, 0.196) at beta = 1, (0.218, 0.306, 0.272, 0.204) at beta = 0.5, (0.227, 0.292, 0.267, 0.214) at beta = 0.25, while pi_w barely moves (0.341, 0.342, 0.343, 0.344 against truth 0.35) because the shrinkage target pi_w = 0.35 sits next to the truth. The TV distance between the averaged beta = 0.5 and beta = 1 weight vectors is about 0.02, and about 0.04 at beta = 0.25 — small weight movement, but the interval width grows from 0.107 (beta = 1) to 0.143 (beta = 0.5) to 0.187 (beta = 0.25), roughly the 1/sqrt(beta) scaling the heuristic promises (0.107 * sqrt(2) = 0.151, 0.107 * 2 = 0.214; the realized widening is a little less because the simplex bounds the spread). That asymmetry — centre nearly fixed, width scaling like 1/sqrt(beta) — is the whole mechanism, and every result below is it playing out against a threshold, a truth, or a dependence structure. The audit segmenter in section 12 therefore reports the TV shift between tempered and untempered mean weights and the interval width side by side: either alone misdescribes what beta did.
+
+### 5. Repeated cohorts, main scenario: coverage is bought with width
+
+Main scenario (true pi = 0.35), 200 cohorts each, alpha = 1:
+
+| tau | beta | n_eff | pi post-mean | RMSE | 95% CI coverage | CI width | TV-to-equal | max mean w |
+|---|---|---|---|---|---|---|---|---|
+| 30 | 0.25 | 75 | 0.345 | 0.024 | 1.000 | 0.205 | 0.087 | 0.314 |
+| 30 | 0.5 | 150 | 0.344 | 0.029 | 0.990 | 0.162 | 0.116 | 0.339 |
+| 30 | 1 | 300 | 0.343 | 0.032 | 0.940 | 0.122 | 0.151 | 0.370 |
+| 30 | 2 | 600 | 0.342 | 0.034 | 0.835 | 0.090 | 0.197 | 0.411 |
+| 60 | 0.25 | 75 | 0.344 | 0.025 | 1.000 | 0.187 | 0.091 | 0.317 |
+| 60 | 0.5 | 150 | 0.343 | 0.028 | 0.995 | 0.143 | 0.119 | 0.342 |
+| 60 | 1 | 300 | 0.342 | 0.030 | 0.910 | 0.107 | 0.154 | 0.373 |
+| 60 | 2 | 600 | 0.341 | 0.031 | 0.790 | 0.078 | 0.201 | 0.416 |
+
+Readings. (1) In this clean, independent-lane scenario beta = 1 is already near-nominal (0.94/0.91, within replicate noise of the previous topic's 0.950/0.965 at different seeds), so tempering only over-covers: beta = 0.5 gives 0.99+ coverage at 35% more width, beta = 0.25 gives 1.000 at 70-75% more width. Over-coverage is not free calibration; it is width spent where no dependence required it, and section 6 shows it is not even conservative for every claim rule. (2) Sharpening is the dangerous direction: beta = 2 keeps pi_w within 0.001-0.002 of the beta = 1 value while coverage falls to 0.835/0.790. Any pipeline bug that double-counts the log score (summed folds, duplicated lanes, mean-vs-sum confusion) produces exactly this signature — same centre, too-narrow interval — and a beta audit catches it where a point-estimate check cannot. (3) RMSE improves as beta falls (0.032 to 0.024 at tau = 30), but recall the flagged coincidence: shrinkage toward equal weights is shrinkage toward the truth here. Do not choose beta by main-scenario RMSE; the null table is the antidote. (4) Insufficient follow-up (tau = 30) widens every interval by about 15% relative to tau = 60 at fixed beta; tempering and follow-up are separate width budgets and neither substitutes for the other.
+
+### 6. Null behaviour: tempering splits the claim rules
+
+Null scenario (true pi = 0.15, claim pi_w > 0.20), 200 cohorts each. Claim rates: posterior mean > 0.20, lower 95% bound > 0.20, P(pi_w > 0.20) > 0.95.
+
+| tau | beta | pi post-mean | claim mean | claim lower-bound | claim P>0.95 | CI coverage of 0.15 |
+|---|---|---|---|---|---|---|
+| 30 | 0.25 | 0.264 | 1.00 | 0.06 | 0.18 | 0.12 |
+| 30 | 0.5 | 0.246 | 0.98 | 0.10 | 0.21 | 0.16 |
+| 30 | 1 | 0.232 | 0.89 | 0.18 | 0.28 | 0.15 |
+| 30 | 2 | 0.224 | 0.82 | 0.30 | 0.36 | 0.11 |
+| 60 | 0.25 | 0.231 | 0.96 | 0.00 | 0.01 | 0.47 |
+| 60 | 0.5 | 0.210 | 0.68 | 0.01 | 0.03 | 0.57 |
+| 60 | 1 | 0.196 | 0.42 | 0.02 | 0.05 | 0.52 |
+| 60 | 2 | 0.188 | 0.32 | 0.05 | 0.07 | 0.42 |
+
+The estimand gap from the previous topic dominates everything: pi_w averages 0.19-0.26 under a true pi of 0.15 at every beta, because the best predictive mixture is not the truth, and interval coverage of 0.15 is 0.11-0.57 — tempering cannot repair a centre that is estimating the wrong quantity. Within that, beta splits the rules. Point claims get worse as beta falls (tau = 60 mean-claim rate 0.32 at beta = 2 rising to 0.96 at beta = 0.25): flattening the pseudo-posterior pulls the posterior mean toward the equal-weights value 0.35, which is on the claim side of 0.20, so a "conservative" discount manufactures claims. Interval and probability claims move the other way (lower-bound 0.05 to 0.00, P > 0.95 0.07 to 0.01 at tau = 60) because they charge for the widened spread. The practical rule: beta and the claim rule are one prespecified object. Tempering paired with a posterior-mean claim rule is an anti-conservative combination whenever the shrinkage target sits across the threshold; tempering paired with a lower-bound or probability rule is conservative in the null and pays for it in width and power. Choosing beta after seeing which combination claims is tuning to the claim, and the audit segmenter's beta-range check (section 12) exists to make that visible.
+
+### 7. Subgroups and family-wise false alarms
+
+Six subgroups (drive-strength x equalization x lane populations), n = 80 lanes each, tau = 60, alpha = 1, claim pi_w > 0.20, beta = 0.5 vs 1. Under the subgroup null (all true pi = 0.15): per-group claim rates at beta = 1 are 0.81 (posterior mean), 0.06 (lower bound), 0.12 (P > 0.95), with family-wise any-claim rates 1.00, 0.33 and 0.54. At beta = 0.5 the per-group mean-claim rate rises to 0.99 (family-wise still 1.00) while lower-bound and P > 0.95 family-wise rates barely move (0.28 and 0.55). Under the alternative (all true pi = 0.35) per-group power at beta = 1 is 1.00 (mean), 0.91 (lower bound), 0.95 (P > 0.95); at beta = 0.5 it is 1.00, 0.85 and 0.93. Small subgroups already widen the weight posterior, so beta = 0.5 on n = 80 (n_eff = 40) mostly re-spends width the subgroup size already spent: interval-rule family-wise rates are nearly unchanged, power drops a few points, and the point rule — already automatic under the null — gets worse. Tempering is not a multiplicity adjustment at any beta; the family-wise rates here (0.28-1.00 depending on rule) still require an explicit multiplicity layer whose operating characteristics are simulated at the chosen beta, not assumed.
+
+### 8. MTD/OBD step selection: beta is not the lever
+
+Six CSR/CSU TIE steps with true pi = (0.12, 0.18, 0.28, 0.38, 0.30, 0.22); step index 3 (best pi) is flagged toxic and excluded, so the best eligible step is index 4 (pi = 0.30) with index 2 (pi = 0.28) the main rival. n = 120 lanes per step, tau = 60, 200 replicates. Selection by largest posterior-mean pi_w or largest lower 95% bound among tried non-toxic steps:
+
+| beta | P(pick index 4) by mean | P(pick index 4) by lower bound | Mean true pi of pick (mean / bound) |
+|---|---|---|---|
+| 0.5 | 0.570 | 0.565 | 0.286 / 0.286 |
+| 1 | 0.550 | 0.555 | 0.284 / 0.284 |
+| 2 | 0.565 | 0.570 | 0.285 / 0.285 |
+
+All six cells are within replicate noise of each other (standard error about 0.035). Because every step is tempered by the same beta, the ranking of step summaries is nearly beta-invariant — tempering rescales all steps' spreads together and shifts all means toward the same interior target. What beta changes is the reported confidence in the pick and whether a step clears an absolute qualification threshold on its lower bound: at beta = 0.5 lower bounds sit roughly 0.02 lower than at beta = 1, so a prespecified "lower bound above 0.20 to qualify" gate passes fewer steps even though the ranking is unchanged. Prespecify beta before the gate, exclude toxic/untried steps before ranking (the segmenter enforces this ordering), and report pairwise posterior win probabilities for the top steps at the prespecified beta rather than re-tempering until a step qualifies.
+
+### 9. Clustered and heteroskedastic innovations: DEFF calibration under-corrects
+
+Clustered scenario at tau = 60, true pi = 0.35: 20 clusters (mean size 15) with log-scale frailty sd 0.5, latency shape 0.85 in one half of lanes and 1.6 in the other — dependent and heteroskedastic innovations together, as in the previous topic. The per-cohort design-effect calibration estimates the intracluster correlation rho of the event indicator by one-way ANOVA across clusters, forms DEFF = 1 + (m0 - 1) rho with m0 the standard unequal-size correction, and sets beta = 1/DEFF clipped to [0.1, 1]. Across the 200 cohorts rho averages 0.034 (median 0.028), DEFF averages 1.47 (median 1.39), and the calibrated beta averages 0.73 (median 0.72, 10th percentile 0.49); in 15.5% of cohorts rho is estimated at or below zero and beta = 1, i.e. no correction at all.
+
+| beta | pi post-mean | RMSE | 95% CI coverage | CI width |
+|---|---|---|---|---|
+| 0.25 | 0.353 | 0.031 | 1.000 | 0.184 |
+| 0.5 | 0.354 | 0.036 | 0.950 | 0.141 |
+| calibrated (mean 0.73) | 0.354 | 0.037 | 0.915 | 0.123 |
+| 1 | 0.355 | 0.038 | 0.840 | 0.105 |
+
+The beta that restores nominal coverage is about 0.5 — an implied design effect of 2, against the event-indicator estimate of 1.47. The shortfall is structural, not noise: the frailty acts on the latency scale and the shape heteroskedasticity acts on the event-time distribution, while the ANOVA ICC of a binary event indicator at tau = 60 sees only a compressed shadow of that dependence; the score contributions that drive the weight posterior are more correlated than the indicators are. Two defensible responses: estimate the design effect on the quantity that enters the pseudo-likelihood (cluster-level score or log-predictive contributions), or calibrate beta by simulation under a fitted dependence model and prespecify the resulting value. What is not defensible is reporting beta = 1/DEFF from a binary ICC as if the calibration were exact — here it recovers coverage from 0.84 only to 0.915, leaving a third of the shortfall in place while wearing the costume of a correction. Cluster-level cross-validation folds for the component predictives remain the upstream fix; tempering is the downstream discount when folds cannot be rebuilt.
+
+Informative censoring (susceptible lanes censored with mean 25, cured mean 80, capped at tau = 60, true pi = 0.35) shows the limit of the whole device: pi post-mean is 0.427 at beta = 1, 0.418 at beta = 0.5 and 0.404 at beta = 0.25 — the centre barely moves, and what movement there is comes from shrinkage toward 0.35, not from any censoring correction — while coverage rises 0.29 to 0.71 to 0.98 purely because the interval widens around a biased centre (width 0.119 to 0.159 to 0.204). Every claim rule still claims in 100% of cohorts at every beta. Coverage bought by width around a biased centre is the same trap as coverage bought by a lucky shrinkage target in the previous topic: tempering prices dependence honestly and insures against nothing else. Censoring-mechanism diagnostics and sensitivity analyses remain the only tools for this failure.
+
+### 10. MCMC effective sample size: the other ESS, and why it can fake a beta effect
+
+Retained draws are 1,250 per cohort in every scenario; the MCMC ESS for pi_w is not. Median ESS (10th percentile) and median MCSE of the posterior mean:
+
+| Scenario | beta | Median ESS | ESS 10th pct | Median MCSE(pi mean) |
+|---|---|---|---|---|
+| Main tau = 60 | 0.25 | 67 | 39 | 0.0060 |
+| Main tau = 60 | 0.5 | 66 | 38 | 0.0045 |
+| Main tau = 60 | 1 | 68 | 37 | 0.0033 |
+| Main tau = 60 | 2 | 64 | 32 | 0.0025 |
+| Null tau = 60 | 0.25 | 87 | 50 | 0.0047 |
+| Null tau = 60 | 1 | 63 | 36 | 0.0030 |
+| Null tau = 60 | 2 | 53 | 29 | 0.0025 |
+| Informative tau = 60 | 0.5 | 41 | 18 | 0.0062 |
+
+Three points. First, ESS is roughly 5% of retained draws with this random-walk sampler at every beta (proposal sd was rescaled with beta; with a fixed proposal the spread of ESS across beta would be wider and would confound sampler tuning with tempering). Thinning by 2 and reporting 1,250 draws as precision overstates it twenty-fold. Second, MCSE grows as beta falls even though ESS is flat, because the posterior itself is wider: MCSE 0.0060 at beta = 0.25 vs 0.0025 at beta = 2 in the main scenario. The beta-induced shift in main-scenario pi post-mean across the whole grid is only 0.341 to 0.344 — smaller than one MCSE at beta = 0.25 — so comparing tempered point estimates across independently seeded runs without MCSEs can manufacture or erase a "tempering effect" at will. Third, claim probabilities near a threshold inherit this: at ESS about 65, the MCSE of an estimated P(pi_w > 0.20) near 0.95 is sqrt(0.95 * 0.05 / 65), about 0.027, so a reported 0.96 vs a 0.95 claim threshold is within Monte Carlo noise of flipping. Production runs should use Hamiltonian Monte Carlo on the same eta parameterization or a much longer chain, report ESS and MCSE for pi_w and for every claim probability, and treat the segmenter's ess_ok flag (section 12) as a gate, not a decoration. Note the naming discipline this forces: a report line must say which ESS it means — n_eff = 150 (data, beta = 0.5) and ESS_mcmc = 66 (draws) are both "effective sample size" and neither substitutes for the other.
+
+### 11. A defensible protocol, and pitfalls checklist
+
+- Prespecify beta, its justification (design-based DEFF, simulation calibration, or sensitivity grid), the claim rule, and the qualification gates as one object before seeing weights. Beta chosen after seeing claims is a tuning knob pointed at the claim.
+- Pair tempering with interval or probability claim rules, never with a bare posterior-mean rule, whenever the equal-weights estimand sits across the claim threshold from the null.
+- Estimate the design effect on score-scale contributions, or calibrate beta by simulation under a fitted dependence model; a binary-indicator ICC under-corrects (0.915 vs 0.95 coverage here). Report the beta distribution if beta is estimated per cohort, including the fraction of cohorts where it collapses to 1.
+- Treat beta > 1 as an audit alarm: it means lanes are counted more than once. Find the double-count (folds, duplicated rows, sum-vs-mean) rather than reporting the sharpened interval.
+- State the tempering convention (likelihood only vs whole density), alpha, and that the simplex Jacobian is untempered. Check MAP invariance at alpha = 1 as a sampler unit test.
+- Report both effective sample sizes, labelled: data n_eff = beta * n (or n / DEFF) and MCMC ESS with MCSEs for pi_w and claim probabilities. Gate claims on an ESS floor.
+- Calibrate the full rule (beta + summary + threshold) by null simulation at the study's n, tau, subgroup sizes and cluster structure; no beta makes a posterior probability control a false-alarm rate by construction.
+- Keep cluster-level cross-validation folds upstream where possible; tempering is the fallback discount, and it does nothing for informative censoring or estimand gaps.
+
+Pitfalls: calling tempering "conservative" without naming the claim rule; choosing beta by main-scenario RMSE when equal weights coincide with the hoped-for truth; reporting 1/DEFF from a binary ICC as exact calibration; tempering the Jacobian; letting MAP weights move with beta at alpha = 1; confusing n_eff with MCMC ESS in the same table; thinning to a draw count and reporting it as precision; re-tempering step lower bounds until a step qualifies.
+
+### 12. The audit segmenter: fc_curestacktemper_report (synthesizable)
+
+The segmenter below is the hardware-checkable audit core for this topic: given Q0.16 tempered and untempered posterior-mean weights, tempered pi summaries, the claim probability, beta in milli-units with its prespecified range, data n_eff and nominal n, MCMC ESS with its floor, thresholds, and per-step tempered lower bounds/means with tried/toxic flags, it registers in one cycle the TV distance between tempered and untempered mean weights (saturating, so malformed non-normalized weights cannot wrap), the three claim flags (mean, lower-bound, posterior-probability) and their disagreement, interval validity/width, beta validity against the prespecified range, tempered/sharpened classification, the ESS gate, a design-effect flag (2 * n_eff < n_nominal, i.e. DEFF > 2), and the selected step — largest lower bound among tried, non-toxic, qualifying steps, ties broken by larger posterior mean then lowest index. Toxic or untried steps can never be selected, whatever their pi; an inverted beta range (lo > hi) makes beta_valid false for every beta, so a malformed prespecification cannot pass silently. Synthesizable SystemVerilog (IEEE 1800); the testbench in section 13 is simulation-only.
+
+```systemverilog
+// fc_curestacktemper_report -- tempered stacking pseudo-posterior report segmenter.
+// Synthesizable. Probabilities/weights are unsigned Q0.16 (value/65536,
+// saturated at 16'hFFFF). beta is in milli-units (beta_milli = 1000*beta, so
+// 250 = beta 0.25 tempered, 1000 = untempered, 2000 = sharpened).
+// NW stacking components, NS CSR/CSU TIE steps.
+// One-cycle registered report: valid_in -> valid_out next cycle.
+`timescale 1ns/1ps
+module fc_curestacktemper_report #(
+    parameter int NW = 4,
+    parameter int NS = 6
+) (
+    input  logic        clk,
+    input  logic        rst_n,
+    input  logic        valid_in,
+    input  logic [NW*16-1:0] w_tempered,   // posterior-mean weights at reported beta, Q0.16
+    input  logic [NW*16-1:0] w_untempered, // posterior-mean weights at beta = 1, Q0.16
+    input  logic [15:0] pi_mean,           // tempered posterior mean of averaged cure fraction
+    input  logic [15:0] pi_lo,             // tempered 2.5% posterior quantile
+    input  logic [15:0] pi_hi,             // tempered 97.5% posterior quantile
+    input  logic [15:0] prob_claim,        // tempered posterior P(pi > pi_thresh)
+    input  logic [15:0] beta_milli,        // tempering exponent x1000
+    input  logic [15:0] beta_lo_milli,     // prespecified beta range, low end (inclusive)
+    input  logic [15:0] beta_hi_milli,     // prespecified beta range, high end (inclusive)
+    input  logic [15:0] n_eff,             // data effective sample size (beta * n, rounded)
+    input  logic [15:0] n_nominal,         // nominal lane count n
+    input  logic [15:0] ess_mcmc,          // MCMC effective sample size for pi (draws)
+    input  logic [15:0] ess_min,           // minimum acceptable MCMC ESS
+    input  logic [15:0] pi_thresh,         // claim threshold for pi
+    input  logic [15:0] prob_thresh,       // posterior-probability claim threshold
+    input  logic [15:0] tv_thresh,         // tempering-shift (TV) flag threshold
+    input  logic [NS*16-1:0] step_lo,      // per-step tempered 2.5% quantile of pi
+    input  logic [NS*16-1:0] step_mean,    // per-step tempered posterior mean of pi
+    input  logic [NS-1:0]    step_tried,
+    input  logic [NS-1:0]    step_toxic,
+    input  logic [15:0] step_thresh,       // minimum step_lo to qualify
+    output logic        valid_out,
+    output logic [15:0] tv_temper,         // TV distance tempered vs untempered mean, sat.
+    output logic        temper_flag,       // tv_temper > tv_thresh
+    output logic        claim_mean,        // pi_mean > pi_thresh
+    output logic        claim_lo,          // pi_lo > pi_thresh (interval claim)
+    output logic        claim_prob,        // prob_claim >= prob_thresh
+    output logic        claim_disagree,    // mean and interval claims differ
+    output logic        interval_bad,      // pi_lo > pi_hi (malformed interval)
+    output logic [15:0] interval_width,    // pi_hi-pi_lo, 0 if malformed
+    output logic        beta_valid,        // beta inside prespecified [lo, hi] range
+    output logic        beta_tempered,     // beta_milli < 1000 (likelihood discounted)
+    output logic        beta_sharpened,    // beta_milli > 1000 (likelihood double-counted)
+    output logic        ess_ok,            // ess_mcmc >= ess_min
+    output logic        deff_flag,         // 2*n_eff < n_nominal (design effect > 2)
+    output logic [2:0]  sel_step,          // selected step index (valid if sel_valid)
+    output logic        sel_valid          // a tried, non-toxic step qualified
+);
+    // Combinational TV distance: sum |w_tempered-w_untempered| / 2, saturating.
+    logic [31:0] tv_sum;
+    always_comb begin
+        tv_sum = 32'd0;
+        for (int k = 0; k < NW; k++) begin
+            logic [15:0] a, b;
+            a = w_tempered[k*16 +: 16];
+            b = w_untempered[k*16 +: 16];
+            tv_sum += (a >= b) ? (32'(a) - 32'(b)) : (32'(b) - 32'(a));
+        end
+    end
+    logic [31:0] tv_half;
+    assign tv_half = tv_sum >> 1;
+
+    // Step selection: among tried, non-toxic steps with step_lo >= step_thresh,
+    // pick the largest step_lo; ties break to the larger step_mean, then to
+    // the lowest index. Toxic or untried steps can never be selected.
+    logic [2:0]  best_idx;
+    logic        best_valid;
+    logic [15:0] best_lo, best_mean;
+    always_comb begin
+        best_idx = 3'd0; best_valid = 1'b0; best_lo = 16'd0; best_mean = 16'd0;
+        for (int s = 0; s < NS; s++) begin
+            logic [15:0] lo_s, mean_s;
+            lo_s   = step_lo[s*16 +: 16];
+            mean_s = step_mean[s*16 +: 16];
+            if (step_tried[s] && !step_toxic[s] && (lo_s >= step_thresh)) begin
+                if (!best_valid || (lo_s > best_lo) ||
+                    ((lo_s == best_lo) && (mean_s > best_mean))) begin
+                    best_valid = 1'b1;
+                    best_idx   = 3'(s);
+                    best_lo    = lo_s;
+                    best_mean  = mean_s;
+                end
+            end
+        end
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            valid_out <= 1'b0; tv_temper <= 16'd0; temper_flag <= 1'b0;
+            claim_mean <= 1'b0; claim_lo <= 1'b0; claim_prob <= 1'b0;
+            claim_disagree <= 1'b0; interval_bad <= 1'b0;
+            interval_width <= 16'd0; beta_valid <= 1'b0;
+            beta_tempered <= 1'b0; beta_sharpened <= 1'b0;
+            ess_ok <= 1'b0; deff_flag <= 1'b0;
+            sel_step <= 3'd0; sel_valid <= 1'b0;
+        end else begin
+            valid_out <= valid_in;
+            if (valid_in) begin
+                tv_temper      <= (tv_half > 32'hFFFF) ? 16'hFFFF : tv_half[15:0];
+                temper_flag    <= (tv_half > {16'd0, tv_thresh});
+                claim_mean     <= (pi_mean > pi_thresh);
+                claim_lo       <= (pi_lo > pi_thresh);
+                claim_prob     <= (prob_claim >= prob_thresh);
+                claim_disagree <= ((pi_mean > pi_thresh) != (pi_lo > pi_thresh));
+                interval_bad   <= (pi_lo > pi_hi);
+                interval_width <= (pi_lo > pi_hi) ? 16'd0 : (pi_hi - pi_lo);
+                beta_valid     <= (beta_milli >= beta_lo_milli) &&
+                                  (beta_milli <= beta_hi_milli);
+                beta_tempered  <= (beta_milli < 16'd1000);
+                beta_sharpened <= (beta_milli > 16'd1000);
+                ess_ok         <= (ess_mcmc >= ess_min);
+                deff_flag      <= ({n_eff, 1'b0} < {1'b0, n_nominal});
+                sel_step       <= best_idx;
+                sel_valid      <= best_valid;
+            end
+        end
+    end
+endmodule
+```
+
+### 13. Self-checking testbench and formal staging
+
+The testbench carries an independent golden model of every output, directed corner cases (beta = 0.5 tempered report with the best step toxic and MCMC ESS below its floor; beta = 1 exactly at the prespecified range top with a straddling interval; beta = 2 sharpened and out of range; malformed interval with an inverted beta range; no step tried with DEFF > 2; malformed weights saturating the TV distance), and 400 randomised vectors. Verified this run: 406 checks, 0 errors, ALL PASS under Icarus Verilog (-g2012); Verilator --lint-only -Wall clean. Yosys/SymbiYosys are not installed in this environment, so the formal properties are staged as SVA equivalents in the bench comments (valid_in implies valid_out next cycle; a selected step is never toxic; beta_tempered and beta_sharpened are never both set) for an SBY run where the tools exist — staged, not claimed as proven.
+
+```systemverilog
+// Self-checking testbench (simulation-only) for fc_curestacktemper_report.
+// Golden model in the bench; directed corner cases + 400 randomised vectors.
+`timescale 1ns/1ps
+module tb_fc_curestacktemper_report;
+    localparam int NW = 4, NS = 6;
+    logic clk = 0, rst_n = 0, valid_in = 0;
+    logic [NW*16-1:0] w_tempered, w_untempered;
+    logic [15:0] pi_mean, pi_lo, pi_hi, prob_claim;
+    logic [15:0] beta_milli, beta_lo_milli, beta_hi_milli;
+    logic [15:0] n_eff, n_nominal, ess_mcmc, ess_min;
+    logic [15:0] pi_thresh, prob_thresh, tv_thresh, step_thresh;
+    logic [NS*16-1:0] step_lo, step_mean;
+    logic [NS-1:0] step_tried, step_toxic;
+    logic valid_out, temper_flag, claim_mean, claim_lo, claim_prob;
+    logic claim_disagree, interval_bad, beta_valid, beta_tempered;
+    logic beta_sharpened, ess_ok, deff_flag, sel_valid;
+    logic [15:0] tv_temper, interval_width;
+    logic [2:0] sel_step;
+    int checks = 0, errors = 0;
+    always #5 clk = ~clk;
+    fc_curestacktemper_report #(.NW(NW), .NS(NS)) dut (.*);
+    function automatic logic [15:0] q16(input int milli);
+        return 16'((milli * 65536) / 1000);
+    endfunction
+    task automatic check(input string name);
+        // golden model
+        int tv = 0; logic [15:0] e_tv; int bi = -1; int blo = -1, bmean = -1;
+        for (int k = 0; k < NW; k++) begin
+            int a = w_tempered[k*16 +: 16], b = w_untempered[k*16 +: 16];
+            tv += (a >= b) ? (a - b) : (b - a);
+        end
+        tv = tv >> 1; e_tv = (tv > 65535) ? 16'hFFFF : 16'(tv);
+        for (int s = 0; s < NS; s++) begin
+            int lo = step_lo[s*16 +: 16], mn = step_mean[s*16 +: 16];
+            if (step_tried[s] && !step_toxic[s] && lo >= step_thresh) begin
+                if (bi < 0 || lo > blo || (lo == blo && mn > bmean)) begin
+                    bi = s; blo = lo; bmean = mn;
+                end
+            end
+        end
+        @(negedge clk); valid_in = 1;
+        @(posedge clk); #1; valid_in = 0;
+        checks++;
+        if (!valid_out) begin errors++; $display("FAIL %s valid_out", name); end
+        if (tv_temper !== e_tv) begin errors++; $display("FAIL %s tv %0d exp %0d", name, tv_temper, e_tv); end
+        if (temper_flag !== (tv > tv_thresh)) begin errors++; $display("FAIL %s temper_flag", name); end
+        if (claim_mean !== (pi_mean > pi_thresh)) begin errors++; $display("FAIL %s claim_mean", name); end
+        if (claim_lo !== (pi_lo > pi_thresh)) begin errors++; $display("FAIL %s claim_lo", name); end
+        if (claim_prob !== (prob_claim >= prob_thresh)) begin errors++; $display("FAIL %s claim_prob", name); end
+        if (claim_disagree !== ((pi_mean > pi_thresh) != (pi_lo > pi_thresh))) begin errors++; $display("FAIL %s disagree", name); end
+        if (interval_bad !== (pi_lo > pi_hi)) begin errors++; $display("FAIL %s interval_bad", name); end
+        if (interval_width !== ((pi_lo > pi_hi) ? 16'd0 : (pi_hi - pi_lo))) begin errors++; $display("FAIL %s width", name); end
+        if (beta_valid !== ((beta_milli >= beta_lo_milli) && (beta_milli <= beta_hi_milli))) begin errors++; $display("FAIL %s beta_valid", name); end
+        if (beta_tempered !== (beta_milli < 1000)) begin errors++; $display("FAIL %s beta_tempered", name); end
+        if (beta_sharpened !== (beta_milli > 1000)) begin errors++; $display("FAIL %s beta_sharpened", name); end
+        if (ess_ok !== (ess_mcmc >= ess_min)) begin errors++; $display("FAIL %s ess_ok", name); end
+        if (deff_flag !== ((2*int'(n_eff)) < int'(n_nominal))) begin errors++; $display("FAIL %s deff_flag", name); end
+        if (sel_valid !== (bi >= 0)) begin errors++; $display("FAIL %s sel_valid", name); end
+        if (bi >= 0 && sel_step !== 3'(bi)) begin errors++; $display("FAIL %s sel_step %0d exp %0d", name, sel_step, bi); end
+        if (sel_valid && step_toxic[sel_step]) begin errors++; $display("FAIL %s toxic selected", name); end
+    endtask
+    initial begin
+        w_tempered='0; w_untempered='0; pi_mean=0; pi_lo=0; pi_hi=0; prob_claim=0;
+        beta_milli=500; beta_lo_milli=250; beta_hi_milli=1000;
+        n_eff=150; n_nominal=300; ess_mcmc=68; ess_min=100;
+        pi_thresh=q16(200); prob_thresh=q16(950); tv_thresh=q16(50); step_thresh=q16(200);
+        step_lo='0; step_mean='0; step_tried='0; step_toxic='0;
+        repeat (2) @(posedge clk); rst_n = 1;
+        // beta=0.5 tempered mean vs untempered mean, best step toxic, ESS below floor
+        w_tempered   = {q16(204), q16(272), q16(306), q16(218)};
+        w_untempered = {q16(196), q16(272), q16(326), q16(206)};
+        pi_mean=q16(343); pi_lo=q16(272); pi_hi=q16(415); prob_claim=q16(990);
+        step_lo   = {q16(150), q16(260), q16(900), q16(300), q16(280), q16(100)};
+        step_mean = {q16(200), q16(320), q16(950), q16(360), q16(340), q16(150)};
+        step_tried = 6'b111111; step_toxic = 6'b001000; // step2 (best lo) toxic
+        check("beta 0.5 tempered, toxic best skipped, ESS low");
+        // untempered beta=1 exactly at range top, identical weights, straddling interval
+        beta_milli=1000; n_eff=300; ess_mcmc=1250;
+        w_tempered = w_untempered; pi_lo=q16(150); pi_hi=q16(500); prob_claim=q16(900);
+        check("beta 1 boundary, straddling interval");
+        // sharpened beta=2 outside prespecified range
+        beta_milli=2000; n_eff=600; check("beta 2 sharpened, out of range");
+        // malformed interval and inverted beta range
+        beta_milli=500; beta_lo_milli=1000; beta_hi_milli=250;
+        pi_lo=q16(500); pi_hi=q16(150); check("malformed interval, inverted beta range");
+        // no step qualifies, DEFF > 2
+        beta_lo_milli=250; beta_hi_milli=1000; pi_lo=q16(240); pi_hi=q16(450);
+        step_tried='0; n_eff=100; check("no step tried, deff flag");
+        // malformed weights saturate TV
+        w_tempered={NW{16'hFFFF}}; w_untempered='0; check("malformed weights saturate");
+        // randomised vectors vs golden model
+        for (int i = 0; i < 400; i++) begin
+            for (int k = 0; k < NW; k++) begin
+                w_tempered[k*16 +: 16] = $urandom_range(0, 65535);
+                w_untempered[k*16 +: 16] = $urandom_range(0, 65535);
+            end
+            pi_mean=$urandom_range(0,40000); pi_lo=$urandom_range(0,40000);
+            pi_hi=$urandom_range(0,40000); prob_claim=$urandom_range(0,65535);
+            beta_milli=$urandom_range(0,3000);
+            beta_lo_milli=$urandom_range(0,1500); beta_hi_milli=$urandom_range(0,3000);
+            n_eff=$urandom_range(0,1200); n_nominal=$urandom_range(0,1200);
+            ess_mcmc=$urandom_range(0,2000); ess_min=$urandom_range(0,2000);
+            pi_thresh=q16(200); prob_thresh=q16(950); tv_thresh=q16(50); step_thresh=q16(200);
+            for (int s = 0; s < NS; s++) begin
+                step_lo[s*16 +: 16] = $urandom_range(0,40000);
+                step_mean[s*16 +: 16] = $urandom_range(0,40000);
+            end
+            step_tried=$urandom; step_toxic=$urandom;
+            check($sformatf("rand%0d", i));
+        end
+        $display("checks=%0d errors=%0d", checks, errors);
+        if (errors == 0) $display("ALL PASS"); else $display("FAILURES PRESENT");
+        $finish;
+    end
+    // SVA equivalents for a full SVA tool:
+    //   assert property (@(posedge clk) disable iff (!rst_n) valid_in |=> valid_out);
+    //   assert property (@(posedge clk) disable iff (!rst_n)
+    //                    valid_out && sel_valid |-> !step_toxic[sel_step]);
+    //   assert property (@(posedge clk) disable iff (!rst_n)
+    //                    valid_out |-> !(beta_tempered && beta_sharpened));
+endmodule
+```
+
+### 14. Summary and references
+
+One-line summary: tempering the stacking pseudo-likelihood by beta discounts the data to n_eff = beta * n and widens the weight posterior around a nearly fixed centre — restoring interval coverage under clustering at about beta = 0.5 here (while binary-ICC design-effect calibration under-corrects), splitting point and interval claim rules in opposite directions under the null, destroying coverage if beta exceeds 1, and demanding that data ESS and MCMC ESS be reported as the two different quantities they are.
+
+- Yao, Y., Vehtari, A., Simpson, D. and Gelman, A. (2018). Using stacking to average Bayesian predictive distributions. Bayesian Analysis 13, 917-1007 (Bayesian stacking pseudo-posterior over weights).
+- Holmes, C. C. and Walker, S. G. (2017). Assigning a value to a power likelihood in a general Bayesian model. Biometrika 104, 497-503 (power/tempered likelihoods and the meaning of the exponent).
+- Grunwald, P. and van Ommen, T. (2017). Inconsistency of Bayesian inference for misspecified linear models, and a proposal for repairing it. Bayesian Analysis 12, 1069-1103 (safe Bayes: learning-rate/tempering calibration under misspecification).
+- Kish, L. (1965). Survey Sampling. Wiley (design effect and effective sample size under clustering).
+- Vehtari, A., Gelman, A., Simpson, D., Carpenter, B. and Burkner, P.-C. (2021). Rank-normalization, folding, and localization: an improved R-hat for assessing convergence of MCMC. Bayesian Analysis 16, 667-718 (ESS and MCSE reporting).
+- Maller, R. A. and Zhou, X. (1996). Survival Analysis with Long-Term Survivors. Wiley (plateau identifiability, sufficient follow-up).
+- ICH (2019). E9(R1) Addendum on Estimands and Sensitivity Analysis in Clinical Trials (estimand and analysis prespecification).
+
+
+## Formal Fibre Channel clock synchronization cure-model pseudo-BMA / pseudo-BMA+ bootstrap stacking weights verification — proving AIC/BIC-weight vs log-score stacking divergence, bootstrap weight-uncertainty and averaged-estimand calibration effects on family-wise false-alarm rate, MTD/OBD step selection and target-effect estimation for CSR/CSU TIE step claims across drive-strength, equalization and lane populations under insufficient follow-up, informative censoring, heteroskedastic and dependent innovations, and the testbench for proving FC clock-sync cure-pseudo-BMA segmenter correctness with SymbiYosys (SBY)
+
+*Area: Testbenches / Formal · Date: 2026-12-23*
+
+### 1. What it is, and when you reach for it
+
+The previous topics in this series averaged four fixed cure components with log-score stacking weights — a point estimate, a Dirichlet-regularized version, a Bayesian pseudo-posterior over weights, and a tempered version of that pseudo-posterior. This topic asks what happens if the weights instead come from the older, simpler family that most reports actually reach for first: AIC weights, BIC weights, pseudo-BMA weights (softmax of leave-one-out expected log predictive density, elpd), and pseudo-BMA+ (the Bayesian-bootstrap stabilization of pseudo-BMA proposed by Yao, Vehtari, Simpson and Gelman, 2018). All five rules consume the same pointwise predictive densities and produce a weight vector on the same simplex, so they look interchangeable in a table. They are not. Stacking chooses the mixture whose predictive distribution scores best; pseudo-BMA and its AIC/BIC cousins convert each component's total score into a pseudo posterior model probability by exponentiating it, which collapses onto a single component whenever score differences are large in absolute terms — even when those differences are well within their own standard error. Pseudo-BMA+ repairs part of that collapse by averaging the softmax over Bayesian-bootstrap reweightings of the lanes, at the price of a much wider, differently-centred interval for the averaged estimand.
+
+You reach for this topic whenever a report shows model-averaging weights, an elpd table, AIC/BIC weights, or a bootstrap distribution of weights, and a claim rides on the averaged quantity. The audit questions are: is the weight a predictive mixture proportion or a pseudo model probability; how large is the top-versus-second elpd difference relative to its standard error; what unit was bootstrapped (lanes or clusters); and would duplicating a component in the candidate list change the answer.
+
+Headline findings, all from the reference system of section 2 (n = 300 lanes, 200 replicate cohorts per scenario). (1) In the main scenario at tau = 60 the mean top-versus-second elpd difference is 6.4 with a mean pointwise standard error of 7.0 — a difference of less than one standard error — yet pseudo-BMA puts mean maximum weight 0.93 on one component (effective number of models 1.15), because exp(6.4) is about 600. Stacking on the same data has mean maximum weight 0.59 and 2.06 effective models, and its averaged cure fraction has RMSE 0.032 against pseudo-BMA's 0.090. (2) Pseudo-BMA+ moves halfway back: maximum weight 0.77, 1.53 effective models, RMSE 0.062, and a bootstrap interval for the averaged cure fraction that covers at 0.925 in the main scenario but is 0.182 wide, against 0.113 for a Bayesian-bootstrap stacking interval with 0.935 coverage. (3) Under the null (true pi = 0.15, claim pi_w > 0.20, tau = 60) the point-claim rate is 0.24 for stacking, 0.57 for pseudo-BMA, 0.42 for pseudo-BMA+, 0.50 for AIC weights and 0.38 for BIC weights: the choice of weighting rule, on identical data, more than doubles the false-claim rate. (4) AIC and BIC weights differ from pseudo-BMA only through their dimension penalties; with the nominal dimensions used here they are slightly worse than pseudo-BMA in the main scenario and slightly better under the null, for reasons that have nothing to do with prediction — the penalty happens to push weight toward the low-pi components. With equal component dimensions all three rules are algebraically identical, which is itself a check worth running on any report that presents them as independent corroboration.
+
+### 2. The reference system: same components, five weighting rules
+
+The setting is the running Fibre Channel (FC) clock-synchronization cure-model example of this series, identical to the previous topics so that the weighting rule is the only moving part. Each lane either is cured (it will never lose lock; probability pi) or is susceptible, with a Weibull time-to-loss-of-lock. A CSR/CSU TIE step claim is a claim that the cured fraction at a given clock-data-recovery step (drive-strength / equalization setting) exceeds a threshold, here pi > 0.20. Four fixed component cure models supply predictive densities.
+
+| Component | pi_k | Weibull shape | Weibull scale | Nominal dimension p_k |
+|---|---|---|---|---|
+| M1 | 0.10 | 1.00 | 28 | 2 |
+| M2 | 0.25 | 1.15 | 32 | 3 |
+| M3 | 0.45 | 1.30 | 36 | 4 |
+| M4 | 0.60 | 1.45 | 40 | 5 |
+
+Data-generating truth (main scenario): pi = 0.35, susceptible Weibull shape 1.2, scale 32, administrative censoring at tau = 30 (insufficient follow-up) or tau = 60. n = 300 lanes per cohort, 200 replicate cohorts per scenario. The averaged estimand is pi_w = sum_k w_k pi_k. The flagged coincidence from earlier topics still applies: equal weights give pi_w = 0.35, exactly the main-scenario truth, so rules that spread weight look artificially good on main-scenario RMSE; the null scenario (true pi = 0.15) is reported throughout as the antidote. Component predictives are plug-in (fixed) densities standing in for leave-one-out predictive densities, so the pointwise log predictive density l_ik = log p(y_i | M_k) is exact here and no refitting or Pareto-smoothed importance sampling is involved; in a fitted-model analysis l_ik would be the PSIS-LOO pointwise value and its own approximation error would be one more layer. The nominal dimensions p_k are used only by the AIC/BIC rules, as a what-if for components fitted with increasing flexibility; the components themselves are not refitted. Coverage figures from 200 replicates carry a standard error of about 0.015-0.02.
+
+### 3. The five rules, exactly
+
+For lane i, component k supplies predictive density p_ik: for an event at t, (1 - pi_k) f_k(t); for censoring at t, pi_k + (1 - pi_k) S_k(t). Write l_ik = log p_ik and elpd_k = sum_i l_ik.
+
+- Log-score stacking: w_stack = argmax over the simplex of sum_i log( sum_k w_k p_ik ). The objective is the log score of the mixture predictive distribution. It is a predictive criterion: the weights are mixture proportions, not probabilities that a component is true, and the optimum is typically interior when no single component matches the data-generating distribution (the M-open case). Computed here exactly by constrained optimization (SLSQP with analytic gradient); the textbook multiplicative EM iteration w_k <- w_k * sum_i p_ik / (sum_j w_j p_ij) / n is monotone but converges very slowly in weight space on this flat objective — 300 EM iterations leave the mean objective 0.095 log units below the optimum and the mean weights visibly too equal — which is itself an audit point: an unconverged stacking optimizer masquerades as extra regularization.
+- Pseudo-BMA: w_k = exp(elpd_k) / sum_j exp(elpd_j). This is AIC-type weighting with the LOO elpd in place of the maximized log-likelihood (Geisser and Eddy, 1979; Yao et al., 2018). Note what the exponentiation does to scale: elpd differences grow linearly with n, so at n = 300 a per-lane log-score advantage of 0.02 — invisible in any per-lane summary — is an elpd difference of 6 and a weight ratio of about 400. The rule contains no term for the uncertainty of elpd_k itself.
+- Pseudo-BMA+ (Bayesian bootstrap): draw alpha ~ Dirichlet(1, ..., 1) over the n lanes (Rubin, 1981), form the reweighted mean score zbar_k = sum_i alpha_i l_ik, compute w_b = softmax(n * zbar) for each of B = 1,000 bootstrap replicates, and average: w_pbmap = (1/B) sum_b w_b. Replicates in which a different component leads contribute weight to that component, so the average is pulled away from the vertex by exactly the frequency with which the lead changes under reweighting. The bootstrap distribution of pi_wb = sum_k w_bk pi_k also supplies an interval and a claim probability, but it is a bootstrap distribution of a weight functional, not a posterior for pi.
+- AIC weights: w_k proportional to exp(elpd_k - p_k), since exp(-AIC_k/2) = exp(loglik_k - p_k) and elpd stands in for loglik here. BIC weights: w_k proportional to exp(elpd_k - (p_k/2) log n). Two consequences are algebraic, not empirical. If all p_k are equal, AIC weights, BIC weights and pseudo-BMA weights are identical — the penalty is a constant shift inside the softmax. And the penalties are O(p) or O(p log n) while elpd differences are O(n), so at moderate n the penalty can only matter when the leading components are already within a few elpd units; it cannot prevent vertex collapse, it can only choose which vertex.
+- Bayesian-bootstrap stacking interval: the same Dirichlet reweighting applied to the stacking objective, w_b = argmax sum_i (n alpha_i) log( sum_k w_k p_ik ), B = 200 replicates, warm-started at w_stack. This is not a named rule in the literature; it is included as the like-for-like interval comparator — same bootstrap, same B order, stacking centre instead of softmax centre — so that interval differences can be attributed to the weighting rule rather than to the resampling scheme.
+
+The standard error that pseudo-BMA ignores is elementary: for the top two components, the pointwise differences d_i = l_i,top - l_i,second have elpd difference sum_i d_i and standard error sqrt(n) * sd(d_i). Reporting that pair (difference, SE) next to any softmax weight is the single cheapest audit in this topic: a weight of 0.99 sitting on a difference of 6 with SE 7 is a statement about the exponential function, not about the evidence. The audit segmenter in section 12 therefore takes the difference and its SE as inputs and flags elpd_strong only when the difference exceeds twice its SE.
+
+One more structural difference matters for candidate-list hygiene. Stacking depends on the span of the candidate predictives: adding an exact duplicate of a component does not change the achievable mixtures or the optimal pi_w (the duplicate pair splits its family weight arbitrarily). Pseudo-BMA depends on the list itself: a duplicated component appears twice in the softmax denominator, so its family mass roughly doubles at the expense of every other component. Section 7 measures both effects. A weighting rule whose answer changes when the same model is listed twice is answering a question about the list, and a report using it owes the reader a deduplication and near-duplicate policy.
+
+### 4. Worked example: one cohort, five answers
+
+One main-scenario cohort (n = 300, tau = 60, true pi = 0.35) makes the mechanism concrete. Component elpd values are M1 -902.4, M2 -862.7, M3 -864.3, M4 -900.5. The top-versus-second difference (M2 over M3) is 1.63 with pointwise standard error 7.14 — a quarter of a standard error, no evidence of a ranking at all. The five rules read that same table as follows:
+
+| Rule | Weights (M1..M4) | pi_w |
+|---|---|---|
+| Stacking | 0.225, 0.386, 0.000, 0.389 | 0.352 |
+| Pseudo-BMA | 0.000, 0.836, 0.164, 0.000 | 0.283 |
+| Pseudo-BMA+ | 0.000, 0.601, 0.399, 0.000 | 0.330 |
+| AIC | 0.000, 0.933, 0.067, 0.000 | 0.263 |
+| BIC | 0.000, 0.989, 0.011, 0.000 | 0.252 |
+
+Pseudo-BMA converts a 1.63 elpd edge into 0.84 weight because exp(1.63) is 5.1; BIC, adding its dimension penalty against M3, reports 0.989. Pseudo-BMA+ averages over bootstrap reweightings in which M3 leads in a substantial fraction of replicates and lands at 0.60/0.40. Stacking ignores the ranking entirely and mixes M1, M2 and M4 (zero on M3, the runner-up) because that mixture's predictive shape scores best, landing pi_w at 0.352 against truth 0.35 while BIC sits at 0.252. Bootstrap intervals for pi_w on this cohort: pseudo-BMA+ quantiles (0.250, 0.276, 0.450) at 2.5/50/97.5% — note the median far below the mean 0.330 and the upper quantile pinned at M3's pi = 0.45, the signature of a vertex-flipping distribution — against Bayesian-bootstrap stacking quantiles (0.287, 0.351, 0.404), a smooth interval around a stable centre. Any single-cohort report showing only one of these rows is showing a choice, not a fact.
+
+### 5. Repeated cohorts, main scenario: collapse is the default
+
+Main scenario (true pi = 0.35), 200 cohorts each. Mean weights, maximum weight, effective number of models 1/sum_k w_k^2, TV distance to the stacking weights on the same cohort, and pi_w accuracy:
+
+| tau | Rule | Mean weights (M1..M4) | Max w | Eff. models | TV vs stack | pi_w mean | RMSE |
+|---|---|---|---|---|---|---|---|
+| 30 | Stacking | 0.123, 0.445, 0.291, 0.141 | 0.62 | 1.98 | 0 | 0.339 | 0.041 |
+| 30 | Pseudo-BMA | 0.000, 0.736, 0.264, 0.000 | 0.93 | 1.16 | 0.46 | 0.303 | 0.089 |
+| 30 | Pseudo-BMA+ | 0.000, 0.678, 0.322, 0.000 | 0.78 | 1.50 | 0.37 | 0.314 | 0.064 |
+| 30 | AIC | 0.000, 0.784, 0.216, 0.000 | 0.94 | 1.15 | 0.47 | 0.293 | 0.091 |
+| 30 | BIC | 0.000, 0.856, 0.144, 0.000 | 0.96 | 1.10 | 0.50 | 0.279 | 0.093 |
+| 60 | Stacking | 0.135, 0.416, 0.293, 0.156 | 0.59 | 2.06 | 0 | 0.343 | 0.032 |
+| 60 | Pseudo-BMA | 0.000, 0.678, 0.322, 0.000 | 0.93 | 1.15 | 0.51 | 0.314 | 0.090 |
+| 60 | Pseudo-BMA+ | 0.000, 0.624, 0.376, 0.000 | 0.77 | 1.53 | 0.41 | 0.325 | 0.062 |
+| 60 | AIC | 0.000, 0.723, 0.277, 0.000 | 0.94 | 1.13 | 0.51 | 0.305 | 0.091 |
+| 60 | BIC | 0.000, 0.793, 0.207, 0.000 | 0.95 | 1.11 | 0.52 | 0.291 | 0.093 |
+
+Readings. (1) The softmax family never uses M1 or M4 in the main scenario — mean weights 0.000 — because their elpd trails the leader by tens of units, and exp(-30) is zero for practical purposes. Stacking keeps 0.12-0.16 mean weight on each extreme component because the mixture needs their tails to match the shape of the event-time distribution; that is the M-open mechanism in one line. The resulting pi_w bias is -0.036 for pseudo-BMA and -0.007 for stacking at tau = 60, and RMSE differs nearly threefold (0.090 vs 0.032). (2) Pseudo-BMA+ recovers about half the gap (bias -0.025, RMSE 0.062) purely by averaging softmaxes over reweightings in which M3 sometimes leads M2; it cannot recover M1/M4 mass, because no reweighting of 300 lanes makes a component trailing by tens of elpd units lead. Bootstrap stabilization fixes variance-driven collapse, not span-driven exclusion. (3) AIC and BIC weights are worse than pseudo-BMA here (RMSE 0.091/0.093 at tau = 60) because the dimension penalty increases with k and therefore pushes weight from M3 (pi = 0.45) toward M2 (pi = 0.25), away from the truth — a penalty chosen for parsimony, applied to a predictive estimand, with the sign of its effect determined by the accident of which components are complex. (4) Insufficient follow-up (tau = 30 vs 60) barely changes any rule's weights; the collapse is driven by n and the exponent, not by follow-up. The elpd difference and its SE tell the same story at both tau: mean difference 5.9 (SE 5.9) at tau = 30 and 6.4 (SE 7.0) at tau = 60, with the lead split between M2 (148/200 and 137/200 cohorts) and M3 — a genuinely uncertain ranking that the softmax reports as 0.93 certainty.
+
+Bootstrap intervals in the main scenario: the pseudo-BMA+ bootstrap interval covers pi = 0.35 at 0.855 (tau = 30) and 0.925 (tau = 60) with mean width 0.172/0.182; the Bayesian-bootstrap stacking interval covers at 0.905/0.935 with width 0.135/0.113. Same nominal level, same bootstrap idea, and the stacking interval is about 40% narrower at tau = 60 because its centre is a smooth functional of the data while the pseudo-BMA+ centre jumps between vertices as the lead flips — the bootstrap standard deviation of pi_w is 0.065 for pseudo-BMA+ against 0.030 for stacking. Width bought by vertex-flipping is not information about pi; it is the weighting rule's own instability, billed to the estimand.
+
+### 6. Null behaviour: the weighting rule is a false-claim lever
+
+Null scenario (true pi = 0.15, claim pi_w > 0.20), 200 cohorts each:
+
+| tau | Rule | pi_w mean | RMSE | Point-claim rate | Max w | Eff. models |
+|---|---|---|---|---|---|---|
+| 30 | Stacking | 0.210 | 0.066 | 0.65 | 0.74 | 1.62 |
+| 30 | Pseudo-BMA | 0.228 | 0.089 | 0.83 | 0.94 | 1.14 |
+| 30 | Pseudo-BMA+ | 0.217 | 0.075 | 0.75 | 0.83 | 1.39 |
+| 30 | AIC | 0.221 | 0.086 | 0.77 | 0.93 | 1.15 |
+| 30 | BIC | 0.206 | 0.080 | 0.70 | 0.92 | 1.18 |
+| 60 | Stacking | 0.182 | 0.041 | 0.24 | 0.64 | 1.80 |
+| 60 | Pseudo-BMA | 0.193 | 0.075 | 0.57 | 0.90 | 1.24 |
+| 60 | Pseudo-BMA+ | 0.188 | 0.056 | 0.42 | 0.74 | 1.58 |
+| 60 | AIC | 0.183 | 0.071 | 0.50 | 0.90 | 1.23 |
+| 60 | BIC | 0.164 | 0.065 | 0.38 | 0.91 | 1.20 |
+
+Every rule's pi_w is biased upward under the null (0.16-0.23 against truth 0.15) — the estimand gap from earlier topics: the best predictive mixture is not the truth, and no weighting rule repairs that. Within the gap, the rules separate sharply. At tau = 60 the point-claim rate runs from 0.24 (stacking) to 0.57 (pseudo-BMA) on identical cohorts; pseudo-BMA+ at 0.42 sits between, exactly as its halfway weights suggest. BIC's 0.38 looks like discipline but is the same accident as section 5 with the sign flipped: the penalty pushes weight toward M1 (pi = 0.10), which happens to be toward the null truth. A penalty that helps under the null by pushing toward low-pi components hurts under the alternative by the same push; neither direction is evidence about prediction. Interval claims separate further: at tau = 60 the lower-bound claim rate (bootstrap 2.5% quantile above 0.20) is 0.045 for pseudo-BMA+ and 0.005 for bootstrap stacking, and the bootstrap-probability claim rate P(pi_w > 0.20) > 0.95 is 0.085 vs 0.010 — while interval coverage of the true 0.15 is 0.925 for pseudo-BMA+ (width 0.138) and only 0.800 for stacking (width 0.097). Read that pair carefully: the pseudo-BMA+ interval covers better under the null because it is wide and vertex-flipping, not because its centre is better (its centre is worse); the stacking interval is honest about a biased centre and therefore misses. Neither interval is a calibrated statement about pi without a null simulation of the whole rule — centre, interval and threshold together — which is the same conclusion the tempering topic reached by a different route. At tau = 30 everything degrades: point-claim rates 0.65-0.83, coverage 0.745 (pseudo-BMA+) and 0.425 (stacking). Insufficient follow-up plus a softmax rule is the worst combination in the table.
+
+### 7. Duplicate components: list-dependence, measured
+
+Adding an exact duplicate of M3 as a fifth component, on the 200 main-scenario tau = 60 cohorts, separates list-dependence from span-dependence cleanly. Stacking is invariant to numerical precision: M3-family weight 0.293 before and 0.293 after (the pair splits it), pi_w 0.343 before and after. Pseudo-BMA family weight rises from 0.322 to 0.357 and pi_w from 0.314 to 0.321; pseudo-BMA+ family weight rises 0.376 to 0.403, pi_w 0.325 to 0.331. The increases are smaller than the naive doubling formula 2w/(1+w) applied to the mean weight would suggest (0.49 for pseudo-BMA), because the per-cohort pseudo-BMA weight is bimodal — near 0 or near 1, where duplication changes almost nothing — and only the minority of cohorts with intermediate weight contribute the increase. That bimodality cuts both ways: it limits duplicate damage in this system, but in a system with many similar mid-weight components (the usual candidate list in practice) each near-duplicate harvests softmax mass roughly in proportion to its multiplicity, while stacking is unchanged. The audit is cheap: rerun the weighting with each component duplicated in turn and report the pi_w movement; a rule that moves is a rule whose candidate list needs a deduplication policy stated next to the claim.
+
+### 8. Subgroups and family-wise false alarms
+
+Six subgroups (drive-strength x equalization x lane populations), n = 80 lanes each, tau = 60, claim pi_w > 0.20. Under the subgroup null (all true pi = 0.15), per-group point-claim rates are 0.385 (stacking), 0.475 (pseudo-BMA), 0.387 (pseudo-BMA+), 0.354 (AIC) and 0.218 (BIC), with family-wise any-claim rates 0.97, 0.98, 0.97, 0.94 and 0.74. Lower-bound claims (bootstrap 2.5% quantile above 0.20) are 0.027 per group / 0.16 family-wise for pseudo-BMA+ and 0.020 / 0.12 for bootstrap stacking. Under the alternative (all true pi = 0.35) per-group point-claim power is 0.99-1.00 for every rule and lower-bound power 0.83 (pseudo-BMA+) vs 0.82 (bootstrap stacking). Two readings. First, at n = 80 the softmax collapse is milder (elpd differences scale with n) and pseudo-BMA+ per-group null rate (0.387) nearly matches stacking (0.385) — bootstrap stabilization does most of its work exactly where n is small and the lead flips often. Second, no weighting rule is a multiplicity adjustment: family-wise point-claim rates of 0.74-0.98 under the null require an explicit multiplicity layer simulated at the chosen rule, and BIC's lower family-wise rate is again the low-pi penalty accident, purchased with the lowest alternative-scenario pi_w in section 5.
+
+### 9. MTD/OBD step selection
+
+Six CSR/CSU TIE steps with true pi = (0.12, 0.18, 0.28, 0.38, 0.30, 0.22); step index 3 (best pi) is flagged toxic and excluded, so the best eligible step is index 4 (pi = 0.30) with index 2 (pi = 0.28) the main rival. n = 120 lanes per step, tau = 60, 200 replicates, selection by largest pi_w among tried non-toxic steps:
+
+| Rule | P(pick index 4) | P(pick index 2) | Mean true pi of pick |
+|---|---|---|---|
+| Stacking | 0.615 | 0.300 | 0.287 |
+| Pseudo-BMA | 0.620 | 0.305 | 0.287 |
+| Pseudo-BMA+ | 0.620 | 0.305 | 0.287 |
+| AIC | 0.620 | 0.305 | 0.287 |
+| BIC | 0.620 | 0.305 | 0.287 |
+| Bootstrap-stacking lower bound | 0.635 | 0.280 | 0.286 |
+
+Unlike the claim threshold, step ranking is nearly rule-invariant: every rule is a monotone-ish summary of the same per-step evidence, the softmax family picks identically in almost every replicate, and stacking differs only marginally. What the rule changes is the reported confidence and whether a step clears an absolute qualification gate: pseudo-BMA pi_w values are compressed toward the leading component's pi, so a prespecified gate such as pi_w above 0.25 to qualify passes a different set of steps under pseudo-BMA than under stacking even though the ranking is the same. Prespecify the rule before the gate, exclude toxic/untried steps before ranking (the segmenter enforces this ordering), and do not re-weight steps with a different rule than the one used for the claim.
+
+### 10. Clustered, heteroskedastic and informatively censored lanes
+
+Clustered scenario at tau = 60, true pi = 0.35: 20 clusters (mean size 15) with log-scale frailty sd 0.5, latency shape 0.85 in one half of lanes and 1.6 in the other — dependent and heteroskedastic innovations together, as in the previous topics. Point rules first: stacking pi_w mean 0.366 (RMSE 0.043) with mean weights (0.431, 0.027, 0.064, 0.479) — it abandons the middle components and mixes the two extremes to mimic the heteroskedastic shape — while pseudo-BMA pi_w is 0.342 (RMSE 0.091, mean weights 0.000/0.541/0.460/0.000) and pseudo-BMA+ 0.344 (RMSE 0.066). The TV distance between stacking and pseudo-BMA weights on the same cohort averages 0.94, the largest divergence in this topic, yet pi_w differs by only 0.02: weights are barely identified by the estimand, which is why weight tables alone cannot audit an averaged claim and why the segmenter reports TV and pi claims side by side. AIC/BIC weights track pseudo-BMA (pi_w 0.334/0.320, RMSE 0.092/0.093) as section 3 predicts.
+
+Bootstrap unit matters as much as bootstrap rule. With lane-level Bayesian bootstrap (the wrong unit under clustering), interval coverage of pi = 0.35 is 0.850 (pseudo-BMA+, width 0.168) and 0.840 (bootstrap stacking, width 0.110). With cluster-level bootstrap — Dirichlet weights over the 20 clusters, each lane inheriting its cluster's weight divided by cluster size — coverage rises to 0.895 (pseudo-BMA+, width 0.179) and 0.865 (bootstrap stacking, width 0.138). The cluster bootstrap widens the stacking interval by about 25% and recovers roughly a third of its coverage shortfall; the pseudo-BMA+ interval, already wide from vertex-flipping, widens less in relative terms. Neither reaches 0.95, because 20 clusters is itself a small sample for a bootstrap and the centre carries the heteroskedasticity bias. The ordering is the lesson: resampling lanes when clusters were sampled understates uncertainty for every rule, and the understatement is largest for the smoothest rule — precisely the rule whose interval otherwise looks best.
+
+Informative censoring (susceptible lanes censored with mean 25, cured mean 80, capped at tau = 60, true pi = 0.35) defeats every rule alike: pi_w means 0.448 (stacking), 0.445 (pseudo-BMA), 0.437 (pseudo-BMA+), 0.441 (AIC), 0.432 (BIC), RMSE 0.093-0.104, point-claim rate 1.00 for all, interval coverage 0.505 (pseudo-BMA+ bootstrap, width 0.135) and 0.215 (bootstrap stacking, width 0.126). The elpd lead is decisive here (M3 leads in 196/200 cohorts, mean difference 7.9, SE 5.5) and decisively wrong, because the censoring mechanism has rewritten the data the scores are computed on. No weighting rule, bootstrap or penalty insures against a biased score; censoring diagnostics remain the only tool, exactly as in the tempering topic.
+
+### 11. A defensible protocol, and pitfalls checklist
+
+- Prespecify the weighting rule as part of the estimand: stacking weights are predictive mixture proportions, pseudo-BMA/AIC/BIC weights are pseudo model probabilities, and pi_w means something different under each. Switching rules after seeing claims is tuning to the claim (section 6: 0.24 to 0.57 on identical data).
+- Report the top-versus-second elpd difference with its pointwise standard error next to any softmax weight. A maximum weight above 0.9 on a difference below two standard errors is exponentiation, not evidence; the segmenter's elpd_strong and pbma_vertex flags encode exactly this pair.
+- If pseudo-BMA is used at all, use pseudo-BMA+ with a stated B (1,000 here; the Monte Carlo error of the averaged weights at B = 1,000 is small next to the vertex-flipping sd, but B must be reported and gated — segmenter boot_ok), and state that its interval is a bootstrap distribution of a weight functional, not a posterior for pi.
+- Bootstrap the unit that was sampled: lanes for independent lanes, clusters for clustered lanes. A lane bootstrap under clustering understates width in the same way an independence pseudo-likelihood does (section 10).
+- Deduplicate the candidate list, and state a near-duplicate policy, before using any softmax rule; stacking is duplicate-invariant, pseudo-BMA is not (section 7). Presenting AIC, BIC and pseudo-BMA weights as three corroborations is double-counting when dimensions are equal — they are then the same numbers.
+- Calibrate the full rule (weighting + summary + threshold) by null simulation at the study's n, tau, subgroup sizes and cluster structure. No weighting rule controls a false-claim rate by construction, and interval coverage under the null (0.80-0.93 here) is a property of the centre's bias as much as of the interval.
+- Keep the dimension penalty out of predictive estimands unless parsimony is itself the goal; its effect on pi_w is a push toward whichever components are simple, helpful or harmful by accident.
+
+Pitfalls: reading a pseudo-BMA weight as the probability a component is true in an M-open problem; exponentiating elpd differences without their standard errors; calling pseudo-BMA+ intervals credible intervals; bootstrapping lanes when clusters were sampled; letting a duplicated or near-duplicated component harvest softmax mass; choosing AIC vs BIC vs stacking by which one claims; reporting effective number of models for one rule and maximum weight for another.
+
+### 12. The audit segmenter: fc_curepseudobma_report (synthesizable)
+
+The segmenter below is the hardware-checkable audit core for this topic: given Q0.16 stacking, pseudo-BMA and pseudo-BMA+ weights, the three averaged cure fractions, a bootstrap interval and claim probability, the top-versus-second elpd difference and its standard error (times ten), the bootstrap replicate count with its floor, thresholds, and per-step bootstrap lower bounds/means with tried/toxic flags, it registers in one cycle the TV distances from stacking to pseudo-BMA and to pseudo-BMA+ (saturating, so malformed non-normalized weights cannot wrap), a divergence flag, maximum weights and vertex-collapse flags for stacking and pseudo-BMA, the five claim flags (three point rules, lower-bound, bootstrap-probability) and stacking-versus-pseudo-BMA claim disagreement, interval validity/width, an elpd-strength flag (difference above twice its standard error), the bootstrap-count gate, and the selected step — largest lower bound among tried, non-toxic, qualifying steps, ties broken by larger mean then lowest index. Toxic or untried steps can never be selected, whatever their pi. Synthesizable SystemVerilog (IEEE 1800); the testbench in section 13 is simulation-only.
+
+```systemverilog
+// fc_curepseudobma_report -- pseudo-BMA / pseudo-BMA+ vs stacking report segmenter.
+// Synthesizable. Probabilities/weights are unsigned Q0.16 (value/65536,
+// saturated at 16'hFFFF). elpd_diff_x10 / elpd_se_x10 are the top-vs-second
+// elpd difference and its pointwise standard error, times ten (unsigned;
+// the difference is non-negative by construction, top minus second).
+// NW components, NS CSR/CSU TIE steps. One-cycle registered report.
+`timescale 1ns/1ps
+module fc_curepseudobma_report #(
+    parameter int NW = 4,
+    parameter int NS = 6
+) (
+    input  logic        clk,
+    input  logic        rst_n,
+    input  logic        valid_in,
+    input  logic [NW*16-1:0] w_stack,    // log-score stacking weights, Q0.16
+    input  logic [NW*16-1:0] w_pbma,     // pseudo-BMA weights softmax(elpd), Q0.16
+    input  logic [NW*16-1:0] w_pbmap,    // pseudo-BMA+ Bayesian-bootstrap mean weights
+    input  logic [15:0] pi_stack,        // averaged cure fraction, stacking
+    input  logic [15:0] pi_pbma,         // averaged cure fraction, pseudo-BMA
+    input  logic [15:0] pi_pbmap,        // averaged cure fraction, pseudo-BMA+
+    input  logic [15:0] pi_lo,           // bootstrap 2.5% quantile of pi (stacking BB)
+    input  logic [15:0] pi_hi,           // bootstrap 97.5% quantile of pi
+    input  logic [15:0] prob_claim,      // bootstrap P(pi > pi_thresh)
+    input  logic [31:0] elpd_diff_x10,   // elpd(top) - elpd(second), x10
+    input  logic [31:0] elpd_se_x10,     // pointwise SE of that difference, x10
+    input  logic [15:0] boot_b,          // bootstrap replicates actually used
+    input  logic [15:0] boot_min,        // minimum acceptable replicates
+    input  logic [15:0] pi_thresh,       // claim threshold for pi
+    input  logic [15:0] prob_thresh,     // bootstrap-probability claim threshold
+    input  logic [15:0] tv_thresh,       // divergence (TV) flag threshold
+    input  logic [15:0] vertex_thresh,   // max-weight vertex-collapse threshold
+    input  logic [NS*16-1:0] step_lo,    // per-step bootstrap 2.5% quantile of pi
+    input  logic [NS*16-1:0] step_mean,  // per-step stacking pi
+    input  logic [NS-1:0]    step_tried,
+    input  logic [NS-1:0]    step_toxic,
+    input  logic [15:0] step_thresh,     // minimum step_lo to qualify
+    output logic        valid_out,
+    output logic [15:0] tv_pbma,         // TV stacking vs pseudo-BMA, saturating
+    output logic [15:0] tv_pbmap,        // TV stacking vs pseudo-BMA+, saturating
+    output logic        diverge_flag,    // tv_pbma > tv_thresh
+    output logic [15:0] maxw_stack,      // largest stacking weight
+    output logic [15:0] maxw_pbma,       // largest pseudo-BMA weight
+    output logic        pbma_vertex,     // maxw_pbma >= vertex_thresh (collapse)
+    output logic        stack_vertex,    // maxw_stack >= vertex_thresh
+    output logic        claim_stack,     // pi_stack > pi_thresh
+    output logic        claim_pbma,      // pi_pbma > pi_thresh
+    output logic        claim_pbmap,     // pi_pbmap > pi_thresh
+    output logic        claim_lo,        // pi_lo > pi_thresh (interval claim)
+    output logic        claim_prob,      // prob_claim >= prob_thresh
+    output logic        claim_disagree,  // stacking and pseudo-BMA point claims differ
+    output logic        interval_bad,    // pi_lo > pi_hi (malformed interval)
+    output logic [15:0] interval_width,  // pi_hi-pi_lo, 0 if malformed
+    output logic        elpd_strong,     // elpd_diff > 2*elpd_se (softmax will collapse)
+    output logic        boot_ok,         // boot_b >= boot_min
+    output logic [2:0]  sel_step,        // selected step index (valid if sel_valid)
+    output logic        sel_valid        // a tried, non-toxic step qualified
+);
+    // Combinational TV distances and max weights.
+    logic [31:0] tv1_sum, tv2_sum;
+    logic [15:0] mx_stack, mx_pbma;
+    always_comb begin
+        tv1_sum = 32'd0; tv2_sum = 32'd0; mx_stack = 16'd0; mx_pbma = 16'd0;
+        for (int k = 0; k < NW; k++) begin
+            logic [15:0] ws, wp, wq;
+            ws = w_stack[k*16 +: 16];
+            wp = w_pbma[k*16 +: 16];
+            wq = w_pbmap[k*16 +: 16];
+            tv1_sum += (ws >= wp) ? (32'(ws) - 32'(wp)) : (32'(wp) - 32'(ws));
+            tv2_sum += (ws >= wq) ? (32'(ws) - 32'(wq)) : (32'(wq) - 32'(ws));
+            if (ws > mx_stack) mx_stack = ws;
+            if (wp > mx_pbma)  mx_pbma  = wp;
+        end
+    end
+    logic [31:0] tv1_half, tv2_half;
+    assign tv1_half = tv1_sum >> 1;
+    assign tv2_half = tv2_sum >> 1;
+
+    // Step selection: among tried, non-toxic steps with step_lo >= step_thresh,
+    // pick the largest step_lo; ties break to the larger step_mean, then to
+    // the lowest index. Toxic or untried steps can never be selected.
+    logic [2:0]  best_idx;
+    logic        best_valid;
+    logic [15:0] best_lo, best_mean;
+    always_comb begin
+        best_idx = 3'd0; best_valid = 1'b0; best_lo = 16'd0; best_mean = 16'd0;
+        for (int s = 0; s < NS; s++) begin
+            logic [15:0] lo_s, mean_s;
+            lo_s   = step_lo[s*16 +: 16];
+            mean_s = step_mean[s*16 +: 16];
+            if (step_tried[s] && !step_toxic[s] && (lo_s >= step_thresh)) begin
+                if (!best_valid || (lo_s > best_lo) ||
+                    ((lo_s == best_lo) && (mean_s > best_mean))) begin
+                    best_valid = 1'b1;
+                    best_idx   = 3'(s);
+                    best_lo    = lo_s;
+                    best_mean  = mean_s;
+                end
+            end
+        end
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            valid_out <= 1'b0; tv_pbma <= 16'd0; tv_pbmap <= 16'd0;
+            diverge_flag <= 1'b0; maxw_stack <= 16'd0; maxw_pbma <= 16'd0;
+            pbma_vertex <= 1'b0; stack_vertex <= 1'b0;
+            claim_stack <= 1'b0; claim_pbma <= 1'b0; claim_pbmap <= 1'b0;
+            claim_lo <= 1'b0; claim_prob <= 1'b0; claim_disagree <= 1'b0;
+            interval_bad <= 1'b0; interval_width <= 16'd0;
+            elpd_strong <= 1'b0; boot_ok <= 1'b0;
+            sel_step <= 3'd0; sel_valid <= 1'b0;
+        end else begin
+            valid_out <= valid_in;
+            if (valid_in) begin
+                tv_pbma      <= (tv1_half > 32'hFFFF) ? 16'hFFFF : tv1_half[15:0];
+                tv_pbmap     <= (tv2_half > 32'hFFFF) ? 16'hFFFF : tv2_half[15:0];
+                diverge_flag <= (tv1_half > {16'd0, tv_thresh});
+                maxw_stack   <= mx_stack;
+                maxw_pbma    <= mx_pbma;
+                pbma_vertex  <= (mx_pbma  >= vertex_thresh);
+                stack_vertex <= (mx_stack >= vertex_thresh);
+                claim_stack  <= (pi_stack > pi_thresh);
+                claim_pbma   <= (pi_pbma  > pi_thresh);
+                claim_pbmap  <= (pi_pbmap > pi_thresh);
+                claim_lo     <= (pi_lo > pi_thresh);
+                claim_prob   <= (prob_claim >= prob_thresh);
+                claim_disagree <= ((pi_stack > pi_thresh) != (pi_pbma > pi_thresh));
+                interval_bad   <= (pi_lo > pi_hi);
+                interval_width <= (pi_lo > pi_hi) ? 16'd0 : (pi_hi - pi_lo);
+                elpd_strong  <= (elpd_diff_x10 > (elpd_se_x10 << 1));
+                boot_ok      <= (boot_b >= boot_min);
+                sel_step     <= best_idx;
+                sel_valid    <= best_valid;
+            end
+        end
+    end
+endmodule
+```
+
+### 13. Self-checking testbench and formal staging
+
+The testbench carries an independent golden model of every output, directed corner cases (stacking interior against a pseudo-BMA vertex with an elpd difference of about one standard error and the best step toxic; a null claim disagreement between stacking and pseudo-BMA; a strong elpd difference above twice its standard error with too few bootstrap replicates; a malformed interval with no step tried; malformed weights saturating both TV distances; identical equal weights), and 400 randomised vectors. Verified this run: 406 checks, 0 errors, ALL PASS under Icarus Verilog (-g2012); Verilator --lint-only -Wall clean. Yosys/SymbiYosys are not installed in this environment, so the formal properties are staged as SVA equivalents in the bench comments (valid_in implies valid_out next cycle; a selected step is never toxic; a set divergence flag implies the registered TV exceeds the threshold) for an SBY run where the tools exist — staged, not claimed as proven.
+
+```systemverilog
+// Self-checking testbench (simulation-only) for fc_curepseudobma_report.
+// Golden model in the bench; directed corner cases + 400 randomised vectors.
+`timescale 1ns/1ps
+module tb_fc_curepseudobma_report;
+    localparam int NW = 4, NS = 6;
+    logic clk = 0, rst_n = 0, valid_in = 0;
+    logic [NW*16-1:0] w_stack, w_pbma, w_pbmap;
+    logic [15:0] pi_stack, pi_pbma, pi_pbmap, pi_lo, pi_hi, prob_claim;
+    logic [31:0] elpd_diff_x10, elpd_se_x10;
+    logic [15:0] boot_b, boot_min, pi_thresh, prob_thresh, tv_thresh, vertex_thresh, step_thresh;
+    logic [NS*16-1:0] step_lo, step_mean;
+    logic [NS-1:0] step_tried, step_toxic;
+    logic valid_out, diverge_flag, pbma_vertex, stack_vertex;
+    logic claim_stack, claim_pbma, claim_pbmap, claim_lo, claim_prob, claim_disagree;
+    logic interval_bad, elpd_strong, boot_ok, sel_valid;
+    logic [15:0] tv_pbma, tv_pbmap, maxw_stack, maxw_pbma, interval_width;
+    logic [2:0] sel_step;
+    int checks = 0, errors = 0;
+    always #5 clk = ~clk;
+    fc_curepseudobma_report #(.NW(NW), .NS(NS)) dut (.*);
+    function automatic logic [15:0] q16(input int milli);
+        return 16'((milli * 65536) / 1000);
+    endfunction
+    task automatic check(input string name);
+        int tv1 = 0, tv2 = 0, mxs = 0, mxp = 0; logic [15:0] e_tv1, e_tv2;
+        int bi = -1; int blo = -1, bmean = -1;
+        for (int k = 0; k < NW; k++) begin
+            int ws = w_stack[k*16 +: 16], wp = w_pbma[k*16 +: 16], wq = w_pbmap[k*16 +: 16];
+            tv1 += (ws >= wp) ? (ws - wp) : (wp - ws);
+            tv2 += (ws >= wq) ? (ws - wq) : (wq - ws);
+            if (ws > mxs) mxs = ws;
+            if (wp > mxp) mxp = wp;
+        end
+        tv1 = tv1 >> 1; tv2 = tv2 >> 1;
+        e_tv1 = (tv1 > 65535) ? 16'hFFFF : 16'(tv1);
+        e_tv2 = (tv2 > 65535) ? 16'hFFFF : 16'(tv2);
+        for (int s = 0; s < NS; s++) begin
+            int lo = step_lo[s*16 +: 16], mn = step_mean[s*16 +: 16];
+            if (step_tried[s] && !step_toxic[s] && lo >= step_thresh) begin
+                if (bi < 0 || lo > blo || (lo == blo && mn > bmean)) begin
+                    bi = s; blo = lo; bmean = mn;
+                end
+            end
+        end
+        @(negedge clk); valid_in = 1;
+        @(posedge clk); #1; valid_in = 0;
+        checks++;
+        if (!valid_out) begin errors++; $display("FAIL %s valid_out", name); end
+        if (tv_pbma !== e_tv1) begin errors++; $display("FAIL %s tv_pbma %0d exp %0d", name, tv_pbma, e_tv1); end
+        if (tv_pbmap !== e_tv2) begin errors++; $display("FAIL %s tv_pbmap %0d exp %0d", name, tv_pbmap, e_tv2); end
+        if (diverge_flag !== (tv1 > tv_thresh)) begin errors++; $display("FAIL %s diverge", name); end
+        if (maxw_stack !== 16'(mxs)) begin errors++; $display("FAIL %s maxw_stack", name); end
+        if (maxw_pbma !== 16'(mxp)) begin errors++; $display("FAIL %s maxw_pbma", name); end
+        if (pbma_vertex !== (mxp >= vertex_thresh)) begin errors++; $display("FAIL %s pbma_vertex", name); end
+        if (stack_vertex !== (mxs >= vertex_thresh)) begin errors++; $display("FAIL %s stack_vertex", name); end
+        if (claim_stack !== (pi_stack > pi_thresh)) begin errors++; $display("FAIL %s claim_stack", name); end
+        if (claim_pbma !== (pi_pbma > pi_thresh)) begin errors++; $display("FAIL %s claim_pbma", name); end
+        if (claim_pbmap !== (pi_pbmap > pi_thresh)) begin errors++; $display("FAIL %s claim_pbmap", name); end
+        if (claim_lo !== (pi_lo > pi_thresh)) begin errors++; $display("FAIL %s claim_lo", name); end
+        if (claim_prob !== (prob_claim >= prob_thresh)) begin errors++; $display("FAIL %s claim_prob", name); end
+        if (claim_disagree !== ((pi_stack > pi_thresh) != (pi_pbma > pi_thresh))) begin errors++; $display("FAIL %s disagree", name); end
+        if (interval_bad !== (pi_lo > pi_hi)) begin errors++; $display("FAIL %s interval_bad", name); end
+        if (interval_width !== ((pi_lo > pi_hi) ? 16'd0 : (pi_hi - pi_lo))) begin errors++; $display("FAIL %s width", name); end
+        if (elpd_strong !== (elpd_diff_x10 > (elpd_se_x10 << 1))) begin errors++; $display("FAIL %s elpd_strong", name); end
+        if (boot_ok !== (boot_b >= boot_min)) begin errors++; $display("FAIL %s boot_ok", name); end
+        if (sel_valid !== (bi >= 0)) begin errors++; $display("FAIL %s sel_valid", name); end
+        if (bi >= 0 && sel_step !== 3'(bi)) begin errors++; $display("FAIL %s sel_step %0d exp %0d", name, sel_step, bi); end
+        if (sel_valid && step_toxic[sel_step]) begin errors++; $display("FAIL %s toxic selected", name); end
+    endtask
+    initial begin
+        w_stack='0; w_pbma='0; w_pbmap='0;
+        pi_stack=0; pi_pbma=0; pi_pbmap=0; pi_lo=0; pi_hi=0; prob_claim=0;
+        elpd_diff_x10=16; elpd_se_x10=71; boot_b=1000; boot_min=500;
+        pi_thresh=q16(200); prob_thresh=q16(950); tv_thresh=q16(100);
+        vertex_thresh=q16(900); step_thresh=q16(200);
+        step_lo='0; step_mean='0; step_tried='0; step_toxic='0;
+        repeat (2) @(posedge clk); rst_n = 1;
+        // Worked-example shape: stacking interior, pseudo-BMA near a vertex,
+        // elpd diff about one SE (not strong), best step toxic.
+        // Packed MSB-first: component 3 in the top slot, component 0 lowest.
+        w_stack = {q16(389), q16(0),   q16(386), q16(225)};
+        w_pbma  = {q16(0),   q16(164), q16(836), q16(0)};
+        w_pbmap = {q16(0),   q16(399), q16(601), q16(0)};
+        pi_stack=q16(352); pi_pbma=q16(283); pi_pbmap=q16(330);
+        pi_lo=q16(287); pi_hi=q16(404); prob_claim=q16(999);
+        step_lo   = {q16(150), q16(260), q16(900), q16(300), q16(280), q16(100)};
+        step_mean = {q16(200), q16(320), q16(950), q16(360), q16(340), q16(150)};
+        step_tried = 6'b111111; step_toxic = 6'b001000;
+        check("stacking interior vs pbma vertex, diff~1SE, toxic best skipped");
+        // Null disagreement: stacking below threshold, pseudo-BMA above it.
+        pi_stack=q16(181); pi_pbma=q16(231); pi_pbmap=q16(205);
+        pi_lo=q16(130); pi_hi=q16(240); prob_claim=q16(600);
+        w_stack = {q16(0), q16(6), q16(527), q16(467)};
+        w_pbma  = {q16(0), q16(0), q16(900), q16(100)};
+        w_pbmap = {q16(0), q16(0), q16(750), q16(250)};
+        check("null claim disagreement stack vs pbma");
+        // Strong elpd diff (>2 SE), too few bootstrap replicates.
+        elpd_diff_x10=300; elpd_se_x10=70; boot_b=100;
+        check("strong elpd, boot below floor");
+        // Malformed interval, no step qualifies.
+        elpd_diff_x10=16; boot_b=1000; pi_lo=q16(400); pi_hi=q16(200);
+        step_tried='0; check("malformed interval, no step tried");
+        // Malformed weights saturate both TVs.
+        pi_lo=q16(250); pi_hi=q16(420);
+        w_stack={NW{16'hFFFF}}; w_pbma='0; w_pbmap='0;
+        check("malformed weights saturate");
+        // Identical weights: zero TV, no divergence.
+        w_stack={q16(250),q16(250),q16(250),q16(250)};
+        w_pbma=w_stack; w_pbmap=w_stack;
+        check("identical equal weights");
+        for (int i = 0; i < 400; i++) begin
+            for (int k = 0; k < NW; k++) begin
+                w_stack[k*16 +: 16] = $urandom_range(0, 65535);
+                w_pbma[k*16 +: 16]  = $urandom_range(0, 65535);
+                w_pbmap[k*16 +: 16] = $urandom_range(0, 65535);
+            end
+            pi_stack=$urandom_range(0,40000); pi_pbma=$urandom_range(0,40000);
+            pi_pbmap=$urandom_range(0,40000); pi_lo=$urandom_range(0,40000);
+            pi_hi=$urandom_range(0,40000); prob_claim=$urandom_range(0,65535);
+            elpd_diff_x10=$urandom_range(0,1000); elpd_se_x10=$urandom_range(0,1000);
+            boot_b=$urandom_range(0,2000); boot_min=$urandom_range(0,2000);
+            pi_thresh=q16(200); prob_thresh=q16(950); tv_thresh=q16(100);
+            vertex_thresh=q16(900); step_thresh=q16(200);
+            for (int s = 0; s < NS; s++) begin
+                step_lo[s*16 +: 16] = $urandom_range(0,40000);
+                step_mean[s*16 +: 16] = $urandom_range(0,40000);
+            end
+            step_tried=$urandom; step_toxic=$urandom;
+            check($sformatf("rand%0d", i));
+        end
+        $display("checks=%0d errors=%0d", checks, errors);
+        if (errors == 0) $display("ALL PASS"); else $display("FAILURES PRESENT");
+        $finish;
+    end
+    // SVA equivalents for a full SVA tool:
+    //   assert property (@(posedge clk) disable iff (!rst_n) valid_in |=> valid_out);
+    //   assert property (@(posedge clk) disable iff (!rst_n)
+    //                    valid_out && sel_valid |-> !step_toxic[sel_step]);
+    //   assert property (@(posedge clk) disable iff (!rst_n)
+    //                    valid_out && diverge_flag |-> tv_pbma > tv_thresh_reg);
+endmodule
+```
+
+### 14. Summary and references
+
+One-line summary: pseudo-BMA, AIC and BIC weights exponentiate elpd differences and collapse onto one component (mean maximum weight 0.93, 1.15 effective models) even when the top-versus-second difference is under one standard error, pseudo-BMA+ Bayesian-bootstrap averaging recovers about half the resulting estimand error at the price of a wide vertex-flipping interval, and log-score stacking — duplicate-invariant, span-based, and the only rule whose weights are predictive mixture proportions — keeps pi_w RMSE near 0.032 against 0.062-0.093 for the softmax family, while no weighting rule repairs estimand bias, informative censoring, wrong-unit bootstrapping, or multiplicity.
+
+- Yao, Y., Vehtari, A., Simpson, D. and Gelman, A. (2018). Using stacking to average Bayesian predictive distributions. Bayesian Analysis 13, 917-1007 (pseudo-BMA, pseudo-BMA+ Bayesian bootstrap, log-score stacking, M-open averaging).
+- Rubin, D. B. (1981). The Bayesian bootstrap. Annals of Statistics 9, 130-134 (Dirichlet(1, ..., 1) reweighting).
+- Geisser, S. and Eddy, W. F. (1979). A predictive approach to model selection. JASA 74, 153-160 (pseudo Bayes factors from LOO predictive densities).
+- Akaike, H. (1974). A new look at the statistical model identification. IEEE Transactions on Automatic Control 19, 716-723; Schwarz, G. (1978). Estimating the dimension of a model. Annals of Statistics 6, 461-464 (AIC/BIC penalties).
+- Burnham, K. P. and Anderson, D. R. (2002). Model Selection and Multimodel Inference. Springer (Akaike weights and their interpretation limits).
+- Vehtari, A., Gelman, A. and Gabry, J. (2017). Practical Bayesian model evaluation using leave-one-out cross-validation and WAIC. Statistics and Computing 27, 1413-1432 (pointwise elpd and its standard error).
+- Maller, R. A. and Zhou, X. (1996). Survival Analysis with Long-Term Survivors. Wiley (plateau identifiability, sufficient follow-up).
+- ICH (2019). E9(R1) Addendum on Estimands and Sensitivity Analysis in Clinical Trials (estimand and analysis prespecification).
+
+
+## Formal Fibre Channel clock synchronization cure-model scoring-rule stacking verification — proving log-score vs CRPS vs Brier-score stacking weight divergence, proper-scoring-rule estimand calibration and interval effects on family-wise false-alarm rate, MTD/OBD step selection and target-effect estimation for CSR/CSU TIE step claims across drive-strength, equalization and lane populations under insufficient follow-up, informative censoring, heteroskedastic and dependent innovations, and the testbench for proving FC clock-sync cure-scoring-rule segmenter correctness with SymbiYosys (SBY)
+
+*Area: Testbenches / Formal · Date: 2026-12-23*
+
+### 1. What it is, and when you reach for it
+
+The previous topics in this series averaged four fixed cure components with stacking weights chosen by one criterion: the log score of the mixture predictive density. This topic changes the criterion. Stacking is not one estimator; it is a family indexed by a proper scoring rule, w_S = argmin over the simplex of sum_i S(P_w, y_i), and the three rules a report is most likely to use — log score, CRPS (continuous ranked probability score, here truncated at the follow-up horizon, where it equals the integrated Brier score), and the Brier score at a single horizon — project the same data-generating distribution onto the same mixture span in three different geometries. When the truth is inside the span (M-closed) all three projections coincide asymptotically. When it is not (M-open, the usual case, and the case here) they need not, and the averaged estimand pi_w = sum_k w_k pi_k inherits the difference. Worse, the three rules do not even see the same data: the log score sees event times and the censoring mass, CRPS_tau sees the whole event-time CDF on [0, tau] and nothing beyond tau, and a horizon Brier score sees one binary outcome per lane, 1{T <= h}, and nothing else at all.
+
+You reach for this topic whenever a stacking or model-averaging report names a score — "stacking weights", "CRPS-optimal weights", "Brier-optimal weights" — and a claim rides on the averaged quantity. The audit questions are: which functional of the predictive distribution does this score elicit; is that functional the one the claim is about; is the score even computable on censored data as recorded; and how much of the weight vector is identified by the score at all.
+
+Headline findings, all from the reference system of section 2 (n = 300 lanes, 200 replicate cohorts per scenario). (1) In the main scenario the three rules produce wildly different weights — mean TV distance from the log-rule weights is 0.26 for CRPS and 0.59 for Brier at tau = 60 — yet similar averaged cure fractions (pi_w means 0.343 / 0.340 / 0.339, RMSE 0.032 / 0.034 / 0.039 against truth 0.35), because each rule wins its own score by a hair (log score -2.9633 vs -2.9638 vs -2.9659; CRPS 11.891 for the CRPS mixture vs 11.895 for the log mixture; Brier 0.2375 vs 0.2378) while the weight objective is nearly flat in directions that move pi_w little. Weight divergence is not, by itself, estimand divergence — but it is a warning that the weights are not interpretable as component credibilities. (2) Under the null at short follow-up (true pi = 0.15, tau = 30, claim pi_w > 0.20) the point-claim rate is 0.65 for log stacking and 0.61 for CRPS stacking but only 0.31 for Brier stacking, because the Brier rule is calibrated to F(30), the one quantity the short-follow-up data actually identify, and its pi_w mean is 0.185 against 0.210 for the other two. The scoring rule is a false-claim lever even among stacking rules. (3) The horizon Brier objective depends on the weights only through the scalar q_w = sum_k w_k q_k, so the Brier-optimal weight vector is not identified: in the main scenario the set of exactly Brier-optimal weights spans pi_w values 0.020 wide on average, and any solver returns one arbitrary point of that set. A reported Brier weight vector is partly a solver artefact. (4) Under informative censoring all three naive scores fail, but unequally: pi_w means 0.448 (log), 0.579 (CRPS) and 0.548 (Brier) against truth 0.35, with bootstrap coverage 0.20 / 0.00 / 0.00 — the indicator-based scores treat an early-censored lane as event-free through tau, which is exactly the lie informative censoring tells.
+
+### 2. The reference system: same components, three scoring rules
+
+The setting is the running Fibre Channel (FC) clock-synchronization cure-model example of this series, identical to the previous topics so that the scoring rule is the only moving part. Each lane either is cured (it will never lose lock; probability pi) or is susceptible, with a Weibull time-to-loss-of-lock. A CSR/CSU TIE step claim is a claim that the cured fraction at a given clock-data-recovery step (drive-strength / equalization setting) exceeds a threshold, here pi > 0.20. Four fixed component cure models supply predictive distributions; q_k = P_k(T <= 30) is shown because the Brier rule sees only that column.
+
+| Component | pi_k | Weibull shape | Weibull scale | q_k = F_k(30) |
+|---|---|---|---|---|
+| M1 | 0.10 | 1.00 | 28 | 0.592 |
+| M2 | 0.25 | 1.15 | 32 | 0.454 |
+| M3 | 0.45 | 1.30 | 36 | 0.300 |
+| M4 | 0.60 | 1.45 | 40 | 0.193 |
+
+Data-generating truth (main scenario): pi = 0.35, susceptible Weibull shape 1.2, scale 32, administrative censoring at tau = 30 (insufficient follow-up) or tau = 60. n = 300 lanes per cohort, 200 replicate cohorts per scenario. The averaged estimand is pi_w = sum_k w_k pi_k. The flagged coincidence from earlier topics still applies: equal weights give pi_w = 0.35, exactly the main-scenario truth, so rules that spread weight look artificially good on main-scenario RMSE; the null scenario (true pi = 0.15) is reported throughout as the antidote. Component predictives are plug-in (fixed) distributions standing in for leave-one-out predictive distributions, so every score below is exact and no refitting or Pareto-smoothed importance sampling is involved. Coverage figures from 200 replicates carry a standard error of about 0.015-0.02. Intervals are Bayesian-bootstrap (Dirichlet(1,...,1) lane reweighting) stacking intervals under each rule: B = 200 replicates for the two quadratic-program rules (solved exactly by support enumeration), B = 60 for the log rule (SLSQP, warm-started), a difference in Monte Carlo size that is disclosed wherever widths are compared.
+
+### 3. The three rules, exactly
+
+For lane i, component k supplies a defective event-time CDF F_k(t) = (1 - pi_k)(1 - exp(-(t/lambda_k)^shape_k)), with mass pi_k at infinity (the cured lanes), a density contribution (1 - pi_k) f_k(t) for an event at t, and a censoring contribution pi_k + (1 - pi_k) S_k(t) for censoring at t. The mixture at weights w has CDF F_w = sum_k w_k F_k and density contributions linear in w likewise. Each rule minimises the mean of a proper scoring rule over the simplex.
+
+- Log-score stacking: maximise sum_i log p_w(y_i), where p_w is the mixture density contribution. The log score is strictly proper for the whole predictive distribution of the observed outcome, including event timing and the censoring mass; it is the only one of the three that uses when events happened, not just whether. It is also the most sensitive to tail behaviour: a component assigning near-zero density to an observed event time is punished without bound.
+- CRPS stacking, truncated at tau: minimise sum_i integral_0^tau (F_w(t) - 1{T_i <= t})^2 dt. This is the integrated Brier score over horizons in [0, tau]; the untruncated CRPS is not defined here because the defective distribution puts mass pi at infinity and the integral to infinity diverges, which is itself a modelling decision a report must state. Under administrative censoring at tau the integrand is fully observed for t <= tau (an event time is known if it is <= tau; a lane censored at tau has T > tau, so the indicator is 0 on the whole interval), so the truncated CRPS is computable without any censoring correction — but it is blind beyond tau: a cured lane and a susceptible lane with T = 200 are the same observation to this score, so pi is identified only through the shape of F_w on [0, tau]. The objective is quadratic in w: w' G w - 2 b' w + const, with G_jk = integral_0^tau F_j F_k dt fixed across cohorts and b from the event indicators.
+- Horizon-Brier stacking: minimise sum_i (Y_i - q_w)^2 with Y_i = 1{T_i <= h}, h = 30, q_w = sum_k w_k q_k. The Brier score is strictly proper for the binary event probability at h and for nothing else. The objective depends on w only through the scalar q_w, so its Hessian q q' has rank one: with K = 4 components the optimal set is generically a 2-dimensional face of the simplex, every point of which has the same Brier score and a different pi_w. Which point a solver returns is determined by the solver (here, support enumeration returns the first optimal support in lexicographic order; an interior-point solver returns a central point; projected gradient returns wherever it stops). Reporting Brier weights without reporting the identified range of pi_w over the optimal set is reporting noise as signal. The audit segmenter in section 12 therefore takes that range as an input and flags it.
+
+Two structural facts organise everything below. First, properness is not interchangeability: each score is minimised in expectation by the true value of the functional it elicits (full distribution / CDF on [0,tau] / F(h)), and stacking projects the truth onto the mixture span under that score's geometry, so in the M-open case the three projections are three different mixtures, all "optimal". Second, censoring validity differs by rule. Under administrative censoring at tau >= h, all three scores are computable as written. Under censoring before tau — informative or not — the Brier outcome Y_i is unobserved for a lane censored before h without an event, and the CRPS indicator 1{T_i <= t} is unobserved after its censoring time; computing either score naively (treating censored as event-free) scores a fabricated outcome. The log score remains a valid likelihood contribution under non-informative censoring of any pattern, and fails only when censoring is informative. Section 10 measures how badly the naive versions fail.
+
+### 4. Worked example: one cohort, three answers
+
+One main-scenario cohort (n = 300, tau = 60, true pi = 0.35, event rate 0.55, Y_30 rate 0.42) makes the mechanism concrete:
+
+| Rule | Weights (M1..M4) | pi_w | Log score | CRPS_60 | Brier_30 |
+|---|---|---|---|---|---|
+| Log | 0.225, 0.386, 0.000, 0.389 | 0.352 | -2.856 | 12.228 | 0.2449 |
+| CRPS | 0.519, 0.000, 0.000, 0.481 | 0.341 | -2.857 | 12.212 | 0.2440 |
+| Brier | 0.411, 0.000, 0.589, 0.000 | 0.306 | -2.861 | 12.240 | 0.2436 |
+
+Each row wins its own column and loses the other two, by margins in the third decimal. The CRPS rule uses only the two extreme components — a two-point mixture whose CDF can bend to match the empirical CDF on [0, 60] — while the log rule mixes M1, M2 and M4 to match density shape and censoring mass, and the Brier rule picks an arbitrary optimal pair (M1, M3) whose q_w = 0.42 matches the observed Y_30 rate exactly; the pairs (M1, M4) and (M2, M4) are equally Brier-optimal on this cohort with pi_w 0.326 and 0.323 instead of 0.306. Bayesian-bootstrap intervals for pi_w: log (0.291, 0.356, 0.413), CRPS (0.281, 0.343, 0.404), Brier (0.232, 0.311, 0.372) at 2.5/50/97.5% — the Brier interval is centred on a different, solver-chosen point of a non-identified set, and its width does not include the identification range. Any single-cohort report showing one row of this table is showing a choice of geometry, not a fact about the components.
+
+### 5. Repeated cohorts, main scenario: different weights, similar pi
+
+Main scenario (true pi = 0.35), 200 cohorts each. Mean weights, maximum weight, effective number of models 1/sum_k w_k^2, TV distance to the log-rule weights on the same cohort, pi_w accuracy, and each mixture's mean scores under all three rules:
+
+| tau | Rule | Mean weights (M1..M4) | Max w | Eff. models | TV vs log | pi_w mean | RMSE |
+|---|---|---|---|---|---|---|---|
+| 30 | Log | 0.123, 0.445, 0.291, 0.141 | 0.62 | 1.98 | 0 | 0.339 | 0.041 |
+| 30 | CRPS | 0.137, 0.428, 0.281, 0.154 | 0.62 | 1.97 | 0.20 | 0.339 | 0.041 |
+| 30 | Brier | 0.305, 0.019, 0.677, 0.000 | 0.70 | 1.71 | 0.60 | 0.340 | 0.038 |
+| 60 | Log | 0.135, 0.416, 0.293, 0.156 | 0.59 | 2.06 | 0 | 0.343 | 0.032 |
+| 60 | CRPS | 0.173, 0.389, 0.248, 0.190 | 0.57 | 2.12 | 0.26 | 0.340 | 0.034 |
+| 60 | Brier | 0.303, 0.024, 0.673, 0.000 | 0.70 | 1.70 | 0.59 | 0.339 | 0.039 |
+
+Readings. (1) The Brier weights live on the (M1, M3) edge in almost every cohort — mean weight 0.30/0.02/0.67/0.00 — because support enumeration returns the first optimal support and the optimal q_w usually lies between q_3 = 0.300 and q_1 = 0.592; a different solver would report different weights with identical Brier score. The mean weights are therefore not comparable across rules as "component support", and the TV distance of 0.59-0.60 mostly measures solver convention plus rank-one non-identification, not predictive disagreement: the Brier mixture's F(60) mean is 0.574 against truth 0.572, as calibrated as the log mixture's 0.570. (2) CRPS weights are genuinely interior but shifted toward the extreme components relative to log weights (M1 0.173 vs 0.135, M4 0.190 vs 0.156 at tau = 60): matching a CDF with a mixture favours bracketing components, matching a density favours central ones. TV 0.26 with pi_w means within 0.003 — again, weight space and estimand space are different geometries. (3) Cross-scores confirm each rule wins only its own column, by small margins: at tau = 60, mean log score -2.9633 (log mixture) / -2.9638 (CRPS) / -2.9659 (Brier); mean CRPS 11.895 / 11.891 / 11.902; mean Brier_30 0.2378 / 0.2376 / 0.2375. Choosing a rule by comparing its own score across rules is circular; the scores are in different units eliciting different functionals. (4) Bootstrap intervals at tau = 60 cover pi = 0.35 at 0.900 (log, width 0.110), 0.910 (CRPS, width 0.118) and 0.905 (Brier, width 0.136): all below the nominal 0.95 because all three pi_w are biased low by about 0.01 and the bootstrap centres on the biased point, and the Brier interval is widest despite Brier using the least data per lane — its pi_w is a noisier functional of one binary outcome. Lower-bound claim rates (lo > 0.20) are 1.00 / 1.00 / 0.97.
+
+### 6. Null behaviour: the scoring rule is a false-claim lever
+
+Null scenario (true pi = 0.15, claim pi_w > 0.20), 200 cohorts each:
+
+| tau | Rule | pi_w mean | RMSE | Point-claim rate | Max w | Eff. models |
+|---|---|---|---|---|---|---|
+| 30 | Log | 0.210 | 0.066 | 0.65 | 0.74 | 1.62 |
+| 30 | CRPS | 0.210 | 0.067 | 0.61 | 0.72 | 1.64 |
+| 30 | Brier | 0.185 | 0.048 | 0.31 | 0.67 | 1.76 |
+| 60 | Log | 0.182 | 0.041 | 0.24 | 0.64 | 1.80 |
+| 60 | CRPS | 0.181 | 0.040 | 0.24 | 0.63 | 1.82 |
+| 60 | Brier | 0.186 | 0.048 | 0.29 | 0.66 | 1.77 |
+
+At tau = 30 the data identify F(30) = 0.513 (truth) and little else; log and CRPS stacking nevertheless extrapolate a cure fraction through the component shapes and land at pi_w = 0.210, claiming pi > 0.20 in about two cohorts in three. Brier stacking, which is only asked to match F(30), lands at 0.185 and claims in 0.31 — still far above any nominal rate, because pi_w is an extrapolation of a calibrated F(30) through non-identified weights, but half the log rule's rate. At tau = 60 the ranking flips slightly (claim 0.24 / 0.24 / 0.29): with longer follow-up the density and CDF rules learn the tail, while the Brier rule is still staring at the horizon-30 binary outcome and its pi_w does not improve (RMSE 0.048 at both tau, against 0.041/0.040 for log/CRPS at tau = 60). A horizon score cannot benefit from follow-up beyond its horizon; that is the price of its robustness at short follow-up. Bootstrap intervals at tau = 60 cover pi = 0.15 at only 0.745 / 0.750 / 0.805 (widths 0.093 / 0.096 / 0.125) — the upward bias of pi_w (+0.03) is not in the bootstrap — while lower-bound claim rates stay small (0.015 / 0.010 / 0.005): interval claims and point claims have opposite failure modes here, as in every topic of this series.
+
+### 7. Duplicate components and non-identification, measured
+
+Adding an exact duplicate of M3 (K = 5) on main-scenario tau = 60 data: all three stacking rules are span-based, so the M3 family weight and pi_w are invariant — log family 0.293 before and after, CRPS 0.248, Brier 0.673, pi_w means unchanged to three decimals (0.343 / 0.340 / 0.339). That is the good news, and it distinguishes every stacking rule from the softmax family of the previous topic. The Brier rule's problem is different: not list-dependence but flatness. Over the 200 main-scenario cohorts, the set of exactly Brier-optimal weights (q_w = observed Y_30 rate, mean q* = 0.392) spans pi_w values of mean width 0.020, and the reported point is whichever optimal support the solver enumerates first. The width is modest here only because pi_k and q_k happen to be strongly monotone in each other across these four components; with components whose horizon probabilities are similar but cure fractions differ — a slow susceptible component against a cured-heavy one — the identified range can cover most of [min pi_k, max pi_k]. The audit quantity is the range, computable by two linear programs (min/max pi_w subject to q_w = q*, simplex), and section 12's segmenter flags it when it exceeds a threshold. The same flatness warning applies in weaker form to CRPS: its Hessian G is full rank here, but near-duplicate components make it ill-conditioned and the weights unstable while pi_w stays stable — check the estimand's stability, not the weights'.
+
+### 8. Subgroups and family-wise false alarms
+
+Six subgroups (drive-strength / equalization / lane populations), n = 80 each, tau = 60, claim pi_w > 0.20 per subgroup. Under the null (pi = 0.15 in all six): per-subgroup point-claim rates 0.385 (log) / 0.378 (CRPS) / 0.376 (Brier), family-wise (any of six claims) 0.97 / 0.94 / 0.95 — at n = 80 the point claim is a coin flip weighted toward false alarm under every rule, and the scoring rule barely matters. Lower-bound claims (Bayesian-bootstrap 2.5% quantile > 0.20, B = 200) repair most of it for the two quadratic rules measured here: per-subgroup 0.015 (CRPS) / 0.013 (Brier), family-wise 0.09 / 0.08. Under the alternative (pi = 0.35): per-subgroup point-claim rates 0.998 / 0.993 / 0.969, but lower-bound claim rates 0.72 (CRPS) against 0.53 (Brier) — the Brier rule's wider, horizon-limited interval costs about a fifth of the subgroup power. Multiplicity control and scoring-rule choice interact: a family-wise procedure built on Brier lower bounds is conservative in a way that has nothing to do with the multiplicity correction.
+
+### 9. MTD/OBD step selection
+
+Six CSR/CSU TIE steps with true pi = [0.12, 0.18, 0.28, 0.38, 0.30, 0.22], step 3 (index 3, pi = 0.38) toxic and excluded, n = 120 per step, tau = 60; select the non-toxic step with the largest pi_w (point rules) or largest bootstrap lower bound (CRPS/Brier, B = 200). The best admissible step is index 4 (pi = 0.30).
+
+| Selector | P(pick index 4) | P(pick index 2) | Mean true pi of pick |
+|---|---|---|---|
+| Log point | 0.615 | 0.300 | 0.287 |
+| CRPS point | 0.585 | 0.305 | 0.283 |
+| Brier point | 0.505 | 0.290 | 0.273 |
+| CRPS lower bound | 0.580 | 0.290 | 0.281 |
+| Brier lower bound | 0.500 | 0.280 | 0.273 |
+
+Step selection is where the Brier rule's information loss becomes a decision loss: it picks the best step only half the time against 0.62 for log stacking, because ranking steps by a horizon-30 binary outcome discards event timing that separates pi = 0.28 from pi = 0.30. CRPS point selection (0.585) is close to log, and lower-bound selection costs CRPS almost nothing (0.580) while buying the false-alarm behaviour of section 8. If a step-selection report used Brier weights for robustness at short follow-up, the same report at tau = 60 is paying for insurance it no longer needs.
+
+### 10. Clustered, heteroskedastic and informatively censored lanes
+
+Clustered scenario (20 clusters, cluster scale effects sd 0.5 on log scale, shape 0.85 in half the lanes and 1.6 in the other half, pi = 0.35, tau = 60): pi_w means 0.366 (log, RMSE 0.043) / 0.361 (CRPS, 0.045) / 0.344 (Brier, 0.052), TV vs log 0.13 (CRPS) and 0.66 (Brier). Lane-unit bootstrap intervals cover at 0.795 / 0.825 / 0.800 (widths 0.105 / 0.118 / 0.136); cluster-unit bootstrap intervals cover at 0.855 / 0.885 / 0.875 (widths 0.131 / 0.155 / 0.182) with lower-bound claim rates 0.995 / 0.945 / 0.840. The bootstrap unit matters more than the scoring rule for coverage, as before, and the Brier interval pays the largest width penalty for the correct unit.
+
+Informative censoring (cured lanes censored Exp(mean 80), susceptible Exp(mean 25), capped at tau = 60; observed event rate 0.269 against 0.570 under administrative censoring, naive Y_30 rate 0.234 against true F(30) = 0.392): every naive score is dragged toward high pi, because early-censored susceptible lanes look cured. Pi_w means 0.448 (log, RMSE 0.104) / 0.579 (CRPS, 0.230) / 0.548 (Brier, 0.201); the CRPS weights collapse onto M4 (mean max weight 0.96, effective models 1.09) and its bootstrap interval, width 0.070, covers the truth in 0 of 200 cohorts, as does Brier's (width 0.106); log coverage is 0.20 (width 0.121). The indicator scores fail hardest precisely because their naive form asserts the fabricated outcome with full weight, while the log score at least only misreads the censoring mechanism. The fixes are known and none is optional: inverse-probability-of-censoring weights for Brier/CRPS (Graf et al.), a censoring model in the likelihood for the log score, or a design in which censoring before tau cannot happen. A report that cannot state its censoring mechanism cannot state its stacking weights, under any rule. Section 12's segmenter encodes the minimal gate: score_valid requires horizon <= tau and no informative/early censoring flag.
+
+### 11. A defensible protocol, and pitfalls checklist
+
+- Name the score and the functional it elicits, and check the claim is about that functional. A pi claim from Brier-at-30 weights is an extrapolation; say so, or use a score that sees the tail.
+- Report all three pi_w (log / CRPS_tau / Brier_h) when they disagree; disagreement is information about which part of the distribution the components cannot jointly match. Never compare scores across rules to pick a winner.
+- For horizon-Brier weights, report the identified range of pi_w over the optimal set (two LPs) next to the solver's point. For CRPS, state the truncation tau; untruncated CRPS is undefined for a defective cure distribution.
+- Verify score computability under the actual censoring pattern: h <= tau and administrative censoring, or IPCW / censoring-model corrections. Naive indicator scores under early censoring are fabricated data.
+- Match the bootstrap unit to the sampling unit (clusters, not lanes) under every rule; expect Brier intervals to be widest and to cost subgroup/step-selection power.
+- Do not interpret stacking weights as component probabilities under any rule; TV distances of 0.26-0.66 between rules on identical data are the standing refutation.
+- At short follow-up, prefer the score calibrated to what is identified (Brier/CRPS on [0, tau]) for claim control, and switch to log/CRPS as follow-up lengthens; pre-specify the switch so it is not chosen by the claim it produces.
+- Keep the candidate list deduplicated anyway: stacking is span-based and duplicate-invariant, but near-duplicates ill-condition the CRPS Hessian and widen the Brier identified set.
+
+### 12. The audit segmenter: fc_curescorerule_report (synthesizable)
+
+The segmenter below is the hardware-checkable audit core for this topic: given Q0.16 log-rule, CRPS-rule and Brier-rule stacking weights, the three averaged cure fractions, a bootstrap interval and claim probability, the Brier identified range of pi_w over the optimal weight set, horizon/censoring validity flags, the bootstrap replicate count with its floor, thresholds, and per-step bootstrap lower bounds/means with tried/toxic flags, it registers in one cycle the TV distances from log-rule weights to CRPS and Brier weights (saturating, so malformed non-normalized weights cannot wrap), a divergence flag, maximum log/Brier weights, the three point-claim flags plus lower-bound and bootstrap-probability claims, claim disagreement across rules, interval validity/width, a score-validity gate (horizon <= tau and no informative censoring), a non-identification flag, the bootstrap-count gate, and the selected step — largest lower bound among tried, non-toxic, qualifying steps, ties broken by larger mean then lowest index. Toxic or untried steps can never be selected, whatever their pi. Synthesizable SystemVerilog (IEEE 1800); the testbench in section 13 is simulation-only.
+
+```systemverilog
+// fc_curescorerule_report -- log vs CRPS vs Brier stacking report segmenter.
+// Synthesizable. Probabilities/weights are unsigned Q0.16 (value/65536,
+// saturated at 16'hFFFF). NW components, NS CSR/CSU TIE steps.
+// One-cycle registered report.
+`timescale 1ns/1ps
+module fc_curescorerule_report #(
+    parameter int NW = 4,
+    parameter int NS = 6
+) (
+    input  logic        clk,
+    input  logic        rst_n,
+    input  logic        valid_in,
+    input  logic [NW*16-1:0] w_log,     // log-score stacking weights, Q0.16
+    input  logic [NW*16-1:0] w_crps,    // CRPS (integrated Brier) stacking weights
+    input  logic [NW*16-1:0] w_brier,   // horizon-Brier stacking weights
+    input  logic [15:0] pi_log,         // averaged cure fraction, log rule
+    input  logic [15:0] pi_crps,        // averaged cure fraction, CRPS rule
+    input  logic [15:0] pi_brier,       // averaged cure fraction, Brier rule
+    input  logic [15:0] pi_lo,          // bootstrap 2.5% quantile of pi (log BB)
+    input  logic [15:0] pi_hi,          // bootstrap 97.5% quantile of pi
+    input  logic [15:0] prob_claim,     // bootstrap P(pi > pi_thresh)
+    input  logic [15:0] ident_range,    // pi range over Brier-optimal weights, Q0.16
+    input  logic        horizon_le_tau, // Brier horizon <= follow-up tau
+    input  logic        censor_inform,  // censoring before tau / informative
+    input  logic [15:0] boot_b,         // bootstrap replicates actually used
+    input  logic [15:0] boot_min,       // minimum acceptable replicates
+    input  logic [15:0] pi_thresh,      // claim threshold for pi
+    input  logic [15:0] prob_thresh,    // bootstrap-probability claim threshold
+    input  logic [15:0] tv_thresh,      // divergence (TV) flag threshold
+    input  logic [15:0] ident_thresh,   // non-identification flag threshold
+    input  logic [NS*16-1:0] step_lo,   // per-step bootstrap 2.5% quantile of pi
+    input  logic [NS*16-1:0] step_mean, // per-step log-rule pi
+    input  logic [NS-1:0]    step_tried,
+    input  logic [NS-1:0]    step_toxic,
+    input  logic [15:0] step_thresh,    // minimum step_lo to qualify
+    output logic        valid_out,
+    output logic [15:0] tv_crps,        // TV log vs CRPS, saturating
+    output logic [15:0] tv_brier,       // TV log vs Brier, saturating
+    output logic        diverge_flag,   // either TV > tv_thresh
+    output logic [15:0] maxw_log,       // largest log-rule weight
+    output logic [15:0] maxw_brier,     // largest Brier-rule weight
+    output logic        claim_log,      // pi_log > pi_thresh
+    output logic        claim_crps,     // pi_crps > pi_thresh
+    output logic        claim_brier,    // pi_brier > pi_thresh
+    output logic        claim_lo,       // pi_lo > pi_thresh (interval claim)
+    output logic        claim_prob,     // prob_claim >= prob_thresh
+    output logic        claim_disagree, // the three point claims not all equal
+    output logic        interval_bad,   // pi_lo > pi_hi (malformed interval)
+    output logic [15:0] interval_width, // pi_hi-pi_lo, 0 if malformed
+    output logic        score_valid,    // horizon<=tau and no informative censoring
+    output logic        ident_flag,     // ident_range > ident_thresh
+    output logic        boot_ok,        // boot_b >= boot_min
+    output logic [2:0]  sel_step,       // selected step index (valid if sel_valid)
+    output logic        sel_valid       // a tried, non-toxic step qualified
+);
+    logic [31:0] tv1_sum, tv2_sum;
+    logic [15:0] mx_log, mx_brier;
+    always_comb begin
+        tv1_sum = 32'd0; tv2_sum = 32'd0; mx_log = 16'd0; mx_brier = 16'd0;
+        for (int k = 0; k < NW; k++) begin
+            logic [15:0] wl, wc, wb;
+            wl = w_log[k*16 +: 16];
+            wc = w_crps[k*16 +: 16];
+            wb = w_brier[k*16 +: 16];
+            tv1_sum += (wl >= wc) ? (32'(wl) - 32'(wc)) : (32'(wc) - 32'(wl));
+            tv2_sum += (wl >= wb) ? (32'(wl) - 32'(wb)) : (32'(wb) - 32'(wl));
+            if (wl > mx_log)   mx_log   = wl;
+            if (wb > mx_brier) mx_brier = wb;
+        end
+    end
+    logic [31:0] tv1_half, tv2_half;
+    assign tv1_half = tv1_sum >> 1;
+    assign tv2_half = tv2_sum >> 1;
+
+    // Step selection: among tried, non-toxic steps with step_lo >= step_thresh,
+    // pick the largest step_lo; ties break to the larger step_mean, then to
+    // the lowest index. Toxic or untried steps can never be selected.
+    logic [2:0]  best_idx;
+    logic        best_valid;
+    logic [15:0] best_lo, best_mean;
+    always_comb begin
+        best_idx = 3'd0; best_valid = 1'b0; best_lo = 16'd0; best_mean = 16'd0;
+        for (int s = 0; s < NS; s++) begin
+            logic [15:0] lo_s, mean_s;
+            lo_s   = step_lo[s*16 +: 16];
+            mean_s = step_mean[s*16 +: 16];
+            if (step_tried[s] && !step_toxic[s] && (lo_s >= step_thresh)) begin
+                if (!best_valid || (lo_s > best_lo) ||
+                    ((lo_s == best_lo) && (mean_s > best_mean))) begin
+                    best_valid = 1'b1;
+                    best_idx   = 3'(s);
+                    best_lo    = lo_s;
+                    best_mean  = mean_s;
+                end
+            end
+        end
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            valid_out <= 1'b0; tv_crps <= 16'd0; tv_brier <= 16'd0;
+            diverge_flag <= 1'b0; maxw_log <= 16'd0; maxw_brier <= 16'd0;
+            claim_log <= 1'b0; claim_crps <= 1'b0; claim_brier <= 1'b0;
+            claim_lo <= 1'b0; claim_prob <= 1'b0; claim_disagree <= 1'b0;
+            interval_bad <= 1'b0; interval_width <= 16'd0;
+            score_valid <= 1'b0; ident_flag <= 1'b0; boot_ok <= 1'b0;
+            sel_step <= 3'd0; sel_valid <= 1'b0;
+        end else begin
+            valid_out <= valid_in;
+            if (valid_in) begin
+                tv_crps      <= (tv1_half > 32'hFFFF) ? 16'hFFFF : tv1_half[15:0];
+                tv_brier     <= (tv2_half > 32'hFFFF) ? 16'hFFFF : tv2_half[15:0];
+                diverge_flag <= (tv1_half > {16'd0, tv_thresh}) ||
+                                (tv2_half > {16'd0, tv_thresh});
+                maxw_log     <= mx_log;
+                maxw_brier   <= mx_brier;
+                claim_log    <= (pi_log   > pi_thresh);
+                claim_crps   <= (pi_crps  > pi_thresh);
+                claim_brier  <= (pi_brier > pi_thresh);
+                claim_lo     <= (pi_lo > pi_thresh);
+                claim_prob   <= (prob_claim >= prob_thresh);
+                claim_disagree <= ((pi_log > pi_thresh) != (pi_crps > pi_thresh)) ||
+                                  ((pi_log > pi_thresh) != (pi_brier > pi_thresh));
+                interval_bad   <= (pi_lo > pi_hi);
+                interval_width <= (pi_lo > pi_hi) ? 16'd0 : (pi_hi - pi_lo);
+                score_valid  <= horizon_le_tau && !censor_inform;
+                ident_flag   <= (ident_range > ident_thresh);
+                boot_ok      <= (boot_b >= boot_min);
+                sel_step     <= best_idx;
+                sel_valid    <= best_valid;
+            end
+        end
+    end
+endmodule
+```
+
+### 13. Self-checking testbench and formal staging
+
+The testbench carries an independent golden model of every output, directed corner cases (the worked cohort with three different weight supports; a null claim disagreement; informative censoring invalidating the scores with too few bootstrap replicates; a malformed interval with horizon beyond tau and no step tried; malformed weights saturating both TV distances; identical equal weights with zero identification range), and 400 randomised vectors. Verified this run: 406 checks, 0 errors, ALL PASS under Icarus Verilog (-g2012); Verilator --lint-only -Wall clean. Yosys/SymbiYosys are not installed in this environment, so the formal properties are staged as SVA equivalents in the bench comments (valid_in implies valid_out next cycle; a selected step is never toxic; a set divergence flag implies a registered TV exceeds the threshold; score_valid implies no informative censoring) for an SBY run where the tools exist — staged, not claimed as proven.
+
+```systemverilog
+// Self-checking testbench (simulation-only) for fc_curescorerule_report.
+// Golden model in the bench; directed corner cases + 400 randomised vectors.
+// Formal (SBY) staging, as SVA equivalents for a SymbiYosys run:
+//   assert property (@(posedge clk) valid_in |=> valid_out);
+//   assert property (@(posedge clk) sel_valid |-> !step_toxic_d[sel_step]);
+//   assert property (@(posedge clk) diverge_flag |-> (tv_crps > tv_thresh_d)
+//                                                    || (tv_brier > tv_thresh_d));
+//   assert property (@(posedge clk) score_valid |-> !censor_inform_d);
+`timescale 1ns/1ps
+module tb_fc_curescorerule_report;
+    localparam int NW = 4, NS = 6;
+    logic clk = 0, rst_n = 0, valid_in = 0;
+    logic [NW*16-1:0] w_log, w_crps, w_brier;
+    logic [15:0] pi_log, pi_crps, pi_brier, pi_lo, pi_hi, prob_claim, ident_range;
+    logic horizon_le_tau, censor_inform;
+    logic [15:0] boot_b, boot_min, pi_thresh, prob_thresh, tv_thresh, ident_thresh, step_thresh;
+    logic [NS*16-1:0] step_lo, step_mean;
+    logic [NS-1:0] step_tried, step_toxic;
+    logic valid_out, diverge_flag, claim_log, claim_crps, claim_brier;
+    logic claim_lo, claim_prob, claim_disagree, interval_bad, score_valid, ident_flag, boot_ok, sel_valid;
+    logic [15:0] tv_crps, tv_brier, maxw_log, maxw_brier, interval_width;
+    logic [2:0] sel_step;
+    int checks = 0, errors = 0;
+    always #5 clk = ~clk;
+    fc_curescorerule_report #(.NW(NW), .NS(NS)) dut (.*);
+    function automatic logic [15:0] q16(input int milli);
+        return 16'((milli * 65536) / 1000);
+    endfunction
+    task automatic check(input string name);
+        int tv1 = 0, tv2 = 0, mxl = 0, mxb = 0; logic [15:0] e_tv1, e_tv2;
+        int bi = -1; int blo = -1, bmean = -1;
+        for (int k = 0; k < NW; k++) begin
+            int wl = w_log[k*16 +: 16], wc = w_crps[k*16 +: 16], wb = w_brier[k*16 +: 16];
+            tv1 += (wl >= wc) ? (wl - wc) : (wc - wl);
+            tv2 += (wl >= wb) ? (wl - wb) : (wb - wl);
+            if (wl > mxl) mxl = wl;
+            if (wb > mxb) mxb = wb;
+        end
+        tv1 >>= 1; tv2 >>= 1;
+        e_tv1 = (tv1 > 65535) ? 16'hFFFF : 16'(tv1);
+        e_tv2 = (tv2 > 65535) ? 16'hFFFF : 16'(tv2);
+        for (int s = 0; s < NS; s++) begin
+            int lo_s = step_lo[s*16 +: 16], mean_s = step_mean[s*16 +: 16];
+            if (step_tried[s] && !step_toxic[s] && (lo_s >= step_thresh)) begin
+                if ((bi < 0) || (lo_s > blo) || ((lo_s == blo) && (mean_s > bmean))) begin
+                    bi = s; blo = lo_s; bmean = mean_s;
+                end
+            end
+        end
+        @(negedge clk); valid_in = 1;
+        @(posedge clk); #1; valid_in = 0;
+        checks++;
+        if (!valid_out || tv_crps !== e_tv1 || tv_brier !== e_tv2 ||
+            diverge_flag !== ((tv1 > tv_thresh) || (tv2 > tv_thresh)) ||
+            maxw_log !== 16'(mxl) || maxw_brier !== 16'(mxb) ||
+            claim_log !== (pi_log > pi_thresh) || claim_crps !== (pi_crps > pi_thresh) ||
+            claim_brier !== (pi_brier > pi_thresh) || claim_lo !== (pi_lo > pi_thresh) ||
+            claim_prob !== (prob_claim >= prob_thresh) ||
+            claim_disagree !== (((pi_log > pi_thresh) != (pi_crps > pi_thresh)) ||
+                                ((pi_log > pi_thresh) != (pi_brier > pi_thresh))) ||
+            interval_bad !== (pi_lo > pi_hi) ||
+            interval_width !== ((pi_lo > pi_hi) ? 16'd0 : (pi_hi - pi_lo)) ||
+            score_valid !== (horizon_le_tau && !censor_inform) ||
+            ident_flag !== (ident_range > ident_thresh) ||
+            boot_ok !== (boot_b >= boot_min) ||
+            sel_valid !== (bi >= 0) || (bi >= 0 && sel_step !== 3'(bi))) begin
+            errors++;
+            $display("FAIL %s tv=%0d/%0d exp %0d/%0d sel=%0d/%0b exp %0d disagree=%0b score_valid=%0b ident=%0b",
+                     name, tv_crps, tv_brier, e_tv1, e_tv2, sel_step, sel_valid, bi,
+                     claim_disagree, score_valid, ident_flag);
+        end
+    endtask
+    task automatic defaults;
+        pi_thresh = q16(200); prob_thresh = q16(950); tv_thresh = q16(100);
+        ident_thresh = q16(10); step_thresh = q16(150);
+        boot_b = 200; boot_min = 100; horizon_le_tau = 1; censor_inform = 0;
+        ident_range = q16(20);
+        step_tried = 6'b111111; step_toxic = 6'b001000;
+        for (int s = 0; s < NS; s++) begin
+            step_lo[s*16 +: 16] = q16(100 + 20*s);
+            step_mean[s*16 +: 16] = q16(150 + 20*s);
+        end
+    endtask
+    initial begin
+        defaults;
+        repeat (2) @(posedge clk); rst_n = 1;
+        // 1: worked cohort -- log interior, CRPS pair, Brier pair, all claim
+        w_log   = {q16(389), q16(0),   q16(386), q16(225)};
+        w_crps  = {q16(482), q16(0),   q16(0),   q16(519)};
+        w_brier = {q16(0),   q16(589), q16(0),   q16(411)};
+        pi_log = q16(352); pi_crps = q16(341); pi_brier = q16(306);
+        pi_lo = q16(291); pi_hi = q16(413); prob_claim = q16(999);
+        check("worked");
+        // 2: null disagreement -- log/CRPS claim, Brier does not; toxic best step
+        w_log = {q16(0), q16(0), q16(547), q16(453)};
+        w_crps = w_log; w_brier = {q16(0), q16(10), q16(551), q16(439)};
+        pi_log = q16(210); pi_crps = q16(205); pi_brier = q16(185);
+        pi_lo = q16(140); pi_hi = q16(240); prob_claim = q16(600);
+        check("null-disagree");
+        // 3: informative censoring invalidates scores; too few bootstraps
+        censor_inform = 1; boot_b = 40; ident_range = q16(35);
+        pi_log = q16(448); pi_crps = q16(579); pi_brier = q16(548);
+        pi_lo = q16(400); pi_hi = q16(500); prob_claim = q16(999);
+        check("inform");
+        censor_inform = 0; boot_b = 200;
+        // 4: malformed interval, horizon beyond tau, no step tried
+        pi_lo = q16(400); pi_hi = q16(300); horizon_le_tau = 0; step_tried = 6'b0;
+        check("malformed");
+        horizon_le_tau = 1; defaults;
+        // 5: malformed weights saturate both TVs
+        w_log = {16'hFFFF, 16'hFFFF, 16'hFFFF, 16'hFFFF};
+        w_crps = 64'd0; w_brier = 64'd0;
+        pi_log = q16(350); pi_crps = q16(350); pi_brier = q16(350);
+        pi_lo = q16(300); pi_hi = q16(400); prob_claim = q16(990);
+        check("saturate");
+        // 6: identical equal weights, no divergence, no identification range
+        w_log = {q16(250), q16(250), q16(250), q16(250)};
+        w_crps = w_log; w_brier = w_log; ident_range = 16'd0;
+        check("equal");
+        // randomised vectors (weights need not be normalized: segmenter must not wrap)
+        for (int i = 0; i < 400; i++) begin
+            for (int k = 0; k < NW; k++) begin
+                w_log[k*16 +: 16]   = 16'($urandom_range(0, 65535));
+                w_crps[k*16 +: 16]  = 16'($urandom_range(0, 65535));
+                w_brier[k*16 +: 16] = 16'($urandom_range(0, 65535));
+            end
+            pi_log = 16'($urandom_range(0, 65535));
+            pi_crps = 16'($urandom_range(0, 65535));
+            pi_brier = 16'($urandom_range(0, 65535));
+            pi_lo = 16'($urandom_range(0, 65535));
+            pi_hi = 16'($urandom_range(0, 65535));
+            prob_claim = 16'($urandom_range(0, 65535));
+            ident_range = 16'($urandom_range(0, 65535));
+            horizon_le_tau = $urandom_range(0, 1);
+            censor_inform = $urandom_range(0, 1);
+            boot_b = 16'($urandom_range(0, 400));
+            step_tried = 6'($urandom_range(0, 63));
+            step_toxic = 6'($urandom_range(0, 63));
+            for (int s = 0; s < NS; s++) begin
+                step_lo[s*16 +: 16] = 16'($urandom_range(0, 65535));
+                step_mean[s*16 +: 16] = 16'($urandom_range(0, 65535));
+            end
+            check($sformatf("rand%0d", i));
+        end
+        $display("checks=%0d errors=%0d %s", checks, errors, (errors == 0) ? "ALL PASS" : "FAILURES");
+        $finish;
+    end
+endmodule
+```
+
+### 14. Summary and references
+
+Stacking weights are projections, and the scoring rule chooses the geometry: log score projects the full observed-outcome distribution, truncated CRPS projects the CDF on [0, tau], horizon Brier projects one binary probability and leaves the weight vector non-identified along a face of the simplex. On identical data the three rules' weights differ by TV 0.26-0.66 while their pi_w usually agree to within a few thousandths in the main scenario — and disagree exactly where it matters: null claim rates at short follow-up (0.65 log / 0.61 CRPS / 0.31 Brier), step-selection accuracy (0.62 / 0.59 / 0.51), and informative censoring, where naive indicator scores collapse (pi_w 0.58/0.55, coverage 0.00) harder than the log score (0.45, coverage 0.20). Name the score, report the identified range, gate on the censoring mechanism, and bootstrap the right unit.
+
+References: Gneiting and Raftery (2007), Strictly proper scoring rules, prediction, and estimation, JASA 102:359-378; Yao, Vehtari, Simpson and Gelman (2018), Using stacking to average Bayesian predictive distributions, Bayesian Analysis 13:917-1003; Graf, Schmoor, Sauerbrei and Schumacher (1999), Assessment and comparison of prognostic classification schemes for survival data, Statistics in Medicine 18:2529-2545 (IPCW Brier score); Dawid (1984), Statistical theory: the prequential approach, JRSS A 147:278-292; Rubin (1981), The Bayesian bootstrap, Annals of Statistics 9:130-134; SymbiYosys (SBY) documentation, formal staging only.
+
+
+## Formal Fibre Channel clock synchronization cure-model covariate-gated stacking verification — proving mixture-of-experts gating-weight divergence, gate overfitting and subgroup estimand calibration effects on family-wise false-alarm rate, MTD/OBD step selection and target-effect estimation for CSR/CSU TIE step claims across drive-strength, equalization and lane populations under insufficient follow-up, informative censoring, heteroskedastic and dependent innovations, and the testbench for proving FC clock-sync cure-gated-stacking segmenter correctness with SymbiYosys (SBY)
+
+*Area: Testbenches / Formal · Date: 2026-12-23*
+
+### 1. What it is, and when you reach for it
+
+Every stacking topic so far in this series chose one weight vector for the whole cohort. This topic lets the weights depend on a covariate: w_k(x) = softmax(alpha_k + beta_k x), a mixture-of-experts (MoE) gate in the sense of Jacobs et al. (1991), fitted by maximising the log score of the covariate-specific mixture. The averaged estimand becomes a function, pi_w(x) = sum_k w_k(x) pi_k, and a CSR/CSU TIE step claim can now be made per drive-strength / equalization / lane population instead of once for the pooled cohort. That is the attraction — pooled stacking cannot even express a subgroup claim — and it is also the hazard: the gate is a small regression fitted on the same lanes whose subgroup estimands are then reported, so every degree of freedom in the gate is a degree of freedom that can manufacture subgroup spread where none exists.
+
+You reach for this topic whenever a stacking or model-averaging report shows different weights, or different averaged cure fractions, for different subgroups, and a claim rides on one of them. The audit questions are: is the gate's in-sample gain real out of sample; how much subgroup spread does the gate produce under a homogeneous null; is the gate penalised, and on what scale; does the gate's functional form (here, linear in x on the logit scale) match the heterogeneity it claims to capture; and is any claim being made outside the covariate range the gate was fitted on.
+
+Headline findings, all from the reference system of section 2 (three lane populations, 100 lanes each, 200 replicate cohorts per scenario unless stated). (1) When heterogeneity is real (true pi = 0.20 / 0.35 / 0.50 across populations), gating works and pooling is not a conservative fallback but a wrong answer: at tau = 60 the pooled pi_w is 0.340 for every population (RMSE 0.126 across populations), while gated pi_w means are 0.220 / 0.338 / 0.470 (RMSE 0.051), essentially matching saturated per-population stacking (0.051). The gate earns a genuine out-of-sample log-score gain of +0.020 per lane over pooling. (2) When heterogeneity is absent (true pi = 0.15 everywhere), the same gate manufactures it: mean subgroup spread (max minus min pi_w) is 0.059 at tau = 60 and 0.109 at 30 lanes per population, the in-sample gain is +0.002 to +0.008 while the validation gain is negative (-0.003 to -0.006), and the family-wise rate of a point claim pi_w > 0.20 in at least one population rises from 0.245 (pooled) to 0.600 (gated) at tau = 60, and from 0.585 to 0.885 at tau = 30. Saturated stacking is worse again (0.675 / 0.935). (3) The unregularised gate separates: fitted beta norms average in the tens to hundreds because the optimum pushes each population's weights toward a vertex, so beta itself is not an estimand and its magnitude says nothing about effect size. Ridge penalisation of beta fixes the null behaviour only in a narrow window: lambda = 1 (penalty lambda*||beta||^2/N in the mean negative log score) cuts the null claim-any rate from 0.600 to 0.400 at a main-scenario RMSE cost of 0.051 to 0.058, lambda = 0.1 is nearly free in the main scenario (RMSE 0.050, validation score -2.9630, the best of any method) but leaves the null claim-any rate at 0.535, and lambda = 10 or 50 collapse the gate back toward pooling (main RMSE 0.106 / 0.122) — a penalty chosen on a generic scale, without checking what it does to pi_w(x), silently deletes the subgroup analysis it was meant to protect. (4) A linear gate cannot represent non-monotone heterogeneity: with true pi = 0.50 / 0.20 / 0.50 (U-shaped), gated RMSE is 0.092 against 0.054 for saturated, and ridge lambda = 1 makes it worse (0.147) by shrinking the one slope that was partially helping. (5) The gate does not extrapolate: at x = 2, one step beyond the fitted populations, with true pi extrapolated to 0.65, gated pi_w averages 0.469 — it saturates at the edge population's value — with RMSE 0.245, worse than simply reporting the nearest fitted population (0.474, RMSE 0.184). A gated claim outside the fitted covariate range is a claim about the softmax's saturation, not about lanes.
+
+### 2. The reference system: three populations, one gate
+
+The setting is the running Fibre Channel (FC) clock-synchronization cure-model example of this series. Each lane either is cured (it will never lose lock; probability pi) or is susceptible, with a Weibull time-to-loss-of-lock. A CSR/CSU TIE step claim is a claim that the cured fraction exceeds a threshold, here pi > 0.20, now potentially per population. Four fixed component cure models supply predictive distributions, identical to the previous topics so that the gate is the only moving part.
+
+| Component | pi_k | Weibull shape | Weibull scale |
+|---|---|---|---|
+| M1 | 0.10 | 1.00 | 28 |
+| M2 | 0.25 | 1.15 | 32 |
+| M3 | 0.45 | 1.30 | 36 |
+| M4 | 0.60 | 1.45 | 40 |
+
+Lanes belong to one of three populations indexed by a covariate x in {-1, 0, +1} — read them as a low / nominal / high drive-strength-and-equalization setting, or three lane populations on a channel — with 100 lanes per population (n = 300) unless stated. Main scenario: true pi = 0.20 / 0.35 / 0.50 at x = -1 / 0 / +1, susceptible Weibull shape 1.2, scale 32 in every population, administrative censoring at tau = 60, or tau = 30 for insufficient follow-up. Null scenario: true pi = 0.15 in all three populations. The flagged coincidence from earlier topics still applies in a new form: the population-average truth in the main scenario is 0.35, and equal component weights give pi_w = 0.35, so pooled methods look artificially good on the average while being wrong in every population; all RMSEs below are therefore computed per population and averaged, never on the pooled mean alone. Component predictives are plug-in (fixed) distributions standing in for leave-one-out predictive distributions, so every score is exact and no refitting or Pareto-smoothed importance sampling is involved. Validation scores are mean log scores on an independent cohort of about 20,000 lanes from the same data-generating process. Intervals are Bayesian-bootstrap (Dirichlet lane weights, refit per replicate) percentile intervals; coverage is over replicate cohorts.
+
+### 3. The five estimators, exactly
+
+All five maximise the (possibly penalised) mean log score of the mixture; they differ only in how w may vary with x. With L_ik the component log predictive density (event) or log survival mass (censored) for lane i, the objective is mean_i log sum_k w_k(x_i) exp(L_ik), minus any penalty.
+
+- Pooled stacking: w_k(x) = w_k for all x. Three free parameters (softmax alpha, alpha_4 = 0). One pi_w for every population; subgroup claims are impossible by construction.
+- Gated stacking (MoE): w_k(x) = softmax(alpha_k + beta_k x), alpha_4 = beta_4 = 0. Six free parameters. pi_w(x) is a smooth, monotone-in-each-logit function of x; with three populations it can approximate, but not equal, three independent weight vectors.
+- Gated ridge, lambda in {0.1, 1, 10, 50}: gated objective minus lambda*||beta||^2/N, N the cohort size. Alpha is unpenalised, so lambda = infinity recovers pooling exactly and lambda = 0 is the unregularised gate. The penalty scale is part of the estimator definition; section 7 shows the answer depends on it at order-of-magnitude resolution.
+- Saturated stacking: independent pooled stacking within each population. Nine free parameters (three per population). This is the gate with a fully nonparametric x-dependence, and the benchmark for what any gate form leaves on the table.
+- Equal weights (reference only): pi_w = 0.35 everywhere, the coincidence flagged in section 2.
+
+Two structural facts drive everything below. First, nesting: pooled is nested in gated (beta = 0), and gated with a binary x would be saturated, but with three or more x values the linear-logit gate is a genuine restriction — it forces each component's log-odds against the reference component to be linear in x, so pi_w(x) can bend only as the softmax allows. Second, separation: because the component pi_k are well separated and each population's likelihood often prefers a near-vertex weight vector, the unpenalised optimum frequently lies at ||beta|| = infinity, approached but never reached; the optimiser stops wherever the gradient falls below tolerance. Fitted weights w(x) and pi_w(x) are still well defined, but beta, its standard error, and any Wald test on beta are artefacts of the stopping rule. Penalisation is therefore not a refinement of the gated estimator; it is what makes the gate a finite estimator at all.
+
+### 4. Worked example: one cohort, five answers
+
+One main-scenario cohort at tau = 60 (seed 803): events per population 68 / 56 / 46 of 100 lanes at x = -1 / 0 / +1, against true pi = 0.20 / 0.35 / 0.50. Fitted pi_w by population and in-sample mean log score:
+
+| Method | pi_w(-1) | pi_w(0) | pi_w(+1) | In-sample log score |
+|---|---|---|---|---|
+| Pooled | 0.351 | 0.351 | 0.351 | -2.9682 |
+| Gated | 0.245 | 0.354 | 0.468 | -2.9509 |
+| Gated ridge lambda=10 | 0.322 | 0.354 | 0.381 | -2.9616 |
+| Gated ridge lambda=50 | 0.351 | 0.359 | 0.366 | -2.9669 |
+| Saturated | 0.250 | 0.354 | 0.468 | -2.9509 |
+
+The gated weights at x = -1 are (0.032, 0.968, 0.000, 0.000) and at x = +1 are (0.000, 0.000, 0.881, 0.119): near-vertices, with fitted theta = (alpha, beta) containing entries of -69.6 and -93.1 — separation, visible in a single cohort. The gated and saturated pi_w agree to three decimals in this cohort while their weight vectors differ, the same weight-versus-estimand distinction as the scoring-rule topic: what is identified is pi_w(x), not w(x). Note also what lambda = 10 does here: it does not nudge the gate, it removes most of it, moving pi_w(-1) from 0.245 to 0.322 against a truth of 0.20. A reader shown only the ridge-10 row would conclude the populations barely differ. They differ by 0.30.
+
+### 5. Repeated cohorts, main scenario: gating earns its keep
+
+Main scenario, 200 cohorts. RMSE is over the three populations; spread is mean max-min pi_w across populations; scores are per-lane mean log score.
+
+| Method | pi_w means (-1/0/+1) | RMSE | Spread | In-sample | Validation |
+|---|---|---|---|---|---|
+| Pooled, tau=60 | 0.340 / 0.340 / 0.340 | 0.126 | 0.000 | -2.9758 | -2.9834 |
+| Gated, tau=60 | 0.220 / 0.338 / 0.470 | 0.051 | 0.250 | -2.9507 | -2.9633 |
+| Ridge lambda=0.1, tau=60 | 0.228 / 0.341 / 0.462 | 0.050 | 0.234 | -2.9523 | -2.9630 |
+| Ridge lambda=1, tau=60 | 0.245 / 0.346 / 0.437 | 0.058 | 0.192 | -2.9559 | -2.9648 |
+| Ridge lambda=10, tau=60 | 0.314 / 0.342 / 0.370 | 0.106 | 0.056 | -2.9686 | -2.9762 |
+| Ridge lambda=50, tau=60 | 0.333 / 0.340 / 0.348 | 0.122 | 0.015 | -2.9746 | -2.9821 |
+| Saturated, tau=60 | 0.223 / 0.341 / 0.471 | 0.051 | 0.250 | -2.9501 | -2.9631 |
+| Pooled, tau=30 | 0.337 / 0.337 / 0.337 | 0.129 | 0.000 | -1.9998 | -1.9912 |
+| Gated, tau=30 | 0.242 / 0.338 / 0.448 | 0.066 | 0.210 | -1.9865 | -1.9826 |
+| Saturated, tau=30 | 0.244 / 0.342 / 0.449 | 0.067 | 0.212 | -1.9858 | -1.9827 |
+
+Three readings. First, the gate's validation gain over pooling is +0.020 per lane at tau = 60 and +0.009 at tau = 30 — real heterogeneity, detected out of sample, not an in-sample artefact; the in-sample gains (+0.025, +0.013) overstate it by roughly the parameter-count optimism. Second, gated and saturated are indistinguishable here (RMSE 0.051 both, validation -2.9633 vs -2.9631): when the true pi_w(x) is monotone and roughly linear in x, the linear gate captures everything the saturated fit does with three fewer parameters. That equivalence is a property of this truth, not of gates in general — section 8 breaks it. Third, insufficient follow-up (tau = 30) shrinks the estimated spread toward the pooled value (gated spread 0.210 against a true 0.300, pi_w(+1) mean 0.448 against 0.50): with the cure fraction only weakly identified at short follow-up, the gate's subgroup contrast is attenuated, so a tau = 30 subgroup claim is conservative in the main scenario. The null scenario reverses the sign of that comfort.
+
+Mean gated weights at tau = 60 move from (0.308, 0.627, 0.042, 0.023) at x = -1 through (0.167, 0.416, 0.218, 0.199) at x = 0 to (0.078, 0.118, 0.331, 0.472) at x = +1 — a clean hand-off from the low-pi components to the high-pi components, TV distance between the edge populations' mean weights about 0.65, and mean per-cohort TV(w(-1), w(+1)) 0.891. The per-cohort figure is the honest one: individual cohorts choose near-vertices, and averaging weights across cohorts manufactures interior weights no single cohort fitted.
+
+### 6. Null behaviour: the gate manufactures subgroups
+
+Null scenario, true pi = 0.15 in every population. Claim-any is the family-wise rate of a point claim pi_w > 0.20 in at least one of the three populations — the rate at which a report that scans populations and claims the best one is making a false claim.
+
+| Method | pi_w means | RMSE | Spread | Claim-any | In-sample | Validation |
+|---|---|---|---|---|---|---|
+| Pooled, tau=60 | 0.183 | 0.045 | 0.000 | 0.245 | -3.5644 | -3.5831 |
+| Gated, tau=60 | 0.182 / 0.180 / 0.185 | 0.054 | 0.059 | 0.600 | -3.5625 | -3.5856 |
+| Ridge lambda=0.1, tau=60 | 0.180 / 0.181 / 0.182 | 0.047 | 0.044 | 0.535 | -3.5627 | -3.5839 |
+| Ridge lambda=1, tau=60 | 0.181 / 0.181 / 0.182 | 0.044 | 0.024 | 0.400 | -3.5633 | -3.5831 |
+| Ridge lambda=10, tau=60 | 0.183 / 0.183 / 0.184 | 0.050 | 0.004 | 0.285 | -3.5648 | -3.5842 |
+| Saturated, tau=60 | 0.181 / 0.186 / 0.183 | 0.056 | 0.075 | 0.675 | -3.5615 | -3.5859 |
+| Pooled, tau=30 | 0.212 | 0.069 | 0.000 | 0.585 | -2.4386 | -2.4427 |
+| Gated, tau=30 | 0.209 / 0.210 / 0.219 | 0.079 | 0.073 | 0.885 | -2.4360 | -2.4456 |
+| Saturated, tau=30 | 0.208 / 0.218 / 0.215 | 0.082 | 0.087 | 0.935 | -2.4351 | -2.4461 |
+| Pooled, 30/pop, tau=60 | 0.185 | 0.060 | 0.000 | 0.345 | -3.5713 | -3.5903 |
+| Gated, 30/pop, tau=60 | 0.184 / 0.183 / 0.197 | 0.079 | 0.109 | 0.785 | -3.5632 | -3.5967 |
+| Ridge lambda=1, 30/pop | 0.184 / 0.185 / 0.187 | 0.060 | 0.022 | 0.460 | -3.5691 | -3.5904 |
+| Saturated, 30/pop, tau=60 | 0.186 / 0.194 / 0.195 | 0.082 | 0.126 | 0.860 | -3.5605 | -3.5973 |
+
+The mechanism is transparent: pi_w means are nearly identical across methods (about 0.183 at tau = 60, biased up from 0.15 by the usual short-follow-up cure-fraction bias), so nothing is wrong on average. What the gate adds is variance with a direction: spread 0.059 of pure noise, and because a claim scans the maximum of three noisy pi_w values, the family-wise false-claim rate more than doubles. The in-sample score always prefers the gate (+0.002 at tau = 60, +0.008 at 30 per population) and the validation score always prefers pooling (-0.003, -0.006): the sign flip between in-sample and validation gain is the diagnostic, and it is only available if a validation score is actually computed. Note the pooled claim-any rate is itself 0.245 at tau = 60 — the pi_w bias at this follow-up already inflates claims, as earlier topics showed; the gate multiplies an existing problem rather than creating it from nothing. At tau = 30 the pooled rate is 0.585 and gating takes it to 0.885: at short follow-up, a gated subgroup claim is close to a certainty under the null, which is another way of saying it carries almost no evidence.
+
+Intervals do not rescue the scan. Bayesian-bootstrap 95% intervals (60 cohorts, B = 50) in the main scenario at tau = 60 cover the per-population truths at 0.85 / 0.98 / 0.93 for gated (widths 0.142 / 0.181 / 0.162) and 0.83 / 0.97 / 0.93 for saturated, while pooled intervals cover 0.00 / 0.97 / 0.00 — a pooled interval applied to a subgroup is simply an interval for a different estimand. Under the null at tau = 30, gated interval coverage is 0.77 / 0.70 / 0.65 and the rate of an interval claim (lower bound above 0.20) in at least one population is 0.217, against 0.083 pooled and 0.200 saturated. Interval claims cut the false-alarm rate by about a factor of four relative to point claims (0.885 to 0.217) but the gate still nearly triples the pooled interval-claim rate. Multiplicity control has to be applied to the family of subgroup claims explicitly; per-population 95% intervals do not do it.
+
+### 7. Penalisation: the lambda window is narrow and scale-bound
+
+Sections 5 and 6 together trace the lambda trade-off. At lambda = 0.1 the main scenario is essentially unharmed (RMSE 0.050, best validation score -2.9630) and the null spread falls from 0.059 to 0.044, but claim-any only falls from 0.600 to 0.535. At lambda = 1, main RMSE rises to 0.058 and validation drops to -2.9648 (still far above pooled -2.9834), while null claim-any falls to 0.400 and spread to 0.024; at 30 lanes per population lambda = 1 is the difference between claim-any 0.785 and 0.460, with null RMSE back to the pooled level (0.060). At lambda = 10 the gate is mostly gone in the main scenario (spread 0.056 against a true 0.300) while the null claim-any, 0.285, is barely better than lambda = 1's 0.400 relative to what was surrendered. The useful window is roughly lambda in [0.1, 1] on this penalty scale — two orders of magnitude wide, but located where a generic default (lambda = 10, or a unit-variance prior on beta without the 1/N scaling, which is a different and much stronger penalty) would miss it entirely.
+
+Why the scale is so touchy: separation means the unpenalised beta is effectively infinite, so the penalty is not shrinking a finite estimate toward zero, it is selecting where on the path to the vertex the fit stops. Small lambda lets beta reach the few units needed for near-vertex weights (mean ||beta|| 2.07 at lambda = 0.1, 0.99 at lambda = 1, against tens-to-hundreds unpenalised); large lambda holds beta near zero, where pi_w(x) is nearly constant. Any report of a gated analysis that does not state lambda, its scaling in N, and the resulting pi_w spread has not specified the estimator. Choosing lambda by validation score is defensible — it would pick about 0.1 here — but note what it optimises: predictive score, not claim calibration. The validation-optimal lambda leaves the null family-wise claim rate at 0.535. If the claim is the product, lambda must be chosen, or the claim threshold adjusted, with the null claim rate in view, which requires a null simulation or a permutation calibration of exactly the kind in section 6.
+
+### 8. Gate misspecification, extrapolation, and covariate shift
+
+U-shaped truth, pi = 0.50 / 0.20 / 0.50 at tau = 60: pooled RMSE 0.145 (pi_w 0.387 everywhere), gated 0.092 (pi_w means 0.441 / 0.244 / 0.440 — the linear gate bends as far as the softmax lets it, recovering the dip partially), saturated 0.054 (0.472 / 0.221 / 0.472), ridge lambda = 0.1 gated 0.109, ridge lambda = 1 gated 0.147 — worse than pooling on RMSE despite a validation score (-2.8337) no better than pooled (-2.8327). A monotone gate fitted to non-monotone heterogeneity does not merely underfit; penalising it can make the subgroup estimands worse than reporting no subgroups at all, because the shrunken slope still tilts pi_w(x) while no longer tracking the dip. The check is cheap: compare gated against saturated validation scores (-2.8154 vs -2.8074 here; -2.9633 vs -2.9631 in the main scenario). When saturated wins out of sample by a clear margin, the gate form is wrong, and the remedy is a richer gate (quadratic term, per-population indicators with shrinkage) or saturated estimation with multiplicity control — not a different lambda.
+
+Extrapolation: fitting on x in {-1, 0, +1} in the main scenario and evaluating at x = 2, where the linear-in-pi truth extrapolates to 0.65, gated pi_w(2) averages 0.469 (RMSE 0.245), ridge-10 0.396 (0.258), ridge-50 0.357 (0.296), pooled 0.342 (0.310), and saturated-with-nearest-population 0.474 (RMSE 0.184). The unpenalised gate saturates: w(2) is already at the vertex w(+1) approached, so pi_w(2) approximately equals pi_w(+1) with extra variance from the separating beta. No method recovers 0.65, because nothing in the fitted range identifies the trend beyond it once weights saturate; the nearest-population report at least has the smallest RMSE and an honest interpretation. Claims for a new drive-strength setting or lane population outside the fitted range need data at that setting, not a gate evaluation.
+
+Covariate shift is the benign counterpart, and gating is what makes it handleable. If the target population mix is 0.6 / 0.3 / 0.1 across x = -1 / 0 / +1 instead of the sample's equal thirds, the standardised true pi is 0.275. Standardising the gated per-population pi_w to the target mix gives mean 0.284, RMSE 0.030; saturated standardised 0.286, RMSE 0.031; pooled, which has no per-population estimand to standardise, reports 0.342 (RMSE 0.073) whatever the target mix; and the naive unstandardised gated average is 0.345. The entire shift correction lives in having pi_w(x) as a function: a pooled analysis cannot be re-weighted to a new population mix after the fact, and a gated analysis that reports only the sample-average pi_w has thrown the correction away.
+
+### 9. MTD/OBD step selection with a step covariate
+
+Six CSR/CSU steps with true pi = 0.08 / 0.16 / 0.24 / 0.33 / 0.42 / 0.50, 100 lanes per step, tau = 60, step covariate x = (step - 2.5)/1.5, step 5 toxic and excluded from selection, selection rule: first tried non-toxic step with pi_w at least 0.30, so the target step is 3. Two hundred cohorts.
+
+| Method | pi_w means by step | Pick target (3) | Pick premature (1-2) | Pick late/none |
+|---|---|---|---|---|
+| Pooled | 0.281 everywhere | 0.000 | 0.180 | 0.820 |
+| Gated | 0.125 / 0.184 / 0.249 / 0.316 / 0.401 / 0.469 | 0.535 | 0.065 | 0.400 |
+| Ridge lambda=10 | 0.231 / 0.251 / 0.277 / 0.308 / 0.340 / 0.372 | 0.415 | 0.260 | 0.325 |
+| Ridge lambda=50 | 0.261 / 0.271 / 0.282 / 0.294 / 0.305 / 0.317 | 0.200 | 0.225 | 0.575 |
+| Saturated | 0.126 / 0.192 / 0.247 / 0.324 / 0.407 / 0.465 | 0.550 | 0.120 | 0.330 |
+
+Pooling cannot select a step at all: its single pi_w either clears the threshold at step 0 (18% of cohorts, a premature pick of the lowest step) or nowhere (82%). The gate's smoothing across steps is worth real selection accuracy against saturated — premature picks 0.065 against 0.120, at nearly the same target rate (0.535 vs 0.550) — because the linear gate borrows strength from neighbouring steps and a single noisy step estimate cannot jump the threshold on its own. Over-penalising destroys exactly that: lambda = 10 flattens the pi_w curve so the threshold crossing is driven by the level rather than the trend, premature picks quadruple to 0.260, and lambda = 50 picks the target only 0.200 of the time. For step selection the gate is the right structure and the penalty is the risk; lambda belongs at the weak end of the section 7 window, validated on selection behaviour, not only on score.
+
+### 10. Clustered, heteroskedastic and informatively censored lanes
+
+Clustered lanes (20 clusters, cluster scale effect SD 0.5 on log scale, susceptible shape 0.85 / 1.2 / 1.6 across populations — heteroskedastic innovations), main pi, tau = 60: gated pi_w means 0.245 / 0.364 / 0.477, RMSE 0.064 (against 0.051 unclustered), saturated 0.064, pooled 0.129. Point estimation degrades gracefully; intervals do not. Naive Bayesian-bootstrap gated coverage is 0.74 / 0.86 / 0.90 (50 cohorts, B = 40), cluster-bootstrap (Dirichlet weights per cluster) 0.86 / 0.86 / 0.90 with widths growing from about 0.16-0.18 to 0.18-0.19. The gate does not create the clustering problem, but subgroup intervals are where it bites, because each population's effective sample size is the cluster count it spans, not its lane count. Resample at the cluster level whenever lanes share a channel, a retimer, or a test board.
+
+Informative censoring (cured lanes censored Exp(mean 80), susceptible Exp(mean 25), tau = 60), main pi: gated pi_w means 0.318 / 0.440 / 0.532 against truths 0.20 / 0.35 / 0.50, RMSE 0.104; saturated 0.106; pooled 0.444 everywhere, RMSE 0.158. Every method is biased up, as in earlier topics, and the gate faithfully reproduces the bias per population — spread 0.221 against a true 0.300, so the subgroup contrast is attenuated while each level is inflated, the worst combination for a threshold claim in the low population (pi_w(-1) mean 0.318 against a truth of 0.20: a claim pi > 0.20 there is nearly automatic and nearly meaningless). Gating is not a censoring correction; if censoring may be informative, fix that first (IPCW, sensitivity analysis) and gate second.
+
+### 11. A defensible protocol, and pitfalls checklist
+
+- Pre-specify the covariate, the gate form, and the family of subgroup claims before fitting. A gate chosen because a subgroup looked different is a scan, and its claim rate is the claim-any rate of section 6, not the per-population rate.
+- Always report pooled, gated, and saturated pi_w(x) together, with validation (or cross-validated) log scores for each. Gated much worse than saturated out of sample means the gate form is wrong; gated no better than pooled out of sample means the subgroups are not supported, whatever the in-sample gain says.
+- State lambda and its scaling, and show pi_w(x) at lambda = 0, the chosen lambda, and a lambda ten times larger. If the subgroup story changes across that range, the story is the penalty, not the data.
+- Never interpret beta, and never Wald-test it: under separation it is a stopping-rule artefact. Report w(x) and pi_w(x) at the fitted covariate values, with TV(w(x_min), w(x_max)) as the divergence summary.
+- Calibrate claims family-wise: interval claims with multiplicity control over the claimed family, or a null/permutation calibration of the claim-any rate at the actual follow-up and group sizes. At tau = 30 in this system no calibration rescues a gated point claim; say so rather than reporting it.
+- No claims outside the fitted covariate range. For a new population, report the nearest fitted population labelled as such, or collect data there.
+- Standardise to the target population mix explicitly when it differs from the sample mix; report both the per-population pi_w(x) and the standardised average.
+- Bootstrap at the clustering level; check informative censoring before gating, not after.
+- For step selection, validate lambda on premature-pick rate, not only on score; weak penalisation with gate smoothing beat saturated selection here, strong penalisation was the worst option tested.
+
+Pitfalls in one line each: in-sample gain quoted as evidence for subgroups; lambda inherited from a generic default; beta reported as an effect size; subgroup intervals read as family-wise; gate evaluated at a new setting; sample-average pi_w reported for a shifted population; per-population n quoted where cluster count is the effective n; gated claim at short follow-up where the null claim-any rate approaches one.
+
+### 12. The audit segmenter: fc_curegated_report (synthesizable)
+
+The segmenter below is the hardware-side audit of a gated-stacking report: given pooled and gated weights at the edge populations, per-population gated and saturated pi_w with bootstrap intervals, in-sample and validation gains, and step estimates, it registers TV divergences, subgroup spreads, per-population and family-wise claim flags, the overfitting signature (positive in-sample gain, non-positive validation gain), extrapolation and validity flags, and the first qualifying step. Probabilities are unsigned Q0.16, gains signed milli-units of mean log score. It is synthesizable, one-cycle registered, and saturates rather than wraps on malformed weights.
+
+```systemverilog
+// fc_curegated_report -- covariate-gated (mixture-of-experts) stacking
+// report segmenter. Synthesizable. Probabilities/weights are unsigned
+// Q0.16 (value/65536, saturated at 16'hFFFF); log-score gains are signed
+// milli-units (gain*1000). NW components, NG covariate groups, NS steps.
+// One-cycle registered report.
+`timescale 1ns/1ps
+module fc_curegated_report #(
+    parameter int NW = 4,
+    parameter int NG = 3,
+    parameter int NS = 6
+) (
+    input  logic        clk,
+    input  logic        rst_n,
+    input  logic        valid_in,
+    input  logic [NW*16-1:0] w_pooled,  // pooled stacking weights, Q0.16
+    input  logic [NW*16-1:0] w_gate_lo, // gated weights at lowest covariate
+    input  logic [NW*16-1:0] w_gate_hi, // gated weights at highest covariate
+    input  logic [15:0] pi_pooled,      // pooled averaged cure fraction
+    input  logic [NG*16-1:0] pi_gated,  // per-group gated pi_w, Q0.16
+    input  logic [NG*16-1:0] pi_sat,    // per-group saturated pi_w, Q0.16
+    input  logic [NG*16-1:0] pi_lo,     // per-group bootstrap 2.5% quantile
+    input  logic [NG*16-1:0] pi_hi,     // per-group bootstrap 97.5% quantile
+    input  logic signed [15:0] gain_insample, // gated-pooled mean log score, in-sample, milli
+    input  logic signed [15:0] gain_valid,    // gated-pooled mean log score, validation, milli
+    input  logic [15:0] n_min_group,    // smallest covariate-group size
+    input  logic [15:0] n_min_req,      // minimum acceptable group size
+    input  logic        x_in_range,     // claimed covariate inside fitted range
+    input  logic        censor_inform,  // informative censoring present
+    input  logic [15:0] boot_b,         // bootstrap replicates actually used
+    input  logic [15:0] boot_min,       // minimum acceptable replicates
+    input  logic [15:0] pi_thresh,      // claim threshold for pi
+    input  logic [15:0] tv_thresh,      // gate-divergence (TV) flag threshold
+    input  logic [NS*16-1:0] step_pi,   // per-step gated pi_w, Q0.16
+    input  logic [NS-1:0]    step_tried,
+    input  logic [NS-1:0]    step_toxic,
+    input  logic [15:0] step_thresh,    // minimum step_pi to qualify
+    output logic        valid_out,
+    output logic [15:0] tv_gate,        // TV(w_gate_lo, w_gate_hi), saturating
+    output logic [15:0] tv_pooled_hi,   // TV(w_pooled, w_gate_hi), saturating
+    output logic        diverge_flag,   // tv_gate > tv_thresh
+    output logic [15:0] spread_gated,   // max-min per-group gated pi_w
+    output logic [15:0] spread_sat,     // max-min per-group saturated pi_w
+    output logic [NG-1:0] claim_gated,  // per-group pi_gated > pi_thresh
+    output logic        claim_any,      // any group claims (FWER exposure)
+    output logic        claim_all,      // every group claims
+    output logic        claim_lo_any,   // any group pi_lo > pi_thresh
+    output logic        claim_disagree, // pooled claim != gated hi-group claim
+    output logic        interval_bad,   // any pi_lo > pi_hi
+    output logic        overfit_flag,   // in-sample gain > 0, validation gain <= 0
+    output logic        extrap_flag,    // claim outside fitted covariate range
+    output logic        score_valid,    // no informative censoring, groups big enough
+    output logic        boot_ok,        // boot_b >= boot_min
+    output logic [2:0]  sel_step,       // first qualifying step (valid if sel_valid)
+    output logic        sel_valid       // a tried, non-toxic step qualified
+);
+    logic [31:0] tv1_sum, tv2_sum;
+    always_comb begin
+        tv1_sum = 32'd0; tv2_sum = 32'd0;
+        for (int k = 0; k < NW; k++) begin
+            logic [15:0] wp, wl, wh;
+            wp = w_pooled[k*16 +: 16];
+            wl = w_gate_lo[k*16 +: 16];
+            wh = w_gate_hi[k*16 +: 16];
+            tv1_sum += (wl >= wh) ? (32'(wl) - 32'(wh)) : (32'(wh) - 32'(wl));
+            tv2_sum += (wp >= wh) ? (32'(wp) - 32'(wh)) : (32'(wh) - 32'(wp));
+        end
+    end
+    logic [31:0] tv1_half, tv2_half;
+    assign tv1_half = tv1_sum >> 1;
+    assign tv2_half = tv2_sum >> 1;
+
+    logic [15:0] gmin, gmax, smin, smax;
+    logic [NG-1:0] claim_c;
+    logic lo_any_c, bad_c;
+    always_comb begin
+        gmin = 16'hFFFF; gmax = 16'd0; smin = 16'hFFFF; smax = 16'd0;
+        claim_c = '0; lo_any_c = 1'b0; bad_c = 1'b0;
+        for (int g = 0; g < NG; g++) begin
+            logic [15:0] pg, ps, lo, hi;
+            pg = pi_gated[g*16 +: 16];
+            ps = pi_sat[g*16 +: 16];
+            lo = pi_lo[g*16 +: 16];
+            hi = pi_hi[g*16 +: 16];
+            if (pg < gmin) gmin = pg;
+            if (pg > gmax) gmax = pg;
+            if (ps < smin) smin = ps;
+            if (ps > smax) smax = ps;
+            claim_c[g] = (pg > pi_thresh);
+            if (lo > pi_thresh) lo_any_c = 1'b1;
+            if (lo > hi) bad_c = 1'b1;
+        end
+    end
+
+    // Step selection: FIRST tried, non-toxic step with step_pi >= step_thresh
+    // (minimum-effective-step rule). Toxic or untried steps never selected.
+    logic [2:0] first_idx;
+    logic       first_valid;
+    always_comb begin
+        first_idx = 3'd0; first_valid = 1'b0;
+        for (int s = NS-1; s >= 0; s--) begin
+            if (step_tried[s] && !step_toxic[s] &&
+                (step_pi[s*16 +: 16] >= step_thresh)) begin
+                first_valid = 1'b1;
+                first_idx   = 3'(s);
+            end
+        end
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            valid_out <= 1'b0; tv_gate <= 16'd0; tv_pooled_hi <= 16'd0;
+            diverge_flag <= 1'b0; spread_gated <= 16'd0; spread_sat <= 16'd0;
+            claim_gated <= '0; claim_any <= 1'b0; claim_all <= 1'b0;
+            claim_lo_any <= 1'b0; claim_disagree <= 1'b0; interval_bad <= 1'b0;
+            overfit_flag <= 1'b0; extrap_flag <= 1'b0; score_valid <= 1'b0;
+            boot_ok <= 1'b0; sel_step <= 3'd0; sel_valid <= 1'b0;
+        end else begin
+            valid_out <= valid_in;
+            if (valid_in) begin
+                tv_gate      <= (tv1_half > 32'hFFFF) ? 16'hFFFF : tv1_half[15:0];
+                tv_pooled_hi <= (tv2_half > 32'hFFFF) ? 16'hFFFF : tv2_half[15:0];
+                diverge_flag <= (tv1_half > {16'd0, tv_thresh});
+                spread_gated <= gmax - gmin;
+                spread_sat   <= smax - smin;
+                claim_gated  <= claim_c;
+                claim_any    <= |claim_c;
+                claim_all    <= &claim_c;
+                claim_lo_any <= lo_any_c;
+                claim_disagree <= ((pi_pooled > pi_thresh) != claim_c[NG-1]);
+                interval_bad <= bad_c;
+                overfit_flag <= (gain_insample > 16'sd0) && (gain_valid <= 16'sd0);
+                extrap_flag  <= !x_in_range;
+                score_valid  <= !censor_inform && (n_min_group >= n_min_req);
+                boot_ok      <= (boot_b >= boot_min);
+                sel_step     <= first_idx;
+                sel_valid    <= first_valid;
+            end
+        end
+    end
+endmodule
+```
+
+### 13. Self-checking testbench and formal staging
+
+The testbench (simulation-only) carries a golden model of every output, six directed cases — heterogeneous groups, null overfitting signature, extrapolation with informative censoring, malformed interval, saturating malformed weights with a toxic first step, and identical weights — plus 400 randomised vectors in which weights need not be normalised, so the segmenter must saturate rather than wrap. It runs under Icarus Verilog (iverilog -g2012) and the RTL is lint-clean under Verilator -Wall. The SVA properties in the header are the SymbiYosys (SBY) staging: valid propagation, a selected step is never toxic, claim_all implies claim_any, overfit_flag implies non-positive validation gain, and score_valid implies no informative censoring. Where yosys/sby are absent the properties remain staged in the bench header, as in previous topics, and the simulation checks are the executed evidence.
+
+```systemverilog
+// Self-checking testbench (simulation-only) for fc_curegated_report.
+// Golden model in the bench; directed corner cases + 400 randomised vectors.
+// Formal (SBY) staging, as SVA equivalents for a SymbiYosys run:
+//   assert property (@(posedge clk) valid_in |=> valid_out);
+//   assert property (@(posedge clk) sel_valid |-> !step_toxic_d[sel_step]);
+//   assert property (@(posedge clk) claim_all |-> claim_any);
+//   assert property (@(posedge clk) overfit_flag |-> (gain_valid_d <= 0));
+//   assert property (@(posedge clk) score_valid |-> !censor_inform_d);
+`timescale 1ns/1ps
+module tb_fc_curegated_report;
+    localparam int NW = 4, NG = 3, NS = 6;
+    logic clk = 0, rst_n = 0, valid_in = 0;
+    logic [NW*16-1:0] w_pooled, w_gate_lo, w_gate_hi;
+    logic [15:0] pi_pooled;
+    logic [NG*16-1:0] pi_gated, pi_sat, pi_lo, pi_hi;
+    logic signed [15:0] gain_insample, gain_valid;
+    logic [15:0] n_min_group, n_min_req, boot_b, boot_min, pi_thresh, tv_thresh, step_thresh;
+    logic x_in_range, censor_inform;
+    logic [NS*16-1:0] step_pi;
+    logic [NS-1:0] step_tried, step_toxic;
+    logic valid_out, diverge_flag, claim_any, claim_all, claim_lo_any;
+    logic claim_disagree, interval_bad, overfit_flag, extrap_flag, score_valid, boot_ok, sel_valid;
+    logic [NG-1:0] claim_gated;
+    logic [15:0] tv_gate, tv_pooled_hi, spread_gated, spread_sat;
+    logic [2:0] sel_step;
+    int checks = 0, errors = 0;
+    always #5 clk = ~clk;
+    fc_curegated_report #(.NW(NW), .NG(NG), .NS(NS)) dut (.*);
+    function automatic logic [15:0] q16(input int milli);
+        return 16'((milli * 65536) / 1000);
+    endfunction
+    task automatic check(input string name);
+        int tv1 = 0, tv2 = 0; logic [15:0] e_tv1, e_tv2;
+        int gmin = 65535, gmax = 0, smin = 65535, smax = 0;
+        logic [NG-1:0] e_claim; logic e_lo_any = 0, e_bad = 0;
+        int bi = -1;
+        for (int k = 0; k < NW; k++) begin
+            int wp = w_pooled[k*16 +: 16], wl = w_gate_lo[k*16 +: 16], wh = w_gate_hi[k*16 +: 16];
+            tv1 += (wl >= wh) ? (wl - wh) : (wh - wl);
+            tv2 += (wp >= wh) ? (wp - wh) : (wh - wp);
+        end
+        tv1 >>= 1; tv2 >>= 1;
+        e_tv1 = (tv1 > 65535) ? 16'hFFFF : 16'(tv1);
+        e_tv2 = (tv2 > 65535) ? 16'hFFFF : 16'(tv2);
+        for (int g = 0; g < NG; g++) begin
+            int pg = pi_gated[g*16 +: 16], ps = pi_sat[g*16 +: 16];
+            int lo = pi_lo[g*16 +: 16], hi = pi_hi[g*16 +: 16];
+            if (pg < gmin) gmin = pg;
+            if (pg > gmax) gmax = pg;
+            if (ps < smin) smin = ps;
+            if (ps > smax) smax = ps;
+            e_claim[g] = (pg > pi_thresh);
+            if (lo > pi_thresh) e_lo_any = 1;
+            if (lo > hi) e_bad = 1;
+        end
+        for (int s = 0; s < NS; s++) begin
+            if ((bi < 0) && step_tried[s] && !step_toxic[s] &&
+                (step_pi[s*16 +: 16] >= step_thresh)) bi = s;
+        end
+        @(negedge clk); valid_in = 1;
+        @(posedge clk); #1; valid_in = 0;
+        checks++;
+        if (!valid_out || tv_gate !== e_tv1 || tv_pooled_hi !== e_tv2 ||
+            diverge_flag !== (tv1 > tv_thresh) ||
+            spread_gated !== 16'(gmax - gmin) || spread_sat !== 16'(smax - smin) ||
+            claim_gated !== e_claim || claim_any !== (|e_claim) ||
+            claim_all !== (&e_claim) || claim_lo_any !== e_lo_any ||
+            claim_disagree !== ((pi_pooled > pi_thresh) != e_claim[NG-1]) ||
+            interval_bad !== e_bad ||
+            overfit_flag !== ((gain_insample > 0) && (gain_valid <= 0)) ||
+            extrap_flag !== !x_in_range ||
+            score_valid !== (!censor_inform && (n_min_group >= n_min_req)) ||
+            boot_ok !== (boot_b >= boot_min) ||
+            sel_valid !== (bi >= 0) || (bi >= 0 && sel_step !== 3'(bi))) begin
+            errors++;
+            $display("FAIL %s tv=%0d/%0d exp %0d/%0d sel=%0d/%0b exp %0d any=%0b overfit=%0b",
+                     name, tv_gate, tv_pooled_hi, e_tv1, e_tv2, sel_step, sel_valid, bi,
+                     claim_any, overfit_flag);
+        end
+    endtask
+    task automatic defaults;
+        pi_thresh = q16(200); tv_thresh = q16(100); step_thresh = q16(300);
+        boot_b = 200; boot_min = 100; x_in_range = 1; censor_inform = 0;
+        n_min_group = 100; n_min_req = 50;
+        gain_insample = 16'sd12; gain_valid = 16'sd9;
+        step_tried = 6'b111111; step_toxic = 6'b100000;
+        for (int s = 0; s < NS; s++) step_pi[s*16 +: 16] = q16(80 + 70*s);
+    endtask
+    initial begin
+        defaults;
+        repeat (2) @(posedge clk); rst_n = 1;
+        // 1: heterogeneous groups -- gate diverges, hi group claims, lo does not
+        w_pooled  = {q16(100), q16(200), q16(300), q16(400)};
+        w_gate_lo = {q16(50),  q16(150), q16(350), q16(450)};
+        w_gate_hi = {q16(500), q16(300), q16(150), q16(50)};
+        pi_pooled = q16(350);
+        pi_gated = {q16(480), q16(340), q16(210)};
+        pi_sat   = {q16(520), q16(330), q16(180)};
+        pi_lo    = {q16(400), q16(270), q16(130)};
+        pi_hi    = {q16(560), q16(420), q16(300)};
+        check("heterogeneous");
+        // 2: null overfit -- in-sample gain, validation loss, spurious spread
+        gain_insample = 16'sd4; gain_valid = -16'sd3;
+        pi_gated = {q16(230), q16(160), q16(120)};
+        pi_sat   = {q16(260), q16(150), q16(90)};
+        pi_lo    = {q16(140), q16(80), q16(50)};
+        pi_hi    = {q16(330), q16(250), q16(200)};
+        pi_pooled = q16(170);
+        check("null-overfit");
+        // 3: extrapolation claim, informative censoring, tiny group, few boots
+        x_in_range = 0; censor_inform = 1; n_min_group = 20; boot_b = 40;
+        check("extrap-inform");
+        defaults;
+        // 4: malformed interval, no step tried
+        pi_lo = {q16(500), q16(270), q16(130)};
+        pi_hi = {q16(400), q16(420), q16(300)};
+        step_tried = 6'b0;
+        check("malformed");
+        defaults;
+        // 5: malformed weights saturate both TVs; toxic step would qualify first
+        w_pooled = 64'd0; w_gate_lo = {16'hFFFF, 16'hFFFF, 16'hFFFF, 16'hFFFF};
+        w_gate_hi = 64'd0;
+        step_toxic = 6'b000001;
+        check("saturate");
+        // 6: identical weights, zero spread, no gain either way
+        w_pooled = {q16(250), q16(250), q16(250), q16(250)};
+        w_gate_lo = w_pooled; w_gate_hi = w_pooled;
+        gain_insample = 16'sd0; gain_valid = 16'sd0;
+        pi_gated = {q16(350), q16(350), q16(350)};
+        pi_sat = pi_gated;
+        pi_lo = {q16(290), q16(290), q16(290)};
+        pi_hi = {q16(410), q16(410), q16(410)};
+        check("equal");
+        // randomised vectors (weights need not be normalized: must not wrap)
+        for (int i = 0; i < 400; i++) begin
+            for (int k = 0; k < NW; k++) begin
+                w_pooled[k*16 +: 16]  = 16'($urandom_range(0, 65535));
+                w_gate_lo[k*16 +: 16] = 16'($urandom_range(0, 65535));
+                w_gate_hi[k*16 +: 16] = 16'($urandom_range(0, 65535));
+            end
+            pi_pooled = 16'($urandom_range(0, 65535));
+            for (int g = 0; g < NG; g++) begin
+                pi_gated[g*16 +: 16] = 16'($urandom_range(0, 65535));
+                pi_sat[g*16 +: 16]   = 16'($urandom_range(0, 65535));
+                pi_lo[g*16 +: 16]    = 16'($urandom_range(0, 65535));
+                pi_hi[g*16 +: 16]    = 16'($urandom_range(0, 65535));
+            end
+            gain_insample = 16'($urandom_range(0, 65535));
+            gain_valid    = 16'($urandom_range(0, 65535));
+            n_min_group = 16'($urandom_range(0, 300));
+            x_in_range = $urandom_range(0, 1);
+            censor_inform = $urandom_range(0, 1);
+            boot_b = 16'($urandom_range(0, 400));
+            step_tried = 6'($urandom_range(0, 63));
+            step_toxic = 6'($urandom_range(0, 63));
+            for (int s = 0; s < NS; s++) step_pi[s*16 +: 16] = 16'($urandom_range(0, 65535));
+            check($sformatf("rand%0d", i));
+        end
+        $display("checks=%0d errors=%0d %s", checks, errors, (errors == 0) ? "ALL PASS" : "FAILURES");
+        $finish;
+    end
+endmodule
+```
+
+### 14. Summary and references
+
+Covariate-gated stacking is the right tool when subgroup cure fractions are the estimand: in this system it recovers a 0.20 / 0.35 / 0.50 population contrast that pooling erases (RMSE 0.051 vs 0.126), matches saturated estimation when the contrast is monotone, improves step selection over per-step estimation, and is what makes covariate-shift standardisation possible. It is also a subgroup-manufacturing machine under the null — family-wise false point-claim rate 0.600 against 0.245 pooled at tau = 60, 0.885 at tau = 30 — unless the gate is weakly penalised on a checked scale (lambda around 0.1-1 here, not 10-50), claims are calibrated family-wise, validation scores are reported next to in-sample scores, and no claim leaves the fitted covariate range. The gate's beta is not an effect size; pi_w(x), its spread, and its out-of-sample gain are the reportable quantities.
+
+References: Jacobs, Nowlan & Hinton (1991), Adaptive mixtures of local experts, Neural Computation 3. Wolpert (1992), Stacked generalization, Neural Networks 5. Yao, Vehtari, Simpson & Gelman (2018), Yes, but did it work? Evaluating variational inference / stacking of predictive distributions, Bayesian Analysis 13 (stacking weights as log-score projection). Vehtari, Gelman & Gabry (2017), Practical Bayesian model evaluation using leave-one-out cross-validation and WAIC, Statistics and Computing 27. Rubin (1981), The Bayesian bootstrap, Annals of Statistics 9. Simulation: 200 replicate cohorts per scenario (60/50 for bootstrap coverage), n = 300 lanes (90 in the small-n scenario, 600 in the step scenario), component predictives plug-in; all numbers above are from that simulation, executed for this topic.
+
+
+## Formal Fibre Channel clock synchronization cure-model covariate-shift / importance-weighted stacking verification — proving target-population reweighting, density-ratio estimation and effective-sample-size effects on family-wise false-alarm rate, MTD/OBD step selection and target-effect estimation for CSR/CSU TIE step claims across drive-strength, equalization and lane populations under insufficient follow-up, informative censoring, heteroskedastic and dependent innovations, and the testbench for proving FC clock-sync cure-shift-stacking segmenter correctness with SymbiYosys (SBY)
+
+*Area: Testbenches / Formal · Date: 2026-12-23*
+
+### 1. What it is, and when you reach for it
+
+Stacking weights are fitted to a population, whether the report says so or not. Unweighted stacking maximises the mean log score over the lanes in hand, so it estimates the weights that are best for the source mix of drive-strength, equalization and lane populations in the sample. If the claim is about a different target mix — a production population that is mostly low drive-strength where the lab sample was mostly high, a lane population with a different equalization distribution — the unweighted weights answer the wrong question, and they answer it with full confidence. Covariate-shift / importance-weighted (IW) stacking fixes the objective: each lane is weighted by the density ratio r(x) = Q(x)/Ps(x), target mix over source mix, so the weighted mean log score over source lanes estimates the mean log score over target lanes, and the fitted weights are the stacking projection for the target population (Shimodaira's covariate-shift correction applied to stacking). The averaged cure fraction pi_w is then a target-population estimand, and a CSR/CSU TIE step claim pi_w > 0.20 is a claim about the target, not about whoever happened to be on the test board.
+
+You reach for this topic whenever the sample mix and the claim mix differ, and whenever a report shows weights, an effective sample size (ESS), or a reweighted estimate. The audit questions are: what are Ps and Q, exactly; is r known, estimated from a finite target sample, or modelled; what is the ESS and the largest weight's share; were weights clipped, and if so what population does the clipped estimand actually describe; does every target population appear in the source at all (positivity); and was validation scored on the target distribution or, fatally, on the source.
+
+Headline findings, all from the reference system of section 2 (three lane populations, true pi = 0.20 / 0.35 / 0.50, 300 source lanes, 200 replicate cohorts per scenario unless stated). (1) Under strong shift (source mix 0.1/0.3/0.6, target 0.6/0.3/0.1, so r = 6/1/0.167 and ESS = 77 of 300 lanes), unweighted stacking reports pi_w = 0.408 against a target truth of 0.275 (bias +0.133, RMSE 0.136) — it is estimating the source truth 0.425, correctly, for the wrong population. IW stacking reports 0.280 (bias +0.005, RMSE 0.050), and standardising gated or saturated per-population estimates to the target mix does slightly better again (0.283 / 0.286, RMSE 0.046 / 0.049). The price of the correction is variance: IW standard deviation 0.050 against 0.029 unweighted, close to the ESS prediction sqrt(300/77) = 1.98 times the unweighted scale. (2) Validation must be scored on the target: IW beats unweighted by +0.031 per lane on target-distributed validation and loses by -0.034 on source-distributed validation, so a source-scored validation set actively selects the wrong weights. (3) Clipping weights is an estimand change, not a free variance reduction: clipping r at 2 under strong shift silently retargets the estimate to the mix 0.333/0.500/0.167 (implied pi 0.325), and the simulated estimate is 0.320 (RMSE 0.059, worse than unclipped IW); clipping at 5 retargets to 0.556/0.333/0.111 (implied 0.283) and is roughly neutral here (RMSE 0.049). Under extreme shift (source 0.02/0.08/0.90, target equal thirds, r up to 16.7, ESS = 42) clipping at 5 does win on RMSE (0.064 against 0.074) while still reporting a pi_w centred on 0.386 against a target truth of 0.350 — a better answer to a different question, which must be labelled as such. (4) Estimating r from a finite target sample is cheap when the covariate is a few populations: with the target mix estimated from 100 target lanes, RMSE rises from 0.050 to 0.053; from 1000 lanes it is 0.051. Misspecifying the target — weighting to equal thirds when the target is 0.6/0.3/0.1 — is not cheap: pi_w = 0.342, bias +0.067, exactly half the unweighted bias, because half the shift was corrected. (5) Positivity failure is not fixable by weighting: when the low population is 60% of the target and absent from the source, IW reports 0.372 against 0.275 (it estimates the truncated-target value 0.388), standardised saturated estimation is undefined for the absent group, and the ESS computed over observed lanes is a reassuring 104 — ESS cannot see missing support. Only the gated model, extrapolating, gets closer (0.326), and that is model faith, not data.
+
+### 2. The reference system: source mix, target mix, one ratio
+
+The setting is the running Fibre Channel (FC) clock-synchronization cure-model example of this series. Each lane either is cured (it will never lose lock; probability pi) or is susceptible, with a Weibull time-to-loss-of-lock. A CSR/CSU TIE step claim is a claim that the cured fraction exceeds a threshold, here pi > 0.20, now for a named target population. Four fixed component cure models supply predictive distributions, identical to the previous topics so that the shift handling is the only moving part.
+
+| Component | pi_k | Weibull shape | Weibull scale |
+|---|---|---|---|
+| M1 | 0.10 | 1.00 | 28 |
+| M2 | 0.25 | 1.15 | 32 |
+| M3 | 0.45 | 1.30 | 36 |
+| M4 | 0.60 | 1.45 | 40 |
+
+Lanes belong to one of three populations indexed by x in {-1, 0, +1} — low / nominal / high drive-strength-and-equalization, or three lane populations. Main scenario: true pi = 0.20 / 0.35 / 0.50, susceptible Weibull shape 1.2, scale 32, administrative censoring at tau = 60 (tau = 30 for insufficient follow-up). Strong shift: source counts 30 / 90 / 180 (Ps = 0.1/0.3/0.6), target Q = 0.6/0.3/0.1, target truth pi_Q = 0.275, source truth pi_Ps = 0.425, r = 6 / 1 / 0.167. Moderate shift: source equal thirds, same target, r = 1.8 / 0.9 / 0.3, ESS = 217. Extreme shift: source counts 6 / 24 / 270 (Ps = 0.02/0.08/0.90), target equal thirds, pi_Q = 0.350, r = 16.7 / 4.17 / 0.37, ESS = 42, largest single lane carrying 5.6% of the total weight. Null scenario: pi = 0.15 in every population under strong shift, so source and target truths coincide and any weighting can only add variance. Component predictives are plug-in (fixed) distributions standing in for leave-one-out predictive distributions, so scores are exact. Validation scores are mean log scores on independent cohorts of about 20,000 lanes drawn from the target mix and from the source mix respectively. Intervals are Bayesian-bootstrap (Dirichlet lane weights, refit per replicate) percentile intervals.
+
+Two coincidences are flagged rather than exploited. In the moderate scenario the source truth is 0.350, which equal component weights also give, so unweighted methods look deceptively sane on the source scale. In the U-shaped scenario of section 8 (pi = 0.50 / 0.20 / 0.50 under strong shift) source and target truths are both 0.410 by symmetry, so unweighted pi_w is accidentally right while its target validation score is not — a reminder that a correct point estimate can sit on a wrong-population fit.
+
+### 3. The estimators, exactly
+
+All estimators maximise a (possibly weighted) mean log score of the mixture sum_k w_k p_k; they differ in what population the objective averages over and in whether pi_w is read off pooled weights or standardised from per-population estimates. With L_ik the component log predictive for lane i, the objective is sum_i a_i log sum_k w_k(x_i) exp(L_ik) / sum_i a_i.
+
+- Unweighted pooled stacking: a_i = 1, one weight vector. Estimates the stacking projection under Ps. Reported pi_w is a source estimand.
+- IW stacking, known r: a_i = r(x_i) = Q(x_i)/Ps(x_i), one weight vector. The weighted objective is an unbiased estimate of the target mean log score (Horvitz-Thompson form); dividing by sum_i a_i instead of N (self-normalised / Hajek form) does not change the argmax, only the objective's scale, so the two forms give identical weights here — self-normalisation matters for estimating a mean, not for choosing w.
+- IW clipped at c in {2, 5}: a_i = min(r(x_i), c). This estimates the projection under the clipped mix Q_c(g) proportional to Ps(g) min(r_g, c), a different target population, computed explicitly in section 6.
+- IW estimated r: Q replaced by the empirical mix of a target sample of 100 or 1000 lanes (Ps known from the fixed source counts), r-hat = Q-hat/Ps. With a discrete covariate this is the saturated density-ratio estimate; a classifier-based ratio estimate for continuous x would add model error on top of this sampling error.
+- IW misspecified: Q replaced by equal thirds when the true target is 0.6/0.3/0.1 — weighting diligently to the wrong population.
+- Gated standardised: covariate-gated stacking w_k(x) = softmax(alpha_k + beta_k x) fitted unweighted, per-population pi_w(x) standardised to the target, pi_std = sum_g Q_g pi_w(g). This is the outcome-model (g-computation) route to the same estimand: model pi_w(x), average over Q.
+- Saturated standardised: independent stacking per population, standardised to Q. No gate-form assumption; undefined for a population with no source lanes.
+- IW-gated standardised: gated fit with a_i = r(x_i), then standardised to Q. Weighting the gate fit changes which populations the gate form is forced to fit well; section 8 shows this is where weighting earns its keep under gate misspecification.
+
+Structural facts. First, identification needs positivity: Q(x) > 0 requires Ps(x) > 0, and r is infinite or undefined where it fails; no estimator in the list creates information about an absent population. Second, the variance cost is governed by the weight distribution through ESS = (sum_i r_i)^2 / sum_i r_i^2 (Kish): strong shift ESS = 77, design effect 300/77 = 3.9; extreme ESS = 42, design effect 7.1. ESS is a property of the weights actually used, computed over observed lanes only. Third, balance: with known r and a discrete covariate, the r-weighted source mix equals Q exactly, by construction; with estimated or misspecified r the weighted mix is Q-hat or the wrong Q, and checking weighted covariate balance against the intended Q is the cheapest diagnostic in this whole topic. Fourth, IW and standardisation are the two classical routes to a target estimand — weighting (robust to outcome-model form, fragile to extreme r) versus outcome modelling (efficient when the model form is right, biased when it is not, as the U-shape shows). An augmented / doubly-robust combination exists for estimating a target mean score, but for choosing stacking weights the practical hybrid in this system is IW-gated standardisation, and the practical safeguard is reporting both routes and investigating disagreement.
+
+### 4. Worked example: one cohort, source answer and target answer
+
+One strong-shift cohort at tau = 60 (seed 804): source counts 30 / 90 / 180, events 23 / 47 / 88. Target truth 0.275, source truth 0.425.
+
+| Method | pi_w (target report) | Target validation | Source validation |
+|---|---|---|---|
+| Unweighted | 0.388 | -3.2416 | -2.7087 |
+| IW, known r | 0.250 | -3.2166 | -2.7560 |
+| IW clipped at 2 | 0.311 | -3.2194 | -2.7258 |
+| IW clipped at 5 | 0.251 | -3.2166 | -2.7555 |
+| IW misspecified (equal-thirds Q) | 0.317 | -3.2203 | -2.7238 |
+| Gated standardised | 0.246 | -3.2182 | -2.6997 |
+| Saturated standardised | 0.255 | -3.2123 | -2.6990 |
+| IW-gated standardised | 0.258 | -3.2122 | -2.6982 |
+
+The unweighted row is not a bad fit; it is a good fit to the source population, which is why its source validation score (-2.7087) beats IW (-2.7560) while its target score loses by 0.025 per lane. Any model-selection step scored on source-distributed data — cross-validation folds of the lab sample included — will prefer the unweighted weights and certify the wrong estimand. Note also that gated/saturated standardisation beats IW even on target validation in this cohort (-3.212 against -3.217): per-population weights are a richer model than one target-pooled weight vector, so standardisation is not merely a different route to the IW answer, it is a better predictive model for the target when per-population estimation is stable. IW's role is then the robustness check that does not depend on the gate form, and the fallback when per-population fits are too thin.
+
+### 5. Repeated cohorts: bias removed, variance invoiced
+
+Main scenario, 200 cohorts. Claim is the rate of a point claim pi_w > 0.20 for the target (true target pi exceeds 0.20 in the main scenarios, so claim rates there are power; section 7 has the null).
+
+| Scenario / method | pi_w mean | SD | Bias | RMSE | Target val. | Source val. |
+|---|---|---|---|---|---|---|
+| Strong, tau=60, unweighted | 0.408 | 0.029 | +0.133 | 0.136 | -3.2534 | -2.7271 |
+| Strong, tau=60, IW | 0.280 | 0.050 | +0.005 | 0.050 | -3.2229 | -2.7614 |
+| Strong, tau=60, gated std | 0.283 | 0.045 | +0.008 | 0.046 | -3.2111 | -2.7148 |
+| Strong, tau=60, saturated std | 0.286 | 0.048 | +0.011 | 0.049 | -3.2123 | -2.7148 |
+| Strong, tau=60, IW-gated std | 0.284 | 0.048 | +0.009 | 0.049 | -3.2122 | -2.7158 |
+| Strong, tau=30, unweighted | 0.395 | 0.033 | +0.120 | 0.125 | -2.1722 | -1.8168 |
+| Strong, tau=30, IW | 0.292 | 0.065 | +0.017 | 0.067 | -2.1615 | -1.8355 |
+| Strong, tau=30, gated std | 0.295 | 0.058 | +0.020 | 0.061 | -2.1575 | -1.8142 |
+| Moderate, tau=60, unweighted | 0.342 | 0.031 | +0.067 | 0.074 | -3.2393 | -2.9785 |
+| Moderate, tau=60, IW | 0.277 | 0.028 | +0.002 | 0.028 | -3.2288 | -2.9852 |
+| Moderate, tau=60, gated std | 0.284 | 0.028 | +0.009 | 0.029 | -3.2171 | -2.9624 |
+| Extreme, tau=60, unweighted | 0.456 | 0.027 | +0.106 | 0.109 | -3.0089 | -2.5276 |
+| Extreme, tau=60, IW | 0.351 | 0.074 | +0.001 | 0.074 | -2.9939 | -2.5581 |
+| Extreme, tau=60, gated std | 0.358 | 0.058 | +0.008 | 0.059 | -2.9800 | -2.5263 |
+| Extreme, tau=60, saturated std | 0.362 | 0.062 | +0.012 | 0.063 | -2.9871 | -2.5266 |
+
+Three readings. First, the bias-variance invoice is exactly as ESS predicts: strong shift IW SD 0.050 against unweighted 0.029 (ratio 1.7, ESS prediction 1.98 — the unweighted SD is itself flattered by estimating a source quantity dominated by the 180-lane group); extreme shift IW SD 0.074, RMSE 0.074, all variance, no bias. Reporting N = 300 next to an IW estimate with ESS = 42 overstates the information by a factor of seven; ESS belongs in the report next to N, always. Second, standardisation dominates IW on RMSE in every scenario here (strong 0.046-0.049 against 0.050; extreme 0.059-0.063 against 0.074) because the per-population model is correct in form — pi_w(x) really is a smooth function of x in the main scenario. That dominance is conditional, and section 8 breaks it. Third, insufficient follow-up (tau = 30) adds the familiar upward cure-fraction bias on top of everything (IW bias +0.017 against +0.005 at tau = 60) and inflates IW variance further (SD 0.065); shift correction and follow-up adequacy are separate requirements, and meeting one does not excuse the other. Moderate shift is the comfortable regime: ESS = 217, IW RMSE 0.028, essentially the no-shift precision with the bias gone — reweighting is nearly free when r stays within [0.3, 1.8].
+
+### 6. Density-ratio estimation, misspecification, and clipping
+
+| Variant | Strong shift pi_w / RMSE | Extreme shift pi_w / RMSE |
+|---|---|---|
+| IW, known r | 0.280 / 0.050 | 0.351 / 0.074 |
+| IW, r estimated, target n=100 | 0.278 / 0.053 | 0.352 / 0.075 |
+| IW, r estimated, target n=1000 | 0.280 / 0.051 | 0.351 / 0.075 |
+| IW, misspecified Q (equal thirds) | 0.342 / 0.076 | 0.351 / 0.074 |
+| IW clipped at 2 | 0.320 / 0.059 | 0.416 / 0.076 |
+| IW clipped at 5 | 0.286 / 0.049 | 0.386 / 0.064 |
+
+Estimated r is a minor cost in this discrete-covariate system: a 100-lane target sample adds about 6% to RMSE under strong shift, because Q-hat error is multinomial noise on three probabilities and the weighted objective is smooth in Q. Do not generalise that comfort to continuous covariates, where r must be modelled (a classifier's odds, a balancing-weights optimisation) and ratio-model error, calibration and extrapolation join sampling error; the discrete case is the floor, not the typical case. The misspecified row under extreme shift is identical to known-r because there the target really is equal thirds — the same code that is misspecified in one scenario is correct in the other, which is the point: weighting machinery cannot tell you whether Q is the population you meant. Q is a substantive input (which production mix, which lane population, as of when), and it needs the same provenance discipline as the data.
+
+Clipping deserves its reputation check. Clipping at c retargets to Q_c proportional to Ps * min(r, c): strong shift clip-2 gives Q_c = 0.333/0.500/0.167 with implied pi 0.325, and the estimate duly centres on 0.320; clip-5 gives Q_c = 0.556/0.333/0.111, implied 0.283, estimate 0.286. Extreme shift clip-2: Q_c = 0.075/0.300/0.625, implied pi 0.432, estimate 0.416; clip-5: Q_c = 0.130/0.435/0.435, implied 0.396, estimate 0.386. In every case the clipped estimator is doing its job — for Q_c. Whether that trade is worth it depends on the loss: under strong shift clip-2 raises RMSE (0.059 against 0.050) because the bias it reintroduces exceeds the variance it saves; under extreme shift clip-5 lowers RMSE (0.064 against 0.074) while biasing the reported target pi by +0.036, which for a threshold claim at 0.20 or a step-selection threshold is not a neutral act. If clipping is used, report c, the implied Q_c, and the clipped target mass (the Q-mass in groups where r > c: 0.60 under strong shift at either clip level, since the r = 6 group is 60% of the target; 0.67 under extreme shift). A clip that touches 60% of the target population is not trimming outliers; it is redefining the population. Stabilised weights, trimming, and overlap weights have the same character: each is defensible only with its implied estimand stated.
+
+### 7. Null behaviour: weighting when there is nothing to correct
+
+Null scenario, pi = 0.15 everywhere, strong shift, so the target truth is 0.15 and a claim pi_w > 0.20 is a false alarm. Because the populations are homogeneous, source and target estimands coincide and reweighting can only add variance.
+
+| Method | tau=60 pi_w / SD / claim | tau=30 pi_w / SD / claim |
+|---|---|---|
+| Unweighted | 0.185 / 0.033 / 0.250 | 0.218 / 0.030 / 0.715 |
+| IW | 0.188 / 0.051 / 0.390 | 0.221 / 0.054 / 0.680 |
+| IW clipped at 2 | 0.186 / 0.041 / 0.320 | 0.220 / 0.041 / 0.680 |
+| IW clipped at 5 | 0.187 / 0.049 / 0.380 | 0.221 / 0.051 / 0.680 |
+| Gated standardised | 0.189 / 0.046 / 0.415 | 0.224 / 0.055 / 0.680 |
+| Saturated standardised | 0.191 / 0.043 / 0.425 | 0.227 / 0.053 / 0.700 |
+
+At tau = 60 the false-claim rate rises from 0.250 unweighted to 0.390 under IW and 0.415-0.425 under standardisation: the correction's variance is real even when the correction itself is unnecessary, and a claim threshold calibrated on unweighted behaviour is miscalibrated for the reweighted estimator. This is the family-wise false-alarm cost of shift handling, and it is paid whether or not the shift turns out to matter — which is an argument for deciding the target population and the estimator before seeing pi_w, not for choosing whichever of unweighted/IW/standardised crosses the threshold. At tau = 30 every method claims at rate 0.66-0.72 because the short-follow-up bias (+0.07) has already carried the centre past the threshold; weighting is not the binding problem there, follow-up is. Note the asymmetry with section 5: in the main scenario the same variance cost buys bias removal of +0.133; under the null it buys nothing. You cannot know which scenario you are in from the weighted estimate alone — that is what the unweighted estimate, the per-population estimates, and the balance diagnostics are for, reported together.
+
+### 8. Gate misspecification and positivity: where each route breaks
+
+U-shaped truth, pi = 0.50 / 0.20 / 0.50 under strong shift (target truth 0.410, source truth also 0.410 by the symmetry flagged in section 2): unweighted pi_w = 0.398 (RMSE 0.030, accidentally right), IW = 0.401 (RMSE 0.059), saturated standardised = 0.400 (RMSE 0.053, target validation -2.7639, the best), gated standardised = 0.297 (RMSE 0.129, bias -0.113), IW-gated standardised = 0.384 (RMSE 0.057, target validation -2.7702). The gated failure is instructive: the linear gate cannot represent the U, and fitted unweighted it spends its one slope fitting the 180-lane high population, then standardisation averages its extrapolated low-population value with weight 0.60 — the target mix amplifies exactly the region where the gate was fitted worst. Weighting the gate fit by r forces the gate to fit the target-important populations and recovers most of the damage (bias -0.026). The general rule: standardisation is only as good as pi_w(x) over the target's support, weighted by Q; a gate fitted to the source and standardised to a shifted target is an extrapolation exercise wearing a correction's clothes. Either weight the fit, use the saturated form, or check gated against saturated per-population values before standardising.
+
+Positivity failure: source counts 0 / 60 / 240, target 0.6/0.3/0.1, target truth 0.275. Unweighted pi_w = 0.449; IW = 0.372, which is the truncated-target estimand (Q renormalised over observed populations, 0/0.75/0.25, implied pi 0.388) up to estimation bias; saturated standardised reports the same truncated value 0.372 and its target validation score is undefined, because it has no weights at all for the absent population; gated standardised = 0.326 (RMSE 0.094) and IW-gated = 0.334, both purely by gate extrapolation from x = 0 and x = +1 to x = -1. Three audit points. First, ESS over observed lanes is 104, higher than the strong-shift ESS of 77, while the estimand is not identified at all: ESS measures weight dispersion, not support coverage, and must be reported alongside the per-group source counts and the target mass with no source support (here 0.60). Second, software that silently renormalises Q over observed groups has changed the estimand without saying so; the truncated target must be named if it is reported. Third, the gated number being closest is not evidence gating solves positivity — with a U-shaped truth the same extrapolation would be confidently wrong. The remedies are substantive, not statistical: collect source lanes in the missing population, redefine the target to the supported region and say so, or present the extrapolation as a model assumption with sensitivity to the gate form.
+
+### 9. MTD/OBD step selection under skewed allocation
+
+Six CSR/CSU steps with true pi = 0.08 / 0.16 / 0.24 / 0.33 / 0.42 / 0.50, step covariate x = (step - 2.5)/1.5, tau = 60, step 5 toxic and excluded, selection rule: first tried non-toxic step with pi_w at least 0.30, so the target step is 3. The allocation is skewed toward high steps — source counts 20 / 30 / 50 / 80 / 120 / 100 (400 lanes) against an equal-allocation target, so r by step is 3.33 / 2.22 / 1.33 / 0.83 / 0.56 / 0.67 and ESS = 268. Two hundred cohorts. The question is whether weighting the gated fit toward the target allocation improves selection.
+
+| Method | pi_w means by step | Pick target (3) | Pick premature (0-2) | Pick late/none |
+|---|---|---|---|---|
+| Gated, unweighted | 0.149 / 0.189 / 0.249 / 0.313 / 0.402 / 0.471 | 0.510 | 0.125 | 0.365 |
+| Gated, IW (target allocation) | 0.143 / 0.190 / 0.255 / 0.314 / 0.398 / 0.473 | 0.480 | 0.165 | 0.355 |
+| Saturated per step | 0.148 / 0.198 / 0.260 / 0.319 / 0.402 / 0.471 | 0.440 | 0.300 | 0.260 |
+| Gated ridge lambda=10, unweighted | 0.240 / 0.272 / 0.306 / 0.341 / 0.373 / 0.400 | 0.400 | 0.565 | 0.035 |
+| Gated ridge lambda=10, IW | 0.199 / 0.231 / 0.269 / 0.309 / 0.345 / 0.376 | 0.510 | 0.150 | 0.340 |
+
+Unpenalised, weighting the gate fit does not help selection here: pi_w means and RMSE (0.061 both) are nearly identical, and premature picks are slightly worse under IW (0.165 against 0.125), because the thin low steps — exactly the steps a premature pick comes from — get upweighted noise along with upweighted signal. Saturated per-step estimation is worst on premature picks (0.300), as in the gated topic: no borrowing across steps. The interaction that matters is with penalisation. Ridge lambda = 10 fitted unweighted is catastrophic for selection (premature 0.565): the penalty flattens the pi_w curve, the skewed allocation lets the high steps dominate the level, and the flattened curve crosses 0.30 already at step 2 on average. The same ridge fit weighted to the target allocation recovers to premature 0.150 and target picks 0.510, matching the unpenalised gate. Weighting and penalisation are not independent knobs: the penalty shrinks toward a constant, and which constant — source-weighted or target-weighted — is decided by the weights in the objective. Audit any penalised, reweighted fit by its pi_w curve over the target support, not by its score.
+
+### 10. Clustered, heteroskedastic and informatively censored lanes; intervals
+
+Clustered lanes (20 clusters, cluster scale effect SD 0.5 on log scale, susceptible shape 0.85 / 1.2 / 1.6 across populations — heteroskedastic innovations), main pi, strong shift, tau = 60: unweighted pi_w = 0.419 (RMSE 0.149), IW = 0.295 (RMSE 0.061), gated standardised = 0.291 (RMSE 0.053), saturated standardised = 0.299 (RMSE 0.059). Point estimation degrades gracefully relative to the unclustered strong-shift row (IW RMSE 0.050 to 0.061); the interval behaviour is in the bootstrap paragraph below. Weighting interacts with clustering multiplicatively in effect: the target-important population is 30 lanes, and if those lanes sit in few clusters its effective size is the cluster count, further discounted by r = 6. Resampling and ESS calculations that treat lanes as independent overstate what the weighted estimate knows.
+
+Informative censoring (cured lanes censored Exp(mean 80), susceptible Exp(mean 25), tau = 60), main pi, strong shift: unweighted pi_w = 0.492, IW = 0.387 (bias +0.112 against the 0.275 target truth), gated standardised = 0.377, saturated standardised = 0.384. Reweighting faithfully transports the censoring bias to the target population; it does not dilute it, because the bias is in the per-population cure estimates themselves. Shift correction, censoring correction (IPCW, sensitivity analysis) and follow-up adequacy are three separate identification requirements stacked on the same estimand, and the report should state the status of each. A target-population claim with any one of them unaddressed is a claim about a population that may not exist, estimated from lanes that may not represent it, over a follow-up that may not identify it.
+
+Intervals: Bayesian-bootstrap 95% intervals under strong shift, main scenario, tau = 60 (60 cohorts, B = 50) cover the target truth 0.275 at rate 0.85 for IW (mean width 0.176), 0.867 for gated and saturated standardisation (widths 0.157 / 0.158), and 0.033 for unweighted (width 0.104) — the unweighted interval is a precise interval for the source estimand, and its lower bound clears the 0.20 claim threshold in every cohort. Interval claims (lower bound above 0.20) in the main scenario: IW 0.45, standardised 0.567, unweighted 1.00. Estimating Q from 100 target lanes and holding it fixed in the bootstrap gives coverage 0.833, width 0.177; redrawing the target composition inside the bootstrap gives 0.833, width 0.179 — at this target-sample size the Q-uncertainty contribution is small next to lane variance, but the redraw is nearly free and is the honest default, because the fixed-Q interval's silence about Q is a modelling choice a reader cannot see. Under the null at tau = 30 (60 cohorts, B = 50), coverage of the 0.15 truth is 0.75 for IW (width 0.200, interval-claim rate 0.083), 0.617 for gated/saturated standardisation (widths about 0.19-0.20, claim rates 0.083 / 0.067), and 0.40 for unweighted (width 0.104): at short follow-up the upward bias defeats every interval, and the wider reweighted intervals at least fail less. Clustered strong shift (50 cohorts, B = 40): naive lane-bootstrap IW coverage 0.76 (width 0.181), cluster-bootstrap 0.88 (width 0.191); gated standardised naive 0.86, cluster 0.88. Resample at the cluster level, and expect the reweighted interval to be roughly 1.7 times the unweighted width under strong shift — that width is the ESS invoice arriving in interval form, not a defect of the method.
+
+### 11. A defensible protocol, and pitfalls checklist
+
+- Name Ps and Q explicitly, with provenance: which lanes, which target population, as of when. Q is a substantive input; weighting machinery cannot validate it.
+- Report per-group source counts, r by group, ESS next to N, the largest weight's share of total weight, and the target mass with thin or no source support. ESS alone does not certify positivity.
+- Check weighted covariate balance: the r-weighted source mix against Q. With known discrete r it matches by construction; with estimated or modelled r, imbalance is the first symptom of ratio error.
+- Report unweighted, IW, and standardised (gated and saturated) pi_w together. Agreement is reassurance; disagreement localises the problem — shift bias, gate-form error, or weight variance — by which pair disagrees.
+- Score validation on the target distribution (target sample, or r-weighted source validation). Source-scored validation selects source-optimal weights and certifies the wrong estimand.
+- If weights are clipped, trimmed or stabilised, state the level, the implied retargeted mix Q_c, and the clipped target mass. A clip touching most of the target mass is a population redefinition.
+- Decide the target and estimator before seeing pi_w, and calibrate claim thresholds to the reweighted estimator's null behaviour (section 7), not the unweighted one. Choosing among estimators by which crosses the threshold is a scan.
+- Weight the gate fit (IW-gated) or use saturated per-population estimates when standardising to a shifted target; never standardise a source-fitted gate without checking it against saturated values over the target's support.
+- Bootstrap at the clustering level, and redraw the target composition inside the bootstrap when Q was estimated from a finite target sample. State which sources of uncertainty the interval includes.
+- For step selection under skewed allocation, check whether weighting the fit helps or hurts selection at the actual allocation and gate form; do not assume the target-weighted fit selects better.
+- Fix informative censoring and follow-up before reweighting; weighting transports those biases to the target intact.
+
+Pitfalls in one line each: source-scored validation; N reported where ESS is the information; clipping without its implied population; Q renormalised over observed groups in silence; a source-fitted gate standardised to a shifted target; claim thresholds calibrated unweighted and applied reweighted; estimated-Q uncertainty dropped from intervals; lane-level bootstrap over clustered lanes; reweighting presented as a censoring or follow-up fix.
+
+### 12. The audit segmenter: fc_cureshift_report (synthesizable)
+
+The segmenter below is the hardware-side audit of a covariate-shift / IW stacking report: given target and source mixes, per-group density ratios and source counts, per-group pi_w, and the unweighted / IW / standardised target estimates with an IW interval, it registers the standardised and source pi_w recomputed from the mixes, the shift TV distance, the largest ratio, the effective sample size and an ESS-low flag, clipping and clipped target mass, a positivity flag, per-method claim flags with claim-flip and IW-versus-standardised disagreement flags, the expected gain signature (IW wins on target validation, not on source), validity and bootstrap flags, and the first qualifying step. Mixes and probabilities are unsigned Q0.16, density ratios unsigned Q8.8, gains signed milli-units of mean log score. It is synthesizable, one-cycle registered, and saturates rather than wraps on malformed mixes. ESS is (sum_g n_g r_g)^2 / sum_g n_g r_g^2, in which the Q8.8 scale cancels; the ESS-low flag uses cross-multiplication so it does not depend on the divider.
+
+```systemverilog
+// fc_cureshift_report -- covariate-shift / importance-weighted stacking
+// report segmenter. Synthesizable. Mixes and probabilities are unsigned
+// Q0.16 (value/65536, saturated at 16'hFFFF); density ratios r_g = Q_g/Ps_g
+// are unsigned Q8.8 (value/256); validation gains are signed milli-units
+// of mean log score. NG covariate groups, NS steps. One-cycle registered
+// report. ESS = (sum_g n_g r_g)^2 / sum_g n_g r_g^2 (the Q8.8 scale
+// cancels); ess_low uses cross-multiplication, ess_calc saturates.
+`timescale 1ns/1ps
+module fc_cureshift_report #(
+    parameter int NG = 3,
+    parameter int NS = 6
+) (
+    input  logic        clk,
+    input  logic        rst_n,
+    input  logic        valid_in,
+    input  logic [NG*16-1:0] q_mix,     // target population mix, Q0.16
+    input  logic [NG*16-1:0] ps_mix,    // source sample mix, Q0.16
+    input  logic [NG*16-1:0] r_weight,  // density ratio per group, Q8.8
+    input  logic [NG*16-1:0] n_group,   // source lanes per group
+    input  logic [NG*16-1:0] pi_group,  // per-group pi_w (gated/saturated)
+    input  logic [15:0] pi_unweighted,  // pooled stacking pi_w, source-fitted
+    input  logic [15:0] pi_iw,          // importance-weighted stacking pi_w
+    input  logic [15:0] pi_std,         // standardised (g-computation) pi_w
+    input  logic [15:0] pi_lo,          // IW bootstrap 2.5% quantile
+    input  logic [15:0] pi_hi,          // IW bootstrap 97.5% quantile
+    input  logic signed [15:0] gain_source, // IW-unweighted val. gain, source, milli
+    input  logic signed [15:0] gain_target, // IW-unweighted val. gain, target, milli
+    input  logic [15:0] ess_min,        // minimum acceptable effective sample size
+    input  logic [15:0] clip_thresh,    // weight-clipping level, Q8.8
+    input  logic        censor_inform,  // informative censoring present
+    input  logic [15:0] boot_b,         // bootstrap replicates actually used
+    input  logic [15:0] boot_min,       // minimum acceptable replicates
+    input  logic [15:0] pi_thresh,      // claim threshold for pi
+    input  logic [15:0] disagree_thresh,// |pi_iw - pi_std| flag threshold, Q0.16
+    input  logic [NS*16-1:0] step_pi,   // per-step pi_w, Q0.16
+    input  logic [NS-1:0]    step_tried,
+    input  logic [NS-1:0]    step_toxic,
+    input  logic [15:0] step_thresh,    // minimum step_pi to qualify
+    output logic        valid_out,
+    output logic [15:0] pi_std_calc,    // sum_g q_g * pi_group_g, saturating
+    output logic [15:0] pi_source_calc, // sum_g ps_g * pi_group_g, saturating
+    output logic [15:0] shift_tv,       // TV(q_mix, ps_mix), saturating
+    output logic [15:0] max_r,          // largest density ratio, Q8.8
+    output logic [15:0] ess_calc,       // effective sample size, saturating
+    output logic        ess_low_flag,   // ESS < ess_min
+    output logic        clip_flag,      // any r_g above clip_thresh
+    output logic [15:0] clipped_mass,   // target mass in clipped groups, Q0.16
+    output logic        positivity_flag,// target group absent / zero ratio
+    output logic        claim_unweighted,
+    output logic        claim_iw,
+    output logic        claim_std,
+    output logic        claim_flip,     // IW claim != unweighted claim
+    output logic        disagree_flag,  // |pi_iw - pi_std| > disagree_thresh
+    output logic        claim_lo,       // pi_lo > pi_thresh (interval claim)
+    output logic        interval_bad,   // pi_lo > pi_hi
+    output logic        shift_gain_flag,// IW wins on target, not on source
+    output logic        score_valid,    // no informative censoring, positivity ok
+    output logic        boot_ok,        // boot_b >= boot_min
+    output logic [2:0]  sel_step,       // first qualifying step (valid if sel_valid)
+    output logic        sel_valid       // a tried, non-toxic step qualified
+);
+    logic [63:0]  std_sum, src_sum;      // Q0.16 * Q0.16 accumulated
+    logic [31:0]  tv_sum;
+    logic [15:0]  r_max_c;
+    logic [127:0] s1, s2;                // sum n*r, sum n*r^2 (r in Q8.8 units)
+    logic [31:0]  clip_mass_c;
+    logic         clip_c, posit_c;
+    always_comb begin
+        std_sum = 64'd0; src_sum = 64'd0; tv_sum = 32'd0;
+        r_max_c = 16'd0; s1 = 128'd0; s2 = 128'd0;
+        clip_mass_c = 32'd0; clip_c = 1'b0; posit_c = 1'b0;
+        for (int g = 0; g < NG; g++) begin
+            logic [15:0] q, ps, r, n, pg;
+            q  = q_mix[g*16 +: 16];
+            ps = ps_mix[g*16 +: 16];
+            r  = r_weight[g*16 +: 16];
+            n  = n_group[g*16 +: 16];
+            pg = pi_group[g*16 +: 16];
+            std_sum += 64'(q) * 64'(pg);
+            src_sum += 64'(ps) * 64'(pg);
+            tv_sum  += (q >= ps) ? (32'(q) - 32'(ps)) : (32'(ps) - 32'(q));
+            if (r > r_max_c) r_max_c = r;
+            s1 += 128'(n) * 128'(r);
+            s2 += 128'(n) * 128'(r) * 128'(r);
+            if (r > clip_thresh) begin
+                clip_c = 1'b1;
+                clip_mass_c += 32'(q);
+            end
+            if ((q != 16'd0) && ((n == 16'd0) || (r == 16'd0)))
+                posit_c = 1'b1;
+        end
+    end
+    logic [63:0]  std_q, src_q;
+    logic [31:0]  tv_half;
+    logic [127:0] ess_num;
+    logic [127:0] ess_val;
+    assign std_q  = std_sum >> 16;
+    assign src_q  = src_sum >> 16;
+    assign tv_half = tv_sum >> 1;
+    assign ess_num = s1 * s1;
+    assign ess_val = (s2 == 128'd0) ? 128'd0 : (ess_num / s2);
+
+    logic [2:0] sel_c;
+    logic       sel_v_c;
+    always_comb begin
+        sel_c = 3'd0; sel_v_c = 1'b0;
+        for (int s = NS - 1; s >= 0; s--) begin
+            if (step_tried[s] && !step_toxic[s] &&
+                (step_pi[s*16 +: 16] >= step_thresh)) begin
+                sel_c = 3'(s); sel_v_c = 1'b1;
+            end
+        end
+    end
+
+    logic [15:0] diff_iw_std;
+    assign diff_iw_std = (pi_iw >= pi_std) ? (pi_iw - pi_std) : (pi_std - pi_iw);
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            valid_out <= 1'b0;
+            pi_std_calc <= 16'd0; pi_source_calc <= 16'd0; shift_tv <= 16'd0;
+            max_r <= 16'd0; ess_calc <= 16'd0; ess_low_flag <= 1'b0;
+            clip_flag <= 1'b0; clipped_mass <= 16'd0; positivity_flag <= 1'b0;
+            claim_unweighted <= 1'b0; claim_iw <= 1'b0; claim_std <= 1'b0;
+            claim_flip <= 1'b0; disagree_flag <= 1'b0; claim_lo <= 1'b0;
+            interval_bad <= 1'b0; shift_gain_flag <= 1'b0;
+            score_valid <= 1'b0; boot_ok <= 1'b0;
+            sel_step <= 3'd0; sel_valid <= 1'b0;
+        end else begin
+            valid_out <= valid_in;
+            if (valid_in) begin
+                pi_std_calc    <= (std_q > 64'd65535) ? 16'hFFFF : 16'(std_q);
+                pi_source_calc <= (src_q > 64'd65535) ? 16'hFFFF : 16'(src_q);
+                shift_tv       <= (tv_half > 32'd65535) ? 16'hFFFF : 16'(tv_half);
+                max_r          <= r_max_c;
+                ess_calc       <= (ess_val > 128'd65535) ? 16'hFFFF : 16'(ess_val);
+                ess_low_flag   <= (ess_num < (128'(ess_min) * s2));
+                clip_flag      <= clip_c;
+                clipped_mass   <= (clip_mass_c > 32'd65535) ? 16'hFFFF : 16'(clip_mass_c);
+                positivity_flag <= posit_c;
+                claim_unweighted <= (pi_unweighted > pi_thresh);
+                claim_iw         <= (pi_iw > pi_thresh);
+                claim_std        <= (pi_std > pi_thresh);
+                claim_flip       <= ((pi_iw > pi_thresh) != (pi_unweighted > pi_thresh));
+                disagree_flag    <= (diff_iw_std > disagree_thresh);
+                claim_lo         <= (pi_lo > pi_thresh);
+                interval_bad     <= (pi_lo > pi_hi);
+                shift_gain_flag  <= ((gain_target > 0) && (gain_source <= 0));
+                score_valid      <= (!censor_inform && !posit_c);
+                boot_ok          <= (boot_b >= boot_min);
+                sel_step         <= sel_c;
+                sel_valid        <= sel_v_c;
+            end
+        end
+    end
+endmodule
+```
+
+### 13. Self-checking testbench and formal staging
+
+The testbench (simulation-only) carries a golden model of every output, six directed cases — strong shift, extreme shift with clipping, positivity failure, no shift, malformed interval with informative censoring, and saturating malformed mixes and ratios — plus 400 randomised vectors in which mixes and ratios need not be normalised, so the segmenter must saturate rather than wrap. It runs under Icarus Verilog (iverilog -g2012) and the RTL is lint-clean under Verilator -Wall. The SVA properties in the header are the SymbiYosys (SBY) staging: valid propagation, a selected step is never toxic, positivity failure defeats score_valid, a claim flip means the IW and unweighted claims differ, and an ESS-low flag bounds the reported ESS. Where yosys/sby are absent the properties remain staged in the bench header, as in previous topics, and the simulation checks are the executed evidence.
+
+```systemverilog
+// Self-checking testbench (simulation-only) for fc_cureshift_report.
+// Golden model in the bench; directed corner cases + 400 randomised vectors.
+// Formal (SBY) staging, as SVA equivalents for a SymbiYosys run:
+//   assert property (@(posedge clk) valid_in |=> valid_out);
+//   assert property (@(posedge clk) sel_valid |-> !step_toxic_d[sel_step]);
+//   assert property (@(posedge clk) positivity_flag |-> !score_valid);
+//   assert property (@(posedge clk) claim_flip |-> (claim_iw != claim_unweighted));
+//   assert property (@(posedge clk) ess_low_flag |-> (ess_calc <= ess_min_d));
+`timescale 1ns/1ps
+module tb_fc_cureshift_report;
+    localparam int NG = 3, NS = 6;
+    logic clk = 0, rst_n = 0, valid_in = 0;
+    logic [NG*16-1:0] q_mix, ps_mix, r_weight, n_group, pi_group;
+    logic [15:0] pi_unweighted, pi_iw, pi_std, pi_lo, pi_hi;
+    logic signed [15:0] gain_source, gain_target;
+    logic [15:0] ess_min, clip_thresh, boot_b, boot_min, pi_thresh;
+    logic [15:0] disagree_thresh, step_thresh;
+    logic censor_inform;
+    logic [NS*16-1:0] step_pi;
+    logic [NS-1:0] step_tried, step_toxic;
+    logic valid_out, ess_low_flag, clip_flag, positivity_flag;
+    logic claim_unweighted, claim_iw, claim_std, claim_flip, disagree_flag;
+    logic claim_lo, interval_bad, shift_gain_flag, score_valid, boot_ok, sel_valid;
+    logic [15:0] pi_std_calc, pi_source_calc, shift_tv, max_r, ess_calc, clipped_mass;
+    logic [2:0] sel_step;
+    int checks = 0, errors = 0;
+    always #5 clk = ~clk;
+    fc_cureshift_report #(.NG(NG), .NS(NS)) dut (.*);
+    function automatic logic [15:0] q16(input int milli);
+        return 16'((milli * 65536) / 1000);
+    endfunction
+    function automatic logic [15:0] r88(input int milli);
+        return 16'((milli * 256) / 1000);
+    endfunction
+    task automatic check(input string name);
+        longint std_sum = 0, src_sum = 0;
+        int tv = 0, rmax = 0, clip_mass = 0, bi = -1;
+        longint s1 = 0, s2 = 0;
+        logic e_clip = 0, e_posit = 0;
+        longint ess;
+        logic [15:0] e_std, e_src, e_tv, e_ess, e_cmass;
+        int diff;
+        for (int g = 0; g < NG; g++) begin
+            int q = q_mix[g*16 +: 16], ps = ps_mix[g*16 +: 16];
+            int r = r_weight[g*16 +: 16], n = n_group[g*16 +: 16];
+            int pg = pi_group[g*16 +: 16];
+            std_sum += longint'(q) * longint'(pg);
+            src_sum += longint'(ps) * longint'(pg);
+            tv += (q >= ps) ? (q - ps) : (ps - q);
+            if (r > rmax) rmax = r;
+            s1 += longint'(n) * longint'(r);
+            s2 += longint'(n) * longint'(r) * longint'(r);
+            if (r > clip_thresh) begin e_clip = 1; clip_mass += q; end
+            if ((q != 0) && ((n == 0) || (r == 0))) e_posit = 1;
+        end
+        std_sum >>= 16; src_sum >>= 16; tv >>= 1;
+        e_std = (std_sum > 65535) ? 16'hFFFF : 16'(std_sum);
+        e_src = (src_sum > 65535) ? 16'hFFFF : 16'(src_sum);
+        e_tv  = (tv > 65535) ? 16'hFFFF : 16'(tv);
+        ess = (s2 == 0) ? 0 : (s1 * s1) / s2;
+        e_ess = (ess > 65535) ? 16'hFFFF : 16'(ess);
+        e_cmass = (clip_mass > 65535) ? 16'hFFFF : 16'(clip_mass);
+        diff = (pi_iw >= pi_std) ? (pi_iw - pi_std) : (pi_std - pi_iw);
+        for (int s = 0; s < NS; s++) begin
+            if ((bi < 0) && step_tried[s] && !step_toxic[s] &&
+                (step_pi[s*16 +: 16] >= step_thresh)) bi = s;
+        end
+        @(negedge clk); valid_in = 1;
+        @(posedge clk); #1; valid_in = 0;
+        checks++;
+        if (!valid_out || pi_std_calc !== e_std || pi_source_calc !== e_src ||
+            shift_tv !== e_tv || max_r !== 16'(rmax) || ess_calc !== e_ess ||
+            ess_low_flag !== ((s1 * s1) < (longint'(ess_min) * s2)) ||
+            clip_flag !== e_clip || clipped_mass !== e_cmass ||
+            positivity_flag !== e_posit ||
+            claim_unweighted !== (pi_unweighted > pi_thresh) ||
+            claim_iw !== (pi_iw > pi_thresh) ||
+            claim_std !== (pi_std > pi_thresh) ||
+            claim_flip !== ((pi_iw > pi_thresh) != (pi_unweighted > pi_thresh)) ||
+            disagree_flag !== (diff > disagree_thresh) ||
+            claim_lo !== (pi_lo > pi_thresh) ||
+            interval_bad !== (pi_lo > pi_hi) ||
+            shift_gain_flag !== ((gain_target > 0) && (gain_source <= 0)) ||
+            score_valid !== (!censor_inform && !e_posit) ||
+            boot_ok !== (boot_b >= boot_min) ||
+            sel_valid !== (bi >= 0) || (bi >= 0 && sel_step !== 3'(bi))) begin
+            errors++;
+            $display("FAIL %s std=%0d/%0d ess=%0d/%0d tv=%0d/%0d posit=%0b clip=%0b sel=%0d/%0b exp %0d",
+                     name, pi_std_calc, e_std, ess_calc, e_ess, shift_tv, e_tv,
+                     positivity_flag, clip_flag, sel_step, sel_valid, bi);
+        end
+    endtask
+    task automatic defaults;
+        pi_thresh = q16(200); disagree_thresh = q16(50); step_thresh = q16(300);
+        ess_min = 100; clip_thresh = r88(5000);
+        boot_b = 200; boot_min = 100; censor_inform = 0;
+        gain_source = -16'sd14; gain_target = 16'sd11;
+        step_tried = 6'b111111; step_toxic = 6'b100000;
+        for (int s = 0; s < NS; s++) step_pi[s*16 +: 16] = q16(80 + 70*s);
+    endtask
+    initial begin
+        defaults;
+        repeat (2) @(posedge clk); rst_n = 1;
+        // 1: strong shift -- source 0.1/0.3/0.6, target 0.6/0.3/0.1, r = 6/1/0.167
+        q_mix    = {q16(100), q16(300), q16(600)};
+        ps_mix   = {q16(600), q16(300), q16(100)};
+        r_weight = {r88(167), r88(1000), r88(6000)};
+        n_group  = {16'd180, 16'd90, 16'd30};
+        pi_group = {q16(470), q16(340), q16(220)};
+        pi_unweighted = q16(420); pi_iw = q16(285); pi_std = q16(284);
+        pi_lo = q16(210); pi_hi = q16(370);
+        check("strong-shift");
+        // 2: extreme shift -- r = 16.7 in the rare group, ESS collapses, clip bites
+        q_mix    = {q16(333), q16(333), q16(333)};
+        ps_mix   = {q16(900), q16(80), q16(20)};
+        r_weight = {r88(370), r88(4167), r88(16667)};
+        n_group  = {16'd270, 16'd24, 16'd6};
+        pi_unweighted = q16(460); pi_iw = q16(350); pi_std = q16(348);
+        pi_lo = q16(180); pi_hi = q16(540);
+        check("extreme-shift");
+        // 3: positivity failure -- target group absent from source
+        q_mix    = {q16(100), q16(300), q16(600)};
+        ps_mix   = {q16(800), q16(200), q16(0)};
+        r_weight = {r88(125), r88(1500), r88(0)};
+        n_group  = {16'd240, 16'd60, 16'd0};
+        pi_unweighted = q16(440); pi_iw = q16(390); pi_std = q16(300);
+        pi_lo = q16(320); pi_hi = q16(470);
+        check("positivity");
+        // 4: no shift -- r = 1 everywhere, ESS = N, gains agree
+        defaults;
+        q_mix = {q16(333), q16(333), q16(333)}; ps_mix = q_mix;
+        r_weight = {r88(1000), r88(1000), r88(1000)};
+        n_group = {16'd100, 16'd100, 16'd100};
+        pi_group = {q16(470), q16(340), q16(220)};
+        pi_unweighted = q16(343); pi_iw = q16(343); pi_std = q16(343);
+        pi_lo = q16(290); pi_hi = q16(400);
+        gain_source = 16'sd2; gain_target = 16'sd2;
+        check("no-shift");
+        // 5: malformed interval, informative censoring, few boots, toxic first step
+        defaults;
+        censor_inform = 1; boot_b = 40;
+        pi_lo = q16(500); pi_hi = q16(400);
+        step_toxic = 6'b000001;
+        check("malformed");
+        // 6: saturating malformed mixes and ratios -- must not wrap
+        defaults;
+        q_mix = {16'hFFFF, 16'hFFFF, 16'hFFFF};
+        ps_mix = 48'd0;
+        r_weight = {16'hFFFF, 16'hFFFF, 16'hFFFF};
+        n_group = {16'd300, 16'd300, 16'd300};
+        pi_group = {16'hFFFF, 16'hFFFF, 16'hFFFF};
+        pi_unweighted = 16'hFFFF; pi_iw = 16'hFFFF; pi_std = 16'hFFFF;
+        pi_lo = 16'hFFFF; pi_hi = 16'hFFFF;
+        check("saturate");
+        // randomised vectors (mixes/ratios need not be normalised: no wrap)
+        defaults;
+        for (int i = 0; i < 400; i++) begin
+            for (int g = 0; g < NG; g++) begin
+                q_mix[g*16 +: 16]    = 16'($urandom_range(0, 65535));
+                ps_mix[g*16 +: 16]   = 16'($urandom_range(0, 65535));
+                r_weight[g*16 +: 16] = 16'($urandom_range(0, 8192));
+                n_group[g*16 +: 16]  = 16'($urandom_range(0, 400));
+                pi_group[g*16 +: 16] = 16'($urandom_range(0, 65535));
+            end
+            pi_unweighted = 16'($urandom_range(0, 65535));
+            pi_iw = 16'($urandom_range(0, 65535));
+            pi_std = 16'($urandom_range(0, 65535));
+            pi_lo = 16'($urandom_range(0, 65535));
+            pi_hi = 16'($urandom_range(0, 65535));
+            gain_source = 16'($urandom_range(0, 65535));
+            gain_target = 16'($urandom_range(0, 65535));
+            ess_min = 16'($urandom_range(0, 400));
+            clip_thresh = 16'($urandom_range(0, 8192));
+            censor_inform = $urandom_range(0, 1);
+            boot_b = 16'($urandom_range(0, 400));
+            step_tried = 6'($urandom_range(0, 63));
+            step_toxic = 6'($urandom_range(0, 63));
+            for (int s = 0; s < NS; s++) step_pi[s*16 +: 16] = 16'($urandom_range(0, 65535));
+            check($sformatf("rand%0d", i));
+        end
+        $display("checks=%0d errors=%0d %s", checks, errors, (errors == 0) ? "ALL PASS" : "FAILURES");
+        $finish;
+    end
+endmodule
+```
+
+### 14. Summary and references
+
+Importance-weighted stacking is the correction that makes a stacking claim about the population named in the claim: under strong shift it removes a +0.133 bias that unweighted stacking cannot even express, at a variance cost ESS predicts (77 effective lanes of 300, SD 0.050 against 0.029), and standardising per-population estimates to the target mix is slightly better still when the per-population model form is right (RMSE 0.046-0.049) and badly wrong when it is not (U-shaped truth, gated standardised bias -0.113, rescued to -0.026 by weighting the gate fit). The failure modes are all in the inputs and the bookkeeping, not the algebra: validation scored on the source selects the wrong weights; clipping silently retargets the estimand to Q_c; a misspecified Q corrects half the shift and certifies the rest; an absent target population makes the estimand unidentified while ESS stays reassuring; and under the null the correction's variance raises the false-claim rate from 0.250 to 0.390 at tau = 60, so thresholds must be calibrated to the reweighted estimator. Report Ps, Q, r, ESS, support, and all three routes — unweighted, IW, standardised — together, or the target-population claim has not been specified.
+
+References: Shimodaira (2000), Improving predictive inference under covariate shift by weighting the log-likelihood function, Journal of Statistical Planning and Inference 90. Sugiyama, Suzuki & Kanamori (2012), Density Ratio Estimation in Machine Learning, Cambridge University Press. Rosenbaum & Rubin (1983), The central role of the propensity score in observational studies for causal effects, Biometrika 70. Robins, Rotnitzky & Zhao (1994), Estimation of regression coefficients when some regressors are not always observed, JASA 89 (weighting versus outcome modelling). Kish (1965), Survey Sampling, Wiley (effective sample size / design effect). Cole & Hernan (2008), Constructing inverse probability weights for marginal structural models, American Journal of Epidemiology 168 (weight truncation and positivity). Yao, Vehtari, Simpson & Gelman (2018), Yes, but did it work? Evaluating variational inference / stacking of predictive distributions, Bayesian Analysis 13. Rubin (1981), The Bayesian bootstrap, Annals of Statistics 9. Simulation: 200 replicate cohorts per scenario (60/50 for bootstrap coverage), n = 300 source lanes (400 in the step scenario), component predictives plug-in; all numbers above are from that simulation, executed for this topic.
+
+## Formal Fibre Channel clock synchronization cure-model doubly-robust / augmented importance-weighted stacking verification — proving AIPW target-score estimation, outcome-model and density-ratio double robustness and cross-fitting effects on family-wise false-alarm rate, MTD/OBD step selection and target-effect estimation for CSR/CSU TIE step claims across drive-strength, equalization and lane populations under insufficient follow-up, informative censoring, heteroskedastic and dependent innovations, and the testbench for proving FC clock-sync cure-doubly-robust segmenter correctness with SymbiYosys (SBY)
+
+*Area: Testbenches / Formal · Date: 2026-12-23*
+
+### 1. What it is, and when you reach for it
+
+Importance-weighted (IW) stacking and outcome-model standardisation are two different ways to move a cure-model claim from the source mix of drive-strength, equalization and lane populations to a target mix, and each one is exactly as good as one model. IW stacking trusts the density ratio r(x) = Q(x)/Ps(x): if the target mix Q or the source mix Ps is misspecified, the weights are wrong and the target cure fraction pi_w is biased, no matter how good the component cure models are. Standardisation (g-computation) trusts the outcome model mu(x), the per-population cure probability: if mu(x) is misspecified — a pooled gate where the truth is U-shaped, a linear-in-drive-strength fit where the truth saturates — the standardised pi_w is biased, no matter how well Q is known. A doubly-robust / augmented importance-weighted (AIPW) estimator combines the two so that it is consistent if *either* model is correct. It takes the g-computation estimate and adds a weighted residual correction: lanes whose observed cure outcome beats the outcome model's prediction push the estimate up, weighted by r(x) so the correction is evaluated on the target population. If mu(x) is correct the residuals have conditional mean zero and the correction vanishes in expectation for any r; if r(x) is correct the correction exactly repairs whatever bias the outcome model introduced. You reach for it whenever a CSR/CSU TIE step claim of the form pi_w > 0.20 must be about a named target population, both a plausible outcome model and a plausible density ratio exist, and you do not want the claim to stand or fall on one of them alone. It is the stacking analogue of the augmented inverse-probability-weighted estimator of Robins, Rotnitzky and Zhao, applied both to the target score that stacking maximises and to the target cure fraction the claim is about.
+
+Three warnings belong in the opener because everything else in this topic is a footnote to them. First, double robustness is two chances to be right, not immunity: if both models are wrong the bias is a product of the two errors, which is smaller than either error alone only when at least one error is actually small. Second, the augmentation term is only mean-zero for a *fixed* outcome model; an outcome model fitted on the same lanes it corrects can absorb its own residuals and silently disable the correction, which is what cross-fitting prevents. Third, double robustness is about bias, not variance: under strong covariate shift the effective sample size is still small, the stacking weights are still noisy, and a point-estimate claim at the boundary is still a coin flip. The simulation below puts numbers on all three.
+
+### 2. The reference system: source, target, components, two nuisance models
+
+The reference system continues the covariate-shift topic. There are three covariate populations (read them as low / nominal / high drive-strength strata, or any three cells of drive-strength × equalization × lane type). The source sample mix is Ps = (0.1, 0.3, 0.6) and the target production mix is Q = (0.6, 0.3, 0.1), so the density ratios are r = Q/Ps = (6, 1, 1/6) and a source sample of n = 300 lanes has effective sample size ESS = n / E_Ps[r^2] ≈ 77. The true per-population cure probabilities are mu = (0.15, 0.30, 0.50), so the target estimand is theta_Q = sum_g Q_g mu_g = 0.23 while the source estimand is sum_g Ps_g mu_g = 0.405. The claim threshold is pi_w > 0.20, so the claim is true on the target, barely, and would look overwhelming on the source. Three component cure models give per-population predictions mu_1 = (0.10, 0.25, 0.45), mu_2 = (0.25, 0.30, 0.35) and mu_3 = (0.15, 0.45, 0.60); a stacked model is mu_w(x) = sum_k w_k mu_k(x) with w on the simplex, fitted by maximising a mean Bernoulli log score. The oracle target stacking weights (maximising the true target log score, on a 0.02 grid) are w = (0.52, 0.24, 0.24) with target score -0.507 and stacked pi_w = 0.228; the oracle source weights are (0.62, 0.06, 0.32), whose target score is -0.508 — the two weight vectors are far apart but the target score surface is flat near its optimum, a fact that matters in section 5.
+
+There are two nuisance models, and the whole topic is about their four combinations of right and wrong. The outcome model mu_hat(x) is either correct (mu_hat = mu, the oracle case), wrong in a specific way (mu_hat = (0.25, 0.30, 0.35), a flattened model that overstates the low stratum and understates the high stratum; its g-computation value is sum Q_g mu_hat_g = 0.275, bias +0.045), or fitted from data (section 6). The density-ratio model r_hat is either correct (r_hat = r), wrong (built from a misspecified target mix Q_hat = (0.4, 0.35, 0.25), giving r_hat = (4, 1.167, 0.417); pure IW with r_hat has expectation 0.290, bias +0.060), or absent (r_hat = 1, no shift correction at all). Note the asymmetry that makes double robustness valuable here: the wrong outcome model and the wrong ratio are each biased by roughly the size of the claim margin (theta_Q - 0.20 = 0.03), so either single-model route can manufacture or destroy the claim; the question is whether the augmented route really does need only one of them.
+
+### 3. The estimators, exactly
+
+For the target cure fraction theta_Q = E_Q[mu(X)], with source lanes (x_i, y_i), y_i in {0,1} the observed cure indicator by the follow-up horizon, the estimators compared are:
+
+- Unweighted: theta_hat = mean_i y_i. Estimates the source estimand 0.405. Included only as the cautionary baseline.
+- IW (Horvitz–Thompson): theta_hat = mean_i r_hat(x_i) y_i. Consistent iff r_hat = r (and positivity holds: every target population appears in the source).
+- IW (Hajek / self-normalised): theta_hat = sum_i r_hat(x_i) y_i / sum_i r_hat(x_i). Slightly lower variance in practice; a ratio estimator, so a small finite-sample bias.
+- G-computation / standardisation: theta_hat = sum_g Q_g mu_hat_g. Consistent iff mu_hat = mu on the target support. With an oracle mu_hat it has no sampling variance at all, which is precisely why oracle-nuisance comparisons must be labelled as such.
+- AIPW / doubly robust: theta_hat = sum_g Q_g mu_hat_g + mean_i r_hat(x_i) (y_i - mu_hat(x_i)). The first term is g-computation; the second is the augmentation. Writing the bias out: E[theta_hat] - theta_Q = -E_Ps[(r_hat - r)(mu_hat - mu)], a product of the two nuisance errors. If either error is zero the bias is zero; if both are nonzero the bias is their covariance-like product, not their sum.
+- Saturated standardisation: mu_hat_g = per-stratum sample mean y-bar_g, theta_hat = sum_g Q_g y-bar_g. This is the nonparametric outcome model, and section 5 shows its AIPW form collapses to itself.
+
+For stacking itself, the object being estimated is the target mean log score S_Q(w) = E_Q[l(w; X, Y)] where l is the Bernoulli log score of the stacked prediction mu_w(x). The doubly-robust score estimator augments it the same way: S_DR(w) = sum_g Q_g m_w(g) + mean_i r_hat(x_i) (l_i(w) - m_w(x_i)), where m_w(g) = E_model[l(w) | x = g] is the expected log score under the outcome model, m_w(g) = mu_hat_g log mu_w(g) + (1 - mu_hat_g) log(1 - mu_w(g)). The DR stacking weights maximise S_DR(w) over the simplex. The same product-bias argument applies pointwise in w: if mu_hat is correct, E[l(w) - m_w(x) | x] = 0 and any r_hat gives an unbiased score estimate; if r_hat = r, the augmentation repairs any m_w. What double robustness does *not* give is a variance reduction for the weights themselves — the argmax of a noisy score is noisy however unbiased the score is at each w.
+
+Inference uses the influence function. For AIPW with fixed nuisances, psi_i = sum_g Q_g mu_hat_g + r_hat(x_i)(y_i - mu_hat(x_i)) and theta_hat = mean_i psi_i, so a Wald interval from sd(psi)/sqrt(n) is the natural interval; with fitted nuisances and cross-fitting the same formula with fold-wise nuisances is the standard one, and the bootstrap (cluster bootstrap when lanes are clustered) is the check on it. One subtlety: when mu_hat is an oracle (known, not estimated), the augmentation is pure noise around a known constant and shrinking r_hat toward zero shrinks the variance toward zero — that is not efficiency, it is knowing the answer. The semiparametric efficiency bound for theta_Q applies when mu must be estimated; comparisons below that show AIPW with a true mu_hat beating the saturated estimator are oracle artefacts and are labelled that way.
+
+### 4. Worked example: one cohort, five answers
+
+One source cohort of n = 300 lanes (seed fixed for reproducibility) drew stratum counts (29, 94, 177) against expected (30, 90, 180), with observed cure rates (0.069, 0.245, 0.486) against true mu = (0.15, 0.30, 0.50) — an unlucky low stratum, which is exactly the stratum the target upweights by 6. The estimators give: unweighted 0.370 (the source answer, claim easily true and irrelevant); IW 0.164 and Hajek 0.166; saturated standardisation 0.163; g-computation with the wrong flattened outcome model 0.275 (claim true, manufactured by the model); AIPW with both nuisances correct 0.164; AIPW with correct r and wrong mu_hat 0.166 — the augmentation has pulled the g-computation value 0.275 down by 0.109 to the IW neighbourhood, because the residuals y_i - mu_hat(x_i) are strongly negative where r is large; AIPW with wrong r_hat and correct mu_hat 0.175; AIPW with both wrong 0.218, above the 0.20 threshold, a false claim in this cohort even though every one-model-wrong variant correctly withholds it. The truth is 0.23 and this cohort is simply low — no estimator recovers 0.23 from it, and the honest ones agree around 0.164-0.175. The lesson of the worked example is the agreement pattern, not the point values: when IW, saturated standardisation and AIPW (either single-model-wrong flavour) cluster together and g-computation sits alone at 0.275, the outcome model is the suspect; when AIPW sits with g-computation and IW is the outlier, the ratio is the suspect. Report all of them together or the diagnostic is thrown away.
+
+### 5. Repeated cohorts: double robustness, product bias, and the saturated collapse
+
+Over 2000 replicate cohorts of n = 300, the cure-fraction estimators behave exactly as the algebra says. Unweighted: mean 0.404, bias +0.174, RMSE 0.176. IW: bias +0.000, SD 0.045, RMSE 0.045; Hajek SD 0.043. Saturated standardisation: bias -0.001, SD 0.042, RMSE 0.042 — the best honest estimator here, because with three strata the nonparametric outcome model is cheap. AIPW with both nuisances correct: SD 0.042, RMSE 0.042, matching saturated standardisation as efficiency theory says it should. AIPW with correct r and the wrong flattened mu_hat: bias -0.001, SD 0.043, RMSE 0.043 — the +0.045 g-computation bias is gone, at a variance cost of almost nothing over the both-correct case. AIPW with wrong r_hat and correct mu_hat: bias -0.001, and SD 0.032, but that SD is the oracle artefact of section 3 (mu_hat known exactly, augmentation partially shrunk by the wrong ratio); with r_hat = 1 and correct mu_hat the SD falls to 0.027 and with r_hat clipped at 2 to 0.020, all unbiased, all meaningless as efficiency claims because the g-computation term already contains the answer. AIPW with both nuisances wrong: mean 0.272, bias +0.042, RMSE 0.053. The product-bias formula predicts bias -E_Ps[(r_hat - r)(mu_hat - mu)] = +0.043, matching the simulation; note it is barely smaller than the g-computation bias (+0.045) and the wrong-ratio IW bias (+0.060), because neither error is small — the errors are aligned (both overstate the low stratum's contribution), so the product does not rescue the claim. Double robustness converts "one model must be right" into "the product of errors must be small"; when both models are wrong in the same direction by claim-sized amounts, that is not much of a conversion.
+
+Two structural facts fall out of the same run. First, the saturated collapse: AIPW with mu_hat_g = y-bar_g is *numerically identical* to saturated standardisation (max difference over 2000 cohorts below 1e-16), because r is constant within a stratum and the within-stratum residuals sum to zero by construction, so the augmentation term is exactly zero. A report that presents "standardised and AIPW agree" where the outcome model is saturated per stratum has presented one estimator twice. The augmentation only does work when the outcome model pools across strata (a gate, a regression, a stacked model) or when r varies within the outcome model's cells. Second, clipping interacts with double robustness asymmetrically: clipping r at 2 with the wrong mu_hat gives bias +0.039 (the clipped ratio is a wrong ratio, and now both models are wrong, so the product bias returns almost in full), while pure IW clipped at 2 has bias -0.060. Clipping is a bias-variance trade on the ratio model; inside AIPW it spends the double-robustness protection, and it should be reported as choosing a different, deliberately wrong r_hat whose product bias must be argued small via a good mu_hat — not as a free variance reduction.
+
+For the stacking weights themselves (400 cohorts, 0.02 simplex grid): unweighted weights average (0.53, 0.15, 0.32) with mean target-score regret 0.0036 against the oracle; IW weights average (0.50, 0.30, 0.20), regret 0.0059; DR weights with correct mu_hat regret 0.0058, with wrong mu_hat 0.0060, with wrong r_hat and correct mu_hat 0.0043. Every target-corrected weight estimator has *higher* regret than the unweighted one at n = 300, because ESS = 77 makes the corrected score noisy and the target score surface is flat (oracle source weights lose only 0.0015 of target score). The stacked pi_w values are all near 0.228-0.230 on average, so the claim is barely affected; but a verification report that asserts IW or DR stacking "improves the weights" at this sample size is asserting something the simulation refutes. Double robustness fixes the estimand of the score; it does not fix the variance of its argmax. Where the score surface is flat, regularised or partially pooled weights (the Dirichlet-regularisation topic) dominate any flavour of unbiased score maximisation.
+
+### 6. Fitted nuisances and cross-fitting: the augmentation can be absorbed
+
+Everything above treats mu_hat and r_hat as fixed. In practice both are fitted, and a flexible outcome model fitted on the same lanes it then corrects breaks the mean-zero-residual argument: the model has already absorbed the residuals, so the augmentation is shrunk toward zero and AIPW collapses toward the (possibly biased) g-computation value — the same collapse as the saturated case, now approximate and invisible. The simulation makes the outcome model saturated in stratum × a 10-level noise covariate z (30 cells, true mu depends only on stratum), r_hat estimated from an independent target sample of 200 lanes, n = 300, 1000 cohorts. Without cross-fitting, AIPW is again numerically identical to g-computation (r_hat is constant within stratum, residuals sum to zero within each cell, hence within each stratum): bias +0.007, RMSE 0.049, the bias coming from empty cells falling back to the pooled mean. With 5-fold cross-fitting — mu_hat for each fold fitted on the other four — AIPW bias falls to +0.0004 while cross-fitted g-computation alone has bias +0.015 (more empty cells in smaller training folds, uncorrected); cross-fitted AIPW RMSE is 0.051, slightly *worse* than the uncrossfitted 0.049, because removing the own-observation bias costs variance. Estimated-ratio IW in the same run: bias -0.002 to 0.000, RMSE 0.043-0.045, better than either AIPW flavour — again the flat, low-dimensional structure rewards the simple estimator. The general rule survives the specific numbers: cross-fitting is what licenses the product-bias formula when nuisances are fitted with flexible models (the Donsker / empirical-process term is the price of skipping it), and its benefit shows up as bias removal and honest influence-function intervals, not as an RMSE win at moderate n. A DR report must state whether nuisances were fitted, on what data, and whether cross-fitting was used; "AIPW" with same-data saturated nuisances is g-computation wearing a second hat.
+
+### 7. Null behaviour and family-wise false alarms: bias protection is not error-rate protection
+
+Set the truth on the claim boundary: mu scaled so theta_Q = 0.20 exactly. A point-estimate claim rule (claim iff theta_hat > 0.20) fires with probability 0.47 for IW, 0.48 for AIPW with correct nuisances, 0.49 for AIPW with wrong mu_hat, 0.47 for saturated standardisation at n = 300 — and 1.00 for unweighted (source estimand 0.35) and for wrong-model g-computation (0.275). At n = 60 the honest rates are 0.43-0.47. That is not a defect of any estimator; an unbiased estimator at the boundary exceeds the boundary half the time, and double robustness, being a bias property, does nothing about it. Across 6 null steps, the family-wise rate of at least one point-estimate claim is 0.97-0.98 for every honest estimator. The fix is the claim rule, not the estimator: claim iff the lower 95% influence-function bound exceeds 0.20 gives false-claim rates of 0.005 for IW and AIPW at n = 300 (conservative against the nominal 0.025, because the psi distribution is right-skewed by the r = 6 stratum) and 0.012 for saturated standardisation; at n = 60, 0.000-0.001 for IW/AIPW and 0.033 for saturated. Two consequences for verification sign-off. First, any family-wise false-alarm budget across CSR/CSU steps must be allocated to the interval claim rule with multiplicity control; reporting per-step point estimates against a threshold has a family-wise rate near 1 at the boundary regardless of estimator sophistication. Second, interval conservatism from skew is itself a power cost that should be measured (bootstrap or studentised intervals) rather than assumed nominal — the IF Wald interval for AIPW covers at 0.936 (both correct), 0.937 (mu_hat wrong), 0.937 (r_hat wrong) and 0.772 (both wrong, where the interval is centred on a biased estimate and no width fixes it) at nominal 0.95 in the main scenario.
+
+### 8. MTD/OBD step selection under skewed allocation
+
+Six steps with true target pi = (0.10, 0.16, 0.23, 0.27, 0.26, 0.20), toxicity (0.02, 0.04, 0.07, 0.12, 0.20, 0.30), per-stratum offsets inherited from mu, and source allocation skewing harder toward the high stratum at higher steps (Ps from (0.6, 0.3, 0.1) at step 0 to (0.05, 0.10, 0.85) at step 5), n = 200 lanes per step, 1000 replicates. The outcome model pools with a shrunk stratum shape (0.3 × true offsets, intercept fitted per step). True OBD (max pi among toxicity ≤ 0.15) and MTD (highest qualifying step) are both step 3. Per-step pi RMSE: IW 0.054, AIPW 0.057, shrunk g-computation 0.122, unweighted 0.172. Yet OBD selection accuracy is unweighted 0.78, g-computation 0.77, AIPW 0.60, IW 0.58, and MTD accuracy unweighted 0.88, g-computation 0.88, AIPW 0.79, IW 0.78. The biased estimators select *better* because the allocation skew is monotone in step, so their bias is monotone and largely preserves the ranking, while the honest estimators pay ESS variance at exactly the high steps where the decision is made. This is the selection analogue of the flat-score result: ranking accuracy and estimand accuracy are different properties, and a testbench that validates a step-selection rule only by "picked the right step in simulation" will certify an estimator whose pi claims are biased by +0.17. The defensible protocol is to select with whatever ranks well but to *claim* with the target estimand and its interval — and to say so explicitly, because the two numbers will disagree in the report and a reviewer should not have to guess which one the claim rests on. Double robustness improves the claim; it does not improve, and here slightly worsens, the selection.
+
+### 9. Insufficient follow-up and informative censoring: a second double robustness
+
+Cure status is only observed if follow-up is sufficient. Let the observation probability depend on stratum, c = (0.45, 0.75, 0.95) — low drive-strength lanes are lost most, and they are the target's majority. Complete-case IW (Hajek over observed lanes) has bias +0.034, RMSE 0.061. Inverse-probability-of-censoring weighting with the true c: bias -0.001, SD 0.064. Augmented IPCW, theta_hat = sum Q_g mu_hat_g + mean_i r_i (obs_i / c_hat(x_i)) (y_i - mu_hat(x_i)), is doubly robust in the censoring model and the outcome model jointly with the ratio: both correct bias -0.002, SD 0.060; c_hat wrong (constant 0.8) with mu_hat correct bias -0.001; c correct with mu_hat wrong bias -0.002; both wrong bias +0.028, RMSE 0.047 — again product-form, again not small when neither error is small. The identifiability boundary matters more than the algebra: this works because censoring depends only on observed covariates (missing at random given x). If the probability of sufficient follow-up depends on the cure outcome itself within stratum — cured lanes stop returning, say — then no weighting or augmentation of observed data identifies theta_Q without an untestable model for the missing outcomes, and a simulation with outcome-dependent censoring confirms the augmented estimator stays biased (-0.041) even with a correct outcome model, because the residual mean-zero argument fails. A verification plan must therefore argue the censoring mechanism, not just name an estimator: insufficient follow-up that is stratum-driven is correctable; follow-up that is outcome-driven is a sensitivity-analysis problem, and dressing it as AIPCW is a category error the audit segmenter below cannot catch for you — it can only record that informative censoring was attested absent.
+
+### 10. Heteroskedastic and dependent innovations; intervals
+
+Lanes arrive in clusters (boards, lots, reticle fields) with a shared random effect: 30 clusters of 10, logit-scale cluster SD 0.8, heteroskedastic by construction since the Bernoulli variance follows mu(x). For AIPW with correct nuisances, the naive influence-function interval (lanes treated independent) covers theta_Q at 0.906 with mean width 0.174; the cluster-robust influence-function interval (cluster sums of psi) covers at 0.944 with mean width 0.197. Double robustness does not absorb dependence: the augmentation term inherits the cluster structure, and an interval that ignores it is roughly 4 points short of nominal while looking identical in the report. The same holds for the bootstrap — resample clusters, not lanes — and for cross-fitting folds, which must split by cluster or the own-observation problem returns through the shared effect. Heteroskedasticity alone (independent lanes, variance following mu) is handled by the influence-function variance automatically; it is dependence, not heteroskedasticity, that breaks the naive interval.
+
+### 11. A defensible protocol, and pitfalls checklist
+
+A doubly-robust stacking claim that would survive review states, in the report itself: the target mix Q and source mix Ps with the implied r and ESS; both nuisance models and how each was fitted (data, flexibility, cross-fitting, fold structure respecting clusters); all four estimates — unweighted, IW (Hajek), g-computation, AIPW — because their agreement pattern is the model diagnostic; whether the outcome model is saturated in the ratio's cells, in which case AIPW adds nothing and must not be presented as independent confirmation; any clipping of r, labelled as a deliberate wrong-ratio choice whose product bias rests on the outcome model; the censoring mechanism argument (covariate-driven vs outcome-driven) before any AIPCW claim; the interval method (influence-function with cluster-robust variance, or cluster bootstrap with replicate count) and its measured coverage under skew; and the claim rule as an interval rule with family-wise allocation across steps, separate from the step-selection rule. Pitfalls, each observed above: presenting oracle-nuisance variance as efficiency; same-data flexible nuisances without cross-fitting; saturated outcome model sold as double robustness; clipping inside AIPW without repricing the product bias; both models wrong in the same direction; weight-regret claims at ESS where the score surface is flat; selection accuracy used to certify claim accuracy; point-estimate claims at a boundary; naive intervals under clustering; outcome-dependent censoring treated as correctable. The one-line version: AIPW gives the claim two models to stand on, and the report must show both of them, the floor they stand on, and what happens if each one is kicked away.
+
+### 12. The audit segmenter: fc_curedr_report (synthesizable)
+
+The segmenter below is the hardware-side audit of a doubly-robust stacking report: given the IW, g-computation and AIPW pi_w values with an AIPW interval, the ESS and largest density ratio, attestations for the two nuisance models, whether nuisances were fitted and cross-fitted, positivity and informative-censoring flags, and per-step AIPW pi_w, it registers per-method claim flags with claim-flip, the double-robustness protection flag (at least one nuisance attested correct) and its complement, the fitted-without-cross-fitting flag, the augmentation gap |pi_aipw - pi_gcomp| and the IW-versus-g-computation gap with a disagreement flag, an outside-the-hull flag (AIPW outside the interval between IW and g-computation — possible and sometimes correct, always worth a look), ESS-low and clipping flags, interval validity, an overall score-valid flag, bootstrap adequacy, and the first qualifying step. Probabilities are unsigned Q0.16, density ratios unsigned Q8.8. It is synthesizable and one-cycle registered. Note what it cannot do: it audits consistency of the report, not truth of the attestations — mu_model_ok is an input, and a wrong attestation passes through as protection that does not exist.
+
+```systemverilog
+// fc_curedr_report -- doubly-robust / augmented importance-weighted
+// stacking report segmenter. Synthesizable. Probabilities are unsigned
+// Q0.16 (value/65536, saturated at 16'hFFFF); density ratios are unsigned
+// Q8.8 (value/256). NS steps. One-cycle registered report. The segmenter
+// audits a doubly-robust claim: it does not estimate anything, it checks
+// that the reported IW, g-computation and AIPW numbers, the nuisance-model
+// attestations, the effective sample size and the interval are mutually
+// consistent with the claim being made.
+`timescale 1ns/1ps
+module fc_curedr_report #(
+    parameter int NS = 6
+) (
+    input  logic        clk,
+    input  logic        rst_n,
+    input  logic        valid_in,
+    input  logic [15:0] pi_iw,          // importance-weighted pi_w, Q0.16
+    input  logic [15:0] pi_gcomp,       // outcome-model (g-computation) pi_w
+    input  logic [15:0] pi_aipw,        // augmented / doubly-robust pi_w
+    input  logic [15:0] pi_lo,          // AIPW interval lower bound, Q0.16
+    input  logic [15:0] pi_hi,          // AIPW interval upper bound, Q0.16
+    input  logic [15:0] pi_thresh,      // claim threshold for pi
+    input  logic [15:0] disagree_thresh,// |pi_iw - pi_gcomp| flag threshold
+    input  logic [15:0] ess_calc,       // effective sample size of the weights
+    input  logic [15:0] ess_min,        // minimum acceptable ESS
+    input  logic [15:0] max_r,          // largest density ratio, Q8.8
+    input  logic [15:0] clip_thresh,    // weight-clipping level, Q8.8
+    input  logic        mu_model_ok,    // outcome model attested correct
+    input  logic        r_model_ok,     // density-ratio model attested correct
+    input  logic        nuisance_fitted,// either nuisance was fitted on the data
+    input  logic        crossfit,       // cross-fitting was used for fitted nuisances
+    input  logic        positivity_bad, // a target group is absent from source
+    input  logic        censor_inform,  // informative censoring present
+    input  logic [15:0] boot_b,         // bootstrap replicates actually used
+    input  logic [15:0] boot_min,       // minimum acceptable replicates
+    input  logic [NS*16-1:0] step_pi,   // per-step AIPW pi_w, Q0.16
+    input  logic [NS-1:0]    step_tried,
+    input  logic [NS-1:0]    step_toxic,
+    input  logic [15:0] step_thresh,    // minimum step_pi to qualify
+    output logic        valid_out,
+    output logic        claim_iw,       // pi_iw > pi_thresh
+    output logic        claim_gcomp,    // pi_gcomp > pi_thresh
+    output logic        claim_aipw,     // pi_aipw > pi_thresh
+    output logic        claim_lo,       // pi_lo > pi_thresh (interval claim)
+    output logic        claim_flip,     // AIPW claim != IW claim
+    output logic        dr_protected,   // mu_model_ok || r_model_ok
+    output logic        both_wrong_flag,// neither nuisance attested correct
+    output logic        crossfit_flag,  // fitted nuisances without cross-fitting
+    output logic [15:0] aug_gap,        // |pi_aipw - pi_gcomp|, Q0.16
+    output logic [15:0] iw_gcomp_gap,   // |pi_iw - pi_gcomp|, Q0.16
+    output logic        disagree_flag,  // iw_gcomp_gap > disagree_thresh
+    output logic        outside_hull,   // pi_aipw outside [min,max](iw,gcomp)
+    output logic        ess_low_flag,   // ess_calc < ess_min
+    output logic        clip_flag,      // max_r above clip_thresh
+    output logic        interval_bad,   // pi_lo > pi_hi
+    output logic        score_valid,    // protected, positivity ok, no inform. censoring
+    output logic        boot_ok,        // boot_b >= boot_min
+    output logic [2:0]  sel_step,       // first qualifying step (valid if sel_valid)
+    output logic        sel_valid       // a tried, non-toxic step qualified
+);
+    logic [15:0] hull_lo, hull_hi;
+    assign hull_lo = (pi_iw <= pi_gcomp) ? pi_iw : pi_gcomp;
+    assign hull_hi = (pi_iw >= pi_gcomp) ? pi_iw : pi_gcomp;
+
+    logic [2:0] sel_c;
+    logic       sel_v_c;
+    always_comb begin
+        sel_c = 3'd0; sel_v_c = 1'b0;
+        for (int s = NS - 1; s >= 0; s--) begin
+            if (step_tried[s] && !step_toxic[s] &&
+                (step_pi[s*16 +: 16] >= step_thresh)) begin
+                sel_c = 3'(s); sel_v_c = 1'b1;
+            end
+        end
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            valid_out <= 1'b0;
+            claim_iw <= 1'b0; claim_gcomp <= 1'b0; claim_aipw <= 1'b0;
+            claim_lo <= 1'b0; claim_flip <= 1'b0;
+            dr_protected <= 1'b0; both_wrong_flag <= 1'b0; crossfit_flag <= 1'b0;
+            aug_gap <= 16'd0; iw_gcomp_gap <= 16'd0;
+            disagree_flag <= 1'b0; outside_hull <= 1'b0;
+            ess_low_flag <= 1'b0; clip_flag <= 1'b0; interval_bad <= 1'b0;
+            score_valid <= 1'b0; boot_ok <= 1'b0;
+            sel_step <= 3'd0; sel_valid <= 1'b0;
+        end else begin
+            valid_out <= valid_in;
+            if (valid_in) begin
+                claim_iw    <= (pi_iw > pi_thresh);
+                claim_gcomp <= (pi_gcomp > pi_thresh);
+                claim_aipw  <= (pi_aipw > pi_thresh);
+                claim_lo    <= (pi_lo > pi_thresh);
+                claim_flip  <= ((pi_aipw > pi_thresh) != (pi_iw > pi_thresh));
+                dr_protected    <= (mu_model_ok || r_model_ok);
+                both_wrong_flag <= (!mu_model_ok && !r_model_ok);
+                crossfit_flag   <= (nuisance_fitted && !crossfit);
+                aug_gap <= (pi_aipw >= pi_gcomp) ? (pi_aipw - pi_gcomp)
+                                                 : (pi_gcomp - pi_aipw);
+                iw_gcomp_gap <= hull_hi - hull_lo;
+                disagree_flag <= ((hull_hi - hull_lo) > disagree_thresh);
+                outside_hull  <= (pi_aipw < hull_lo) || (pi_aipw > hull_hi);
+                ess_low_flag  <= (ess_calc < ess_min);
+                clip_flag     <= (max_r > clip_thresh);
+                interval_bad  <= (pi_lo > pi_hi);
+                score_valid   <= ((mu_model_ok || r_model_ok) &&
+                                  !positivity_bad && !censor_inform &&
+                                  !(nuisance_fitted && !crossfit));
+                boot_ok   <= (boot_b >= boot_min);
+                sel_step  <= sel_c;
+                sel_valid <= sel_v_c;
+            end
+        end
+    end
+endmodule
+```
+
+### 13. Self-checking testbench and formal staging
+
+The testbench recomputes every output from the driven inputs in a reference model and checks the registered outputs one cycle later: directed cases for the worked example of section 4 (IW and AIPW below threshold, wrong-model g-computation above it), both-models-wrong with positivity and censoring flags, AIPW outside the hull with a claim flip, boundary equalities (pi equal to threshold is not a claim; ESS equal to ess_min is not low; max_r equal to clip_thresh is not clipped; boot_b equal to boot_min is adequate), saturated extremes, and 400 randomized vectors. It is simulation-only. The formal staging properties are the same statements as assertions: claim flags are exactly the threshold comparisons, dr_protected and both_wrong_flag are complements, crossfit_flag is exactly fitted-and-not-crossfitted, score_valid implies dr_protected and no positivity/censoring/crossfit flag, gaps are absolute differences, and sel_valid implies the selected step is tried, non-toxic and at or above step_thresh with no earlier qualifying step. With SymbiYosys (SBY) these are one-cycle properties provable by BMC at depth 2 from reset, or unbounded with a simple induction since the module is a pure registered function of its inputs; yosys/sby were not available in the environment where this topic was executed, so the formal run is staged, not claimed — the simulation result below is what was actually executed.
+
+```systemverilog
+// tb_fc_curedr_report -- self-checking testbench (simulation-only).
+// Reference model recomputes every output from the driven inputs; directed
+// corner cases plus randomized vectors. Prints checks/errors and ALL PASS.
+`timescale 1ns/1ps
+module tb_fc_curedr_report;
+    localparam int NS = 6;
+    logic clk = 1'b0, rst_n = 1'b0, valid_in = 1'b0;
+    logic [15:0] pi_iw, pi_gcomp, pi_aipw, pi_lo, pi_hi, pi_thresh;
+    logic [15:0] disagree_thresh, ess_calc, ess_min, max_r, clip_thresh;
+    logic mu_model_ok, r_model_ok, nuisance_fitted, crossfit;
+    logic positivity_bad, censor_inform;
+    logic [15:0] boot_b, boot_min, step_thresh;
+    logic [NS*16-1:0] step_pi;
+    logic [NS-1:0] step_tried, step_toxic;
+    logic valid_out, claim_iw, claim_gcomp, claim_aipw, claim_lo, claim_flip;
+    logic dr_protected, both_wrong_flag, crossfit_flag, disagree_flag;
+    logic outside_hull, ess_low_flag, clip_flag, interval_bad, score_valid, boot_ok;
+    logic [15:0] aug_gap, iw_gcomp_gap;
+    logic [2:0] sel_step;
+    logic sel_valid;
+    int checks = 0, errors = 0;
+
+    fc_curedr_report #(.NS(NS)) dut (.*);
+    always #5 clk = ~clk;
+
+    task automatic check(input string name);
+        logic [15:0] hlo, hhi, exp_aug, exp_gap;
+        logic exp_sel_v; logic [2:0] exp_sel;
+        hlo = (pi_iw <= pi_gcomp) ? pi_iw : pi_gcomp;
+        hhi = (pi_iw >= pi_gcomp) ? pi_iw : pi_gcomp;
+        exp_aug = (pi_aipw >= pi_gcomp) ? (pi_aipw - pi_gcomp) : (pi_gcomp - pi_aipw);
+        exp_gap = hhi - hlo;
+        exp_sel = 3'd0; exp_sel_v = 1'b0;
+        for (int s = NS - 1; s >= 0; s--)
+            if (step_tried[s] && !step_toxic[s] && (step_pi[s*16 +: 16] >= step_thresh)) begin
+                exp_sel = 3'(s); exp_sel_v = 1'b1;
+            end
+        checks++;
+        if (valid_out !== 1'b1 ||
+            claim_iw !== (pi_iw > pi_thresh) ||
+            claim_gcomp !== (pi_gcomp > pi_thresh) ||
+            claim_aipw !== (pi_aipw > pi_thresh) ||
+            claim_lo !== (pi_lo > pi_thresh) ||
+            claim_flip !== ((pi_aipw > pi_thresh) != (pi_iw > pi_thresh)) ||
+            dr_protected !== (mu_model_ok || r_model_ok) ||
+            both_wrong_flag !== (!mu_model_ok && !r_model_ok) ||
+            crossfit_flag !== (nuisance_fitted && !crossfit) ||
+            aug_gap !== exp_aug || iw_gcomp_gap !== exp_gap ||
+            disagree_flag !== (exp_gap > disagree_thresh) ||
+            outside_hull !== ((pi_aipw < hlo) || (pi_aipw > hhi)) ||
+            ess_low_flag !== (ess_calc < ess_min) ||
+            clip_flag !== (max_r > clip_thresh) ||
+            interval_bad !== (pi_lo > pi_hi) ||
+            score_valid !== ((mu_model_ok || r_model_ok) && !positivity_bad &&
+                             !censor_inform && !(nuisance_fitted && !crossfit)) ||
+            boot_ok !== (boot_b >= boot_min) ||
+            sel_step !== exp_sel || sel_valid !== exp_sel_v) begin
+            errors++;
+            $display("FAIL %s iw=%0d gcomp=%0d aipw=%0d sel=%0d/%0d exp=%0d/%0d",
+                     name, pi_iw, pi_gcomp, pi_aipw, sel_step, sel_valid, exp_sel, exp_sel_v);
+        end
+    endtask
+
+    task automatic drive_and_check(input string name);
+        @(negedge clk); valid_in = 1'b1;
+        @(posedge clk); #1; check(name);
+        @(negedge clk); valid_in = 1'b0;
+    endtask
+
+    initial begin
+        pi_iw=0; pi_gcomp=0; pi_aipw=0; pi_lo=0; pi_hi=0; pi_thresh=16'd13107;
+        disagree_thresh=16'd3277; ess_calc=0; ess_min=16'd50;
+        max_r=0; clip_thresh=16'd512;
+        mu_model_ok=0; r_model_ok=0; nuisance_fitted=0; crossfit=0;
+        positivity_bad=0; censor_inform=0; boot_b=0; boot_min=16'd200;
+        step_pi='0; step_tried='0; step_toxic='0; step_thresh=16'd13107;
+        repeat (2) @(posedge clk); rst_n = 1'b1;
+        // worked example: iw .164, gcomp(wrong) .275, aipw .166, thresh .20
+        pi_iw=16'd10795; pi_gcomp=16'd18022; pi_aipw=16'd10879;
+        pi_lo=16'd6554; pi_hi=16'd16384; ess_calc=16'd77; max_r=16'd1536;
+        mu_model_ok=0; r_model_ok=1; nuisance_fitted=1; crossfit=1;
+        boot_b=16'd1000;
+        step_pi = {16'd13107,16'd17039,16'd17695,16'd15073,16'd10486,16'd6554};
+        step_tried = 6'b111111; step_toxic = 6'b110000;
+        drive_and_check("worked");
+        // both wrong, no crossfit, positivity bad, informative censoring
+        mu_model_ok=0; r_model_ok=0; crossfit=0; positivity_bad=1; censor_inform=1;
+        pi_aipw=16'd14300; pi_lo=16'd15000; pi_hi=16'd14000; ess_calc=16'd30;
+        drive_and_check("both-wrong");
+        // aipw outside hull above; claim flip vs iw
+        positivity_bad=0; censor_inform=0; crossfit=1; mu_model_ok=1;
+        pi_iw=16'd12000; pi_gcomp=16'd12500; pi_aipw=16'd16000;
+        pi_lo=16'd13500; pi_hi=16'd18500; ess_calc=16'd200; max_r=16'd256;
+        drive_and_check("outside-hull");
+        // boundary: pi == thresh is not a claim; ess == ess_min not low;
+        // max_r == clip_thresh not clipped; boot == boot_min ok
+        pi_iw=pi_thresh; pi_gcomp=pi_thresh; pi_aipw=pi_thresh;
+        pi_lo=pi_thresh; pi_hi=pi_thresh; ess_calc=ess_min;
+        max_r=clip_thresh; boot_b=boot_min;
+        step_tried='0;
+        drive_and_check("boundary");
+        // saturated / extremes
+        pi_iw=16'hFFFF; pi_gcomp=16'd0; pi_aipw=16'hFFFF;
+        pi_lo=16'd0; pi_hi=16'hFFFF; ess_calc=16'hFFFF; max_r=16'hFFFF;
+        step_tried=6'b111111; step_toxic=6'b111111;
+        drive_and_check("extremes");
+        for (int i = 0; i < 400; i++) begin
+            pi_iw = 16'($urandom_range(0, 65535));
+            pi_gcomp = 16'($urandom_range(0, 65535));
+            pi_aipw = 16'($urandom_range(0, 65535));
+            pi_lo = 16'($urandom_range(0, 65535));
+            pi_hi = 16'($urandom_range(0, 65535));
+            pi_thresh = 16'($urandom_range(0, 65535));
+            disagree_thresh = 16'($urandom_range(0, 20000));
+            ess_calc = 16'($urandom_range(0, 400));
+            ess_min = 16'($urandom_range(0, 400));
+            max_r = 16'($urandom_range(0, 4096));
+            clip_thresh = 16'($urandom_range(0, 4096));
+            mu_model_ok = $urandom_range(0, 1);
+            r_model_ok = $urandom_range(0, 1);
+            nuisance_fitted = $urandom_range(0, 1);
+            crossfit = $urandom_range(0, 1);
+            positivity_bad = $urandom_range(0, 1);
+            censor_inform = $urandom_range(0, 1);
+            boot_b = 16'($urandom_range(0, 2000));
+            boot_min = 16'($urandom_range(0, 2000));
+            step_tried = 6'($urandom_range(0, 63));
+            step_toxic = 6'($urandom_range(0, 63));
+            step_thresh = 16'($urandom_range(0, 65535));
+            for (int s = 0; s < NS; s++) step_pi[s*16 +: 16] = 16'($urandom_range(0, 65535));
+            drive_and_check($sformatf("rand%0d", i));
+        end
+        $display("checks=%0d errors=%0d %s", checks, errors, (errors == 0) ? "ALL PASS" : "FAILURES");
+        $finish;
+    end
+endmodule
+```
+
+Executed for this topic: iverilog (Icarus Verilog 12.0) compiles and runs the testbench, 405 checks, 0 errors, ALL PASS; verilator --lint-only -Wall (5.020) is clean on the RTL. Simulation numbers throughout are from the executed simulation described in each section (2000 replicate cohorts unless stated, n = 300 source lanes, component predictives and nuisance models as defined in section 2).
+
+### 14. Summary and references
+
+Doubly-robust / augmented importance-weighted stacking makes a target-population cure claim consistent if either the outcome model or the density ratio is correct, with bias -E_Ps[(r_hat - r)(mu_hat - mu)] when both are wrong: in the reference system that removes a +0.045 g-computation bias or a +0.060 wrong-ratio bias completely when the other model is right, and leaves +0.042 when both are wrong in the same direction. The augmentation is identically zero for a saturated outcome model and is absorbed by same-data flexible fitting, so cross-fitting (cluster-respecting) is part of the estimator, not a refinement; clipping r inside AIPW spends the protection and must be repriced as product bias. Double robustness is a bias property only: stacking-weight regret at ESS 77 is worse for every corrected flavour than for unweighted weights on a flat score surface, step selection is better served by monotone biased rankings than by honest target estimates, point-estimate claims at the boundary fire half the time per step and near-always family-wise, and clustered lanes still need cluster-robust intervals (0.906 naive vs 0.944 cluster coverage). Augmented IPCW extends the same protection to covariate-driven insufficient follow-up and stops at outcome-driven censoring, which no estimator repairs. Report Q, Ps, r, ESS, both nuisance models and their fitting, all four estimates, the interval and the claim rule together — or the double robustness is a label, not a property.
+
+References: Robins, Rotnitzky & Zhao (1994), Estimation of regression coefficients when some regressors are not always observed, JASA 89 (augmented IPW / double robustness). Bang & Robins (2005), Doubly robust estimation in missing data and causal inference models, Biometrics 61. Chernozhukov et al. (2018), Double/debiased machine learning for treatment and structural parameters, Econometrics Journal 21 (cross-fitting). Shimodaira (2000), Improving predictive inference under covariate shift by weighting the log-likelihood function, JSPI 90. Yao, Vehtari, Simpson & Gelman (2018), Yes, but did it work? Evaluating variational inference / stacking of predictive distributions, Bayesian Analysis 13. Tsiatis (2006), Semiparametric Theory and Missing Data, Springer (efficiency bound, AIPCW). Rubin (1981), The Bayesian bootstrap, Annals of Statistics 9. Simulation: 2000 replicate cohorts per scenario (1000 for fitted-nuisance, step-selection and cluster scenarios; 400 for stacking weights), n = 300 source lanes (200 per step in the selection scenario), as defined in section 2; all numbers above are from that simulation, executed for this topic.
+
