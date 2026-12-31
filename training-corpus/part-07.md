@@ -2181,3 +2181,8302 @@ endmodule
 First, loss comparison across contrast rows: no_guidance loss 5.3797 and no_upsampler loss 5.8661 delete terms from the loss definition, so a lower loss there is accounting, not quality. Second, crediting CLIP or diffusion that never ran: emb_a is a deterministic formula, the prior is one tanh layer, the decoder conditioning is fixed-token attention, and dropout/CFG/FID are declared not executed. Third, mistaking candidate mixing for candidate sampling: alpha soft-mixes two fixed masks; no zi is sampled and no dot-product selection occurs, so no_prior prices mixing, not prior quality. Fourth, reading trimmed-grid rates finely: main claim 0.00 and safe 0.00 move in 50% steps over 2 reps; a 0.50 gap is one rep. Fifth, scale transfer: 3.5B-parameter GLIDE decoding, 1024x1024 upsampling and COCO FID 10.39 are unCLIP, declared not executed here; the three pooled scales are scoring, not synthesis. Sixth, claim-rate reading without safe-claim rate and family-wise control: best grid claim 1.00 with best safe 0.50 and selected true gain +0.0130 is selection arithmetic, not a prior effect.
 
 One-line summary: declared unCLIP miniature (E = H = 8, prior w = tanh(Wm u + bm) with u = zsa/emb_a halves, s = Wa w_mix + ba crossover, candidate selection alpha = softmax(Asel^T w) mixing two fixed masks, modulation/demodulation, decoder conditioning eta = zsa + 0.5 self + 0.5 cross over four fixed context tokens, three-scale pooled discriminator with text score, matching hinge and contrastive guidance, simultaneous declared gradient, trimmed 2-rep grid) trains cleanly and changes nothing the audit can certify — unclip tv 0.335 against identity 0.336, no_prior 0.335, no_decodercond 0.336, no_upsampler 0.336, no_guidance 0.336 — because estimator, extraction and support are first-order in an offline audit and a prior over embeddings, however exactly factorized, only ever reaches the encoder gradient; unCLIP's actual claim is that factorizing generation at the CLIP embedding decouples diversity from fidelity in image synthesis, which a frozen binary-action buffer cannot express.
+
+## Formal Fibre Channel clock synchronization cure-model offline RL / Latent Diffusion (perceptual autoencoder latent space, cross-attention text conditioning, DDIM sampling and classifier-free guidance in latent space) verification — proving latent-space, cross-attention-conditioning, sampler and guidance effects on family-wise false-alarm rate, MTD/OBD step selection and target-effect estimation for CSR/CSU TIE step claims across drive-strength, equalization and lane populations under insufficient follow-up, informative censoring, heteroskedastic and dependent innovations, and the testbench for proving FC clock-sync cure-latent-diffusion segmenter correctness with SymbiYosys (SBY)
+
+
+*Area: Testbenches / Formal · Date: 2026-12-30*
+
+
+### 1. What it is, and when you reach for it
+
+
+Latent Diffusion Models (LDMs), the architecture behind Stable Diffusion — Rombach, Blattmann, Lorenz, Esser & Ommer 2022 (arXiv:2112.10752) — move diffusion out of pixel space into the latent space of a pretrained perceptual autoencoder: an encoder E maps an image x to a spatially downsampled latent z = E(x) (factor f), a decoder D reconstructs xhat = D(z), and the diffusion model learns semantic composition in that compact space while the autoencoder, trained once with a perceptual loss plus a patch-based adversarial objective (KL-regularized or VQ-regularized), handles imperceptible detail. The paper sweeps f and finds f=4 and f=8 the near-optimal trade-off (f=1 trains slowly in near-pixel space, f=32 throws away detail; the f=4 autoencoder reconstructs at PSNR 27.4 with reconstruction FID 0.58). Conditioning enters through cross-attention layers in the denoising UNet — queries from latent features, keys and values from a domain encoder tau(y) of text, bounding boxes or other inputs — sampling uses DDIM in latent space, and classifier-free guidance in latent space takes class-conditional ImageNet 256x256 from FID 10.56 (LDM-4) to 3.60 guided, and the 1.45B-parameter text-to-image model to MS-COCO FID 12.63 guided. This run asks the series' narrower audit question of that machinery, transplanted into a binary-action offline world model where the prompt is the binary action: do a latent encoder, sampler-mask mixing, cross-attention conditioning, pooled latent scales and guidance terms change anything a frozen buffer can measure, and what does each cost when deleted one at a time? Reach for this topic when a claim credits a generative architecture — latent space, cross-attention, DDIM, guidance — for an offline policy audit result, and you need the accounting that separates architecture from estimator.
+
+
+### 2. The declared miniature, exactly
+
+
+The declared adaptation is binary-action and offline, declared before results in TRIM-DECLARED.txt, with a TRIMMED grid sized to the hourly slot from the predecessor's measured wall clock (main chunks 1216/1220s in parallel, landing same slot): main 2 reps, stress scenarios 2 reps each (n100 4 reps), all scenarios retained, rates moving in 50% steps (n100 25%) — coarser, declared. Latent E = H = 8. The fixed text embedding is emb_a[e] = tanh(sin(2.3*(a+1)*((e mod 4)+1) + 0.7)) for binary prompt/action a (declared: not a text encoder tau). Latent-encoder analogue: u = zsa over ALL coordinates (same dimension, declared — no spatial downsampling factor f), w = tanh(Wm u + bm) in one layer, walt from the opposite action, and s = Wa w_mix + ba with crossover (i<4 from w, i>=4 from walt) and ba initialized to 1. DDIM-sampler analogue: alpha = softmax(Asel^T w) mixes two fixed sampler step masks m0/m1 in the modulation A_je = s_j * Wp_je * (alpha0*m0 + alpha1*m1), demodulated by sigma_j = sqrt(sum_j A_je^2 + 1e-8) — declared soft mixing of two fixed step masks; there is no DDIM trajectory, no noise schedule and no timestep. Cross-attention analogue: eta = zsa + 0.5*self + 0.5*cross with L2-distance attention over the 8 coordinates and four fixed text tokens key_m = tanh(sin(1.7*(a+1)*(m+1)+0.3)), val_m = tanh(cos(2.1*(a+1)*(m+1)-0.4)) — the declared analogue of queries from the latent and keys/values from text; there is no UNet. Then pred_pre_j = sum_j (A_je/sigma_j) eta_j + bp_j, fake = tanh(pred_pre), real is the target latent zs'. Latent-compression scoring analogue: the discriminator scores three pooled scales (identity, pair-average, global mean) with one shared spectral-normalized D, score_s = vbar . tanh(Wbar pool_s(x) + bc) + dc + 0.5*(emb_a . pool_s(x))/sqrt(E), hinge loss the mean over scales — pooled-scale scoring only, no autoencoder reconstruction. Classifier-free-guidance analogue: that text score term, a mismatched-prompt hinge 0.5*max(0, 1 + score(xr, 1-a)) per scale, and a contrastive term 0.5*softplus(-(emb_a - emb_{1-a}) . fake/sqrt(E)) — deterministic guidance terms; no guidance extrapolation scale and no unconditional model are executed. The world-model loss is the three-scale hinge including matching plus the contrastive term. The latent segment is 160 parameters (Wm 64, bm 8, Wa 64, ba 8, Asel 16, bn 8 with bn inert and declared) after the 81-parameter critic inside the 747-parameter encoder segment, 1742 total, simultaneous declared gradient. Contrast rows price the executed mechanisms: bmode3 no_ddim (alpha uniform), bmode8 no_crossattn (eta = zsa), bmode9 no_latentcomp (scale 0 only), bmode10 no_cfg (text score, matching hinge and contrastive term deleted), bmode7 xpred plain latent prediction. Not executed, declared: images and text, the perceptual autoencoder with KL/VQ regularization, the diffusion UNet, the noise schedule, any DDIM trajectory, the guidance scale, and FID itself.
+
+
+### 3. The reference system and the learners
+
+
+The audit system is the series system unchanged: a frozen logged buffer (n=300 main), cure-model endpoint with family-wise false-alarm control, MTD/OBD step selection and target-effect estimation across drive-strength, equalization and lane populations, under insufficient follow-up, informative censoring and heteroskedastic dependent innovations in the stress scenarios. The declared learner ldm is the series offline learner (retrace scheme, twin-min critic, uniform replay, 2000 updates, entropy 0) whose encoder carries the miniature above; sac_like is the identity-scope MLP control, actor0 the no-delay control, and 278 learners per main rep span extraction, bootstrap, dual-function, rollout-horizon and misspecification rows. Main numbers below are means over the declared 2 reps, so claim and safe rates move in 50% steps and a single rep flipping moves a rate by 0.50 — read them as coarse, declared. Declared ldm main: plug 0.314, bias -0.018, claim 1.00, safe 0.00, tv 0.331, world-model loss 5.7065, DR split 0.279, coverage 1.00. Identity sac_like tv 0.330 loss 0.0000; actor0 tv 0.330; bc tv 0.333.
+
+
+### 4. Main result: the latent compresses, the audit does not move
+
+
+Declared ldm tv 0.331 against identity 0.330, no_ddim 0.334, no_crossattn 0.331, no_latentcomp 0.332 and no_cfg 0.332, with losses 5.7065 declared, 5.7516 no_ddim, 5.8247 no_crossattn, 5.8129 no_latentcomp and 5.3752 no_cfg. The losses differ because the deleted terms are part of the loss definition — no_cfg deletes the matching and contrastive terms by construction, no_latentcomp averages one scale instead of three — so loss ordering across contrast rows prices definitions, not quality. The policy-side quantities (tv, plug, claim, safe) are the audit's, and they move at the resolution the trimmed grid allows: with 2 reps, equality and 0.50 gaps are both weak evidence, declared. That is not a refutation of Rombach et al.; their claim is that perceptual compression frees diffusion to model semantics cheaply, ImageNet FID 3.60 guided — there are no images, no pixels to compress and no prompt manifold in a binary-action buffer, so the latent space has nothing to compress here. What the miniature does prove is mechanical: latent encoder, sampler-mask mixing, cross-attention, pooled scales and guidance terms all train through one simultaneous gradient (gradcheck below) and reach the encoder, and none of them reaches the logged data, the behavior policy, or the estimand.
+
+
+### 5. Surgery: latent, snapshot, unroll, width
+
+
+arch_noldm tv 0.332 loss 1.3680 deletes the world-model loss entirely; arch_frozenenc tv 0.332 freezes the encoder; arch_mlp tv 0.330, arch_rawlatent tv 0.334, arch_nozsa tv 0.333, arch_nozs tv 0.331, arch_snapshotlatent tv 0.336, arch_wmonlyenc tv 0.333, arch_nounroll tv 0.333. Width rows hid1 tv 0.333, hid2 0.334, hid4 0.334, hid16 0.333, hid32 0.333, mlp_hid44 0.334 price capacity near the declared parameter count. LDM's scale axis is downsample factor f, UNet parameter count, dataset size and image resolution, all frozen out of the miniature; at hid32 the latent encoder, sampler matrix and discriminator are 32-wide and attention runs over 32 coordinates, which is a width change, not a compression-factor change. A wider latent does not widen the buffer.
+
+
+### 6. Replay ratio and update scaling
+
+
+u100 tv 0.331, u500 0.331, u1000 0.331, u5000 0.336, u20000 0.342, ldm_u500 0.331, ldm_sync250 0.332, sync1 0.334, sync_never 0.332, polyak001 0.332, polyak01 0.333. More updates on the same frozen buffer sharpen the fit to the logger's distribution; they cannot manufacture the counterfactual lanes the audit needs. DDIM step count in the paper trades sampling compute for fidelity at generation time; update count here trades variance for overfit at training time, and neither trade is visible to the estimand except through the extracted policy.
+
+
+### 7. Experience replay: uniform declared
+
+
+replay_seq tv 0.332, replay_epoch 0.334, replay_strat 0.333, cap100 0.335, cap300 0.330, cap900 0.332, batch1 0.335, batch8 0.334, batch128 0.332, batch_full 0.333, lap0 0.333, lap1 0.332. The buffer is the whole world: every learner, however exactly latent-conditioned, is fit to the same logged transitions, and replay reweighting changes the emphasis, not the support. Sampler-mask mixing alpha really does reweight two masks per sample, but it selects within the model, not within the data.
+
+
+### 8. Bootstrap operator and regression class
+
+
+boot_eps01 tv 0.333, boot_eps03 0.332, boot_softmax005 0.333, boot_mixtarget 0.335, boot_min 0.332, boot_mu 0.333, boot_shuffle 0.332, boot_uniform 0.333, agg_mean 0.333, agg_max 0.333, agg_median 0.332, aq_min 0.335, aq_max 0.331. The level is absorbed by the regression class and the advantage is scarce in a cure endpoint; bootstrap choices move the extracted policy at first order while the latent architecture moves only the encoder gradient. That ordering — estimator and extraction first, architecture second — is the series result, and latent diffusion does not disturb it.
+
+
+### 9. Dual-function class and rollout horizon
+
+
+dual_const tv 0.332, dual_noX 0.333, dual_noL 0.331, dual_nohist 0.335, dual_rich 0.337, h1_pterms 0.333, h2_pterms 0.332, h1_boot 0.332, h2_boot 0.330, h1_model 0.334, h2_model 0.331, oracle_model 0.332, plac_shufmodel 0.333. The stream repairs what a richer dual class can express; it cannot repair support. A latent space is, in audit terms, another function class for the representation — expressive, trainable, and bounded by the same logged support as every other row.
+
+
+### 10. Behaviour-model misspecification and target distance
+
+
+mu_uniform tv 0.330, mu_const 0.334, mu_invert 0.333, mu_oracle 0.333, mu_noL 0.333, mu_noX 0.332, tgt_mild 0.333, tgt_strong 0.333, tgt_boost 0.332, tgt_noboost 0.333, extract_wbc 0.337, extract_greedy 0.328, extract_softmax 0.331, extract_tabular 0.334. Where the prompt enters is the representation; where it does not enter is the behavior model, the censoring mechanism, or the target estimand. Guidance terms align fake latents with emb_a; they do not align the logger with the target population.
+
+
+### 11. Sample size and the two nulls
+
+
+Declared ldm by scenario (plug / bias / claim / safe / tv / loss / DR / coverage): main300 0.314 / -0.018 / 1.00 / 0.00 / 0.331 / 5.7065 / 0.279 / 1.00; n100 0.332 / +0.004 / 0.50 / 0.00 / 0.328 / 5.8194 / 0.340 / 1.00; n1200 0.326 / -0.005 / 0.00 / 0.00 / 0.331 / 5.7625 / 0.325 / 1.00; null_cost 0.150 / -0.035 / 1.00 / 0.00 / 0.185 / 5.8049 / 0.285 / 1.00; null_nocost 0.091 / -0.220 / 0.00 / 0.00 / 0.311 / 5.7388 / 0.288 / 1.00. The nulls price the claim machinery when there is nothing to claim: cost is the whole null, and a guidance term cannot create an effect the DGP removed. Sample size moves rates at the declared resolution — n100 is 4 reps (25% steps), the rest 2 reps (50% steps) — so cross-scenario rate comparisons are coarse by declaration, not by discovery.
+
+
+### 12. Logger extrapolation, censoring, dependent lanes
+
+
+bshift_m15 0.325 / -0.006 / 1.00 / 0.00 / 0.331 / 5.4982 / 0.177 / 1.00; bshift_p15 0.365 / +0.033 / 0.50 / 0.00 / 0.332 / 6.1666 / 0.280 / 1.00; cens_mnar 0.455 / +0.125 / 0.50 / 0.00 / 0.330 / 5.8144 / 0.352 / 1.00; cluster 0.346 / +0.021 / 0.00 / 0.00 / 0.326 / 5.7745 / 0.513 / 0.50; het 0.317 / -0.019 / 0.00 / 0.00 / 0.336 / 5.7421 / 0.284 / 1.00. Informative censoring, clustered lanes and heteroskedastic innovations attack the estimand's identification, not the representation's expressiveness. A latent space that represents unlogged prompts smoothly is extrapolation with a nicer name; the audit prices it the same way it prices any extrapolation, through bias and coverage, and the trimmed grid measures those coarsely.
+
+
+### 13. Stress scenarios, numerically
+
+
+ldm_dm tv 0.331, ldm_w 0.334, dr 0.337, dm 0.337, wdr 0.337, pdis 0.337, snis 0.337, rho_clip1 0.333, rho_clip2 0.333, coeff_half 0.333, coeff_double 0.332, delta_sarsa 0.334, delta_max 0.334, base_max 0.335, trace_shuffle 0.332, censzero 0.331. Direct-method, doubly-robust and importance-weighted rows bracket the declared learner; their spread is the estimator uncertainty the architecture cannot shrink. Report the bracket, not the point.
+
+
+### 14. Step claims: scanning, family-wise false alarms, MTD and OBD
+
+
+Scan over the grid: best claim 1.00, best safe 0.50, selected-grid frequencies sac_like 0.50, ldm_dm 0.50, selected true gain +0.0060, Bonferroni split claim 0.00, any-split safe 0.00. Capped-step accounting: true capped values 0.311, 0.317, 0.339, 0.348; DM OBD frequencies [0.0, 1.0, 0.0, 0.0], DR-split OBD [0.5, 0.5, 0.0, 0.0]. Scanning a grid for the best claim rate is selection, and selection without family-wise control manufactures false alarms at exactly the rate the cure-model audit exists to catch. Sampler-mask mixing is inside the model and declared; grid selection is outside the model and must be paid for in the error budget. MTD/OBD step claims inherit that budget: a step is claimable only when the family-wise rate, not the best cell, says so.
+
+
+### 15. Audit discipline and the segmenter
+
+
+The report segmenter fc_cureldm_report (synthesizable SystemVerilog, below) audits a coded report of the run: identity codes, scope and block-mode codes (3 no_ddim, 8 no_crossattn, 9 no_latentcomp, 10 no_cfg, 7 xpred), parameter accounting (segment 160, encoder 747, total 1742; sac_like 248; mlp_hid44 1256), diagnostics (LAP carrier inert, spread equal to twin gap by construction, pred_loss the final world-model loss in milli-units) and sixteen fail bits covering identity, accounting, legality ranges and consistency. Accounting is not validation: the segmenter proves the report is internally consistent and in-range, not that the miniature is a latent diffusion model or that the audit conclusion holds. Verilator --lint-only -Wall is clean on the RTL; the self-checking testbench (simulation-only) passes 172 checks under Icarus Verilog.
+
+
+```systemverilog
+// fc_cureldm_report: audit
+// segmenter, FC clock-sync cure
+// system, declared Latent
+// Diffusion miniature
+// (TRIM-DECLARED.txt).
+// Rombach et al. 2022,
+// arXiv:2112.10752. Binary-action
+// OFFLINE: actor init ZERO
+// (ldm_init_code=0), entropy 0
+// (ldm_alpha_milli=0), Polyak
+// tau=0.005 (target_code=1,
+// tau_micro=5000), gamma=0.99,
+// twin K=2, batch 32, updates
+// 2000, RMSProp lr=0.001, clip
+// 20, actor SGD lr 20000 micro,
+// wd_micro=100, uniform replay.
+// Latent E=H=8: latent encoder
+// w/s, alpha sampler-mask mixing,
+// eta cross-attention, 3 pooled
+// latent scales SN discriminator,
+// CFG terms; segment 160,
+// enc 747, total npar=1742,
+// sac_like 248, mlp_hid44 1256.
+// bmode: 3 no_ddim, 8
+// no_crossattn, 9 no_latentcomp,
+// 10 no_cfg, 7 xpred.
+// Real autoencoder/UNet/DDIM
+// trajectory/CFG scale/FID NOT
+// executed.
+// Diagnostics: ldm_alpha_final
+// LAP carrier inert, spread =
+// twingap by construction,
+// pred_loss final WM loss x1000.
+// Legality legs as coded below;
+// accounting is not validation.
+module fc_cureldm_report (
+    input  logic               clk,
+    input  logic               rst_n,
+    input  logic               valid_in,
+    input  logic signed [11:0] v_plug,
+    input  logic signed [11:0] v_dr,
+    input  logic signed [11:0] v_lo,
+    input  logic signed [11:0] v_hi,
+    input  logic signed [11:0] threshold,
+    input  logic signed [11:0] dm_plug,
+    input  logic signed [11:0] u100_plug,
+    input  logic signed [11:0] u20000_plug,
+    input  logic signed [11:0] proj_plug,
+    input  logic signed [11:0] v0_plug,
+    input  logic signed [11:0] corr0,
+    input  logic signed [11:0] corr1,
+    input  logic signed [11:0] corr2,
+    input  logic [15:0]        updates,
+    input  logic [15:0]        sync_period,
+    input  logic [15:0]        syncs_done,
+    input  logic [15:0]        pol_change_permille,
+    input  logic signed [31:0] q_change_milli,
+    input  logic               converged,
+    input  logic [7:0]         replay_code,
+    input  logic [7:0]         target_code,
+    input  logic signed [31:0] tau_micro,
+    input  logic [7:0]         hidden_units,
+    input  logic [7:0]         state_dim,
+    input  logic signed [31:0] ldm_alpha_milli,
+    input  logic [7:0]         ldm_mode_code,
+    input  logic [15:0]        ldm_delay,
+    input  logic signed [31:0] ldm_noise_milli,
+    input  logic [7:0]         ldm_norm_code,
+    input  logic [7:0]         ldm_form_code,
+    input  logic [7:0]         ldm_scope_code,
+    input  logic [7:0]         ldm_twin_code,
+    input  logic signed [31:0] ldm_clip_milli,
+    input  logic signed [31:0] ldm_alr_micro,
+    input  logic signed [31:0] ldm_bc_coef_milli,
+    input  logic signed [31:0] ldm_qabs_milli,
+    input  logic signed [31:0] ldm_qdata_milli,
+    input  logic [15:0]        ldm_bc_term_permille,
+    input  logic [15:0]        ldm_pi_mean_permille,
+    input  logic signed [31:0] ldm_obj_milli,
+    input  logic [15:0]        ldm_argnot_permille,
+    input  logic signed [31:0] ldm_twingap_milli,
+    input  logic signed [31:0] ldm_qdiff_milli,
+    input  logic [15:0]        ldm_actor_updates,
+    input  logic [7:0]         ldm_init_code,
+    input  logic signed [31:0] ldm_ent_milli,
+    input  logic signed [31:0] ldm_alpha_final_milli,
+    input  logic signed [31:0] ldm_spread_milli,
+    input  logic [7:0]         ldm_blockmode_code,
+    input  logic [7:0]         ldm_n_heads,
+    input  logic signed [31:0] ldm_pred_loss_milli,
+    input  logic [15:0]        npar,
+    input  logic [15:0]        batch_size,
+    input  logic [15:0]        buffer_size,
+    input  logic [15:0]        capacity,
+    input  logic [15:0]        seen_permille,
+    input  logic signed [31:0] lr_micro,
+    input  logic signed [31:0] huber_milli,
+    input  logic signed [31:0] wd_micro,
+    input  logic signed [31:0] td_mse_micro,
+    input  logic signed [31:0] ot_rms_milli,
+    input  logic signed [31:0] weight_change_milli,
+    input  logic signed [31:0] weight_norm_milli,
+    input  logic signed [31:0] grad_norm_milli,
+    input  logic signed [15:0] gamma_milli,
+    input  logic [31:0]        wmean0_milli,
+    input  logic [31:0]        wmean1_milli,
+    input  logic [31:0]        wmean2_milli,
+    input  logic [15:0]        wess0_permille,
+    input  logic [15:0]        wess1_permille,
+    input  logic [15:0]        wess2_permille,
+    input  logic signed [31:0] var_micro,
+    input  logic signed [31:0] mse_micro,
+    input  logic [7:0]         scheme_code,
+    input  logic [7:0]         coeff_code,
+    input  logic [7:0]         delta_code,
+    input  logic [7:0]         rho_code,
+    input  logic [7:0]         opt_code,
+    input  logic [7:0]         act_code,
+    input  logic [7:0]         init_code,
+    input  logic [7:0]         boot_code,
+    input  logic [7:0]         base_code,
+    input  logic [7:0]         horizon,
+    input  logic [7:0]         pterms,
+    input  logic               dual_declared,
+    input  logic               iter_declared,
+    input  logic               horizon_declared,
+    input  logic               censor_declared,
+    input  logic               split_carrier,
+    input  logic [15:0]        sel_disagree_permille,
+    input  logic signed [31:0] gap_van_milli,
+    input  logic [15:0]        tr_disagree_permille,
+    input  logic signed [31:0] tr_gap_milli,
+    input  logic signed [31:0] qmean_milli,
+    input  logic signed [31:0] abs_td_milli,
+    input  logic signed [31:0] qadv_milli,
+    input  logic               claim_in,
+    output logic               valid_out,
+    output logic               audit_ok,
+    output logic               claim_scored,
+    output logic [15:0]        fail_bits
+);
+  function automatic logic signed [31:0] abs32(input logic signed [31:0] x);
+    return (x < 0) ? -x : x;
+  endfunction
+  logic [15:0] fail_c;
+  logic [31:0] npar_expect;
+  always_comb begin
+    fail_c = 16'b0;
+    if (abs32(32'(v_plug) - 32'(v0_plug) - 32'(corr0) - 32'(corr1) - 32'(corr2)) > 2)
+      fail_c[0] = 1'b1;
+    if (abs32(32'(dm_plug) - 32'(v0_plug)) > 2) fail_c[0] = 1'b1;
+    if (abs32(32'(proj_plug) - 32'(v_plug)) > 200) fail_c[0] = 1'b1;
+    if (updates < 1 || updates > 20000) fail_c[1] = 1'b1;
+    if (gamma_milli != 990) fail_c[1] = 1'b1;
+    if (sync_period < 1) fail_c[1] = 1'b1;
+    if (sync_period >= 1 && 32'(syncs_done) != 32'(updates) / 32'(sync_period))
+      fail_c[1] = 1'b1;
+    if (tau_micro != 5000) fail_c[1] = 1'b1;
+    if (q_change_milli < 0) fail_c[1] = 1'b1;
+    if (pol_change_permille > 1000) fail_c[1] = 1'b1;
+    if (converged && (pol_change_permille != 0 || ot_rms_milli != 0)) fail_c[1] = 1'b1;
+    if (converged && 32'(syncs_done) < 32'(horizon)) fail_c[1] = 1'b1;
+    if (wd_micro < 0 || wd_micro > 100000) fail_c[2] = 1'b1;
+    if (batch_size < 1 || batch_size > buffer_size) fail_c[2] = 1'b1;
+    if (lr_micro <= 0 || lr_micro > 20000) fail_c[2] = 1'b1;
+    if (huber_milli < 0 || huber_milli > 1000) fail_c[2] = 1'b1;
+    if (td_mse_micro < 0 || td_mse_micro > 1000000) fail_c[2] = 1'b1;
+    if (ot_rms_milli < 0) fail_c[2] = 1'b1;
+    if (weight_change_milli < 0 || weight_norm_milli < 0) fail_c[2] = 1'b1;
+    if (grad_norm_milli < 0) fail_c[2] = 1'b1;
+    if (updates == 100 && abs32(32'(v_plug) - 32'(u100_plug)) > 2) fail_c[3] = 1'b1;
+    if (updates == 20000 && abs32(32'(v_plug) - 32'(u20000_plug)) > 2) fail_c[3] = 1'b1;
+    if (abs32(32'(u100_plug) - 32'(u20000_plug)) > 200) fail_c[3] = 1'b1;
+    if (wmean0_milli < 800 || wmean0_milli > 1250) fail_c[4] = 1'b1;
+    if (wmean1_milli < 800 || wmean1_milli > 1250) fail_c[4] = 1'b1;
+    if (wmean2_milli < 800 || wmean2_milli > 1250) fail_c[4] = 1'b1;
+    if (wess0_permille == 0 || wess0_permille > 1000) fail_c[4] = 1'b1;
+    if (wess1_permille == 0 || wess1_permille > 1000) fail_c[4] = 1'b1;
+    if (wess2_permille == 0 || wess2_permille > 1000) fail_c[4] = 1'b1;
+    if (rho_code == 1 && (wess0_permille != 1000 || wess2_permille != 1000))
+      fail_c[4] = 1'b1;
+    if (scheme_code > 3) fail_c[5] = 1'b1;
+    if (coeff_code != 0) fail_c[5] = 1'b1;
+    if (delta_code != 0) fail_c[5] = 1'b1;
+    if (rho_code != 0) fail_c[5] = 1'b1;
+    if (opt_code != 0) fail_c[5] = 1'b1;
+    if (act_code != 0) fail_c[5] = 1'b1;
+    if (init_code != 0 && init_code != 3) fail_c[5] = 1'b1;
+    if (replay_code != 0) fail_c[5] = 1'b1;
+    if (target_code != 1) fail_c[5] = 1'b1;
+    if (ldm_alpha_milli != 0) fail_c[5] = 1'b1;
+    if (ldm_alpha_final_milli != 400) fail_c[5] = 1'b1;
+    if (ldm_mode_code != 0) fail_c[5] = 1'b1;
+    if (ldm_delay != 1) fail_c[5] = 1'b1;
+    if (ldm_noise_milli != 0) fail_c[5] = 1'b1;
+    if (ldm_norm_code != 1) fail_c[5] = 1'b1;
+    if (ldm_form_code != 2) fail_c[5] = 1'b1;
+    if (ldm_scope_code != 1) fail_c[5] = 1'b1;
+    if (ldm_twin_code != 0) fail_c[5] = 1'b1;
+    if (ldm_clip_milli != 500) fail_c[5] = 1'b1;
+    if (ldm_alr_micro != 20000) fail_c[5] = 1'b1;
+    if (ldm_bc_coef_milli != 400) fail_c[5] = 1'b1;
+    if (ldm_blockmode_code != 0) fail_c[5] = 1'b1;
+    if (hidden_units != 8) fail_c[5] = 1'b1;
+    if (wd_micro != 100) fail_c[5] = 1'b1;
+    if (ldm_n_heads != 2) fail_c[5] = 1'b1;
+    if (ldm_init_code != 0) fail_c[5] = 1'b1;
+    if (boot_code != 0) fail_c[5] = 1'b1;
+    if (base_code != 0) fail_c[5] = 1'b1;
+    if (pterms < 1 || pterms > 3) fail_c[6] = 1'b1;
+    if (horizon < 1 || horizon > 3) fail_c[6] = 1'b1;
+    if (pterms == 1 && (corr1 != 0 || corr2 != 0)) fail_c[6] = 1'b1;
+    if (pterms == 2 && corr2 != 0) fail_c[6] = 1'b1;
+    npar_expect = 2 * (32'(hidden_units) * 32'(state_dim)
+                  + 32'(hidden_units)
+                  + 3 * 32'(ldm_n_heads) * (32'(hidden_units) + 1)
+                  + ((ldm_scope_code != 0)
+                     ? (32'(hidden_units) * 32'(state_dim)
+                        + 8 * 32'(hidden_units) * 32'(hidden_units)
+                        + 21 * 32'(hidden_units) + 11) : 0)) + 12;
+    if (state_dim != 7) fail_c[7] = 1'b1;
+    if (hidden_units < 1 || hidden_units > 64) fail_c[7] = 1'b1;
+    if (32'(npar) != npar_expect) fail_c[7] = 1'b1;
+    if (var_micro < 0 || mse_micro < 0) fail_c[8] = 1'b1;
+    if (abs32(mse_micro - var_micro) > var_micro / 2 + 200) fail_c[8] = 1'b1;
+    if (!dual_declared || !iter_declared || !horizon_declared || !censor_declared)
+      fail_c[9] = 1'b1;
+    if (claim_in && !split_carrier) fail_c[9] = 1'b1;
+    if (v_lo > v_hi || v_dr < v_lo || v_dr > v_hi) fail_c[10] = 1'b1;
+    if (buffer_size < 3) fail_c[11] = 1'b1;
+    if (capacity < 1 || capacity > buffer_size) fail_c[11] = 1'b1;
+    if (seen_permille == 0 || seen_permille > 1000) fail_c[11] = 1'b1;
+    if (32'(seen_permille) * 32'(buffer_size)
+        > (32'(capacity) + 1) * 1000) fail_c[11] = 1'b1;
+    if (32'(updates) * 32'(batch_size) >= 20 * 32'(capacity)
+        && capacity == buffer_size && seen_permille < 990) fail_c[11] = 1'b1;
+    if (sel_disagree_permille > 1000) fail_c[12] = 1'b1;
+    if (tr_disagree_permille > 1000) fail_c[12] = 1'b1;
+    if (gap_van_milli < 0 || tr_gap_milli < 0) fail_c[12] = 1'b1;
+    if (ot_rms_milli == 0 && sel_disagree_permille != 0) fail_c[12] = 1'b1;
+    if (ot_rms_milli == 0 && gap_van_milli != 0) fail_c[12] = 1'b1;
+    if (abs_td_milli < 0 || qadv_milli < 0) fail_c[12] = 1'b1;
+    if (abs32(qmean_milli) > 2000) fail_c[12] = 1'b1;
+    // STYLEGAN2 leg
+    if (ldm_alpha_milli < 0 || ldm_alpha_milli > 1000)
+      fail_c[13] = 1'b1;
+    if (ldm_mode_code > 9) fail_c[13] = 1'b1;
+    if (ldm_delay > 1000) fail_c[13] = 1'b1;
+    if (ldm_noise_milli < 0 || ldm_noise_milli > 10000)
+      fail_c[13] = 1'b1;
+    if (ldm_norm_code > 7) fail_c[13] = 1'b1;
+    if (ldm_form_code > 6) fail_c[13] = 1'b1;
+    if (ldm_scope_code > 9) fail_c[13] = 1'b1;
+    if (ldm_twin_code > 8) fail_c[13] = 1'b1;
+    if (ldm_clip_milli < 0 || ldm_clip_milli > 100000)
+      fail_c[13] = 1'b1;
+    if (ldm_alr_micro <= 0 || ldm_alr_micro > 1000000)
+      fail_c[13] = 1'b1;
+    if (ldm_bc_coef_milli < 0 || ldm_bc_coef_milli > 2000)
+      fail_c[13] = 1'b1;
+    if (ldm_qabs_milli < 0) fail_c[13] = 1'b1;
+    if (abs32(ldm_qdata_milli) > ldm_qabs_milli + 2)
+      fail_c[13] = 1'b1;
+    if (ldm_bc_term_permille > 1000) fail_c[13] = 1'b1;
+    if (ldm_pi_mean_permille > 1000) fail_c[13] = 1'b1;
+    if (ldm_argnot_permille > 1000) fail_c[13] = 1'b1;
+    if (ldm_twingap_milli < 0) fail_c[13] = 1'b1;
+    if (abs32(ldm_qdiff_milli) > 2000) fail_c[13] = 1'b1;
+    if (abs32(ldm_obj_milli) > 2000000) fail_c[13] = 1'b1;
+    if (ldm_actor_updates > updates) fail_c[13] = 1'b1;
+    if (ldm_delay == 0 && ldm_actor_updates != 0)
+      fail_c[13] = 1'b1;
+    if (ldm_ent_milli < 0 || ldm_ent_milli > 694)
+      fail_c[13] = 1'b1;
+    if (ldm_alpha_final_milli < 0
+        || ldm_alpha_final_milli > 2000)
+      fail_c[13] = 1'b1;
+    if (ldm_spread_milli < 0 || ldm_spread_milli > 5000)
+      fail_c[13] = 1'b1;
+    if (abs32(ldm_spread_milli - ldm_twingap_milli) > 2)
+      fail_c[13] = 1'b1;
+    if (ldm_blockmode_code > 10) fail_c[13] = 1'b1;
+    if (ldm_pred_loss_milli < 0 || ldm_pred_loss_milli > 60000) fail_c[13] = 1'b1;
+    if (ldm_n_heads < 1 || ldm_n_heads > 64) fail_c[13] = 1'b1;
+    if (ldm_init_code > 4) fail_c[13] = 1'b1;
+    if (boot_code > 10) fail_c[13] = 1'b1;
+  end
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      valid_out <= 1'b0; audit_ok <= 1'b0;
+      claim_scored <= 1'b0; fail_bits <= 16'b0;
+    end else begin
+      valid_out <= valid_in;
+      if (valid_in) begin
+        fail_bits <= fail_c;
+        audit_ok <= (fail_c == 16'b0);
+        claim_scored <= claim_in && split_carrier && (fail_c == 16'b0)
+                        && (v_lo > threshold);
+      end
+    end
+  end
+endmodule
+```
+
+
+
+```systemverilog
+// Self-checking testbench for
+// fc_cureldm_report.
+// Default vector: declared STYLEGAN2 row
+// (TRIM-DECLARED.txt run934): hid8
+// critic, K=2 twin heads,
+// encoder+projection+predictor+
+// disc+style segment 747,
+// npar=1742, scope=1 (tanh latent
+// + StyleGAN2 mapping/demod/noise/
+// mixing generator, hinge SN
+// discriminator carrier),
+// bmode=0, form=2 mean-twin Q
+// aggregation, magnitude actor,
+// twin-min target, UNIFORM replay
+// (replay_code=0), LAP alpha carrier
+// 0.4 inert (ldm_bc_coef_milli=
+// ldm_alpha_final_milli=400), entropy
+// 0 coded ldm_alpha_milli=0 and
+// measured entropy ldm_ent_milli=0,
+// clip=500 inert, norm=1, horizon=3,
+// soft backup, Polyak tau=0.005,
+// gamma=0.99, updates=2000,
+// batch=32, RMSProp lr=0.001, actor
+// SGD lr=0.02 delay=1.
+// Generation is not executed in the
+// offline plug evaluation; the
+// world-model unroll is trained.
+// Diagnostic magnitudes are
+// synthetic placeholders in range
+// (ldm_pred_loss_milli=1500
+// placeholder; no sim row exists
+// yet), one in-bound pred-loss case
+// at the 60000 milli ceiling
+// expecting clean, then 165
+// mutations each expecting its
+// declared fail bit(s) (pred_big=
+// 60001, just above the [0,60000]
+// world-model bound).
+`timescale 1ns/1ps
+module tb_fc_cureldm_report;
+  logic clk=0, rst_n=0, valid_in=0;
+  logic signed [31:0] updates;
+  logic signed [31:0] sync_period;
+  logic signed [31:0] syncs_done;
+  logic signed [31:0] converged;
+  logic signed [31:0] replay_code;
+  logic signed [31:0] target_code;
+  logic signed [31:0] tau_micro;
+  logic signed [31:0] hidden_units;
+  logic signed [31:0] state_dim;
+  logic signed [31:0] ldm_alpha_milli;
+  logic signed [31:0] ldm_mode_code;
+  logic signed [31:0] ldm_delay;
+  logic signed [31:0] ldm_noise_milli;
+  logic signed [31:0] ldm_norm_code;
+  logic signed [31:0] ldm_form_code;
+  logic signed [31:0] ldm_scope_code;
+  logic signed [31:0] ldm_twin_code;
+  logic signed [31:0] ldm_clip_milli;
+  logic signed [31:0] ldm_alr_micro;
+  logic signed [31:0] ldm_bc_coef_milli;
+  logic signed [31:0] ldm_init_code;
+  logic signed [31:0] ldm_blockmode_code;
+  logic signed [31:0] ldm_n_heads;
+  logic signed [31:0] npar;
+  logic signed [31:0] batch_size;
+  logic signed [31:0] buffer_size;
+  logic signed [31:0] capacity;
+  logic signed [31:0] lr_micro;
+  logic signed [31:0] huber_milli;
+  logic signed [31:0] wd_micro;
+  logic signed [31:0] gamma_milli;
+  logic signed [31:0] scheme_code;
+  logic signed [31:0] coeff_code;
+  logic signed [31:0] delta_code;
+  logic signed [31:0] rho_code;
+  logic signed [31:0] opt_code;
+  logic signed [31:0] act_code;
+  logic signed [31:0] init_code;
+  logic signed [31:0] boot_code;
+  logic signed [31:0] base_code;
+  logic signed [31:0] horizon;
+  logic signed [31:0] pterms;
+  logic signed [31:0] dual_declared;
+  logic signed [31:0] iter_declared;
+  logic signed [31:0] horizon_declared;
+  logic signed [31:0] censor_declared;
+  logic signed [31:0] split_carrier;
+  logic signed [31:0] claim_in;
+  logic signed [31:0] v_plug;
+  logic signed [31:0] v_dr;
+  logic signed [31:0] u100_plug;
+  logic signed [31:0] u20000_plug;
+  logic signed [31:0] proj_plug;
+  logic signed [31:0] v0_plug;
+  logic signed [31:0] corr0;
+  logic signed [31:0] corr1;
+  logic signed [31:0] corr2;
+  logic signed [31:0] weight_norm_milli;
+  logic signed [31:0] td_mse_micro;
+  logic signed [31:0] ot_rms_milli;
+  logic signed [31:0] weight_change_milli;
+  logic signed [31:0] grad_norm_milli;
+  logic signed [31:0] q_change_milli;
+  logic signed [31:0] pol_change_permille;
+  logic signed [31:0] var_micro;
+  logic signed [31:0] wmean0_milli;
+  logic signed [31:0] wmean1_milli;
+  logic signed [31:0] wmean2_milli;
+  logic signed [31:0] wess0_permille;
+  logic signed [31:0] wess1_permille;
+  logic signed [31:0] wess2_permille;
+  logic signed [31:0] sel_disagree_permille;
+  logic signed [31:0] gap_van_milli;
+  logic signed [31:0] tr_disagree_permille;
+  logic signed [31:0] tr_gap_milli;
+  logic signed [31:0] qmean_milli;
+  logic signed [31:0] abs_td_milli;
+  logic signed [31:0] qadv_milli;
+  logic signed [31:0] ldm_qabs_milli;
+  logic signed [31:0] ldm_qdata_milli;
+  logic signed [31:0] ldm_bc_term_permille;
+  logic signed [31:0] ldm_pi_mean_permille;
+  logic signed [31:0] ldm_obj_milli;
+  logic signed [31:0] ldm_argnot_permille;
+  logic signed [31:0] ldm_twingap_milli;
+  logic signed [31:0] ldm_qdiff_milli;
+  logic signed [31:0] ldm_actor_updates;
+  logic signed [31:0] ldm_ent_milli;
+  logic signed [31:0] ldm_alpha_final_milli;
+  logic signed [31:0] ldm_spread_milli;
+  logic signed [31:0] ldm_pred_loss_milli;
+  logic signed [31:0] seen_permille;
+  logic signed [31:0] dm_plug;
+  logic signed [31:0] v_lo;
+  logic signed [31:0] v_hi;
+  logic signed [31:0] threshold;
+  logic signed [31:0] mse_micro;
+  logic valid_out, audit_ok, claim_scored;
+  logic [15:0] fail_bits;
+  integer errors=0, checks=0;
+  fc_cureldm_report dut (.clk(clk),.rst_n(rst_n),.valid_in(valid_in),.updates(updates), .sync_period(sync_period), .syncs_done(syncs_done), .converged(converged), .replay_code(replay_code), .target_code(target_code), .tau_micro(tau_micro), .hidden_units(hidden_units), .state_dim(state_dim), .ldm_alpha_milli(ldm_alpha_milli), .ldm_mode_code(ldm_mode_code), .ldm_delay(ldm_delay), .ldm_noise_milli(ldm_noise_milli), .ldm_norm_code(ldm_norm_code), .ldm_form_code(ldm_form_code), .ldm_scope_code(ldm_scope_code), .ldm_twin_code(ldm_twin_code), .ldm_clip_milli(ldm_clip_milli), .ldm_alr_micro(ldm_alr_micro), .ldm_bc_coef_milli(ldm_bc_coef_milli), .ldm_init_code(ldm_init_code), .ldm_blockmode_code(ldm_blockmode_code), .ldm_n_heads(ldm_n_heads), .npar(npar), .batch_size(batch_size), .buffer_size(buffer_size), .capacity(capacity), .lr_micro(lr_micro), .huber_milli(huber_milli), .wd_micro(wd_micro), .gamma_milli(gamma_milli), .scheme_code(scheme_code), .coeff_code(coeff_code), .delta_code(delta_code), .rho_code(rho_code), .opt_code(opt_code), .act_code(act_code), .init_code(init_code), .boot_code(boot_code), .base_code(base_code), .horizon(horizon), .pterms(pterms), .dual_declared(dual_declared), .iter_declared(iter_declared), .horizon_declared(horizon_declared), .censor_declared(censor_declared), .split_carrier(split_carrier), .claim_in(claim_in), .v_plug(v_plug), .v_dr(v_dr), .u100_plug(u100_plug), .u20000_plug(u20000_plug), .proj_plug(proj_plug), .v0_plug(v0_plug), .corr0(corr0), .corr1(corr1), .corr2(corr2), .weight_norm_milli(weight_norm_milli), .td_mse_micro(td_mse_micro), .ot_rms_milli(ot_rms_milli), .weight_change_milli(weight_change_milli), .grad_norm_milli(grad_norm_milli), .q_change_milli(q_change_milli), .pol_change_permille(pol_change_permille), .var_micro(var_micro), .wmean0_milli(wmean0_milli), .wmean1_milli(wmean1_milli), .wmean2_milli(wmean2_milli), .wess0_permille(wess0_permille), .wess1_permille(wess1_permille), .wess2_permille(wess2_permille), .sel_disagree_permille(sel_disagree_permille), .gap_van_milli(gap_van_milli), .tr_disagree_permille(tr_disagree_permille), .tr_gap_milli(tr_gap_milli), .qmean_milli(qmean_milli), .abs_td_milli(abs_td_milli), .qadv_milli(qadv_milli), .ldm_qabs_milli(ldm_qabs_milli), .ldm_qdata_milli(ldm_qdata_milli), .ldm_bc_term_permille(ldm_bc_term_permille), .ldm_pi_mean_permille(ldm_pi_mean_permille), .ldm_obj_milli(ldm_obj_milli), .ldm_argnot_permille(ldm_argnot_permille), .ldm_twingap_milli(ldm_twingap_milli), .ldm_qdiff_milli(ldm_qdiff_milli), .ldm_actor_updates(ldm_actor_updates), .ldm_ent_milli(ldm_ent_milli), .ldm_alpha_final_milli(ldm_alpha_final_milli), .ldm_spread_milli(ldm_spread_milli), .ldm_pred_loss_milli(ldm_pred_loss_milli), .seen_permille(seen_permille), .dm_plug(dm_plug), .v_lo(v_lo), .v_hi(v_hi), .threshold(threshold), .mse_micro(mse_micro),
+    .valid_out(valid_out),.audit_ok(audit_ok),.claim_scored(claim_scored),.fail_bits(fail_bits));
+  task automatic run_case(input [15:0] exp_bits, input [8*32-1:0] name);
+    begin
+      valid_in=1; @(posedge clk); #1; valid_in=0;
+      checks=checks+1;
+      if (fail_bits !== exp_bits) begin errors=errors+1;
+        $display("FAIL %s exp %b got %b", name, exp_bits, fail_bits); end
+      if (exp_bits==0 && !audit_ok) begin errors=errors+1;
+        $display("FAIL %s audit_ok low", name); end
+    end
+  endtask
+  task automatic set_base; begin
+    updates=2000;
+    sync_period=1;
+    syncs_done=2000;
+    converged=0;
+    replay_code=0;
+    target_code=1;
+    tau_micro=5000;
+    hidden_units=8;
+    state_dim=7;
+    ldm_alpha_milli=0;
+    ldm_mode_code=0;
+    ldm_delay=1;
+    ldm_noise_milli=0;
+    ldm_norm_code=1;
+    ldm_form_code=2;
+    ldm_scope_code=1;
+    ldm_twin_code=0;
+    ldm_clip_milli=500;
+    ldm_alr_micro=20000;
+    ldm_bc_coef_milli=400;
+    ldm_init_code=0;
+    ldm_blockmode_code=0;
+    ldm_n_heads=2;
+    npar=1742;
+    batch_size=32;
+    buffer_size=900;
+    capacity=900;
+    lr_micro=1000;
+    huber_milli=1000;
+    wd_micro=100;
+    gamma_milli=990;
+    scheme_code=0;
+    coeff_code=0;
+    delta_code=0;
+    rho_code=0;
+    opt_code=0;
+    act_code=0;
+    init_code=0;
+    boot_code=0;
+    base_code=0;
+    horizon=3;
+    pterms=3;
+    dual_declared=1;
+    iter_declared=1;
+    horizon_declared=1;
+    censor_declared=1;
+    split_carrier=1;
+    claim_in=1;
+    v_plug=160;
+    v_dr=155;
+    u100_plug=140;
+    u20000_plug=170;
+    proj_plug=150;
+    v0_plug=100;
+    corr0=10;
+    corr1=20;
+    corr2=30;
+    weight_norm_milli=1000;
+    td_mse_micro=100000;
+    ot_rms_milli=10;
+    weight_change_milli=10;
+    grad_norm_milli=10;
+    q_change_milli=10;
+    pol_change_permille=10;
+    var_micro=100000;
+    wmean0_milli=1000;
+    wmean1_milli=1000;
+    wmean2_milli=1000;
+    wess0_permille=500;
+    wess1_permille=500;
+    wess2_permille=500;
+    sel_disagree_permille=10;
+    gap_van_milli=10;
+    tr_disagree_permille=10;
+    tr_gap_milli=10;
+    qmean_milli=100;
+    abs_td_milli=100;
+    qadv_milli=50;
+    ldm_qabs_milli=1000;
+    ldm_qdata_milli=500;
+    ldm_bc_term_permille=100;
+    ldm_pi_mean_permille=500;
+    ldm_obj_milli=100;
+    ldm_argnot_permille=100;
+    ldm_twingap_milli=100;
+    ldm_qdiff_milli=0;
+    ldm_actor_updates=2000;
+    ldm_ent_milli=0;
+    ldm_alpha_final_milli=400;
+    ldm_spread_milli=100;
+    ldm_pred_loss_milli=1500;
+    seen_permille=1000;
+    dm_plug=100;
+    v_lo=115;
+    v_hi=195;
+    threshold=100;
+    mse_micro=100000;
+  end endtask
+  initial begin
+    rst_n=0; @(posedge clk); #1; rst_n=1;
+    set_base; run_case(16'b0, "default");
+    set_base; init_code=3; run_case(16'b0, "init_seed");
+    set_base; v_plug=200; run_case(16'b0000000000000001, "plug_accounting");
+    set_base; dm_plug=140; run_case(16'b0000000000000001, "dm_not_v0");
+    set_base; proj_plug=450; run_case(16'b0000000000000001, "proj_far");
+    set_base; updates=0; syncs_done=0; ldm_actor_updates=0; run_case(16'b0000000000000010, "updates0");
+    set_base; updates=20001; syncs_done=20001; run_case(16'b0000000000000010, "updates_big");
+    set_base; gamma_milli=1000; run_case(16'b0000000000000010, "gamma1");
+    set_base; sync_period=0; run_case(16'b0000000000000010, "sync_period0");
+    set_base; syncs_done=1999; run_case(16'b0000000000000010, "syncs_wrong");
+    set_base; tau_micro=1000; run_case(16'b0000000000000010, "tau_wrong");
+    set_base; tau_micro=0; run_case(16'b0000000000000010, "tau_zero_hard");
+    set_base; converged=1; run_case(16'b0000000000000010, "converged_changing");
+    set_base; converged=1; updates=100; syncs_done=2; pol_change_permille=0; ot_rms_milli=0; sel_disagree_permille=0; gap_van_milli=0; v_plug=140; corr2=10; ldm_actor_updates=100; run_case(16'b0000000000000010, "converged_few_syncs");
+    set_base; pol_change_permille=1200; run_case(16'b0000000000000010, "pol_change_big");
+    set_base; q_change_milli=-5; run_case(16'b0000000000000010, "q_change_neg");
+    set_base; wd_micro=-10000; run_case(16'b0000000000100100, "wd_neg");
+    set_base; wd_micro=1000000; run_case(16'b0000000000100100, "wd_big");
+    set_base; batch_size=0; run_case(16'b0000000000000100, "batch0");
+    set_base; batch_size=901; run_case(16'b0000000000000100, "batch_big");
+    set_base; lr_micro=0; run_case(16'b0000000000000100, "lr0");
+    set_base; lr_micro=100000; run_case(16'b0000000000000100, "lr_big");
+    set_base; huber_milli=2000; run_case(16'b0000000000000100, "huber_big");
+    set_base; td_mse_micro=-100; run_case(16'b0000000000000100, "td_mse_neg");
+    set_base; td_mse_micro=2000000; run_case(16'b0000000000000100, "td_mse_huge");
+    set_base; ot_rms_milli=-1; run_case(16'b0000000000000100, "ot_rms_neg");
+    set_base; weight_change_milli=-1; run_case(16'b0000000000000100, "weight_change_neg");
+    set_base; grad_norm_milli=-1; run_case(16'b0000000000000100, "grad_norm_neg");
+    set_base; updates=100; syncs_done=100; ldm_actor_updates=100; v_plug=180; corr2=50; run_case(16'b0000000000001000, "u100_corner");
+    set_base; updates=20000; syncs_done=20000; v_plug=210; corr2=80; run_case(16'b0000000000001000, "u20000_corner");
+    set_base; wmean2_milli=2222; run_case(16'b0000000000010000, "wmean2_big");
+    set_base; wess2_permille=1200; run_case(16'b0000000000010000, "ess_big");
+    set_base; wess0_permille=0; run_case(16'b0000000000010000, "ess_zero");
+    set_base; ldm_alpha_milli=50; run_case(16'b0000000000100000, "alpha50_ent_dial");
+    set_base; ldm_alpha_milli=10; run_case(16'b0000000000100000, "alpha001");
+    set_base; ldm_alpha_milli=100; run_case(16'b0000000000100000, "alpha01");
+    set_base; ldm_alpha_milli=200; run_case(16'b0000000000100000, "alpha02");
+    set_base; ldm_alpha_milli=1000; run_case(16'b0000000000100000, "alpha1");
+    set_base; ldm_alpha_milli=-50; run_case(16'b0010000000100000, "alpha_neg");
+    set_base; ldm_alpha_final_milli=0; run_case(16'b0000000000100000, "lap_carrier_final0");
+    set_base; ldm_alpha_final_milli=200; run_case(16'b0000000000100000, "lap_carrier_final200");
+    set_base; ldm_init_code=1; run_case(16'b0000000000100000, "init_bc");
+    set_base; ldm_init_code=2; run_case(16'b0000000000100000, "init_const");
+    set_base; ldm_init_code=3; run_case(16'b0000000000100000, "init_negbc");
+    set_base; ldm_init_code=4; run_case(16'b0000000000100000, "init_halfbc");
+    set_base; ldm_form_code=0; run_case(16'b0000000000100000, "aq_head1");
+    set_base; ldm_form_code=1; run_case(16'b0000000000100000, "aq_min");
+    set_base; ldm_form_code=3; run_case(16'b0000000000100000, "aq_max");
+    set_base; ldm_form_code=4; run_case(16'b0000000000100000, "aq_head2");
+    set_base; ldm_bc_coef_milli=0; run_case(16'b0000000000100000, "lap0");
+    set_base; ldm_bc_coef_milli=200; run_case(16'b0000000000100000, "lap02");
+    set_base; ldm_bc_coef_milli=600; run_case(16'b0000000000100000, "lap06");
+    set_base; ldm_bc_coef_milli=1000; run_case(16'b0000000000100000, "lap1");
+    set_base; ldm_bc_coef_milli=1500; run_case(16'b0000000000100000, "lap15");
+    set_base; ldm_blockmode_code=1; run_case(16'b0000000000100000, "rew_mse");
+    set_base; ldm_blockmode_code=2; run_case(16'b0000000000100000, "rew_coef01");
+    set_base; ldm_blockmode_code=3; run_case(16'b0000000000100000, "kl_unbalanced");
+    set_base; ldm_blockmode_code=4; run_case(16'b0000000000100000, "continue_off");
+    set_base; ldm_blockmode_code=5; run_case(16'b0000000000100000, "wm_grad01");
+    set_base; ldm_blockmode_code=6; run_case(16'b0000000000100000, "wm_grad10");
+    set_base; ldm_blockmode_code=7; run_case(16'b0000000000100000, "raw_prior");
+    set_base; ldm_blockmode_code=8; run_case(16'b0000000000100000, "actor_magnitude");
+    set_base; ldm_n_heads=1; npar=1688; run_case(16'b0000000000100000, "n1");
+    set_base; ldm_n_heads=3; npar=1796; run_case(16'b0000000000100000, "n3");
+    set_base; ldm_n_heads=5; npar=1904; run_case(16'b0000000000100000, "n5");
+    set_base; ldm_n_heads=10; npar=2174; run_case(16'b0000000000100000, "n10");
+    set_base; ldm_n_heads=20; npar=2714; run_case(16'b0000000000100000, "n20");
+    set_base; hidden_units=44; ldm_scope_code=0; npar=1256; run_case(16'b0000000000100000, "mlp_hid44");
+    set_base; hidden_units=16; npar=5486; run_case(16'b0000000000100000, "hid16");
+    set_base; wd_micro=10000; run_case(16'b0000000000100000, "wd1e2");
+    set_base; wd_micro=0; run_case(16'b0000000000100000, "wd0");
+    set_base; ldm_mode_code=3; run_case(16'b0000000000100000, "mode_backup_noent");
+    set_base; ldm_mode_code=1; run_case(16'b0000000000100000, "mode_backup_max");
+    set_base; ldm_mode_code=2; run_case(16'b0000000000100000, "mode_backup_sarsa");
+    set_base; ldm_mode_code=5; run_case(16'b0000000000100000, "mode_backup_online");
+    set_base; ldm_mode_code=6; run_case(16'b0000000000100000, "mode_backup_bc");
+    set_base; ldm_mode_code=8; run_case(16'b0000000000100000, "mode_backup_greedy");
+    set_base; ldm_mode_code=9; run_case(16'b0000000000100000, "mode_backup_none");
+    set_base; ldm_delay=2; run_case(16'b0000000000100000, "delay2");
+    set_base; ldm_delay=4; run_case(16'b0000000000100000, "delay4");
+    set_base; ldm_delay=0; ldm_actor_updates=0; run_case(16'b0000000000100000, "delay_never");
+    set_base; ldm_noise_milli=200; run_case(16'b0000000000100000, "noise02");
+    set_base; ldm_noise_milli=500; run_case(16'b0000000000100000, "noise05");
+    set_base; ldm_clip_milli=100; run_case(16'b0000000000100000, "clip_dial01");
+    set_base; ldm_clip_milli=10000; run_case(16'b0000000000100000, "clip_dial10");
+    set_base; ldm_norm_code=0; run_case(16'b0000000000100000, "norm_meanabs");
+    set_base; ldm_norm_code=2; run_case(16'b0000000000100000, "norm_meanq");
+    set_base; ldm_norm_code=4; run_case(16'b0000000000100000, "norm_std");
+    set_base; ldm_norm_code=5; run_case(16'b0000000000100000, "norm_persample");
+    set_base; ldm_scope_code=0; npar=248; run_case(16'b0000000000100000, "arch_mlp");
+    set_base; ldm_scope_code=2; run_case(16'b0000000000100000, "arch_raw_token");
+    set_base; ldm_scope_code=3; run_case(16'b0000000000100000, "arch_nozsa");
+    set_base; ldm_scope_code=4; run_case(16'b0000000000100000, "arch_nozs");
+    set_base; ldm_scope_code=5; run_case(16'b0000000000100000, "arch_snapshot_post");
+    set_base; ldm_scope_code=6; run_case(16'b0000000000100000, "arch_wmonly_enc");
+    set_base; ldm_scope_code=7; run_case(16'b0000000000100000, "arch_nounroll");
+    set_base; ldm_scope_code=8; run_case(16'b0000000000100000, "arch_no_kl");
+    set_base; ldm_scope_code=9; run_case(16'b0000000000100000, "arch_frozenenc");
+    set_base; ldm_twin_code=1; run_case(16'b0000000000100000, "agg_mean");
+    set_base; ldm_twin_code=2; run_case(16'b0000000000100000, "agg_max");
+    set_base; ldm_twin_code=5; run_case(16'b0000000000100000, "agg_median");
+    set_base; ldm_twin_code=6; run_case(16'b0000000000100000, "agg_trfmed");
+    set_base; ldm_alr_micro=100000; run_case(16'b0000000000100000, "alr01");
+    set_base; boot_code=1; run_case(16'b0000000000100000, "boot_min");
+    set_base; boot_code=2; run_case(16'b0000000000100000, "boot_uniform");
+    set_base; boot_code=4; run_case(16'b0000000000100000, "boot_mu");
+    set_base; replay_code=4; run_case(16'b0000000000100000, "replay_lap");
+    set_base; target_code=0; run_case(16'b0000000000100000, "target_hard");
+    set_base; scheme_code=9; run_case(16'b0000000000100000, "scheme_bad");
+    set_base; coeff_code=1; run_case(16'b0000000000100000, "coeff_half");
+    set_base; delta_code=2; run_case(16'b0000000000100000, "delta_max");
+    set_base; rho_code=1; wess0_permille=1000; wess1_permille=1000; wess2_permille=1000; run_case(16'b0000000000100000, "rho_none");
+    set_base; opt_code=1; run_case(16'b0000000000100000, "opt_sgd");
+    set_base; opt_code=2; run_case(16'b0000000000100000, "opt_adam");
+    set_base; init_code=1; run_case(16'b0000000000100000, "init_small");
+    set_base; init_code=2; run_case(16'b0000000000100000, "init_large");
+    set_base; init_code=4; run_case(16'b0000000000100000, "tgtinit_zero");
+    set_base; base_code=1; run_case(16'b0000000000100000, "base_max");
+    set_base; ldm_pred_loss_milli=-1; run_case(16'b0010000000000000, "pred_neg");
+    set_base; ldm_pred_loss_milli=0; run_case(16'b0, "pred_zero_bound");
+    set_base; ldm_blockmode_code=9; run_case(16'b0000000000100000, "no_latentcomp");
+    set_base; ldm_blockmode_code=10; run_case(16'b0000000000100000, "no_cfg");
+    set_base; ldm_blockmode_code=11; run_case(16'b0010000000100000, "blockmode_big");
+    set_base; ldm_pred_loss_milli=60000; run_case(16'b0, "pred_at_bound");
+    set_base; ldm_pred_loss_milli=60001; run_case(16'b0010000000000000, "pred_big");
+    set_base; pterms=0; run_case(16'b0000000001000000, "pterms0");
+    set_base; pterms=4; run_case(16'b0000000001000000, "pterms4");
+    set_base; horizon=0; run_case(16'b0000000001000000, "horizon0");
+    set_base; horizon=4; run_case(16'b0000000001000000, "horizon4");
+    set_base; pterms=1; run_case(16'b0000000001000000, "pterms1_corr");
+    set_base; pterms=2; run_case(16'b0000000001000000, "pterms2_corr");
+    set_base; hidden_units=65; npar=81098; run_case(16'b0000000010100000, "hidden65");
+    set_base; state_dim=8; npar=1774; run_case(16'b0000000010000000, "state_dim8");
+    set_base; npar=1741; run_case(16'b0000000010000000, "npar_wrong");
+    set_base; var_micro=-1; mse_micro=-1; run_case(16'b0000000100000000, "var_neg");
+    set_base; mse_micro=200000; run_case(16'b0000000100000000, "mse_far");
+    set_base; dual_declared=0; run_case(16'b0000001000000000, "dual_undeclared");
+    set_base; iter_declared=0; run_case(16'b0000001000000000, "iter_undeclared");
+    set_base; horizon_declared=0; run_case(16'b0000001000000000, "horizon_undeclared");
+    set_base; censor_declared=0; run_case(16'b0000001000000000, "censor_undeclared");
+    set_base; split_carrier=0; run_case(16'b0000001000000000, "claim_no_split");
+    set_base; v_lo=215; v_hi=95; run_case(16'b0000010000000000, "interval_inverted");
+    set_base; v_dr=255; run_case(16'b0000010000000000, "dr_outside");
+    set_base; buffer_size=2; capacity=2; batch_size=2; run_case(16'b0000100000000000, "buffer_small");
+    set_base; capacity=901; run_case(16'b0000100000000000, "capacity_big");
+    set_base; seen_permille=0; run_case(16'b0000100000000000, "seen_zero");
+    set_base; seen_permille=1001; run_case(16'b0000100000000000, "seen_big");
+    set_base; capacity=100; seen_permille=500; run_case(16'b0000100000000000, "seen_exceeds_window");
+    set_base; seen_permille=500; run_case(16'b0000100000000000, "seen_low_full");
+    set_base; sel_disagree_permille=1001; run_case(16'b0001000000000000, "sel_disagree_big");
+    set_base; tr_disagree_permille=1001; run_case(16'b0001000000000000, "tr_disagree_big");
+    set_base; gap_van_milli=-1; run_case(16'b0001000000000000, "gap_van_neg");
+    set_base; tr_gap_milli=-1; run_case(16'b0001000000000000, "tr_gap_neg");
+    set_base; ot_rms_milli=0; sel_disagree_permille=100; run_case(16'b0001000000000000, "ot0_disagree");
+    set_base; ot_rms_milli=0; gap_van_milli=5; run_case(16'b0001000000000000, "ot0_gap");
+    set_base; abs_td_milli=-1; run_case(16'b0001000000000000, "abs_td_neg");
+    set_base; qadv_milli=-1; run_case(16'b0001000000000000, "qadv_neg");
+    set_base; qmean_milli=3000; run_case(16'b0001000000000000, "qmean_huge");
+    set_base; ldm_qdata_milli=1500; run_case(16'b0010000000000000, "qdata_above_qabs");
+    set_base; ldm_qabs_milli=-5; ldm_qdata_milli=0; run_case(16'b0010000000000000, "qabs_neg");
+    set_base; ldm_bc_term_permille=1001; run_case(16'b0010000000000000, "bc_term_big");
+    set_base; ldm_pi_mean_permille=1001; run_case(16'b0010000000000000, "pi_mean_big");
+    set_base; ldm_argnot_permille=1001; run_case(16'b0010000000000000, "argnot_big");
+    set_base; ldm_twingap_milli=-1; run_case(16'b0010000000000000, "twingap_neg");
+    set_base; ldm_qdiff_milli=-3000; run_case(16'b0010000000000000, "qdiff_huge");
+    set_base; ldm_obj_milli=3000000; run_case(16'b0010000000000000, "obj_huge");
+    set_base; ldm_actor_updates=2001; run_case(16'b0010000000000000, "actor_updates_big");
+    set_base; ldm_qdiff_milli=3000; run_case(16'b0010000000000000, "qdiff_pos_huge");
+    set_base; ldm_ent_milli=695; run_case(16'b0010000000000000, "ent_above_ln2");
+    set_base; ldm_ent_milli=-1; run_case(16'b0010000000000000, "ent_neg");
+    set_base; ldm_spread_milli=-1; run_case(16'b0010000000000000, "spread_neg");
+    set_base; ldm_spread_milli=5001; run_case(16'b0010000000000000, "spread_huge");
+    if (errors==0) $display("ALL PASS (%0d checks)", checks);
+    else $display("FAILURES %0d of %0d", errors, checks);
+    $finish;
+  end
+  always #5 clk=~clk;
+endmodule
+```
+
+
+
+### 16. Formal properties: what SBY would prove, and what was actually checked
+
+
+The formal harness (below) elaborates under Icarus; no SymbiYosys proof is claimed in this run. What was actually checked: gradcheck finite-differences the Python surrogate of exactly the declared formulas — world-model gradient worst FD error 4.592e-09, discriminator gradient including the spectral-normalization reparameterization 7.130e-10, generator gradient 1.286e-10, with the power-iteration pair frozen at center as the declared gradient requires; sigma_est <= sigma_true with 1-iteration gap mean 0.209; demodulation row-norm identity error 6.661e-16; alpha on the simplex, attention rows stochastic, pooling linear; and no_ddim, no_crossattn, no_latentcomp and no_cfg each delete exactly their named term, deletion error 4.441e-16. A future SBY run would prove segmenter fail-bit properties (no clean audit with out-of-range codes, accounting identities) over all inputs; until then those properties are tested, not proven, and the article says so.
+
+
+```systemverilog
+// Formal harness for fc_cureldm_report (SymbiYosys/SBY).
+// Symbolic inputs; asserts the contract the testbench
+// samples. Elaboration-checked with Icarus Verilog where
+// yosys/sby are unavailable; prove with an .sby script
+// naming fc_cureldm_report.sv and this file, bounded
+// depth >= 4. No SBY proof is claimed in the article.
+/* verilator lint_off SYNCASYNCNET */
+module formal_check (
+    input  logic               clk,
+    input  logic               rst_n,
+    input  logic               valid_in,
+    input  logic signed [11:0] v_plug,
+    input  logic signed [11:0] v_dr,
+    input  logic signed [11:0] v_lo,
+    input  logic signed [11:0] v_hi,
+    input  logic signed [11:0] threshold,
+    input  logic signed [11:0] dm_plug,
+    input  logic signed [11:0] u100_plug,
+    input  logic signed [11:0] u20000_plug,
+    input  logic signed [11:0] proj_plug,
+    input  logic signed [11:0] v0_plug,
+    input  logic signed [11:0] corr0,
+    input  logic signed [11:0] corr1,
+    input  logic signed [11:0] corr2,
+    input  logic [15:0]        updates,
+    input  logic [15:0]        sync_period,
+    input  logic [15:0]        syncs_done,
+    input  logic [15:0]        pol_change_permille,
+    input  logic signed [31:0] q_change_milli,
+    input  logic               converged,
+    input  logic [7:0]         replay_code,
+    input  logic [7:0]         target_code,
+    input  logic signed [31:0] tau_micro,
+    input  logic [7:0]         hidden_units,
+    input  logic [7:0]         state_dim,
+    input  logic signed [31:0] ldm_alpha_milli,
+    input  logic [7:0]         ldm_mode_code,
+    input  logic [15:0]        ldm_delay,
+    input  logic signed [31:0] ldm_noise_milli,
+    input  logic [7:0]         ldm_norm_code,
+    input  logic [7:0]         ldm_form_code,
+    input  logic [7:0]         ldm_scope_code,
+    input  logic [7:0]         ldm_twin_code,
+    input  logic signed [31:0] ldm_clip_milli,
+    input  logic signed [31:0] ldm_alr_micro,
+    input  logic signed [31:0] ldm_bc_coef_milli,
+    input  logic signed [31:0] ldm_qabs_milli,
+    input  logic signed [31:0] ldm_qdata_milli,
+    input  logic [15:0]        ldm_bc_term_permille,
+    input  logic [15:0]        ldm_pi_mean_permille,
+    input  logic signed [31:0] ldm_obj_milli,
+    input  logic [15:0]        ldm_argnot_permille,
+    input  logic signed [31:0] ldm_twingap_milli,
+    input  logic signed [31:0] ldm_qdiff_milli,
+    input  logic [15:0]        ldm_actor_updates,
+    input  logic [7:0]         ldm_init_code,
+    input  logic signed [31:0] ldm_ent_milli,
+    input  logic signed [31:0] ldm_alpha_final_milli,
+    input  logic signed [31:0] ldm_spread_milli,
+    input  logic [7:0]         ldm_blockmode_code,
+    input  logic [7:0]         ldm_n_heads,
+    input  logic signed [31:0] ldm_pred_loss_milli,
+    input  logic [15:0]        npar,
+    input  logic [15:0]        batch_size,
+    input  logic [15:0]        buffer_size,
+    input  logic [15:0]        capacity,
+    input  logic [15:0]        seen_permille,
+    input  logic signed [31:0] lr_micro,
+    input  logic signed [31:0] huber_milli,
+    input  logic signed [31:0] wd_micro,
+    input  logic signed [31:0] td_mse_micro,
+    input  logic signed [31:0] ot_rms_milli,
+    input  logic signed [31:0] weight_change_milli,
+    input  logic signed [31:0] weight_norm_milli,
+    input  logic signed [31:0] grad_norm_milli,
+    input  logic signed [15:0] gamma_milli,
+    input  logic [31:0]        wmean0_milli,
+    input  logic [31:0]        wmean1_milli,
+    input  logic [31:0]        wmean2_milli,
+    input  logic [15:0]        wess0_permille,
+    input  logic [15:0]        wess1_permille,
+    input  logic [15:0]        wess2_permille,
+    input  logic signed [31:0] var_micro,
+    input  logic signed [31:0] mse_micro,
+    input  logic [7:0]         scheme_code,
+    input  logic [7:0]         coeff_code,
+    input  logic [7:0]         delta_code,
+    input  logic [7:0]         rho_code,
+    input  logic [7:0]         opt_code,
+    input  logic [7:0]         act_code,
+    input  logic [7:0]         init_code,
+    input  logic [7:0]         boot_code,
+    input  logic [7:0]         base_code,
+    input  logic [7:0]         horizon,
+    input  logic [7:0]         pterms,
+    input  logic               dual_declared,
+    input  logic               iter_declared,
+    input  logic               horizon_declared,
+    input  logic               censor_declared,
+    input  logic               split_carrier,
+    input  logic [15:0]        sel_disagree_permille,
+    input  logic signed [31:0] gap_van_milli,
+    input  logic [15:0]        tr_disagree_permille,
+    input  logic signed [31:0] tr_gap_milli,
+    input  logic signed [31:0] qmean_milli,
+    input  logic signed [31:0] abs_td_milli,
+    input  logic signed [31:0] qadv_milli,
+    input  logic               claim_in,
+    output logic               valid_out,
+    output logic               audit_ok,
+    output logic               claim_scored,
+    output logic [15:0]        fail_bits
+);
+  fc_cureldm_report dut (.*);
+  logic past_valid_in, past_rst_n;
+  logic signed [11:0] past_lo, past_threshold;
+  logic past_claim, past_split;
+  always_ff @(posedge clk) begin
+    past_valid_in <= valid_in; past_rst_n <= rst_n;
+    past_lo <= v_lo; past_threshold <= threshold;
+    past_claim <= claim_in; past_split <= split_carrier;
+  end
+  always @(posedge clk) begin
+    if (past_rst_n) begin
+      assert (valid_out == past_valid_in);
+      if (past_valid_in) begin
+        assert (audit_ok == (fail_bits == 16'b0));
+        if (claim_scored) begin
+          assert (fail_bits == 16'b0);
+          assert (past_claim && past_split);
+          assert (past_lo > past_threshold);
+        end
+      end
+    end
+  end
+  // Combinational contract pinned by testbench mutations:
+  // updates outside [1,20000], gamma != 990, sync
+  // period < 1, syncs_done != updates/sync_period,
+  // tau_micro != 5000, convergence with syncs < horizon or
+  // nonzero policy change / online-target RMS, wd
+  // outside [0,100000] micro, batch outside
+  // [1,buffer], lr outside (0,20000] micro, Huber
+  // outside [0,1000] milli, negative TD MSE / RMS /
+  // weight change / grad norm, endpoint plug
+  // mismatch, ESS above 1000, any non-declared code
+  // (only replay=0 uniform, target_code=1
+  // Polyak, entropy coef ldm_alpha_milli=0
+  // (magnitude actor, no entropy term),
+  // LAP carrier ldm_bc_coef_milli=
+  // ldm_alpha_final_milli=400 inert under
+  // uniform replay, mode=0, delay=1, noise=0,
+  // norm=1, form=2 mean-twin actor, scope=1
+  // MeanFlow declared tanh latent +
+  // average-velocity identity dynamics
+  // (logit-normal (r,t), 25% r!=t cap,
+  // sin-hash pseudo-noise),
+  // twin=0 twin-min (K=2 declared),
+  // clip=500 inert, actor lr=20000 micro,
+  // blockmode=0, n_heads=2, ldm_init=0 zero,
+  // hidden=8, wd=100 micro, boot=0, base=0 audit
+  // clean; init-seed clean), MeanFlow-leg violations
+  // (arch scope>9, bmode blockmode>10, twin>8,
+  // form>6, mode/norm/init codes out of range,
+  // delay above 1000, noise/clip/alr out of range,
+  // LAP carrier milli outside [0,2000], entropy
+  // coef milli outside [0,1000], world-model
+  // pred loss milli outside [0,60000] (declared
+  // wide audit bound: MeanFlow
+  // average-velocity MSE plus reward CE
+  // and continue BCE over
+  // up to 3 unrolled steps; observed declared
+  // loss a few k milli), |qdata| above qabs+2, permille
+  // diagnostics above 1000, negative twin gap,
+  // spread outside [0,5000] or |spread-twingap|>2,
+  // actor_updates above updates or nonzero at
+  // delay=0, measured entropy above ln2=694
+  // milli, n_heads outside [1,64]),
+  // selection-accounting violations (negative gaps,
+  // disagreement above 1000, nonzero disagreement/gap
+  // at zero online-target RMS), truncated pterms with
+  // nonzero tail corrections, state_dim != 7, hidden
+  // outside [1,64], npar != 2*(H*ds+H+3*K*(H+1)
+  // +(scope!=0 ? H*ds+8H^2+21H+11 : 0))+12 (1742
+  // declared at ds=7,H=8,K=2,scope=1; 248 at
+  // scope=0), capacity outside [1,buffer], seen
+  // fraction above capacity window or below 990 after
+  // 20x draws, or undeclared dual/iteration/horizon/
+  // censoring leg can never audit clean.
+  // Sampling-budget generation is not executed
+  // in the offline plug evaluation this
+  // segmenter audits; the unroll is trained.
+endmodule
+/* verilator lint_on SYNCASYNCNET */
+```
+
+
+
+### 17. Pitfalls and one-line summary
+
+
+First, loss comparison across contrast rows: no_cfg loss 5.3752 and no_latentcomp loss 5.8129 delete terms from the loss definition, so a lower loss there is accounting, not quality. Second, crediting an autoencoder or diffusion that never ran: emb_a is a deterministic formula, the latent encoder is one tanh layer at the same dimension, cross-attention is fixed-token attention, and DDIM trajectory, guidance scale and FID are declared not executed. Third, mistaking sampler-mask mixing for DDIM sampling: alpha soft-mixes two fixed masks; no noise is added or removed and no trajectory is integrated, so no_ddim prices mixing, not sampler quality. Fourth, reading trimmed-grid rates finely: main claim 1.00 and safe 0.00 move in 50% steps over 2 reps; a 0.50 gap is one rep. Fifth, scale transfer: f=4 perceptual compression, a 1.45B-parameter UNet and COCO FID 12.63 are Latent Diffusion, declared not executed here; the three pooled scales are scoring, not synthesis. Sixth, claim-rate reading without safe-claim rate and family-wise control: best grid claim 1.00 with best safe 0.50 and selected true gain +0.0060 is selection arithmetic, not a latent-space effect.
+
+One-line summary: declared Latent Diffusion miniature (E = H = 8, latent encoder w = tanh(Wm zsa + bm) over all coordinates, s = Wa w_mix + ba crossover, sampler-mask mixing alpha = softmax(Asel^T w) over two fixed masks, modulation/demodulation, cross-attention eta = zsa + 0.5 self + 0.5 cross over four fixed text tokens, three pooled latent scales with text score, matching hinge and contrastive guidance, simultaneous declared gradient, trimmed 2-rep grid) trains cleanly and changes nothing the audit can certify — ldm tv 0.331 against identity 0.330, no_ddim 0.334, no_crossattn 0.331, no_latentcomp 0.332, no_cfg 0.332 — because estimator, extraction and support are first-order in an offline audit and a latent space, however exactly compressed, only ever reaches the encoder gradient; Latent Diffusion's actual claim is that perceptual compression lets diffusion model semantics at a fraction of pixel-space cost, which a frozen binary-action buffer cannot express.
+
+## Formal Fibre Channel clock synchronization cure-model offline RL / Imagen (frozen T5 text encoder, cascaded diffusion super-resolution, dynamic thresholding and noise conditioning augmentation) verification — proving text-encoder, cascade, dynamic-thresholding and noise-conditioning effects on family-wise false-alarm rate, MTD/OBD step selection and target-effect estimation for CSR/CSU TIE step claims across drive-strength, equalization and lane populations under insufficient follow-up, informative censoring, heteroskedastic and dependent innovations, and the testbench for proving FC clock-sync cure-Imagen segmenter correctness with SymbiYosys (SBY)
+
+
+*Area: Testbenches / Formal · Date: 2026-12-30*
+
+
+### 1. What it is, and when you reach for it
+
+
+Imagen — Saharia, Chan, Saxena, Li, Whang, Denton, Seyed Ghasemabadi, Karagol Ayan, Mahdavi, Lopes, Salimans, Ho, Fleet & Norouzi 2022 (arXiv:2205.11487) — is a text-to-image diffusion system whose central discovery is that a large frozen language model pretrained on text only is a surprisingly effective text encoder for image synthesis: a frozen T5-XXL encoder maps the prompt to a sequence of embeddings, and scaling the size of that frozen text encoder improves both sample fidelity and image-text alignment much more than scaling the image diffusion model. The generator is a cascade: a base 64x64 text-conditional diffusion model, then two text-conditional super-resolution diffusion models upsampling 64 to 256 and 256 to 1024, every stage conditioned on the text embeddings and using classifier-free guidance. Two sampling/training techniques make the cascade work at high fidelity: dynamic thresholding, a percentile-based rescaling of the predicted clean image at each sampling step that permits large guidance weights without the saturation that otherwise degrades samples, and noise conditioning augmentation in both super-resolution models, where the low-resolution input is augmented with noise and the model is conditioned on the noise level, which the paper finds critical for fidelity and for robustness to artifacts from lower stages. Imagen reaches zero-shot COCO FID-30K 7.27 without training on COCO (against GLIDE at 12.4 and DALL-E 2 at 10.4 in the paper's comparison) and introduces DrawBench for human evaluation. This run asks the series' narrower audit question of that machinery, transplanted into a binary-action offline world model where the prompt is the binary action: do a frozen text embedding, cascade stage mixing, noise conditioning, dynamic thresholding and guidance terms change anything a frozen buffer can measure, and what does each cost when deleted one at a time? Reach for this topic when a claim credits a generative architecture — frozen language encoder, cascade, thresholding, guidance — for an offline policy audit result, and you need the accounting that separates architecture from estimator.
+
+
+### 2. The declared miniature, exactly
+
+
+The declared adaptation is binary-action and offline, declared before results in TRIM-DECLARED.txt, with a TRIMMED grid sized to the hourly slot from the predecessor's measured wall clock (main chunks 1220/1222s in parallel, landing same slot): main 2 reps, stress scenarios 2 reps each (n100 4 reps), all scenarios retained, rates moving in 50% steps (n100 25%) — coarser, declared. Latent E = H = 8. Frozen T5 analogue: emb_a[e] = tanh(sin(2.3*(a+1)*((e mod 4)+1) + 0.7) + 0.5*cos(1.3*(a+1)*(e+1))) for binary prompt/action a — frozen, no gradient, declared not T5-XXL and not pretrained on anything. Cascade plus noise-conditioning analogue in the input map: u_e = zsa_e for e<4 (base stage), u_e = 0.5*zsa_e + 0.5*zalt_e + 0.1*tanh(sin(3.1*(a+1)*(e+1))) for e>=4 (super-resolution stage conditioned on the opposite-action latent plus a fixed noise-level embedding), w = tanh(Wm u + bm), walt from the action-swapped map, s = Wa w_mix + ba with crossover (i<4 from w, i>=4 from walt) and ba initialized to 1. Cascade stage-mixing analogue: alpha = softmax(Asel^T w) mixes two fixed stage masks m0/m1 in the modulation A_je = s_j * Wp_je * (alpha0*m0 + alpha1*m1), demodulated by sigma_j = sqrt(sum_j A_je^2 + 1e-8) — soft mixing of two fixed masks; there are no 64/256/1024 resolutions and no diffusion trajectory. Cross-attention to frozen tokens: eta = zsa + 0.5*self + 0.5*cross with L2-distance attention over the 8 coordinates and four fixed tokens key_m = emb_a[m], val_m = emb_a[m+4] — the declared analogue of attending to the frozen embedding sequence; there is no UNet. Dynamic-thresholding analogue: raw_j = sum_j (A_je/sigma_j) eta_j + bp_j, q = sqrt(mean_j raw_j^2), thr = max(1, q), pred_pre = raw/thr, fake = tanh(pred_pre), real is the target latent zs' — an RMS rescale analogue of percentile dynamic thresholding; no percentile, no guidance-weight sweep and no sampling step are executed. Cascade scoring analogue: the discriminator scores three pooled scales (identity, pair-average, global mean) with one shared spectral-normalized D, score_s = vbar . tanh(Wbar pool_s(x) + bc) + dc + 0.5*(emb_a . pool_s(x))/sqrt(E), hinge loss the mean over scales. Guidance analogue: that text score term, a mismatched-prompt hinge 0.5*max(0, 1 + score(xr, 1-a)) per scale, and a contrastive term 0.5*softplus(-(emb_a - emb_{1-a}) . fake/sqrt(E)) — deterministic guidance terms; no guidance extrapolation scale and no unconditional model are executed. The world-model loss is the three-scale hinge including matching plus the contrastive term. The segment is 160 parameters (Wm 64, bm 8, Wa 64, ba 8, Asel 16, bn 8 with bn inert and declared) after the 81-parameter critic inside the 747-parameter encoder segment, 1742 total, simultaneous declared gradient. Contrast rows price the executed mechanisms: bmode3 no_cascade (alpha uniform), bmode8 no_t5 (eta = zsa; frozen-token cross-attention deleted, text score retained — declared scope), bmode9 no_dynthresh (thr = 1 exactly; note bmode9 no longer reduces the pooled scales, a genuine reassignment, declared), bmode10 no_guidance (text score, matching hinge and contrastive term deleted), bmode7 xpred plain latent prediction. The noise-conditioning term inside u is executed but not separately contrasted — a declared limitation: no_cascade prices stage mixing, not the noise embedding. Not executed, declared: images and text, T5-XXL, cascade resolutions, the diffusion UNet and trajectory, percentile dynamic thresholding, the guidance scale, FID and DrawBench.
+
+
+### 3. The reference system and the learners
+
+
+The audit system is the series system unchanged: a frozen logged buffer (n=300 main), cure-model endpoint with family-wise false-alarm control, MTD/OBD step selection and target-effect estimation across drive-strength, equalization and lane populations, under insufficient follow-up, informative censoring and heteroskedastic dependent innovations in the stress scenarios. The declared learner imagen is the series offline learner (retrace scheme, twin-min critic, uniform replay, 2000 updates, entropy 0) whose encoder carries the miniature above; sac_like is the identity-scope MLP control, actor0 the no-delay control, and 278 learners per main rep span extraction, bootstrap, dual-function, rollout-horizon and misspecification rows. Main numbers below are means over the declared 2 reps, so claim and safe rates move in 50% steps and a single rep flipping moves a rate by 0.50 — read them as coarse, declared. Declared imagen main: plug 0.277, bias -0.054, claim 0.00, safe 0.00, tv 0.331, world-model loss 5.9086, DR split 0.248, coverage 1.00. Identity sac_like tv 0.332 loss 0.0000; actor0 tv 0.330; bc tv 0.333.
+
+
+### 4. Main result: the cascade rescales, the audit does not move
+
+
+Declared imagen tv 0.331 against identity 0.332, no_cascade 0.330, no_t5 0.331, no_dynthresh 0.328 and no_guidance 0.332, with losses 5.9086 declared, 5.7901 no_cascade, 5.8071 no_t5, 5.7154 no_dynthresh and 5.3603 no_guidance. The losses differ partly because deleted terms are part of the loss definition — no_guidance deletes the matching and contrastive terms by construction — so loss ordering across contrast rows prices definitions as well as fit. The policy-side quantities (tv, plug, claim, safe) are the audit's, and they move at the resolution the trimmed grid allows: with 2 reps, equality and 0.50 gaps are both weak evidence, declared. That is not a refutation of Saharia et al.; their claim is that a frozen text-only language model, scaled, encodes prompts better than a bigger image model, and that cascade plus thresholding plus noise augmentation turn that into photorealism at COCO FID 7.27 — there is no prompt manifold, no resolution to cascade through and no saturation to threshold in a binary-action buffer, so the machinery has nothing to act on here beyond the encoder gradient. What the miniature does prove is mechanical: frozen embedding, cascade/noise input map, stage-mask mixing, frozen-token cross-attention, dynamic-threshold rescale and guidance terms all train through one simultaneous gradient (gradcheck below) and reach the encoder, and none of them reaches the logged data, the behavior policy, or the estimand.
+
+
+### 5. Surgery: cascade, snapshot, unroll, width
+
+
+arch_noimagen tv 0.329 loss 1.3992 deletes the world-model loss entirely; arch_frozenenc tv 0.333 freezes the encoder; arch_mlp tv 0.329, arch_rawlatent tv 0.331, arch_nozsa tv 0.331, arch_nozs tv 0.332, arch_snapshotlatent tv 0.330, arch_wmonlyenc tv 0.330, arch_nounroll tv 0.334. Width rows hid1 tv 0.329, hid2 0.331, hid4 0.329, hid16 0.332, hid32 0.330, mlp_hid44 0.330 price capacity near the declared parameter count. Imagen's scale axis is text-encoder size, cascade stage resolutions and dataset size, all frozen out of the miniature; at hid32 the cascade map, stage matrix and discriminator are 32-wide and attention runs over 32 coordinates, which is a width change, not a text-encoder scaling. A wider latent does not widen the buffer, and a frozen embedding formula does not become T5-XXL by widening.
+
+
+### 6. Replay ratio and update scaling
+
+
+u100 tv 0.330, u500 0.331, u1000 0.330, u5000 0.330, u20000 0.332, imagen_u500 0.331, imagen_sync250 0.330, sync1 0.332, sync_never 0.331, polyak001 0.330, polyak01 0.332. More updates on the same frozen buffer sharpen the fit to the logger's distribution; they cannot manufacture the counterfactual lanes the audit needs. Guidance weight in the paper trades prompt fidelity against saturation at sampling time, with dynamic thresholding widening the usable range; update count here trades variance for overfit at training time, and neither trade is visible to the estimand except through the extracted policy.
+
+
+### 7. Experience replay: uniform declared
+
+
+replay_seq tv 0.331, replay_epoch 0.331, replay_strat 0.331, cap100 0.339, cap300 0.333, cap900 0.330, batch1 0.332, batch8 0.330, batch128 0.331, batch_full 0.332, lap0 0.331, lap1 0.331. The buffer is the whole world: every learner, however exactly cascade-conditioned, is fit to the same logged transitions, and replay reweighting changes the emphasis, not the support. Stage-mask mixing alpha really does reweight two masks per sample, and the noise-conditioning term really does shift the super-resolution half of u, but both select within the model, not within the data.
+
+
+### 8. Bootstrap operator and regression class
+
+
+boot_eps01 tv 0.332, boot_eps03 0.331, boot_softmax005 0.331, boot_mixtarget 0.332, boot_min 0.331, boot_mu 0.329, boot_shuffle 0.330, boot_uniform 0.329, agg_mean 0.330, agg_max 0.331, agg_median 0.332, aq_min 0.330, aq_max 0.330. The level is absorbed by the regression class and the advantage is scarce in a cure endpoint; bootstrap choices move the extracted policy at first order while the cascade architecture moves only the encoder gradient. That ordering — estimator and extraction first, architecture second — is the series result, and Imagen does not disturb it.
+
+
+### 9. Dual-function class and rollout horizon
+
+
+dual_const tv 0.331, dual_noX 0.332, dual_noL 0.330, dual_nohist 0.332, dual_rich 0.337, h1_pterms 0.332, h2_pterms 0.331, h1_boot 0.330, h2_boot 0.330, h1_model 0.330, h2_model 0.331, oracle_model 0.329, plac_shufmodel 0.330. The stream repairs what a richer dual class can express; it cannot repair support. A cascade is, in audit terms, another function class for the representation — expressive, trainable, and bounded by the same logged support as every other row. Noise conditioning augmentation in the paper buys robustness to imperfect low-resolution inputs; here the analogue buys robustness to nothing, because the input it augments is a latent the same network produced.
+
+
+### 10. Behaviour-model misspecification and target distance
+
+
+mu_uniform tv 0.330, mu_const 0.330, mu_invert 0.330, mu_oracle 0.329, mu_noL 0.331, mu_noX 0.332, tgt_mild 0.331, tgt_strong 0.331, tgt_boost 0.330, tgt_noboost 0.332, extract_wbc 0.337, extract_greedy 0.332, extract_softmax 0.330, extract_tabular 0.333. Where the prompt enters is the representation; where it does not enter is the behavior model, the censoring mechanism, or the target estimand. Guidance terms align fake latents with emb_a; they do not align the logger with the target population, and dynamic thresholding rescales predictions, not propensities.
+
+
+### 11. Sample size and the two nulls
+
+
+Declared imagen by scenario (plug / bias / claim / safe / tv / loss / DR / coverage): main300 0.277 / -0.054 / 0.00 / 0.00 / 0.331 / 5.9086 / 0.248 / 1.00; n100 0.325 / -0.007 / 0.00 / 0.00 / 0.332 / 5.8593 / 0.391 / 0.75; n1200 0.308 / -0.023 / 0.50 / 0.00 / 0.330 / 5.7602 / 0.289 / 1.00; null_cost 0.145 / -0.029 / 1.00 / 0.00 / 0.174 / 5.7631 / 0.227 / 1.00; null_nocost 0.156 / -0.155 / 0.00 / 0.00 / 0.311 / 5.7650 / 0.260 / 1.00. The nulls price the claim machinery when there is nothing to claim: cost is the whole null, and a guidance term cannot create an effect the DGP removed. Sample size moves rates at the declared resolution — n100 is 4 reps (25% steps), the rest 2 reps (50% steps) — so cross-scenario rate comparisons are coarse by declaration, not by discovery.
+
+
+### 12. Logger extrapolation, censoring, dependent lanes
+
+
+bshift_m15 0.304 / -0.028 / 0.00 / 0.00 / 0.333 / 5.4432 / 0.340 / 1.00; bshift_p15 0.345 / +0.012 / 0.50 / 0.00 / 0.333 / 6.1844 / 0.239 / 1.00; cens_mnar 0.396 / +0.067 / 0.00 / 0.00 / 0.329 / 5.8786 / 0.421 / 1.00; cluster 0.380 / +0.052 / 0.50 / 0.00 / 0.328 / 5.8234 / 0.198 / 1.00; het 0.330 / -0.004 / 0.50 / 0.00 / 0.334 / 5.7554 / 0.356 / 1.00. Informative censoring, clustered lanes and heteroskedastic innovations attack the estimand's identification, not the representation's expressiveness. A frozen embedding that represents unlogged prompts smoothly is extrapolation with a nicer name; the audit prices it the same way it prices any extrapolation, through bias and coverage, and the trimmed grid measures those coarsely.
+
+
+### 13. Stress scenarios, numerically
+
+
+imagen_dm tv 0.331, imagen_w 0.329, dr 0.337, dm 0.337, wdr 0.337, pdis 0.337, snis 0.337, rho_clip1 0.330, rho_clip2 0.330, coeff_half 0.330, coeff_double 0.331, delta_sarsa 0.330, delta_max 0.329, base_max 0.331, trace_shuffle 0.330, censzero 0.331. Direct-method, doubly-robust and importance-weighted rows bracket the declared learner; their spread is the estimator uncertainty the architecture cannot shrink. Report the bracket, not the point.
+
+
+### 14. Step claims: scanning, family-wise false alarms, MTD and OBD
+
+
+Scan over the grid: best claim 1.00, best safe 0.00, selected-grid frequencies hid1 1.00, selected true gain -0.0157, Bonferroni split claim 0.00, any-split safe 0.00. Capped-step accounting: true capped values 0.311, 0.317, 0.339, 0.348; DM OBD frequencies [0.5, 0.5, 0.0, 0.0], DR-split OBD [0.5, 0.5, 0.0, 0.0]. Scanning a grid for the best claim rate is selection, and selection without family-wise control manufactures false alarms at exactly the rate the cure-model audit exists to catch. Stage-mask mixing and dynamic thresholding are inside the model and declared; grid selection is outside the model and must be paid for in the error budget. MTD/OBD step claims inherit that budget: a step is claimable only when the family-wise rate, not the best cell, says so.
+
+
+### 15. Audit discipline and the segmenter
+
+
+The report segmenter fc_cureimagen_report (synthesizable SystemVerilog, below) audits a coded report of the run: identity codes, scope and block-mode codes (3 no_cascade, 8 no_t5, 9 no_dynthresh, 10 no_guidance, 7 xpred), parameter accounting (segment 160, encoder 747, total 1742; sac_like 248; mlp_hid44 1256), diagnostics (LAP carrier inert, spread equal to twin gap by construction, pred_loss the final world-model loss in milli-units) and sixteen fail bits covering identity, accounting, legality ranges and consistency. Accounting is not validation: the segmenter proves the report is internally consistent and in-range, not that the miniature is Imagen or that the audit conclusion holds. Verilator --lint-only -Wall is clean on the RTL; the self-checking testbench (simulation-only) passes 172 checks under Icarus Verilog.
+
+
+```systemverilog
+// fc_cureimagen_report: audit
+// segmenter, FC clock-sync cure
+// system, declared Imagen
+// miniature (TRIM-DECLARED.txt).
+// Saharia et al. 2022,
+// arXiv:2205.11487. Binary-
+// action OFFLINE: actor init
+// ZERO (imagen_init_code=0),
+// entropy 0 (imagen_alpha_milli
+// =0), Polyak tau=0.005
+// (target_code=1, tau_micro=
+// 5000), gamma=0.99, twin K=2,
+// batch 32, updates 2000,
+// RMSProp lr=0.001, clip 20,
+// actor SGD lr 20000 micro,
+// wd_micro=100, uniform replay.
+// Latent E=H=8: cascade/noise
+// input map, w/s, alpha stage-
+// mask mixing, eta frozen-T5
+// cross-attention, dynamic
+// thresholding, 3 pooled scales
+// SN discriminator, guidance
+// terms; segment 160, enc 747,
+// total npar=1742, sac_like 248,
+// mlp_hid44 1256.
+// bmode: 3 no_cascade, 8 no_t5,
+// 9 no_dynthresh, 10
+// no_guidance, 7 xpred.
+// Real T5-XXL/cascade
+// resolutions/diffusion
+// trajectory/percentile
+// thresholding/guidance scale/
+// FID NOT executed.
+// Diagnostics: imagen_alpha_final
+// LAP carrier inert, spread =
+// twingap by construction,
+// pred_loss final WM loss x1000.
+// Legality legs as coded below;
+// accounting is not validation.
+module fc_cureimagen_report (
+    input  logic               clk,
+    input  logic               rst_n,
+    input  logic               valid_in,
+    input  logic signed [11:0] v_plug,
+    input  logic signed [11:0] v_dr,
+    input  logic signed [11:0] v_lo,
+    input  logic signed [11:0] v_hi,
+    input  logic signed [11:0] threshold,
+    input  logic signed [11:0] dm_plug,
+    input  logic signed [11:0] u100_plug,
+    input  logic signed [11:0] u20000_plug,
+    input  logic signed [11:0] proj_plug,
+    input  logic signed [11:0] v0_plug,
+    input  logic signed [11:0] corr0,
+    input  logic signed [11:0] corr1,
+    input  logic signed [11:0] corr2,
+    input  logic [15:0]        updates,
+    input  logic [15:0]        sync_period,
+    input  logic [15:0]        syncs_done,
+    input  logic [15:0]        pol_change_permille,
+    input  logic signed [31:0] q_change_milli,
+    input  logic               converged,
+    input  logic [7:0]         replay_code,
+    input  logic [7:0]         target_code,
+    input  logic signed [31:0] tau_micro,
+    input  logic [7:0]         hidden_units,
+    input  logic [7:0]         state_dim,
+    input  logic signed [31:0] imagen_alpha_milli,
+    input  logic [7:0]         imagen_mode_code,
+    input  logic [15:0]        imagen_delay,
+    input  logic signed [31:0] imagen_noise_milli,
+    input  logic [7:0]         imagen_norm_code,
+    input  logic [7:0]         imagen_form_code,
+    input  logic [7:0]         imagen_scope_code,
+    input  logic [7:0]         imagen_twin_code,
+    input  logic signed [31:0] imagen_clip_milli,
+    input  logic signed [31:0] imagen_alr_micro,
+    input  logic signed [31:0] imagen_bc_coef_milli,
+    input  logic signed [31:0] imagen_qabs_milli,
+    input  logic signed [31:0] imagen_qdata_milli,
+    input  logic [15:0]        imagen_bc_term_permille,
+    input  logic [15:0]        imagen_pi_mean_permille,
+    input  logic signed [31:0] imagen_obj_milli,
+    input  logic [15:0]        imagen_argnot_permille,
+    input  logic signed [31:0] imagen_twingap_milli,
+    input  logic signed [31:0] imagen_qdiff_milli,
+    input  logic [15:0]        imagen_actor_updates,
+    input  logic [7:0]         imagen_init_code,
+    input  logic signed [31:0] imagen_ent_milli,
+    input  logic signed [31:0] imagen_alpha_final_milli,
+    input  logic signed [31:0] imagen_spread_milli,
+    input  logic [7:0]         imagen_blockmode_code,
+    input  logic [7:0]         imagen_n_heads,
+    input  logic signed [31:0] imagen_pred_loss_milli,
+    input  logic [15:0]        npar,
+    input  logic [15:0]        batch_size,
+    input  logic [15:0]        buffer_size,
+    input  logic [15:0]        capacity,
+    input  logic [15:0]        seen_permille,
+    input  logic signed [31:0] lr_micro,
+    input  logic signed [31:0] huber_milli,
+    input  logic signed [31:0] wd_micro,
+    input  logic signed [31:0] td_mse_micro,
+    input  logic signed [31:0] ot_rms_milli,
+    input  logic signed [31:0] weight_change_milli,
+    input  logic signed [31:0] weight_norm_milli,
+    input  logic signed [31:0] grad_norm_milli,
+    input  logic signed [15:0] gamma_milli,
+    input  logic [31:0]        wmean0_milli,
+    input  logic [31:0]        wmean1_milli,
+    input  logic [31:0]        wmean2_milli,
+    input  logic [15:0]        wess0_permille,
+    input  logic [15:0]        wess1_permille,
+    input  logic [15:0]        wess2_permille,
+    input  logic signed [31:0] var_micro,
+    input  logic signed [31:0] mse_micro,
+    input  logic [7:0]         scheme_code,
+    input  logic [7:0]         coeff_code,
+    input  logic [7:0]         delta_code,
+    input  logic [7:0]         rho_code,
+    input  logic [7:0]         opt_code,
+    input  logic [7:0]         act_code,
+    input  logic [7:0]         init_code,
+    input  logic [7:0]         boot_code,
+    input  logic [7:0]         base_code,
+    input  logic [7:0]         horizon,
+    input  logic [7:0]         pterms,
+    input  logic               dual_declared,
+    input  logic               iter_declared,
+    input  logic               horizon_declared,
+    input  logic               censor_declared,
+    input  logic               split_carrier,
+    input  logic [15:0]        sel_disagree_permille,
+    input  logic signed [31:0] gap_van_milli,
+    input  logic [15:0]        tr_disagree_permille,
+    input  logic signed [31:0] tr_gap_milli,
+    input  logic signed [31:0] qmean_milli,
+    input  logic signed [31:0] abs_td_milli,
+    input  logic signed [31:0] qadv_milli,
+    input  logic               claim_in,
+    output logic               valid_out,
+    output logic               audit_ok,
+    output logic               claim_scored,
+    output logic [15:0]        fail_bits
+);
+  function automatic logic signed [31:0] abs32(input logic signed [31:0] x);
+    return (x < 0) ? -x : x;
+  endfunction
+  logic [15:0] fail_c;
+  logic [31:0] npar_expect;
+  always_comb begin
+    fail_c = 16'b0;
+    if (abs32(32'(v_plug) - 32'(v0_plug) - 32'(corr0) - 32'(corr1) - 32'(corr2)) > 2)
+      fail_c[0] = 1'b1;
+    if (abs32(32'(dm_plug) - 32'(v0_plug)) > 2) fail_c[0] = 1'b1;
+    if (abs32(32'(proj_plug) - 32'(v_plug)) > 200) fail_c[0] = 1'b1;
+    if (updates < 1 || updates > 20000) fail_c[1] = 1'b1;
+    if (gamma_milli != 990) fail_c[1] = 1'b1;
+    if (sync_period < 1) fail_c[1] = 1'b1;
+    if (sync_period >= 1 && 32'(syncs_done) != 32'(updates) / 32'(sync_period))
+      fail_c[1] = 1'b1;
+    if (tau_micro != 5000) fail_c[1] = 1'b1;
+    if (q_change_milli < 0) fail_c[1] = 1'b1;
+    if (pol_change_permille > 1000) fail_c[1] = 1'b1;
+    if (converged && (pol_change_permille != 0 || ot_rms_milli != 0)) fail_c[1] = 1'b1;
+    if (converged && 32'(syncs_done) < 32'(horizon)) fail_c[1] = 1'b1;
+    if (wd_micro < 0 || wd_micro > 100000) fail_c[2] = 1'b1;
+    if (batch_size < 1 || batch_size > buffer_size) fail_c[2] = 1'b1;
+    if (lr_micro <= 0 || lr_micro > 20000) fail_c[2] = 1'b1;
+    if (huber_milli < 0 || huber_milli > 1000) fail_c[2] = 1'b1;
+    if (td_mse_micro < 0 || td_mse_micro > 1000000) fail_c[2] = 1'b1;
+    if (ot_rms_milli < 0) fail_c[2] = 1'b1;
+    if (weight_change_milli < 0 || weight_norm_milli < 0) fail_c[2] = 1'b1;
+    if (grad_norm_milli < 0) fail_c[2] = 1'b1;
+    if (updates == 100 && abs32(32'(v_plug) - 32'(u100_plug)) > 2) fail_c[3] = 1'b1;
+    if (updates == 20000 && abs32(32'(v_plug) - 32'(u20000_plug)) > 2) fail_c[3] = 1'b1;
+    if (abs32(32'(u100_plug) - 32'(u20000_plug)) > 200) fail_c[3] = 1'b1;
+    if (wmean0_milli < 800 || wmean0_milli > 1250) fail_c[4] = 1'b1;
+    if (wmean1_milli < 800 || wmean1_milli > 1250) fail_c[4] = 1'b1;
+    if (wmean2_milli < 800 || wmean2_milli > 1250) fail_c[4] = 1'b1;
+    if (wess0_permille == 0 || wess0_permille > 1000) fail_c[4] = 1'b1;
+    if (wess1_permille == 0 || wess1_permille > 1000) fail_c[4] = 1'b1;
+    if (wess2_permille == 0 || wess2_permille > 1000) fail_c[4] = 1'b1;
+    if (rho_code == 1 && (wess0_permille != 1000 || wess2_permille != 1000))
+      fail_c[4] = 1'b1;
+    if (scheme_code > 3) fail_c[5] = 1'b1;
+    if (coeff_code != 0) fail_c[5] = 1'b1;
+    if (delta_code != 0) fail_c[5] = 1'b1;
+    if (rho_code != 0) fail_c[5] = 1'b1;
+    if (opt_code != 0) fail_c[5] = 1'b1;
+    if (act_code != 0) fail_c[5] = 1'b1;
+    if (init_code != 0 && init_code != 3) fail_c[5] = 1'b1;
+    if (replay_code != 0) fail_c[5] = 1'b1;
+    if (target_code != 1) fail_c[5] = 1'b1;
+    if (imagen_alpha_milli != 0) fail_c[5] = 1'b1;
+    if (imagen_alpha_final_milli != 400) fail_c[5] = 1'b1;
+    if (imagen_mode_code != 0) fail_c[5] = 1'b1;
+    if (imagen_delay != 1) fail_c[5] = 1'b1;
+    if (imagen_noise_milli != 0) fail_c[5] = 1'b1;
+    if (imagen_norm_code != 1) fail_c[5] = 1'b1;
+    if (imagen_form_code != 2) fail_c[5] = 1'b1;
+    if (imagen_scope_code != 1) fail_c[5] = 1'b1;
+    if (imagen_twin_code != 0) fail_c[5] = 1'b1;
+    if (imagen_clip_milli != 500) fail_c[5] = 1'b1;
+    if (imagen_alr_micro != 20000) fail_c[5] = 1'b1;
+    if (imagen_bc_coef_milli != 400) fail_c[5] = 1'b1;
+    if (imagen_blockmode_code != 0) fail_c[5] = 1'b1;
+    if (hidden_units != 8) fail_c[5] = 1'b1;
+    if (wd_micro != 100) fail_c[5] = 1'b1;
+    if (imagen_n_heads != 2) fail_c[5] = 1'b1;
+    if (imagen_init_code != 0) fail_c[5] = 1'b1;
+    if (boot_code != 0) fail_c[5] = 1'b1;
+    if (base_code != 0) fail_c[5] = 1'b1;
+    if (pterms < 1 || pterms > 3) fail_c[6] = 1'b1;
+    if (horizon < 1 || horizon > 3) fail_c[6] = 1'b1;
+    if (pterms == 1 && (corr1 != 0 || corr2 != 0)) fail_c[6] = 1'b1;
+    if (pterms == 2 && corr2 != 0) fail_c[6] = 1'b1;
+    npar_expect = 2 * (32'(hidden_units) * 32'(state_dim)
+                  + 32'(hidden_units)
+                  + 3 * 32'(imagen_n_heads) * (32'(hidden_units) + 1)
+                  + ((imagen_scope_code != 0)
+                     ? (32'(hidden_units) * 32'(state_dim)
+                        + 8 * 32'(hidden_units) * 32'(hidden_units)
+                        + 21 * 32'(hidden_units) + 11) : 0)) + 12;
+    if (state_dim != 7) fail_c[7] = 1'b1;
+    if (hidden_units < 1 || hidden_units > 64) fail_c[7] = 1'b1;
+    if (32'(npar) != npar_expect) fail_c[7] = 1'b1;
+    if (var_micro < 0 || mse_micro < 0) fail_c[8] = 1'b1;
+    if (abs32(mse_micro - var_micro) > var_micro / 2 + 200) fail_c[8] = 1'b1;
+    if (!dual_declared || !iter_declared || !horizon_declared || !censor_declared)
+      fail_c[9] = 1'b1;
+    if (claim_in && !split_carrier) fail_c[9] = 1'b1;
+    if (v_lo > v_hi || v_dr < v_lo || v_dr > v_hi) fail_c[10] = 1'b1;
+    if (buffer_size < 3) fail_c[11] = 1'b1;
+    if (capacity < 1 || capacity > buffer_size) fail_c[11] = 1'b1;
+    if (seen_permille == 0 || seen_permille > 1000) fail_c[11] = 1'b1;
+    if (32'(seen_permille) * 32'(buffer_size)
+        > (32'(capacity) + 1) * 1000) fail_c[11] = 1'b1;
+    if (32'(updates) * 32'(batch_size) >= 20 * 32'(capacity)
+        && capacity == buffer_size && seen_permille < 990) fail_c[11] = 1'b1;
+    if (sel_disagree_permille > 1000) fail_c[12] = 1'b1;
+    if (tr_disagree_permille > 1000) fail_c[12] = 1'b1;
+    if (gap_van_milli < 0 || tr_gap_milli < 0) fail_c[12] = 1'b1;
+    if (ot_rms_milli == 0 && sel_disagree_permille != 0) fail_c[12] = 1'b1;
+    if (ot_rms_milli == 0 && gap_van_milli != 0) fail_c[12] = 1'b1;
+    if (abs_td_milli < 0 || qadv_milli < 0) fail_c[12] = 1'b1;
+    if (abs32(qmean_milli) > 2000) fail_c[12] = 1'b1;
+    // STYLEGAN2 leg
+    if (imagen_alpha_milli < 0 || imagen_alpha_milli > 1000)
+      fail_c[13] = 1'b1;
+    if (imagen_mode_code > 9) fail_c[13] = 1'b1;
+    if (imagen_delay > 1000) fail_c[13] = 1'b1;
+    if (imagen_noise_milli < 0 || imagen_noise_milli > 10000)
+      fail_c[13] = 1'b1;
+    if (imagen_norm_code > 7) fail_c[13] = 1'b1;
+    if (imagen_form_code > 6) fail_c[13] = 1'b1;
+    if (imagen_scope_code > 9) fail_c[13] = 1'b1;
+    if (imagen_twin_code > 8) fail_c[13] = 1'b1;
+    if (imagen_clip_milli < 0 || imagen_clip_milli > 100000)
+      fail_c[13] = 1'b1;
+    if (imagen_alr_micro <= 0 || imagen_alr_micro > 1000000)
+      fail_c[13] = 1'b1;
+    if (imagen_bc_coef_milli < 0 || imagen_bc_coef_milli > 2000)
+      fail_c[13] = 1'b1;
+    if (imagen_qabs_milli < 0) fail_c[13] = 1'b1;
+    if (abs32(imagen_qdata_milli) > imagen_qabs_milli + 2)
+      fail_c[13] = 1'b1;
+    if (imagen_bc_term_permille > 1000) fail_c[13] = 1'b1;
+    if (imagen_pi_mean_permille > 1000) fail_c[13] = 1'b1;
+    if (imagen_argnot_permille > 1000) fail_c[13] = 1'b1;
+    if (imagen_twingap_milli < 0) fail_c[13] = 1'b1;
+    if (abs32(imagen_qdiff_milli) > 2000) fail_c[13] = 1'b1;
+    if (abs32(imagen_obj_milli) > 2000000) fail_c[13] = 1'b1;
+    if (imagen_actor_updates > updates) fail_c[13] = 1'b1;
+    if (imagen_delay == 0 && imagen_actor_updates != 0)
+      fail_c[13] = 1'b1;
+    if (imagen_ent_milli < 0 || imagen_ent_milli > 694)
+      fail_c[13] = 1'b1;
+    if (imagen_alpha_final_milli < 0
+        || imagen_alpha_final_milli > 2000)
+      fail_c[13] = 1'b1;
+    if (imagen_spread_milli < 0 || imagen_spread_milli > 5000)
+      fail_c[13] = 1'b1;
+    if (abs32(imagen_spread_milli - imagen_twingap_milli) > 2)
+      fail_c[13] = 1'b1;
+    if (imagen_blockmode_code > 10) fail_c[13] = 1'b1;
+    if (imagen_pred_loss_milli < 0 || imagen_pred_loss_milli > 60000) fail_c[13] = 1'b1;
+    if (imagen_n_heads < 1 || imagen_n_heads > 64) fail_c[13] = 1'b1;
+    if (imagen_init_code > 4) fail_c[13] = 1'b1;
+    if (boot_code > 10) fail_c[13] = 1'b1;
+  end
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      valid_out <= 1'b0; audit_ok <= 1'b0;
+      claim_scored <= 1'b0; fail_bits <= 16'b0;
+    end else begin
+      valid_out <= valid_in;
+      if (valid_in) begin
+        fail_bits <= fail_c;
+        audit_ok <= (fail_c == 16'b0);
+        claim_scored <= claim_in && split_carrier && (fail_c == 16'b0)
+                        && (v_lo > threshold);
+      end
+    end
+  end
+endmodule
+```
+
+
+
+```systemverilog
+// Self-checking testbench for
+// fc_cureimagen_report.
+// Default vector: declared STYLEGAN2 row
+// (TRIM-DECLARED.txt run934): hid8
+// critic, K=2 twin heads,
+// encoder+projection+predictor+
+// disc+style segment 747,
+// npar=1742, scope=1 (tanh latent
+// + StyleGAN2 mapping/demod/noise/
+// mixing generator, hinge SN
+// discriminator carrier),
+// bmode=0, form=2 mean-twin Q
+// aggregation, magnitude actor,
+// twin-min target, UNIFORM replay
+// (replay_code=0), LAP alpha carrier
+// 0.4 inert (imagen_bc_coef_milli=
+// imagen_alpha_final_milli=400), entropy
+// 0 coded imagen_alpha_milli=0 and
+// measured entropy imagen_ent_milli=0,
+// clip=500 inert, norm=1, horizon=3,
+// soft backup, Polyak tau=0.005,
+// gamma=0.99, updates=2000,
+// batch=32, RMSProp lr=0.001, actor
+// SGD lr=0.02 delay=1.
+// Generation is not executed in the
+// offline plug evaluation; the
+// world-model unroll is trained.
+// Diagnostic magnitudes are
+// synthetic placeholders in range
+// (imagen_pred_loss_milli=1500
+// placeholder; no sim row exists
+// yet), one in-bound pred-loss case
+// at the 60000 milli ceiling
+// expecting clean, then 165
+// mutations each expecting its
+// declared fail bit(s) (pred_big=
+// 60001, just above the [0,60000]
+// world-model bound).
+`timescale 1ns/1ps
+module tb_fc_cureimagen_report;
+  logic clk=0, rst_n=0, valid_in=0;
+  logic signed [31:0] updates;
+  logic signed [31:0] sync_period;
+  logic signed [31:0] syncs_done;
+  logic signed [31:0] converged;
+  logic signed [31:0] replay_code;
+  logic signed [31:0] target_code;
+  logic signed [31:0] tau_micro;
+  logic signed [31:0] hidden_units;
+  logic signed [31:0] state_dim;
+  logic signed [31:0] imagen_alpha_milli;
+  logic signed [31:0] imagen_mode_code;
+  logic signed [31:0] imagen_delay;
+  logic signed [31:0] imagen_noise_milli;
+  logic signed [31:0] imagen_norm_code;
+  logic signed [31:0] imagen_form_code;
+  logic signed [31:0] imagen_scope_code;
+  logic signed [31:0] imagen_twin_code;
+  logic signed [31:0] imagen_clip_milli;
+  logic signed [31:0] imagen_alr_micro;
+  logic signed [31:0] imagen_bc_coef_milli;
+  logic signed [31:0] imagen_init_code;
+  logic signed [31:0] imagen_blockmode_code;
+  logic signed [31:0] imagen_n_heads;
+  logic signed [31:0] npar;
+  logic signed [31:0] batch_size;
+  logic signed [31:0] buffer_size;
+  logic signed [31:0] capacity;
+  logic signed [31:0] lr_micro;
+  logic signed [31:0] huber_milli;
+  logic signed [31:0] wd_micro;
+  logic signed [31:0] gamma_milli;
+  logic signed [31:0] scheme_code;
+  logic signed [31:0] coeff_code;
+  logic signed [31:0] delta_code;
+  logic signed [31:0] rho_code;
+  logic signed [31:0] opt_code;
+  logic signed [31:0] act_code;
+  logic signed [31:0] init_code;
+  logic signed [31:0] boot_code;
+  logic signed [31:0] base_code;
+  logic signed [31:0] horizon;
+  logic signed [31:0] pterms;
+  logic signed [31:0] dual_declared;
+  logic signed [31:0] iter_declared;
+  logic signed [31:0] horizon_declared;
+  logic signed [31:0] censor_declared;
+  logic signed [31:0] split_carrier;
+  logic signed [31:0] claim_in;
+  logic signed [31:0] v_plug;
+  logic signed [31:0] v_dr;
+  logic signed [31:0] u100_plug;
+  logic signed [31:0] u20000_plug;
+  logic signed [31:0] proj_plug;
+  logic signed [31:0] v0_plug;
+  logic signed [31:0] corr0;
+  logic signed [31:0] corr1;
+  logic signed [31:0] corr2;
+  logic signed [31:0] weight_norm_milli;
+  logic signed [31:0] td_mse_micro;
+  logic signed [31:0] ot_rms_milli;
+  logic signed [31:0] weight_change_milli;
+  logic signed [31:0] grad_norm_milli;
+  logic signed [31:0] q_change_milli;
+  logic signed [31:0] pol_change_permille;
+  logic signed [31:0] var_micro;
+  logic signed [31:0] wmean0_milli;
+  logic signed [31:0] wmean1_milli;
+  logic signed [31:0] wmean2_milli;
+  logic signed [31:0] wess0_permille;
+  logic signed [31:0] wess1_permille;
+  logic signed [31:0] wess2_permille;
+  logic signed [31:0] sel_disagree_permille;
+  logic signed [31:0] gap_van_milli;
+  logic signed [31:0] tr_disagree_permille;
+  logic signed [31:0] tr_gap_milli;
+  logic signed [31:0] qmean_milli;
+  logic signed [31:0] abs_td_milli;
+  logic signed [31:0] qadv_milli;
+  logic signed [31:0] imagen_qabs_milli;
+  logic signed [31:0] imagen_qdata_milli;
+  logic signed [31:0] imagen_bc_term_permille;
+  logic signed [31:0] imagen_pi_mean_permille;
+  logic signed [31:0] imagen_obj_milli;
+  logic signed [31:0] imagen_argnot_permille;
+  logic signed [31:0] imagen_twingap_milli;
+  logic signed [31:0] imagen_qdiff_milli;
+  logic signed [31:0] imagen_actor_updates;
+  logic signed [31:0] imagen_ent_milli;
+  logic signed [31:0] imagen_alpha_final_milli;
+  logic signed [31:0] imagen_spread_milli;
+  logic signed [31:0] imagen_pred_loss_milli;
+  logic signed [31:0] seen_permille;
+  logic signed [31:0] dm_plug;
+  logic signed [31:0] v_lo;
+  logic signed [31:0] v_hi;
+  logic signed [31:0] threshold;
+  logic signed [31:0] mse_micro;
+  logic valid_out, audit_ok, claim_scored;
+  logic [15:0] fail_bits;
+  integer errors=0, checks=0;
+  fc_cureimagen_report dut (.clk(clk),.rst_n(rst_n),.valid_in(valid_in),.updates(updates), .sync_period(sync_period), .syncs_done(syncs_done), .converged(converged), .replay_code(replay_code), .target_code(target_code), .tau_micro(tau_micro), .hidden_units(hidden_units), .state_dim(state_dim), .imagen_alpha_milli(imagen_alpha_milli), .imagen_mode_code(imagen_mode_code), .imagen_delay(imagen_delay), .imagen_noise_milli(imagen_noise_milli), .imagen_norm_code(imagen_norm_code), .imagen_form_code(imagen_form_code), .imagen_scope_code(imagen_scope_code), .imagen_twin_code(imagen_twin_code), .imagen_clip_milli(imagen_clip_milli), .imagen_alr_micro(imagen_alr_micro), .imagen_bc_coef_milli(imagen_bc_coef_milli), .imagen_init_code(imagen_init_code), .imagen_blockmode_code(imagen_blockmode_code), .imagen_n_heads(imagen_n_heads), .npar(npar), .batch_size(batch_size), .buffer_size(buffer_size), .capacity(capacity), .lr_micro(lr_micro), .huber_milli(huber_milli), .wd_micro(wd_micro), .gamma_milli(gamma_milli), .scheme_code(scheme_code), .coeff_code(coeff_code), .delta_code(delta_code), .rho_code(rho_code), .opt_code(opt_code), .act_code(act_code), .init_code(init_code), .boot_code(boot_code), .base_code(base_code), .horizon(horizon), .pterms(pterms), .dual_declared(dual_declared), .iter_declared(iter_declared), .horizon_declared(horizon_declared), .censor_declared(censor_declared), .split_carrier(split_carrier), .claim_in(claim_in), .v_plug(v_plug), .v_dr(v_dr), .u100_plug(u100_plug), .u20000_plug(u20000_plug), .proj_plug(proj_plug), .v0_plug(v0_plug), .corr0(corr0), .corr1(corr1), .corr2(corr2), .weight_norm_milli(weight_norm_milli), .td_mse_micro(td_mse_micro), .ot_rms_milli(ot_rms_milli), .weight_change_milli(weight_change_milli), .grad_norm_milli(grad_norm_milli), .q_change_milli(q_change_milli), .pol_change_permille(pol_change_permille), .var_micro(var_micro), .wmean0_milli(wmean0_milli), .wmean1_milli(wmean1_milli), .wmean2_milli(wmean2_milli), .wess0_permille(wess0_permille), .wess1_permille(wess1_permille), .wess2_permille(wess2_permille), .sel_disagree_permille(sel_disagree_permille), .gap_van_milli(gap_van_milli), .tr_disagree_permille(tr_disagree_permille), .tr_gap_milli(tr_gap_milli), .qmean_milli(qmean_milli), .abs_td_milli(abs_td_milli), .qadv_milli(qadv_milli), .imagen_qabs_milli(imagen_qabs_milli), .imagen_qdata_milli(imagen_qdata_milli), .imagen_bc_term_permille(imagen_bc_term_permille), .imagen_pi_mean_permille(imagen_pi_mean_permille), .imagen_obj_milli(imagen_obj_milli), .imagen_argnot_permille(imagen_argnot_permille), .imagen_twingap_milli(imagen_twingap_milli), .imagen_qdiff_milli(imagen_qdiff_milli), .imagen_actor_updates(imagen_actor_updates), .imagen_ent_milli(imagen_ent_milli), .imagen_alpha_final_milli(imagen_alpha_final_milli), .imagen_spread_milli(imagen_spread_milli), .imagen_pred_loss_milli(imagen_pred_loss_milli), .seen_permille(seen_permille), .dm_plug(dm_plug), .v_lo(v_lo), .v_hi(v_hi), .threshold(threshold), .mse_micro(mse_micro),
+    .valid_out(valid_out),.audit_ok(audit_ok),.claim_scored(claim_scored),.fail_bits(fail_bits));
+  task automatic run_case(input [15:0] exp_bits, input [8*32-1:0] name);
+    begin
+      valid_in=1; @(posedge clk); #1; valid_in=0;
+      checks=checks+1;
+      if (fail_bits !== exp_bits) begin errors=errors+1;
+        $display("FAIL %s exp %b got %b", name, exp_bits, fail_bits); end
+      if (exp_bits==0 && !audit_ok) begin errors=errors+1;
+        $display("FAIL %s audit_ok low", name); end
+    end
+  endtask
+  task automatic set_base; begin
+    updates=2000;
+    sync_period=1;
+    syncs_done=2000;
+    converged=0;
+    replay_code=0;
+    target_code=1;
+    tau_micro=5000;
+    hidden_units=8;
+    state_dim=7;
+    imagen_alpha_milli=0;
+    imagen_mode_code=0;
+    imagen_delay=1;
+    imagen_noise_milli=0;
+    imagen_norm_code=1;
+    imagen_form_code=2;
+    imagen_scope_code=1;
+    imagen_twin_code=0;
+    imagen_clip_milli=500;
+    imagen_alr_micro=20000;
+    imagen_bc_coef_milli=400;
+    imagen_init_code=0;
+    imagen_blockmode_code=0;
+    imagen_n_heads=2;
+    npar=1742;
+    batch_size=32;
+    buffer_size=900;
+    capacity=900;
+    lr_micro=1000;
+    huber_milli=1000;
+    wd_micro=100;
+    gamma_milli=990;
+    scheme_code=0;
+    coeff_code=0;
+    delta_code=0;
+    rho_code=0;
+    opt_code=0;
+    act_code=0;
+    init_code=0;
+    boot_code=0;
+    base_code=0;
+    horizon=3;
+    pterms=3;
+    dual_declared=1;
+    iter_declared=1;
+    horizon_declared=1;
+    censor_declared=1;
+    split_carrier=1;
+    claim_in=1;
+    v_plug=160;
+    v_dr=155;
+    u100_plug=140;
+    u20000_plug=170;
+    proj_plug=150;
+    v0_plug=100;
+    corr0=10;
+    corr1=20;
+    corr2=30;
+    weight_norm_milli=1000;
+    td_mse_micro=100000;
+    ot_rms_milli=10;
+    weight_change_milli=10;
+    grad_norm_milli=10;
+    q_change_milli=10;
+    pol_change_permille=10;
+    var_micro=100000;
+    wmean0_milli=1000;
+    wmean1_milli=1000;
+    wmean2_milli=1000;
+    wess0_permille=500;
+    wess1_permille=500;
+    wess2_permille=500;
+    sel_disagree_permille=10;
+    gap_van_milli=10;
+    tr_disagree_permille=10;
+    tr_gap_milli=10;
+    qmean_milli=100;
+    abs_td_milli=100;
+    qadv_milli=50;
+    imagen_qabs_milli=1000;
+    imagen_qdata_milli=500;
+    imagen_bc_term_permille=100;
+    imagen_pi_mean_permille=500;
+    imagen_obj_milli=100;
+    imagen_argnot_permille=100;
+    imagen_twingap_milli=100;
+    imagen_qdiff_milli=0;
+    imagen_actor_updates=2000;
+    imagen_ent_milli=0;
+    imagen_alpha_final_milli=400;
+    imagen_spread_milli=100;
+    imagen_pred_loss_milli=1500;
+    seen_permille=1000;
+    dm_plug=100;
+    v_lo=115;
+    v_hi=195;
+    threshold=100;
+    mse_micro=100000;
+  end endtask
+  initial begin
+    rst_n=0; @(posedge clk); #1; rst_n=1;
+    set_base; run_case(16'b0, "default");
+    set_base; init_code=3; run_case(16'b0, "init_seed");
+    set_base; v_plug=200; run_case(16'b0000000000000001, "plug_accounting");
+    set_base; dm_plug=140; run_case(16'b0000000000000001, "dm_not_v0");
+    set_base; proj_plug=450; run_case(16'b0000000000000001, "proj_far");
+    set_base; updates=0; syncs_done=0; imagen_actor_updates=0; run_case(16'b0000000000000010, "updates0");
+    set_base; updates=20001; syncs_done=20001; run_case(16'b0000000000000010, "updates_big");
+    set_base; gamma_milli=1000; run_case(16'b0000000000000010, "gamma1");
+    set_base; sync_period=0; run_case(16'b0000000000000010, "sync_period0");
+    set_base; syncs_done=1999; run_case(16'b0000000000000010, "syncs_wrong");
+    set_base; tau_micro=1000; run_case(16'b0000000000000010, "tau_wrong");
+    set_base; tau_micro=0; run_case(16'b0000000000000010, "tau_zero_hard");
+    set_base; converged=1; run_case(16'b0000000000000010, "converged_changing");
+    set_base; converged=1; updates=100; syncs_done=2; pol_change_permille=0; ot_rms_milli=0; sel_disagree_permille=0; gap_van_milli=0; v_plug=140; corr2=10; imagen_actor_updates=100; run_case(16'b0000000000000010, "converged_few_syncs");
+    set_base; pol_change_permille=1200; run_case(16'b0000000000000010, "pol_change_big");
+    set_base; q_change_milli=-5; run_case(16'b0000000000000010, "q_change_neg");
+    set_base; wd_micro=-10000; run_case(16'b0000000000100100, "wd_neg");
+    set_base; wd_micro=1000000; run_case(16'b0000000000100100, "wd_big");
+    set_base; batch_size=0; run_case(16'b0000000000000100, "batch0");
+    set_base; batch_size=901; run_case(16'b0000000000000100, "batch_big");
+    set_base; lr_micro=0; run_case(16'b0000000000000100, "lr0");
+    set_base; lr_micro=100000; run_case(16'b0000000000000100, "lr_big");
+    set_base; huber_milli=2000; run_case(16'b0000000000000100, "huber_big");
+    set_base; td_mse_micro=-100; run_case(16'b0000000000000100, "td_mse_neg");
+    set_base; td_mse_micro=2000000; run_case(16'b0000000000000100, "td_mse_huge");
+    set_base; ot_rms_milli=-1; run_case(16'b0000000000000100, "ot_rms_neg");
+    set_base; weight_change_milli=-1; run_case(16'b0000000000000100, "weight_change_neg");
+    set_base; grad_norm_milli=-1; run_case(16'b0000000000000100, "grad_norm_neg");
+    set_base; updates=100; syncs_done=100; imagen_actor_updates=100; v_plug=180; corr2=50; run_case(16'b0000000000001000, "u100_corner");
+    set_base; updates=20000; syncs_done=20000; v_plug=210; corr2=80; run_case(16'b0000000000001000, "u20000_corner");
+    set_base; wmean2_milli=2222; run_case(16'b0000000000010000, "wmean2_big");
+    set_base; wess2_permille=1200; run_case(16'b0000000000010000, "ess_big");
+    set_base; wess0_permille=0; run_case(16'b0000000000010000, "ess_zero");
+    set_base; imagen_alpha_milli=50; run_case(16'b0000000000100000, "alpha50_ent_dial");
+    set_base; imagen_alpha_milli=10; run_case(16'b0000000000100000, "alpha001");
+    set_base; imagen_alpha_milli=100; run_case(16'b0000000000100000, "alpha01");
+    set_base; imagen_alpha_milli=200; run_case(16'b0000000000100000, "alpha02");
+    set_base; imagen_alpha_milli=1000; run_case(16'b0000000000100000, "alpha1");
+    set_base; imagen_alpha_milli=-50; run_case(16'b0010000000100000, "alpha_neg");
+    set_base; imagen_alpha_final_milli=0; run_case(16'b0000000000100000, "lap_carrier_final0");
+    set_base; imagen_alpha_final_milli=200; run_case(16'b0000000000100000, "lap_carrier_final200");
+    set_base; imagen_init_code=1; run_case(16'b0000000000100000, "init_bc");
+    set_base; imagen_init_code=2; run_case(16'b0000000000100000, "init_const");
+    set_base; imagen_init_code=3; run_case(16'b0000000000100000, "init_negbc");
+    set_base; imagen_init_code=4; run_case(16'b0000000000100000, "init_halfbc");
+    set_base; imagen_form_code=0; run_case(16'b0000000000100000, "aq_head1");
+    set_base; imagen_form_code=1; run_case(16'b0000000000100000, "aq_min");
+    set_base; imagen_form_code=3; run_case(16'b0000000000100000, "aq_max");
+    set_base; imagen_form_code=4; run_case(16'b0000000000100000, "aq_head2");
+    set_base; imagen_bc_coef_milli=0; run_case(16'b0000000000100000, "lap0");
+    set_base; imagen_bc_coef_milli=200; run_case(16'b0000000000100000, "lap02");
+    set_base; imagen_bc_coef_milli=600; run_case(16'b0000000000100000, "lap06");
+    set_base; imagen_bc_coef_milli=1000; run_case(16'b0000000000100000, "lap1");
+    set_base; imagen_bc_coef_milli=1500; run_case(16'b0000000000100000, "lap15");
+    set_base; imagen_blockmode_code=1; run_case(16'b0000000000100000, "rew_mse");
+    set_base; imagen_blockmode_code=2; run_case(16'b0000000000100000, "rew_coef01");
+    set_base; imagen_blockmode_code=3; run_case(16'b0000000000100000, "kl_unbalanced");
+    set_base; imagen_blockmode_code=4; run_case(16'b0000000000100000, "continue_off");
+    set_base; imagen_blockmode_code=5; run_case(16'b0000000000100000, "wm_grad01");
+    set_base; imagen_blockmode_code=6; run_case(16'b0000000000100000, "wm_grad10");
+    set_base; imagen_blockmode_code=7; run_case(16'b0000000000100000, "raw_prior");
+    set_base; imagen_blockmode_code=8; run_case(16'b0000000000100000, "actor_magnitude");
+    set_base; imagen_n_heads=1; npar=1688; run_case(16'b0000000000100000, "n1");
+    set_base; imagen_n_heads=3; npar=1796; run_case(16'b0000000000100000, "n3");
+    set_base; imagen_n_heads=5; npar=1904; run_case(16'b0000000000100000, "n5");
+    set_base; imagen_n_heads=10; npar=2174; run_case(16'b0000000000100000, "n10");
+    set_base; imagen_n_heads=20; npar=2714; run_case(16'b0000000000100000, "n20");
+    set_base; hidden_units=44; imagen_scope_code=0; npar=1256; run_case(16'b0000000000100000, "mlp_hid44");
+    set_base; hidden_units=16; npar=5486; run_case(16'b0000000000100000, "hid16");
+    set_base; wd_micro=10000; run_case(16'b0000000000100000, "wd1e2");
+    set_base; wd_micro=0; run_case(16'b0000000000100000, "wd0");
+    set_base; imagen_mode_code=3; run_case(16'b0000000000100000, "mode_backup_noent");
+    set_base; imagen_mode_code=1; run_case(16'b0000000000100000, "mode_backup_max");
+    set_base; imagen_mode_code=2; run_case(16'b0000000000100000, "mode_backup_sarsa");
+    set_base; imagen_mode_code=5; run_case(16'b0000000000100000, "mode_backup_online");
+    set_base; imagen_mode_code=6; run_case(16'b0000000000100000, "mode_backup_bc");
+    set_base; imagen_mode_code=8; run_case(16'b0000000000100000, "mode_backup_greedy");
+    set_base; imagen_mode_code=9; run_case(16'b0000000000100000, "mode_backup_none");
+    set_base; imagen_delay=2; run_case(16'b0000000000100000, "delay2");
+    set_base; imagen_delay=4; run_case(16'b0000000000100000, "delay4");
+    set_base; imagen_delay=0; imagen_actor_updates=0; run_case(16'b0000000000100000, "delay_never");
+    set_base; imagen_noise_milli=200; run_case(16'b0000000000100000, "noise02");
+    set_base; imagen_noise_milli=500; run_case(16'b0000000000100000, "noise05");
+    set_base; imagen_clip_milli=100; run_case(16'b0000000000100000, "clip_dial01");
+    set_base; imagen_clip_milli=10000; run_case(16'b0000000000100000, "clip_dial10");
+    set_base; imagen_norm_code=0; run_case(16'b0000000000100000, "norm_meanabs");
+    set_base; imagen_norm_code=2; run_case(16'b0000000000100000, "norm_meanq");
+    set_base; imagen_norm_code=4; run_case(16'b0000000000100000, "norm_std");
+    set_base; imagen_norm_code=5; run_case(16'b0000000000100000, "norm_persample");
+    set_base; imagen_scope_code=0; npar=248; run_case(16'b0000000000100000, "arch_mlp");
+    set_base; imagen_scope_code=2; run_case(16'b0000000000100000, "arch_raw_token");
+    set_base; imagen_scope_code=3; run_case(16'b0000000000100000, "arch_nozsa");
+    set_base; imagen_scope_code=4; run_case(16'b0000000000100000, "arch_nozs");
+    set_base; imagen_scope_code=5; run_case(16'b0000000000100000, "arch_snapshot_post");
+    set_base; imagen_scope_code=6; run_case(16'b0000000000100000, "arch_wmonly_enc");
+    set_base; imagen_scope_code=7; run_case(16'b0000000000100000, "arch_nounroll");
+    set_base; imagen_scope_code=8; run_case(16'b0000000000100000, "arch_no_kl");
+    set_base; imagen_scope_code=9; run_case(16'b0000000000100000, "arch_frozenenc");
+    set_base; imagen_twin_code=1; run_case(16'b0000000000100000, "agg_mean");
+    set_base; imagen_twin_code=2; run_case(16'b0000000000100000, "agg_max");
+    set_base; imagen_twin_code=5; run_case(16'b0000000000100000, "agg_median");
+    set_base; imagen_twin_code=6; run_case(16'b0000000000100000, "agg_trfmed");
+    set_base; imagen_alr_micro=100000; run_case(16'b0000000000100000, "alr01");
+    set_base; boot_code=1; run_case(16'b0000000000100000, "boot_min");
+    set_base; boot_code=2; run_case(16'b0000000000100000, "boot_uniform");
+    set_base; boot_code=4; run_case(16'b0000000000100000, "boot_mu");
+    set_base; replay_code=4; run_case(16'b0000000000100000, "replay_lap");
+    set_base; target_code=0; run_case(16'b0000000000100000, "target_hard");
+    set_base; scheme_code=9; run_case(16'b0000000000100000, "scheme_bad");
+    set_base; coeff_code=1; run_case(16'b0000000000100000, "coeff_half");
+    set_base; delta_code=2; run_case(16'b0000000000100000, "delta_max");
+    set_base; rho_code=1; wess0_permille=1000; wess1_permille=1000; wess2_permille=1000; run_case(16'b0000000000100000, "rho_none");
+    set_base; opt_code=1; run_case(16'b0000000000100000, "opt_sgd");
+    set_base; opt_code=2; run_case(16'b0000000000100000, "opt_adam");
+    set_base; init_code=1; run_case(16'b0000000000100000, "init_small");
+    set_base; init_code=2; run_case(16'b0000000000100000, "init_large");
+    set_base; init_code=4; run_case(16'b0000000000100000, "tgtinit_zero");
+    set_base; base_code=1; run_case(16'b0000000000100000, "base_max");
+    set_base; imagen_pred_loss_milli=-1; run_case(16'b0010000000000000, "pred_neg");
+    set_base; imagen_pred_loss_milli=0; run_case(16'b0, "pred_zero_bound");
+    set_base; imagen_blockmode_code=9; run_case(16'b0000000000100000, "no_dynthresh");
+    set_base; imagen_blockmode_code=10; run_case(16'b0000000000100000, "no_guidance");
+    set_base; imagen_blockmode_code=11; run_case(16'b0010000000100000, "blockmode_big");
+    set_base; imagen_pred_loss_milli=60000; run_case(16'b0, "pred_at_bound");
+    set_base; imagen_pred_loss_milli=60001; run_case(16'b0010000000000000, "pred_big");
+    set_base; pterms=0; run_case(16'b0000000001000000, "pterms0");
+    set_base; pterms=4; run_case(16'b0000000001000000, "pterms4");
+    set_base; horizon=0; run_case(16'b0000000001000000, "horizon0");
+    set_base; horizon=4; run_case(16'b0000000001000000, "horizon4");
+    set_base; pterms=1; run_case(16'b0000000001000000, "pterms1_corr");
+    set_base; pterms=2; run_case(16'b0000000001000000, "pterms2_corr");
+    set_base; hidden_units=65; npar=81098; run_case(16'b0000000010100000, "hidden65");
+    set_base; state_dim=8; npar=1774; run_case(16'b0000000010000000, "state_dim8");
+    set_base; npar=1741; run_case(16'b0000000010000000, "npar_wrong");
+    set_base; var_micro=-1; mse_micro=-1; run_case(16'b0000000100000000, "var_neg");
+    set_base; mse_micro=200000; run_case(16'b0000000100000000, "mse_far");
+    set_base; dual_declared=0; run_case(16'b0000001000000000, "dual_undeclared");
+    set_base; iter_declared=0; run_case(16'b0000001000000000, "iter_undeclared");
+    set_base; horizon_declared=0; run_case(16'b0000001000000000, "horizon_undeclared");
+    set_base; censor_declared=0; run_case(16'b0000001000000000, "censor_undeclared");
+    set_base; split_carrier=0; run_case(16'b0000001000000000, "claim_no_split");
+    set_base; v_lo=215; v_hi=95; run_case(16'b0000010000000000, "interval_inverted");
+    set_base; v_dr=255; run_case(16'b0000010000000000, "dr_outside");
+    set_base; buffer_size=2; capacity=2; batch_size=2; run_case(16'b0000100000000000, "buffer_small");
+    set_base; capacity=901; run_case(16'b0000100000000000, "capacity_big");
+    set_base; seen_permille=0; run_case(16'b0000100000000000, "seen_zero");
+    set_base; seen_permille=1001; run_case(16'b0000100000000000, "seen_big");
+    set_base; capacity=100; seen_permille=500; run_case(16'b0000100000000000, "seen_exceeds_window");
+    set_base; seen_permille=500; run_case(16'b0000100000000000, "seen_low_full");
+    set_base; sel_disagree_permille=1001; run_case(16'b0001000000000000, "sel_disagree_big");
+    set_base; tr_disagree_permille=1001; run_case(16'b0001000000000000, "tr_disagree_big");
+    set_base; gap_van_milli=-1; run_case(16'b0001000000000000, "gap_van_neg");
+    set_base; tr_gap_milli=-1; run_case(16'b0001000000000000, "tr_gap_neg");
+    set_base; ot_rms_milli=0; sel_disagree_permille=100; run_case(16'b0001000000000000, "ot0_disagree");
+    set_base; ot_rms_milli=0; gap_van_milli=5; run_case(16'b0001000000000000, "ot0_gap");
+    set_base; abs_td_milli=-1; run_case(16'b0001000000000000, "abs_td_neg");
+    set_base; qadv_milli=-1; run_case(16'b0001000000000000, "qadv_neg");
+    set_base; qmean_milli=3000; run_case(16'b0001000000000000, "qmean_huge");
+    set_base; imagen_qdata_milli=1500; run_case(16'b0010000000000000, "qdata_above_qabs");
+    set_base; imagen_qabs_milli=-5; imagen_qdata_milli=0; run_case(16'b0010000000000000, "qabs_neg");
+    set_base; imagen_bc_term_permille=1001; run_case(16'b0010000000000000, "bc_term_big");
+    set_base; imagen_pi_mean_permille=1001; run_case(16'b0010000000000000, "pi_mean_big");
+    set_base; imagen_argnot_permille=1001; run_case(16'b0010000000000000, "argnot_big");
+    set_base; imagen_twingap_milli=-1; run_case(16'b0010000000000000, "twingap_neg");
+    set_base; imagen_qdiff_milli=-3000; run_case(16'b0010000000000000, "qdiff_huge");
+    set_base; imagen_obj_milli=3000000; run_case(16'b0010000000000000, "obj_huge");
+    set_base; imagen_actor_updates=2001; run_case(16'b0010000000000000, "actor_updates_big");
+    set_base; imagen_qdiff_milli=3000; run_case(16'b0010000000000000, "qdiff_pos_huge");
+    set_base; imagen_ent_milli=695; run_case(16'b0010000000000000, "ent_above_ln2");
+    set_base; imagen_ent_milli=-1; run_case(16'b0010000000000000, "ent_neg");
+    set_base; imagen_spread_milli=-1; run_case(16'b0010000000000000, "spread_neg");
+    set_base; imagen_spread_milli=5001; run_case(16'b0010000000000000, "spread_huge");
+    if (errors==0) $display("ALL PASS (%0d checks)", checks);
+    else $display("FAILURES %0d of %0d", errors, checks);
+    $finish;
+  end
+  always #5 clk=~clk;
+endmodule
+```
+
+
+
+### 16. Formal properties: what SBY would prove, and what was actually checked
+
+
+The formal harness (below) elaborates under Icarus; no SymbiYosys proof is claimed in this run. What was actually checked: gradcheck finite-differences the Python surrogate of exactly the declared formulas — world-model gradient worst FD error 5.228e-09, discriminator gradient including the spectral-normalization reparameterization 7.585e-10, generator gradient 1.148e-10, with the power-iteration pair frozen at center as the declared gradient requires; the cascade/noise input map coefficients (1.0 base half, 0.5/0.5 super-resolution half into dzsa/dzalt) and the dynamic-threshold rescale gradient dr = dp/thr - raw*(dp . raw)/(E*thr^3) when thr>1, dr = dp otherwise, are inside that FD check; sigma_est <= sigma_true with 1-iteration gap mean 0.180; demodulation row-norm identity error 5.551e-16; alpha on the simplex, attention rows stochastic, pooling linear; and no_cascade, no_t5, no_dynthresh and no_guidance each delete exactly their named term, deletion error 8.882e-16. A future SBY run would prove segmenter fail-bit properties (no clean audit with out-of-range codes, accounting identities) over all inputs; until then those properties are tested, not proven, and the article says so.
+
+
+```systemverilog
+// Formal harness for fc_cureimagen_report (SymbiYosys/SBY).
+// Symbolic inputs; asserts the contract the testbench
+// samples. Elaboration-checked with Icarus Verilog where
+// yosys/sby are unavailable; prove with an .sby script
+// naming fc_cureimagen_report.sv and this file, bounded
+// depth >= 4. No SBY proof is claimed in the article.
+/* verilator lint_off SYNCASYNCNET */
+module formal_check (
+    input  logic               clk,
+    input  logic               rst_n,
+    input  logic               valid_in,
+    input  logic signed [11:0] v_plug,
+    input  logic signed [11:0] v_dr,
+    input  logic signed [11:0] v_lo,
+    input  logic signed [11:0] v_hi,
+    input  logic signed [11:0] threshold,
+    input  logic signed [11:0] dm_plug,
+    input  logic signed [11:0] u100_plug,
+    input  logic signed [11:0] u20000_plug,
+    input  logic signed [11:0] proj_plug,
+    input  logic signed [11:0] v0_plug,
+    input  logic signed [11:0] corr0,
+    input  logic signed [11:0] corr1,
+    input  logic signed [11:0] corr2,
+    input  logic [15:0]        updates,
+    input  logic [15:0]        sync_period,
+    input  logic [15:0]        syncs_done,
+    input  logic [15:0]        pol_change_permille,
+    input  logic signed [31:0] q_change_milli,
+    input  logic               converged,
+    input  logic [7:0]         replay_code,
+    input  logic [7:0]         target_code,
+    input  logic signed [31:0] tau_micro,
+    input  logic [7:0]         hidden_units,
+    input  logic [7:0]         state_dim,
+    input  logic signed [31:0] imagen_alpha_milli,
+    input  logic [7:0]         imagen_mode_code,
+    input  logic [15:0]        imagen_delay,
+    input  logic signed [31:0] imagen_noise_milli,
+    input  logic [7:0]         imagen_norm_code,
+    input  logic [7:0]         imagen_form_code,
+    input  logic [7:0]         imagen_scope_code,
+    input  logic [7:0]         imagen_twin_code,
+    input  logic signed [31:0] imagen_clip_milli,
+    input  logic signed [31:0] imagen_alr_micro,
+    input  logic signed [31:0] imagen_bc_coef_milli,
+    input  logic signed [31:0] imagen_qabs_milli,
+    input  logic signed [31:0] imagen_qdata_milli,
+    input  logic [15:0]        imagen_bc_term_permille,
+    input  logic [15:0]        imagen_pi_mean_permille,
+    input  logic signed [31:0] imagen_obj_milli,
+    input  logic [15:0]        imagen_argnot_permille,
+    input  logic signed [31:0] imagen_twingap_milli,
+    input  logic signed [31:0] imagen_qdiff_milli,
+    input  logic [15:0]        imagen_actor_updates,
+    input  logic [7:0]         imagen_init_code,
+    input  logic signed [31:0] imagen_ent_milli,
+    input  logic signed [31:0] imagen_alpha_final_milli,
+    input  logic signed [31:0] imagen_spread_milli,
+    input  logic [7:0]         imagen_blockmode_code,
+    input  logic [7:0]         imagen_n_heads,
+    input  logic signed [31:0] imagen_pred_loss_milli,
+    input  logic [15:0]        npar,
+    input  logic [15:0]        batch_size,
+    input  logic [15:0]        buffer_size,
+    input  logic [15:0]        capacity,
+    input  logic [15:0]        seen_permille,
+    input  logic signed [31:0] lr_micro,
+    input  logic signed [31:0] huber_milli,
+    input  logic signed [31:0] wd_micro,
+    input  logic signed [31:0] td_mse_micro,
+    input  logic signed [31:0] ot_rms_milli,
+    input  logic signed [31:0] weight_change_milli,
+    input  logic signed [31:0] weight_norm_milli,
+    input  logic signed [31:0] grad_norm_milli,
+    input  logic signed [15:0] gamma_milli,
+    input  logic [31:0]        wmean0_milli,
+    input  logic [31:0]        wmean1_milli,
+    input  logic [31:0]        wmean2_milli,
+    input  logic [15:0]        wess0_permille,
+    input  logic [15:0]        wess1_permille,
+    input  logic [15:0]        wess2_permille,
+    input  logic signed [31:0] var_micro,
+    input  logic signed [31:0] mse_micro,
+    input  logic [7:0]         scheme_code,
+    input  logic [7:0]         coeff_code,
+    input  logic [7:0]         delta_code,
+    input  logic [7:0]         rho_code,
+    input  logic [7:0]         opt_code,
+    input  logic [7:0]         act_code,
+    input  logic [7:0]         init_code,
+    input  logic [7:0]         boot_code,
+    input  logic [7:0]         base_code,
+    input  logic [7:0]         horizon,
+    input  logic [7:0]         pterms,
+    input  logic               dual_declared,
+    input  logic               iter_declared,
+    input  logic               horizon_declared,
+    input  logic               censor_declared,
+    input  logic               split_carrier,
+    input  logic [15:0]        sel_disagree_permille,
+    input  logic signed [31:0] gap_van_milli,
+    input  logic [15:0]        tr_disagree_permille,
+    input  logic signed [31:0] tr_gap_milli,
+    input  logic signed [31:0] qmean_milli,
+    input  logic signed [31:0] abs_td_milli,
+    input  logic signed [31:0] qadv_milli,
+    input  logic               claim_in,
+    output logic               valid_out,
+    output logic               audit_ok,
+    output logic               claim_scored,
+    output logic [15:0]        fail_bits
+);
+  fc_cureimagen_report dut (.*);
+  logic past_valid_in, past_rst_n;
+  logic signed [11:0] past_lo, past_threshold;
+  logic past_claim, past_split;
+  always_ff @(posedge clk) begin
+    past_valid_in <= valid_in; past_rst_n <= rst_n;
+    past_lo <= v_lo; past_threshold <= threshold;
+    past_claim <= claim_in; past_split <= split_carrier;
+  end
+  always @(posedge clk) begin
+    if (past_rst_n) begin
+      assert (valid_out == past_valid_in);
+      if (past_valid_in) begin
+        assert (audit_ok == (fail_bits == 16'b0));
+        if (claim_scored) begin
+          assert (fail_bits == 16'b0);
+          assert (past_claim && past_split);
+          assert (past_lo > past_threshold);
+        end
+      end
+    end
+  end
+  // Combinational contract pinned by testbench mutations:
+  // updates outside [1,20000], gamma != 990, sync
+  // period < 1, syncs_done != updates/sync_period,
+  // tau_micro != 5000, convergence with syncs < horizon or
+  // nonzero policy change / online-target RMS, wd
+  // outside [0,100000] micro, batch outside
+  // [1,buffer], lr outside (0,20000] micro, Huber
+  // outside [0,1000] milli, negative TD MSE / RMS /
+  // weight change / grad norm, endpoint plug
+  // mismatch, ESS above 1000, any non-declared code
+  // (only replay=0 uniform, target_code=1
+  // Polyak, entropy coef imagen_alpha_milli=0
+  // (magnitude actor, no entropy term),
+  // LAP carrier imagen_bc_coef_milli=
+  // imagen_alpha_final_milli=400 inert under
+  // uniform replay, mode=0, delay=1, noise=0,
+  // norm=1, form=2 mean-twin actor, scope=1
+  // MeanFlow declared tanh latent +
+  // average-velocity identity dynamics
+  // (logit-normal (r,t), 25% r!=t cap,
+  // sin-hash pseudo-noise),
+  // twin=0 twin-min (K=2 declared),
+  // clip=500 inert, actor lr=20000 micro,
+  // blockmode=0, n_heads=2, imagen_init=0 zero,
+  // hidden=8, wd=100 micro, boot=0, base=0 audit
+  // clean; init-seed clean), MeanFlow-leg violations
+  // (arch scope>9, bmode blockmode>10, twin>8,
+  // form>6, mode/norm/init codes out of range,
+  // delay above 1000, noise/clip/alr out of range,
+  // LAP carrier milli outside [0,2000], entropy
+  // coef milli outside [0,1000], world-model
+  // pred loss milli outside [0,60000] (declared
+  // wide audit bound: MeanFlow
+  // average-velocity MSE plus reward CE
+  // and continue BCE over
+  // up to 3 unrolled steps; observed declared
+  // loss a few k milli), |qdata| above qabs+2, permille
+  // diagnostics above 1000, negative twin gap,
+  // spread outside [0,5000] or |spread-twingap|>2,
+  // actor_updates above updates or nonzero at
+  // delay=0, measured entropy above ln2=694
+  // milli, n_heads outside [1,64]),
+  // selection-accounting violations (negative gaps,
+  // disagreement above 1000, nonzero disagreement/gap
+  // at zero online-target RMS), truncated pterms with
+  // nonzero tail corrections, state_dim != 7, hidden
+  // outside [1,64], npar != 2*(H*ds+H+3*K*(H+1)
+  // +(scope!=0 ? H*ds+8H^2+21H+11 : 0))+12 (1742
+  // declared at ds=7,H=8,K=2,scope=1; 248 at
+  // scope=0), capacity outside [1,buffer], seen
+  // fraction above capacity window or below 990 after
+  // 20x draws, or undeclared dual/iteration/horizon/
+  // censoring leg can never audit clean.
+  // Sampling-budget generation is not executed
+  // in the offline plug evaluation this
+  // segmenter audits; the unroll is trained.
+endmodule
+/* verilator lint_on SYNCASYNCNET */
+```
+
+
+
+### 17. Pitfalls and one-line summary
+
+
+First, loss comparison across contrast rows: no_guidance loss 5.3603 deletes terms from the loss definition, so a lower loss there is accounting, not quality. Second, crediting a language model or cascade that never ran: emb_a is a deterministic frozen formula, the cascade is a half-and-half input map plus stage-mask mixing at one resolution, cross-attention attends to four slices of that formula, and T5-XXL, 64/256/1024 stages, diffusion trajectory, guidance scale and FID are declared not executed. Third, mistaking RMS rescaling for dynamic thresholding: thr = max(1, RMS(raw)) is a declared analogue; the paper's percentile thresholding acts per sampling step on predicted pixels under large guidance weights, so no_dynthresh prices the rescale, not saturation control. Fourth, the uncontrasted noise term: noise conditioning is executed inside u but no row deletes it alone, so nothing here prices noise conditioning augmentation — do not read no_cascade as that price. Fifth, reading trimmed-grid rates finely: main claim 0.00 and safe 0.00 move in 50% steps over 2 reps; a 0.50 gap is one rep. Sixth, scale transfer: frozen T5-XXL, a three-stage cascade and COCO FID 7.27 are Imagen, declared not executed here; the three pooled scales are scoring, not synthesis. Seventh, claim-rate reading without safe-claim rate and family-wise control: best grid claim 1.00 with best safe 0.00 and selected true gain -0.0157 is selection arithmetic, not a cascade effect.
+
+One-line summary: declared Imagen miniature (E = H = 8, frozen emb_a formula, cascade/noise input map u with base half zsa and super-resolution half 0.5*zsa + 0.5*zalt + 0.1 noise embedding, w = tanh(Wm u + bm), s = Wa w_mix + ba crossover, stage-mask mixing alpha = softmax(Asel^T w), modulation/demodulation, cross-attention eta = zsa + 0.5 self + 0.5 cross over four frozen tokens, dynamic thresholding pred_pre = raw/max(1, RMS(raw)), three pooled scales with text score, matching hinge and contrastive guidance, simultaneous declared gradient, trimmed 2-rep grid) trains cleanly and changes nothing the audit can certify — imagen tv 0.331 against identity 0.332, no_cascade 0.330, no_t5 0.331, no_dynthresh 0.328, no_guidance 0.332 — because estimator, extraction and support are first-order in an offline audit and a cascade, however exactly thresholded, only ever reaches the encoder gradient; Imagen's actual claim is that a scaled frozen text-only language model plus cascaded diffusion, dynamic thresholding and noise conditioning augmentation produce photorealistic, prompt-aligned images, which a frozen binary-action buffer cannot express.
+
+## Formal Fibre Channel clock synchronization cure-model offline RL / Parti (ViT-VQGAN discrete image tokenizer, encoder-decoder Transformer autoregressive image-token generation, classifier-free guidance and CoCa contrastive reranking) verification — proving tokenizer, autoregressive-decoder, guidance and reranking effects on family-wise false-alarm rate, MTD/OBD step selection and target-effect estimation for CSR/CSU TIE step claims across drive-strength, equalization and lane populations under insufficient follow-up, informative censoring, heteroskedastic and dependent innovations, and the testbench for proving FC clock-sync cure-Parti segmenter correctness with SymbiYosys (SBY)
+
+
+*Area: Testbenches / Formal · Date: 2026-12-30*
+
+
+### 1. What it is, and when you reach for it
+
+
+Parti — Yu et al. 2022 (arXiv:2206.10789), the Pathways Autoregressive Text-to-Image model — treats text-to-image generation as a sequence-to-sequence translation problem: a Transformer-based image tokenizer, ViT-VQGAN, encodes a 256x256 image as a sequence of 1024 discrete tokens (a 32x32 grid) drawn from a learned codebook of 8192 entries, with higher-fidelity reconstruction and better codebook utilization than dVAE or VQ-VAE tokenizers, and a standard encoder-decoder Transformer then reads text tokens in its encoder and autoregressively predicts the rasterized image tokens with a causally masked decoder. The paper's central lever is scale: 350M, 750M, 3B and 20B parameter variants improve consistently, reaching zero-shot MS-COCO FID 7.23 and finetuned FID 3.22 at 20B, with finetuned Localized Narratives FID 8.39. Two inference techniques matter on top of the scaled seq2seq model: classifier-free guidance, adapted from diffusion models by randomly dropping the text condition during training and extrapolating conditional against unconditional logits at sampling time (guidance scale about 1.2 in the reported setup), which significantly improves image-text alignment; and contrastive reranking, which samples 16 images per prompt and reranks them with a CoCa image-text alignment model. The paper also introduces PartiPrompts (P2), over 1600 prompts across categories and difficulty aspects, and a super-resolution module that upsamples 256x256 outputs to 512x512 or 1024x1024 without text conditioning. This run asks the series' narrower audit question of that machinery, transplanted into a binary-action offline world model where the prompt is the binary action: do a discrete tokenizer, encoder cross-attention, autoregressive step mixing, classifier-free guidance and contrastive reranking change anything a frozen buffer can measure, and what does each cost when deleted one at a time? Reach for this topic when a claim credits a generative architecture — tokenization, seq2seq scale, guidance, reranking — for an offline policy audit result, and you need the accounting that separates architecture from estimator.
+
+
+### 2. The declared miniature, exactly
+
+
+The declared adaptation is binary-action and offline, declared before results in TRIM-DECLARED.txt, with a TRIMMED grid sized to the hourly slot from the predecessor's measured wall clock: main 2 reps, stress scenarios 2 reps each (n100 4 reps), all scenarios retained, rates moving in 50% steps (n100 25%) — coarser, declared. Latent E = H = 8. The frozen text-encoder analogue is emb_a[e] = tanh(sin(2.9*(a+1)*((e mod 4)+1) + 0.4) + 0.5*cos(1.1*(a+1)*(e+1))) for binary prompt/action a (declared: not a Transformer encoder, no SentencePiece vocabulary). ViT-VQGAN tokenizer analogue in the input map: u_e = 0.6*tanh(2*zsa_e) + 0.4*zsa_e and ualt_e = 0.6*tanh(2*zalt_e) + 0.4*zalt_e, a soft vector-quantization squash toward codebook levels with gradient du/dz = 1.2*sech^2(2z) + 0.4 — declared: there is no discrete codebook, no 8192 entries and no 1024-token grid. Then w = tanh(Wm u + bm), walt from ualt, and s = Wa w_mix + ba with crossover (i<4 from w, i>=4 from walt) and ba initialized to 1. Autoregressive-decoder analogue: alpha = softmax(Asel^T w) mixes two fixed decoder step masks m0/m1 in the modulation A_je = s_j * Wp_je * (alpha0*m0 + alpha1*m1), demodulated by sigma_j = sqrt(sum_j A_je^2 + 1e-8) — declared soft mixing of two fixed step masks; there is no causal mask, no raster order and no token-by-token generation, and alpha is executed but not separately contrasted. Encoder-decoder cross-attention analogue: eta = zsa + 0.5*self + 0.5*cross with L2-distance attention over the 8 coordinates and four fixed encoder tokens key_m = emb_a[m], val_m = emb_a[m+4] — the declared analogue of decoder queries attending to encoder outputs; there are no Transformer layers. Classifier-free-guidance analogue: raw_j = sum_j (A_je/sigma_j) eta_j + bp_j, then pred_pre = raw + 0.2*(raw - mean(raw)), a logit-sharpening analogue of conditional/unconditional extrapolation with the unconditional prediction represented by the coordinate mean — declared: no dropped-condition training, no guidance-scale sweep, no sampling; fake = tanh(pred_pre), real is the target latent zs'. Token-grid scoring analogue: the discriminator scores three pooled scales (identity, pair-average, global mean) with one shared spectral-normalized D, score_s = vbar . tanh(Wbar pool_s(x) + bc) + dc + 0.5*(emb_a . pool_s(x))/sqrt(E), hinge loss the mean over scales. CoCa reranking analogue: that text score term, a mismatched-prompt hinge 0.5*max(0, 1 + score(xr, 1-a)) per scale, and a contrastive term 0.5*softplus(-(emb_a - emb_{1-a}) . fake/sqrt(E)) — deterministic reranking terms; no 16-sample batch, no CoCa model and no argmax selection are executed. The world-model loss is the three-scale hinge including matching plus the contrastive term. The latent segment is 160 parameters (Wm 64, bm 8, Wa 64, ba 8, Asel 16, bn 8 with bn inert and declared) after the 81-parameter critic inside the 747-parameter encoder segment, 1742 total, simultaneous declared gradient. Contrast rows price the executed mechanisms: bmode3 no_tokenizer (u = zsa, ualt = zalt identity; quantization deleted, alpha mixing retained), bmode8 no_encoder (eta = zsa; encoder cross-attention deleted, text score retained), bmode9 no_cfg (pred_pre = raw exactly), bmode10 no_rerank (text score, matching hinge and contrastive term deleted), bmode7 xpred plain latent prediction. Not executed, declared: images and text, the ViT-VQGAN codebook and token grid, encoder-decoder Transformer layers, causal autoregressive sampling, text-encoder pretraining, dropped-condition guidance training and guidance scale, 16-sample CoCa reranking, super-resolution, PartiPrompts, and FID itself.
+
+
+### 3. The reference system and the learners
+
+
+The audit system is the series system unchanged: a frozen logged buffer (n=300 main), cure-model endpoint with family-wise false-alarm control, MTD/OBD step selection and target-effect estimation across drive-strength, equalization and lane populations, under insufficient follow-up, informative censoring and heteroskedastic dependent innovations in the stress scenarios. The declared learner parti is the series offline learner (retrace scheme, twin-min critic, uniform replay, 2000 updates, entropy 0) whose encoder carries the miniature above; sac_like is the identity-scope MLP control, actor0 the no-delay control, and 278 learners per main rep span extraction, bootstrap, dual-function, rollout-horizon and misspecification rows. Main numbers below are means over the declared 2 reps, so claim and safe rates move in 50% steps and a single rep flipping moves a rate by 0.50 — read them as coarse, declared. Declared parti main: plug 0.363, bias +0.030, claim 0.50, safe 0.00, tv 0.334, world-model loss 5.8056, DR split 0.481, coverage 1.00. Identity sac_like tv 0.331 loss 0.0000; actor0 tv 0.330; bc tv 0.333.
+
+
+### 4. Main result: the tokens discretize, the audit does not move
+
+
+Declared parti tv 0.334 against identity 0.331, no_tokenizer 0.334, no_encoder 0.334, no_cfg 0.333 and no_rerank 0.333, with losses 5.8056 declared, 5.8768 no_tokenizer, 5.8044 no_encoder, 5.8607 no_cfg and 5.4110 no_rerank. The losses differ because the deleted terms are part of the loss definition — no_rerank deletes the matching and contrastive terms by construction — so loss ordering across contrast rows prices definitions, not quality. The policy-side quantities (tv, plug, claim, safe) are the audit's, and they move at the resolution the trimmed grid allows: with 2 reps, equality and 0.50 gaps are both weak evidence, declared. That is not a refutation of Yu et al.; their claim is that a discrete image vocabulary plus a scaled seq2seq Transformer makes text-to-image a translation problem that improves with parameters, COCO FID 7.23 zero-shot at 20B — there are no images to tokenize, no prompt manifold and no parameter scale in a binary-action buffer, so the tokenizer has no vocabulary to learn here. What the miniature does prove is mechanical: soft-VQ tokenizer, decoder step-mask mixing, encoder cross-attention, CFG sharpening and reranking terms all train through one simultaneous gradient (gradcheck below) and reach the encoder, and none of them reaches the logged data, the behavior policy, or the estimand.
+
+
+### 5. Surgery: tokenizer, snapshot, unroll, width
+
+
+arch_noparti tv 0.335 loss 1.4183 deletes the world-model loss entirely; arch_frozenenc tv 0.334 freezes the encoder; arch_mlp tv 0.332, arch_rawlatent tv 0.333, arch_nozsa tv 0.333, arch_nozs tv 0.334, arch_snapshotlatent tv 0.328, arch_wmonlyenc tv 0.334, arch_nounroll tv 0.335. Width rows hid1 tv 0.331, hid2 0.333, hid4 0.332, hid16 0.334, hid32 0.335, mlp_hid44 0.333 price capacity near the declared parameter count. Parti's scale axis is Transformer parameter count from 350M to 20B, codebook size and token count, all frozen out of the miniature; at hid32 the tokenizer squash, decoder matrix and discriminator are 32-wide and attention runs over 32 coordinates, which is a width change, not a vocabulary or scale change. A wider latent does not widen the buffer.
+
+
+### 6. Replay ratio and update scaling
+
+
+u100 tv 0.330, u500 0.332, u1000 0.333, u5000 0.338, u20000 0.341, parti_u500 0.332, parti_sync250 0.334, sync1 0.335, sync_never 0.334, polyak001 0.333, polyak01 0.334. More updates on the same frozen buffer sharpen the fit to the logger's distribution; they cannot manufacture the counterfactual lanes the audit needs. Autoregressive decoding length in the paper trades sampling compute for a complete token grid at generation time; update count here trades variance for overfit at training time, and neither trade is visible to the estimand except through the extracted policy.
+
+
+### 7. Experience replay: uniform declared
+
+
+replay_seq tv 0.335, replay_epoch 0.335, replay_strat 0.333, cap100 0.333, cap300 0.333, cap900 0.334, batch1 0.335, batch8 0.335, batch128 0.334, batch_full 0.335, lap0 0.335, lap1 0.334. The buffer is the whole world: every learner, however exactly token-conditioned, is fit to the same logged transitions, and replay reweighting changes the emphasis, not the support. Decoder step-mask mixing alpha really does reweight two masks per sample, but it selects within the model, not within the data; reranking 16 samples in the paper likewise selects within the model's own outputs, never within logged evidence.
+
+
+### 8. Bootstrap operator and regression class
+
+
+boot_eps01 tv 0.333, boot_eps03 0.336, boot_softmax005 0.333, boot_mixtarget 0.334, boot_min 0.336, boot_mu 0.333, boot_shuffle 0.333, boot_uniform 0.334, agg_mean 0.334, agg_max 0.335, agg_median 0.334, aq_min 0.335, aq_max 0.334. The level is absorbed by the regression class and the advantage is scarce in a cure endpoint; bootstrap choices move the extracted policy at first order while the tokenizer architecture moves only the encoder gradient. That ordering — estimator and extraction first, architecture second — is the series result, and autoregressive token generation does not disturb it.
+
+
+### 9. Dual-function class and rollout horizon
+
+
+dual_const tv 0.333, dual_noX 0.334, dual_noL 0.333, dual_nohist 0.334, dual_rich 0.337, h1_pterms 0.335, h2_pterms 0.333, h1_boot 0.333, h2_boot 0.334, h1_model 0.334, h2_model 0.334, oracle_model 0.333, plac_shufmodel 0.334. The stream repairs what a richer dual class can express; it cannot repair support. A discrete token vocabulary is, in audit terms, another function class for the representation — expressive, trainable, and bounded by the same logged support as every other row.
+
+
+### 10. Behaviour-model misspecification and target distance
+
+
+mu_uniform tv 0.336, mu_const 0.334, mu_invert 0.333, mu_oracle 0.334, mu_noL 0.334, mu_noX 0.335, tgt_mild 0.335, tgt_strong 0.334, tgt_boost 0.335, tgt_noboost 0.335, extract_wbc 0.336, extract_greedy 0.336, extract_softmax 0.331, extract_tabular 0.333. Where the prompt enters is the representation; where it does not enter is the behavior model, the censoring mechanism, or the target estimand. Reranking terms align fake latents with emb_a; they do not align the logger with the target population, and guidance sharpening extrapolates logits, not support.
+
+
+### 11. Sample size and the two nulls
+
+
+Declared parti by scenario (plug / bias / claim / safe / tv / loss / DR / coverage): main300 0.363 / +0.030 / 0.50 / 0.00 / 0.334 / 5.8056 / 0.481 / 1.00; n100 0.334 / -0.000 / 1.00 / 0.00 / 0.334 / 5.7972 / 0.181 / 1.00; n1200 0.343 / +0.009 / 1.00 / 0.00 / 0.334 / 5.8489 / 0.369 / 1.00; null_cost 0.101 / -0.082 / 0.50 / 0.00 / 0.183 / 5.8188 / 0.290 / 1.00; null_nocost 0.121 / -0.190 / 0.00 / 0.00 / 0.311 / 5.8061 / 0.364 / 1.00. The nulls price the claim machinery when there is nothing to claim: cost is the whole null, and a reranking term cannot create an effect the DGP removed. Sample size moves rates at the declared resolution — n100 is 4 reps (25% steps), the rest 2 reps (50% steps) — so cross-scenario rate comparisons are coarse by declaration, not by discovery.
+
+
+### 12. Logger extrapolation, censoring, dependent lanes
+
+
+bshift_m15 0.287 / -0.045 / 0.50 / 0.00 / 0.332 / 5.5503 / 0.344 / 0.50; bshift_p15 0.326 / -0.004 / 0.50 / 0.00 / 0.330 / 6.2064 / 0.301 / 1.00; cens_mnar 0.454 / +0.118 / 0.50 / 0.00 / 0.336 / 5.7875 / 0.440 / 1.00; cluster 0.343 / +0.015 / 0.50 / 0.00 / 0.328 / 5.8846 / 0.313 / 1.00; het 0.264 / -0.073 / 0.50 / 0.00 / 0.337 / 5.8134 / 0.401 / 1.00. Informative censoring, clustered lanes and heteroskedastic innovations attack the estimand's identification, not the representation's expressiveness. A token vocabulary that represents unlogged prompts smoothly is extrapolation with a nicer name; the audit prices it the same way it prices any extrapolation, through bias and coverage, and the trimmed grid measures those coarsely.
+
+
+### 13. Stress scenarios, numerically
+
+
+parti_dm tv 0.335, parti_w 0.333, dr 0.337, dm 0.337, wdr 0.337, pdis 0.337, snis 0.337, rho_clip1 0.334, rho_clip2 0.335, coeff_half 0.334, coeff_double 0.336, delta_sarsa 0.335, delta_max 0.335, base_max 0.333, trace_shuffle 0.334, censzero 0.333. Direct-method, doubly-robust and importance-weighted rows bracket the declared learner; their spread is the estimator uncertainty the architecture cannot shrink. Report the bracket, not the point.
+
+
+### 14. Step claims: scanning, family-wise false alarms, MTD and OBD
+
+
+Scan over the grid: best claim 1.00, best safe 0.50, selected-grid frequencies parti 1.00, selected true gain +0.0102, Bonferroni split claim 0.00, any-split safe 0.50. Capped-step accounting: true capped values 0.311, 0.317, 0.339, 0.348; DM OBD frequencies [0.5, 0.5, 0.0, 0.0], DR-split OBD [0.5, 0.5, 0.0, 0.0]. Scanning a grid for the best claim rate is selection, and selection without family-wise control manufactures false alarms at exactly the rate the cure-model audit exists to catch — the same selection arithmetic as reranking 16 samples and reporting only the winner, except that Parti declares its reranking and this audit must declare its scanning. Decoder step-mask mixing is inside the model and declared; grid selection is outside the model and must be paid for in the error budget. MTD/OBD step claims inherit that budget: a step is claimable only when the family-wise rate, not the best cell, says so.
+
+
+### 15. Audit discipline and the segmenter
+
+
+The report segmenter fc_cureparti_report (synthesizable SystemVerilog, below) audits a coded report of the run: identity codes, scope and block-mode codes (3 no_tokenizer, 8 no_encoder, 9 no_cfg, 10 no_rerank, 7 xpred), parameter accounting (segment 160, encoder 747, total 1742; sac_like 248; mlp_hid44 1256), diagnostics (LAP carrier inert, spread equal to twin gap by construction, pred_loss the final world-model loss in milli-units) and sixteen fail bits covering identity, accounting, legality ranges and consistency. Accounting is not validation: the segmenter proves the report is internally consistent and in-range, not that the miniature is an autoregressive token model or that the audit conclusion holds. Verilator --lint-only -Wall is clean on the RTL; the self-checking testbench (simulation-only) passes 172 checks under Icarus Verilog.
+
+
+```systemverilog
+// fc_cureparti_report: audit
+// segmenter, FC clock-sync cure
+// system, declared Parti
+// miniature (TRIM-DECLARED.txt).
+// Yu et al. 2022,
+// arXiv:2206.10789. Binary-
+// action OFFLINE: actor init
+// ZERO (parti_init_code=0),
+// entropy 0 (parti_alpha_milli
+// =0), Polyak tau=0.005
+// (target_code=1, tau_micro=
+// 5000), gamma=0.99, twin K=2,
+// batch 32, updates 2000,
+// RMSProp lr=0.001, clip 20,
+// actor SGD lr 20000 micro,
+// wd_micro=100, uniform replay.
+// Latent E=H=8: soft-VQ
+// tokenizer input map, w/s,
+// alpha decoder step-mask
+// mixing, eta encoder
+// cross-attention, CFG
+// sharpening, 3 pooled scales
+// SN discriminator, reranking
+// terms; segment 160, enc 747,
+// total npar=1742, sac_like 248,
+// mlp_hid44 1256.
+// bmode: 3 no_tokenizer, 8
+// no_encoder, 9 no_cfg, 10
+// no_rerank, 7 xpred.
+// Real ViT-VQGAN codebook/
+// Transformer layers/causal
+// sampling/CFG training/CoCa
+// reranking/FID NOT executed.
+// Diagnostics: parti_alpha_final
+// LAP carrier inert, spread =
+// twingap by construction,
+// pred_loss final WM loss x1000.
+// Legality legs as coded below;
+// accounting is not validation.
+module fc_cureparti_report (
+    input  logic               clk,
+    input  logic               rst_n,
+    input  logic               valid_in,
+    input  logic signed [11:0] v_plug,
+    input  logic signed [11:0] v_dr,
+    input  logic signed [11:0] v_lo,
+    input  logic signed [11:0] v_hi,
+    input  logic signed [11:0] threshold,
+    input  logic signed [11:0] dm_plug,
+    input  logic signed [11:0] u100_plug,
+    input  logic signed [11:0] u20000_plug,
+    input  logic signed [11:0] proj_plug,
+    input  logic signed [11:0] v0_plug,
+    input  logic signed [11:0] corr0,
+    input  logic signed [11:0] corr1,
+    input  logic signed [11:0] corr2,
+    input  logic [15:0]        updates,
+    input  logic [15:0]        sync_period,
+    input  logic [15:0]        syncs_done,
+    input  logic [15:0]        pol_change_permille,
+    input  logic signed [31:0] q_change_milli,
+    input  logic               converged,
+    input  logic [7:0]         replay_code,
+    input  logic [7:0]         target_code,
+    input  logic signed [31:0] tau_micro,
+    input  logic [7:0]         hidden_units,
+    input  logic [7:0]         state_dim,
+    input  logic signed [31:0] parti_alpha_milli,
+    input  logic [7:0]         parti_mode_code,
+    input  logic [15:0]        parti_delay,
+    input  logic signed [31:0] parti_noise_milli,
+    input  logic [7:0]         parti_norm_code,
+    input  logic [7:0]         parti_form_code,
+    input  logic [7:0]         parti_scope_code,
+    input  logic [7:0]         parti_twin_code,
+    input  logic signed [31:0] parti_clip_milli,
+    input  logic signed [31:0] parti_alr_micro,
+    input  logic signed [31:0] parti_bc_coef_milli,
+    input  logic signed [31:0] parti_qabs_milli,
+    input  logic signed [31:0] parti_qdata_milli,
+    input  logic [15:0]        parti_bc_term_permille,
+    input  logic [15:0]        parti_pi_mean_permille,
+    input  logic signed [31:0] parti_obj_milli,
+    input  logic [15:0]        parti_argnot_permille,
+    input  logic signed [31:0] parti_twingap_milli,
+    input  logic signed [31:0] parti_qdiff_milli,
+    input  logic [15:0]        parti_actor_updates,
+    input  logic [7:0]         parti_init_code,
+    input  logic signed [31:0] parti_ent_milli,
+    input  logic signed [31:0] parti_alpha_final_milli,
+    input  logic signed [31:0] parti_spread_milli,
+    input  logic [7:0]         parti_blockmode_code,
+    input  logic [7:0]         parti_n_heads,
+    input  logic signed [31:0] parti_pred_loss_milli,
+    input  logic [15:0]        npar,
+    input  logic [15:0]        batch_size,
+    input  logic [15:0]        buffer_size,
+    input  logic [15:0]        capacity,
+    input  logic [15:0]        seen_permille,
+    input  logic signed [31:0] lr_micro,
+    input  logic signed [31:0] huber_milli,
+    input  logic signed [31:0] wd_micro,
+    input  logic signed [31:0] td_mse_micro,
+    input  logic signed [31:0] ot_rms_milli,
+    input  logic signed [31:0] weight_change_milli,
+    input  logic signed [31:0] weight_norm_milli,
+    input  logic signed [31:0] grad_norm_milli,
+    input  logic signed [15:0] gamma_milli,
+    input  logic [31:0]        wmean0_milli,
+    input  logic [31:0]        wmean1_milli,
+    input  logic [31:0]        wmean2_milli,
+    input  logic [15:0]        wess0_permille,
+    input  logic [15:0]        wess1_permille,
+    input  logic [15:0]        wess2_permille,
+    input  logic signed [31:0] var_micro,
+    input  logic signed [31:0] mse_micro,
+    input  logic [7:0]         scheme_code,
+    input  logic [7:0]         coeff_code,
+    input  logic [7:0]         delta_code,
+    input  logic [7:0]         rho_code,
+    input  logic [7:0]         opt_code,
+    input  logic [7:0]         act_code,
+    input  logic [7:0]         init_code,
+    input  logic [7:0]         boot_code,
+    input  logic [7:0]         base_code,
+    input  logic [7:0]         horizon,
+    input  logic [7:0]         pterms,
+    input  logic               dual_declared,
+    input  logic               iter_declared,
+    input  logic               horizon_declared,
+    input  logic               censor_declared,
+    input  logic               split_carrier,
+    input  logic [15:0]        sel_disagree_permille,
+    input  logic signed [31:0] gap_van_milli,
+    input  logic [15:0]        tr_disagree_permille,
+    input  logic signed [31:0] tr_gap_milli,
+    input  logic signed [31:0] qmean_milli,
+    input  logic signed [31:0] abs_td_milli,
+    input  logic signed [31:0] qadv_milli,
+    input  logic               claim_in,
+    output logic               valid_out,
+    output logic               audit_ok,
+    output logic               claim_scored,
+    output logic [15:0]        fail_bits
+);
+  function automatic logic signed [31:0] abs32(input logic signed [31:0] x);
+    return (x < 0) ? -x : x;
+  endfunction
+  logic [15:0] fail_c;
+  logic [31:0] npar_expect;
+  always_comb begin
+    fail_c = 16'b0;
+    if (abs32(32'(v_plug) - 32'(v0_plug) - 32'(corr0) - 32'(corr1) - 32'(corr2)) > 2)
+      fail_c[0] = 1'b1;
+    if (abs32(32'(dm_plug) - 32'(v0_plug)) > 2) fail_c[0] = 1'b1;
+    if (abs32(32'(proj_plug) - 32'(v_plug)) > 200) fail_c[0] = 1'b1;
+    if (updates < 1 || updates > 20000) fail_c[1] = 1'b1;
+    if (gamma_milli != 990) fail_c[1] = 1'b1;
+    if (sync_period < 1) fail_c[1] = 1'b1;
+    if (sync_period >= 1 && 32'(syncs_done) != 32'(updates) / 32'(sync_period))
+      fail_c[1] = 1'b1;
+    if (tau_micro != 5000) fail_c[1] = 1'b1;
+    if (q_change_milli < 0) fail_c[1] = 1'b1;
+    if (pol_change_permille > 1000) fail_c[1] = 1'b1;
+    if (converged && (pol_change_permille != 0 || ot_rms_milli != 0)) fail_c[1] = 1'b1;
+    if (converged && 32'(syncs_done) < 32'(horizon)) fail_c[1] = 1'b1;
+    if (wd_micro < 0 || wd_micro > 100000) fail_c[2] = 1'b1;
+    if (batch_size < 1 || batch_size > buffer_size) fail_c[2] = 1'b1;
+    if (lr_micro <= 0 || lr_micro > 20000) fail_c[2] = 1'b1;
+    if (huber_milli < 0 || huber_milli > 1000) fail_c[2] = 1'b1;
+    if (td_mse_micro < 0 || td_mse_micro > 1000000) fail_c[2] = 1'b1;
+    if (ot_rms_milli < 0) fail_c[2] = 1'b1;
+    if (weight_change_milli < 0 || weight_norm_milli < 0) fail_c[2] = 1'b1;
+    if (grad_norm_milli < 0) fail_c[2] = 1'b1;
+    if (updates == 100 && abs32(32'(v_plug) - 32'(u100_plug)) > 2) fail_c[3] = 1'b1;
+    if (updates == 20000 && abs32(32'(v_plug) - 32'(u20000_plug)) > 2) fail_c[3] = 1'b1;
+    if (abs32(32'(u100_plug) - 32'(u20000_plug)) > 200) fail_c[3] = 1'b1;
+    if (wmean0_milli < 800 || wmean0_milli > 1250) fail_c[4] = 1'b1;
+    if (wmean1_milli < 800 || wmean1_milli > 1250) fail_c[4] = 1'b1;
+    if (wmean2_milli < 800 || wmean2_milli > 1250) fail_c[4] = 1'b1;
+    if (wess0_permille == 0 || wess0_permille > 1000) fail_c[4] = 1'b1;
+    if (wess1_permille == 0 || wess1_permille > 1000) fail_c[4] = 1'b1;
+    if (wess2_permille == 0 || wess2_permille > 1000) fail_c[4] = 1'b1;
+    if (rho_code == 1 && (wess0_permille != 1000 || wess2_permille != 1000))
+      fail_c[4] = 1'b1;
+    if (scheme_code > 3) fail_c[5] = 1'b1;
+    if (coeff_code != 0) fail_c[5] = 1'b1;
+    if (delta_code != 0) fail_c[5] = 1'b1;
+    if (rho_code != 0) fail_c[5] = 1'b1;
+    if (opt_code != 0) fail_c[5] = 1'b1;
+    if (act_code != 0) fail_c[5] = 1'b1;
+    if (init_code != 0 && init_code != 3) fail_c[5] = 1'b1;
+    if (replay_code != 0) fail_c[5] = 1'b1;
+    if (target_code != 1) fail_c[5] = 1'b1;
+    if (parti_alpha_milli != 0) fail_c[5] = 1'b1;
+    if (parti_alpha_final_milli != 400) fail_c[5] = 1'b1;
+    if (parti_mode_code != 0) fail_c[5] = 1'b1;
+    if (parti_delay != 1) fail_c[5] = 1'b1;
+    if (parti_noise_milli != 0) fail_c[5] = 1'b1;
+    if (parti_norm_code != 1) fail_c[5] = 1'b1;
+    if (parti_form_code != 2) fail_c[5] = 1'b1;
+    if (parti_scope_code != 1) fail_c[5] = 1'b1;
+    if (parti_twin_code != 0) fail_c[5] = 1'b1;
+    if (parti_clip_milli != 500) fail_c[5] = 1'b1;
+    if (parti_alr_micro != 20000) fail_c[5] = 1'b1;
+    if (parti_bc_coef_milli != 400) fail_c[5] = 1'b1;
+    if (parti_blockmode_code != 0) fail_c[5] = 1'b1;
+    if (hidden_units != 8) fail_c[5] = 1'b1;
+    if (wd_micro != 100) fail_c[5] = 1'b1;
+    if (parti_n_heads != 2) fail_c[5] = 1'b1;
+    if (parti_init_code != 0) fail_c[5] = 1'b1;
+    if (boot_code != 0) fail_c[5] = 1'b1;
+    if (base_code != 0) fail_c[5] = 1'b1;
+    if (pterms < 1 || pterms > 3) fail_c[6] = 1'b1;
+    if (horizon < 1 || horizon > 3) fail_c[6] = 1'b1;
+    if (pterms == 1 && (corr1 != 0 || corr2 != 0)) fail_c[6] = 1'b1;
+    if (pterms == 2 && corr2 != 0) fail_c[6] = 1'b1;
+    npar_expect = 2 * (32'(hidden_units) * 32'(state_dim)
+                  + 32'(hidden_units)
+                  + 3 * 32'(parti_n_heads) * (32'(hidden_units) + 1)
+                  + ((parti_scope_code != 0)
+                     ? (32'(hidden_units) * 32'(state_dim)
+                        + 8 * 32'(hidden_units) * 32'(hidden_units)
+                        + 21 * 32'(hidden_units) + 11) : 0)) + 12;
+    if (state_dim != 7) fail_c[7] = 1'b1;
+    if (hidden_units < 1 || hidden_units > 64) fail_c[7] = 1'b1;
+    if (32'(npar) != npar_expect) fail_c[7] = 1'b1;
+    if (var_micro < 0 || mse_micro < 0) fail_c[8] = 1'b1;
+    if (abs32(mse_micro - var_micro) > var_micro / 2 + 200) fail_c[8] = 1'b1;
+    if (!dual_declared || !iter_declared || !horizon_declared || !censor_declared)
+      fail_c[9] = 1'b1;
+    if (claim_in && !split_carrier) fail_c[9] = 1'b1;
+    if (v_lo > v_hi || v_dr < v_lo || v_dr > v_hi) fail_c[10] = 1'b1;
+    if (buffer_size < 3) fail_c[11] = 1'b1;
+    if (capacity < 1 || capacity > buffer_size) fail_c[11] = 1'b1;
+    if (seen_permille == 0 || seen_permille > 1000) fail_c[11] = 1'b1;
+    if (32'(seen_permille) * 32'(buffer_size)
+        > (32'(capacity) + 1) * 1000) fail_c[11] = 1'b1;
+    if (32'(updates) * 32'(batch_size) >= 20 * 32'(capacity)
+        && capacity == buffer_size && seen_permille < 990) fail_c[11] = 1'b1;
+    if (sel_disagree_permille > 1000) fail_c[12] = 1'b1;
+    if (tr_disagree_permille > 1000) fail_c[12] = 1'b1;
+    if (gap_van_milli < 0 || tr_gap_milli < 0) fail_c[12] = 1'b1;
+    if (ot_rms_milli == 0 && sel_disagree_permille != 0) fail_c[12] = 1'b1;
+    if (ot_rms_milli == 0 && gap_van_milli != 0) fail_c[12] = 1'b1;
+    if (abs_td_milli < 0 || qadv_milli < 0) fail_c[12] = 1'b1;
+    if (abs32(qmean_milli) > 2000) fail_c[12] = 1'b1;
+    // STYLEGAN2 leg
+    if (parti_alpha_milli < 0 || parti_alpha_milli > 1000)
+      fail_c[13] = 1'b1;
+    if (parti_mode_code > 9) fail_c[13] = 1'b1;
+    if (parti_delay > 1000) fail_c[13] = 1'b1;
+    if (parti_noise_milli < 0 || parti_noise_milli > 10000)
+      fail_c[13] = 1'b1;
+    if (parti_norm_code > 7) fail_c[13] = 1'b1;
+    if (parti_form_code > 6) fail_c[13] = 1'b1;
+    if (parti_scope_code > 9) fail_c[13] = 1'b1;
+    if (parti_twin_code > 8) fail_c[13] = 1'b1;
+    if (parti_clip_milli < 0 || parti_clip_milli > 100000)
+      fail_c[13] = 1'b1;
+    if (parti_alr_micro <= 0 || parti_alr_micro > 1000000)
+      fail_c[13] = 1'b1;
+    if (parti_bc_coef_milli < 0 || parti_bc_coef_milli > 2000)
+      fail_c[13] = 1'b1;
+    if (parti_qabs_milli < 0) fail_c[13] = 1'b1;
+    if (abs32(parti_qdata_milli) > parti_qabs_milli + 2)
+      fail_c[13] = 1'b1;
+    if (parti_bc_term_permille > 1000) fail_c[13] = 1'b1;
+    if (parti_pi_mean_permille > 1000) fail_c[13] = 1'b1;
+    if (parti_argnot_permille > 1000) fail_c[13] = 1'b1;
+    if (parti_twingap_milli < 0) fail_c[13] = 1'b1;
+    if (abs32(parti_qdiff_milli) > 2000) fail_c[13] = 1'b1;
+    if (abs32(parti_obj_milli) > 2000000) fail_c[13] = 1'b1;
+    if (parti_actor_updates > updates) fail_c[13] = 1'b1;
+    if (parti_delay == 0 && parti_actor_updates != 0)
+      fail_c[13] = 1'b1;
+    if (parti_ent_milli < 0 || parti_ent_milli > 694)
+      fail_c[13] = 1'b1;
+    if (parti_alpha_final_milli < 0
+        || parti_alpha_final_milli > 2000)
+      fail_c[13] = 1'b1;
+    if (parti_spread_milli < 0 || parti_spread_milli > 5000)
+      fail_c[13] = 1'b1;
+    if (abs32(parti_spread_milli - parti_twingap_milli) > 2)
+      fail_c[13] = 1'b1;
+    if (parti_blockmode_code > 10) fail_c[13] = 1'b1;
+    if (parti_pred_loss_milli < 0 || parti_pred_loss_milli > 60000) fail_c[13] = 1'b1;
+    if (parti_n_heads < 1 || parti_n_heads > 64) fail_c[13] = 1'b1;
+    if (parti_init_code > 4) fail_c[13] = 1'b1;
+    if (boot_code > 10) fail_c[13] = 1'b1;
+  end
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      valid_out <= 1'b0; audit_ok <= 1'b0;
+      claim_scored <= 1'b0; fail_bits <= 16'b0;
+    end else begin
+      valid_out <= valid_in;
+      if (valid_in) begin
+        fail_bits <= fail_c;
+        audit_ok <= (fail_c == 16'b0);
+        claim_scored <= claim_in && split_carrier && (fail_c == 16'b0)
+                        && (v_lo > threshold);
+      end
+    end
+  end
+endmodule
+```
+
+
+
+```systemverilog
+// Self-checking testbench for
+// fc_cureparti_report.
+// Default vector: declared STYLEGAN2 row
+// (TRIM-DECLARED.txt run934): hid8
+// critic, K=2 twin heads,
+// encoder+projection+predictor+
+// disc+style segment 747,
+// npar=1742, scope=1 (tanh latent
+// + StyleGAN2 mapping/demod/noise/
+// mixing generator, hinge SN
+// discriminator carrier),
+// bmode=0, form=2 mean-twin Q
+// aggregation, magnitude actor,
+// twin-min target, UNIFORM replay
+// (replay_code=0), LAP alpha carrier
+// 0.4 inert (parti_bc_coef_milli=
+// parti_alpha_final_milli=400), entropy
+// 0 coded parti_alpha_milli=0 and
+// measured entropy parti_ent_milli=0,
+// clip=500 inert, norm=1, horizon=3,
+// soft backup, Polyak tau=0.005,
+// gamma=0.99, updates=2000,
+// batch=32, RMSProp lr=0.001, actor
+// SGD lr=0.02 delay=1.
+// Generation is not executed in the
+// offline plug evaluation; the
+// world-model unroll is trained.
+// Diagnostic magnitudes are
+// synthetic placeholders in range
+// (parti_pred_loss_milli=1500
+// placeholder; no sim row exists
+// yet), one in-bound pred-loss case
+// at the 60000 milli ceiling
+// expecting clean, then 165
+// mutations each expecting its
+// declared fail bit(s) (pred_big=
+// 60001, just above the [0,60000]
+// world-model bound).
+`timescale 1ns/1ps
+module tb_fc_cureparti_report;
+  logic clk=0, rst_n=0, valid_in=0;
+  logic signed [31:0] updates;
+  logic signed [31:0] sync_period;
+  logic signed [31:0] syncs_done;
+  logic signed [31:0] converged;
+  logic signed [31:0] replay_code;
+  logic signed [31:0] target_code;
+  logic signed [31:0] tau_micro;
+  logic signed [31:0] hidden_units;
+  logic signed [31:0] state_dim;
+  logic signed [31:0] parti_alpha_milli;
+  logic signed [31:0] parti_mode_code;
+  logic signed [31:0] parti_delay;
+  logic signed [31:0] parti_noise_milli;
+  logic signed [31:0] parti_norm_code;
+  logic signed [31:0] parti_form_code;
+  logic signed [31:0] parti_scope_code;
+  logic signed [31:0] parti_twin_code;
+  logic signed [31:0] parti_clip_milli;
+  logic signed [31:0] parti_alr_micro;
+  logic signed [31:0] parti_bc_coef_milli;
+  logic signed [31:0] parti_init_code;
+  logic signed [31:0] parti_blockmode_code;
+  logic signed [31:0] parti_n_heads;
+  logic signed [31:0] npar;
+  logic signed [31:0] batch_size;
+  logic signed [31:0] buffer_size;
+  logic signed [31:0] capacity;
+  logic signed [31:0] lr_micro;
+  logic signed [31:0] huber_milli;
+  logic signed [31:0] wd_micro;
+  logic signed [31:0] gamma_milli;
+  logic signed [31:0] scheme_code;
+  logic signed [31:0] coeff_code;
+  logic signed [31:0] delta_code;
+  logic signed [31:0] rho_code;
+  logic signed [31:0] opt_code;
+  logic signed [31:0] act_code;
+  logic signed [31:0] init_code;
+  logic signed [31:0] boot_code;
+  logic signed [31:0] base_code;
+  logic signed [31:0] horizon;
+  logic signed [31:0] pterms;
+  logic signed [31:0] dual_declared;
+  logic signed [31:0] iter_declared;
+  logic signed [31:0] horizon_declared;
+  logic signed [31:0] censor_declared;
+  logic signed [31:0] split_carrier;
+  logic signed [31:0] claim_in;
+  logic signed [31:0] v_plug;
+  logic signed [31:0] v_dr;
+  logic signed [31:0] u100_plug;
+  logic signed [31:0] u20000_plug;
+  logic signed [31:0] proj_plug;
+  logic signed [31:0] v0_plug;
+  logic signed [31:0] corr0;
+  logic signed [31:0] corr1;
+  logic signed [31:0] corr2;
+  logic signed [31:0] weight_norm_milli;
+  logic signed [31:0] td_mse_micro;
+  logic signed [31:0] ot_rms_milli;
+  logic signed [31:0] weight_change_milli;
+  logic signed [31:0] grad_norm_milli;
+  logic signed [31:0] q_change_milli;
+  logic signed [31:0] pol_change_permille;
+  logic signed [31:0] var_micro;
+  logic signed [31:0] wmean0_milli;
+  logic signed [31:0] wmean1_milli;
+  logic signed [31:0] wmean2_milli;
+  logic signed [31:0] wess0_permille;
+  logic signed [31:0] wess1_permille;
+  logic signed [31:0] wess2_permille;
+  logic signed [31:0] sel_disagree_permille;
+  logic signed [31:0] gap_van_milli;
+  logic signed [31:0] tr_disagree_permille;
+  logic signed [31:0] tr_gap_milli;
+  logic signed [31:0] qmean_milli;
+  logic signed [31:0] abs_td_milli;
+  logic signed [31:0] qadv_milli;
+  logic signed [31:0] parti_qabs_milli;
+  logic signed [31:0] parti_qdata_milli;
+  logic signed [31:0] parti_bc_term_permille;
+  logic signed [31:0] parti_pi_mean_permille;
+  logic signed [31:0] parti_obj_milli;
+  logic signed [31:0] parti_argnot_permille;
+  logic signed [31:0] parti_twingap_milli;
+  logic signed [31:0] parti_qdiff_milli;
+  logic signed [31:0] parti_actor_updates;
+  logic signed [31:0] parti_ent_milli;
+  logic signed [31:0] parti_alpha_final_milli;
+  logic signed [31:0] parti_spread_milli;
+  logic signed [31:0] parti_pred_loss_milli;
+  logic signed [31:0] seen_permille;
+  logic signed [31:0] dm_plug;
+  logic signed [31:0] v_lo;
+  logic signed [31:0] v_hi;
+  logic signed [31:0] threshold;
+  logic signed [31:0] mse_micro;
+  logic valid_out, audit_ok, claim_scored;
+  logic [15:0] fail_bits;
+  integer errors=0, checks=0;
+  fc_cureparti_report dut (.clk(clk),.rst_n(rst_n),.valid_in(valid_in),.updates(updates), .sync_period(sync_period), .syncs_done(syncs_done), .converged(converged), .replay_code(replay_code), .target_code(target_code), .tau_micro(tau_micro), .hidden_units(hidden_units), .state_dim(state_dim), .parti_alpha_milli(parti_alpha_milli), .parti_mode_code(parti_mode_code), .parti_delay(parti_delay), .parti_noise_milli(parti_noise_milli), .parti_norm_code(parti_norm_code), .parti_form_code(parti_form_code), .parti_scope_code(parti_scope_code), .parti_twin_code(parti_twin_code), .parti_clip_milli(parti_clip_milli), .parti_alr_micro(parti_alr_micro), .parti_bc_coef_milli(parti_bc_coef_milli), .parti_init_code(parti_init_code), .parti_blockmode_code(parti_blockmode_code), .parti_n_heads(parti_n_heads), .npar(npar), .batch_size(batch_size), .buffer_size(buffer_size), .capacity(capacity), .lr_micro(lr_micro), .huber_milli(huber_milli), .wd_micro(wd_micro), .gamma_milli(gamma_milli), .scheme_code(scheme_code), .coeff_code(coeff_code), .delta_code(delta_code), .rho_code(rho_code), .opt_code(opt_code), .act_code(act_code), .init_code(init_code), .boot_code(boot_code), .base_code(base_code), .horizon(horizon), .pterms(pterms), .dual_declared(dual_declared), .iter_declared(iter_declared), .horizon_declared(horizon_declared), .censor_declared(censor_declared), .split_carrier(split_carrier), .claim_in(claim_in), .v_plug(v_plug), .v_dr(v_dr), .u100_plug(u100_plug), .u20000_plug(u20000_plug), .proj_plug(proj_plug), .v0_plug(v0_plug), .corr0(corr0), .corr1(corr1), .corr2(corr2), .weight_norm_milli(weight_norm_milli), .td_mse_micro(td_mse_micro), .ot_rms_milli(ot_rms_milli), .weight_change_milli(weight_change_milli), .grad_norm_milli(grad_norm_milli), .q_change_milli(q_change_milli), .pol_change_permille(pol_change_permille), .var_micro(var_micro), .wmean0_milli(wmean0_milli), .wmean1_milli(wmean1_milli), .wmean2_milli(wmean2_milli), .wess0_permille(wess0_permille), .wess1_permille(wess1_permille), .wess2_permille(wess2_permille), .sel_disagree_permille(sel_disagree_permille), .gap_van_milli(gap_van_milli), .tr_disagree_permille(tr_disagree_permille), .tr_gap_milli(tr_gap_milli), .qmean_milli(qmean_milli), .abs_td_milli(abs_td_milli), .qadv_milli(qadv_milli), .parti_qabs_milli(parti_qabs_milli), .parti_qdata_milli(parti_qdata_milli), .parti_bc_term_permille(parti_bc_term_permille), .parti_pi_mean_permille(parti_pi_mean_permille), .parti_obj_milli(parti_obj_milli), .parti_argnot_permille(parti_argnot_permille), .parti_twingap_milli(parti_twingap_milli), .parti_qdiff_milli(parti_qdiff_milli), .parti_actor_updates(parti_actor_updates), .parti_ent_milli(parti_ent_milli), .parti_alpha_final_milli(parti_alpha_final_milli), .parti_spread_milli(parti_spread_milli), .parti_pred_loss_milli(parti_pred_loss_milli), .seen_permille(seen_permille), .dm_plug(dm_plug), .v_lo(v_lo), .v_hi(v_hi), .threshold(threshold), .mse_micro(mse_micro),
+    .valid_out(valid_out),.audit_ok(audit_ok),.claim_scored(claim_scored),.fail_bits(fail_bits));
+  task automatic run_case(input [15:0] exp_bits, input [8*32-1:0] name);
+    begin
+      valid_in=1; @(posedge clk); #1; valid_in=0;
+      checks=checks+1;
+      if (fail_bits !== exp_bits) begin errors=errors+1;
+        $display("FAIL %s exp %b got %b", name, exp_bits, fail_bits); end
+      if (exp_bits==0 && !audit_ok) begin errors=errors+1;
+        $display("FAIL %s audit_ok low", name); end
+    end
+  endtask
+  task automatic set_base; begin
+    updates=2000;
+    sync_period=1;
+    syncs_done=2000;
+    converged=0;
+    replay_code=0;
+    target_code=1;
+    tau_micro=5000;
+    hidden_units=8;
+    state_dim=7;
+    parti_alpha_milli=0;
+    parti_mode_code=0;
+    parti_delay=1;
+    parti_noise_milli=0;
+    parti_norm_code=1;
+    parti_form_code=2;
+    parti_scope_code=1;
+    parti_twin_code=0;
+    parti_clip_milli=500;
+    parti_alr_micro=20000;
+    parti_bc_coef_milli=400;
+    parti_init_code=0;
+    parti_blockmode_code=0;
+    parti_n_heads=2;
+    npar=1742;
+    batch_size=32;
+    buffer_size=900;
+    capacity=900;
+    lr_micro=1000;
+    huber_milli=1000;
+    wd_micro=100;
+    gamma_milli=990;
+    scheme_code=0;
+    coeff_code=0;
+    delta_code=0;
+    rho_code=0;
+    opt_code=0;
+    act_code=0;
+    init_code=0;
+    boot_code=0;
+    base_code=0;
+    horizon=3;
+    pterms=3;
+    dual_declared=1;
+    iter_declared=1;
+    horizon_declared=1;
+    censor_declared=1;
+    split_carrier=1;
+    claim_in=1;
+    v_plug=160;
+    v_dr=155;
+    u100_plug=140;
+    u20000_plug=170;
+    proj_plug=150;
+    v0_plug=100;
+    corr0=10;
+    corr1=20;
+    corr2=30;
+    weight_norm_milli=1000;
+    td_mse_micro=100000;
+    ot_rms_milli=10;
+    weight_change_milli=10;
+    grad_norm_milli=10;
+    q_change_milli=10;
+    pol_change_permille=10;
+    var_micro=100000;
+    wmean0_milli=1000;
+    wmean1_milli=1000;
+    wmean2_milli=1000;
+    wess0_permille=500;
+    wess1_permille=500;
+    wess2_permille=500;
+    sel_disagree_permille=10;
+    gap_van_milli=10;
+    tr_disagree_permille=10;
+    tr_gap_milli=10;
+    qmean_milli=100;
+    abs_td_milli=100;
+    qadv_milli=50;
+    parti_qabs_milli=1000;
+    parti_qdata_milli=500;
+    parti_bc_term_permille=100;
+    parti_pi_mean_permille=500;
+    parti_obj_milli=100;
+    parti_argnot_permille=100;
+    parti_twingap_milli=100;
+    parti_qdiff_milli=0;
+    parti_actor_updates=2000;
+    parti_ent_milli=0;
+    parti_alpha_final_milli=400;
+    parti_spread_milli=100;
+    parti_pred_loss_milli=1500;
+    seen_permille=1000;
+    dm_plug=100;
+    v_lo=115;
+    v_hi=195;
+    threshold=100;
+    mse_micro=100000;
+  end endtask
+  initial begin
+    rst_n=0; @(posedge clk); #1; rst_n=1;
+    set_base; run_case(16'b0, "default");
+    set_base; init_code=3; run_case(16'b0, "init_seed");
+    set_base; v_plug=200; run_case(16'b0000000000000001, "plug_accounting");
+    set_base; dm_plug=140; run_case(16'b0000000000000001, "dm_not_v0");
+    set_base; proj_plug=450; run_case(16'b0000000000000001, "proj_far");
+    set_base; updates=0; syncs_done=0; parti_actor_updates=0; run_case(16'b0000000000000010, "updates0");
+    set_base; updates=20001; syncs_done=20001; run_case(16'b0000000000000010, "updates_big");
+    set_base; gamma_milli=1000; run_case(16'b0000000000000010, "gamma1");
+    set_base; sync_period=0; run_case(16'b0000000000000010, "sync_period0");
+    set_base; syncs_done=1999; run_case(16'b0000000000000010, "syncs_wrong");
+    set_base; tau_micro=1000; run_case(16'b0000000000000010, "tau_wrong");
+    set_base; tau_micro=0; run_case(16'b0000000000000010, "tau_zero_hard");
+    set_base; converged=1; run_case(16'b0000000000000010, "converged_changing");
+    set_base; converged=1; updates=100; syncs_done=2; pol_change_permille=0; ot_rms_milli=0; sel_disagree_permille=0; gap_van_milli=0; v_plug=140; corr2=10; parti_actor_updates=100; run_case(16'b0000000000000010, "converged_few_syncs");
+    set_base; pol_change_permille=1200; run_case(16'b0000000000000010, "pol_change_big");
+    set_base; q_change_milli=-5; run_case(16'b0000000000000010, "q_change_neg");
+    set_base; wd_micro=-10000; run_case(16'b0000000000100100, "wd_neg");
+    set_base; wd_micro=1000000; run_case(16'b0000000000100100, "wd_big");
+    set_base; batch_size=0; run_case(16'b0000000000000100, "batch0");
+    set_base; batch_size=901; run_case(16'b0000000000000100, "batch_big");
+    set_base; lr_micro=0; run_case(16'b0000000000000100, "lr0");
+    set_base; lr_micro=100000; run_case(16'b0000000000000100, "lr_big");
+    set_base; huber_milli=2000; run_case(16'b0000000000000100, "huber_big");
+    set_base; td_mse_micro=-100; run_case(16'b0000000000000100, "td_mse_neg");
+    set_base; td_mse_micro=2000000; run_case(16'b0000000000000100, "td_mse_huge");
+    set_base; ot_rms_milli=-1; run_case(16'b0000000000000100, "ot_rms_neg");
+    set_base; weight_change_milli=-1; run_case(16'b0000000000000100, "weight_change_neg");
+    set_base; grad_norm_milli=-1; run_case(16'b0000000000000100, "grad_norm_neg");
+    set_base; updates=100; syncs_done=100; parti_actor_updates=100; v_plug=180; corr2=50; run_case(16'b0000000000001000, "u100_corner");
+    set_base; updates=20000; syncs_done=20000; v_plug=210; corr2=80; run_case(16'b0000000000001000, "u20000_corner");
+    set_base; wmean2_milli=2222; run_case(16'b0000000000010000, "wmean2_big");
+    set_base; wess2_permille=1200; run_case(16'b0000000000010000, "ess_big");
+    set_base; wess0_permille=0; run_case(16'b0000000000010000, "ess_zero");
+    set_base; parti_alpha_milli=50; run_case(16'b0000000000100000, "alpha50_ent_dial");
+    set_base; parti_alpha_milli=10; run_case(16'b0000000000100000, "alpha001");
+    set_base; parti_alpha_milli=100; run_case(16'b0000000000100000, "alpha01");
+    set_base; parti_alpha_milli=200; run_case(16'b0000000000100000, "alpha02");
+    set_base; parti_alpha_milli=1000; run_case(16'b0000000000100000, "alpha1");
+    set_base; parti_alpha_milli=-50; run_case(16'b0010000000100000, "alpha_neg");
+    set_base; parti_alpha_final_milli=0; run_case(16'b0000000000100000, "lap_carrier_final0");
+    set_base; parti_alpha_final_milli=200; run_case(16'b0000000000100000, "lap_carrier_final200");
+    set_base; parti_init_code=1; run_case(16'b0000000000100000, "init_bc");
+    set_base; parti_init_code=2; run_case(16'b0000000000100000, "init_const");
+    set_base; parti_init_code=3; run_case(16'b0000000000100000, "init_negbc");
+    set_base; parti_init_code=4; run_case(16'b0000000000100000, "init_halfbc");
+    set_base; parti_form_code=0; run_case(16'b0000000000100000, "aq_head1");
+    set_base; parti_form_code=1; run_case(16'b0000000000100000, "aq_min");
+    set_base; parti_form_code=3; run_case(16'b0000000000100000, "aq_max");
+    set_base; parti_form_code=4; run_case(16'b0000000000100000, "aq_head2");
+    set_base; parti_bc_coef_milli=0; run_case(16'b0000000000100000, "lap0");
+    set_base; parti_bc_coef_milli=200; run_case(16'b0000000000100000, "lap02");
+    set_base; parti_bc_coef_milli=600; run_case(16'b0000000000100000, "lap06");
+    set_base; parti_bc_coef_milli=1000; run_case(16'b0000000000100000, "lap1");
+    set_base; parti_bc_coef_milli=1500; run_case(16'b0000000000100000, "lap15");
+    set_base; parti_blockmode_code=1; run_case(16'b0000000000100000, "rew_mse");
+    set_base; parti_blockmode_code=2; run_case(16'b0000000000100000, "rew_coef01");
+    set_base; parti_blockmode_code=3; run_case(16'b0000000000100000, "kl_unbalanced");
+    set_base; parti_blockmode_code=4; run_case(16'b0000000000100000, "continue_off");
+    set_base; parti_blockmode_code=5; run_case(16'b0000000000100000, "wm_grad01");
+    set_base; parti_blockmode_code=6; run_case(16'b0000000000100000, "wm_grad10");
+    set_base; parti_blockmode_code=7; run_case(16'b0000000000100000, "raw_prior");
+    set_base; parti_blockmode_code=8; run_case(16'b0000000000100000, "actor_magnitude");
+    set_base; parti_n_heads=1; npar=1688; run_case(16'b0000000000100000, "n1");
+    set_base; parti_n_heads=3; npar=1796; run_case(16'b0000000000100000, "n3");
+    set_base; parti_n_heads=5; npar=1904; run_case(16'b0000000000100000, "n5");
+    set_base; parti_n_heads=10; npar=2174; run_case(16'b0000000000100000, "n10");
+    set_base; parti_n_heads=20; npar=2714; run_case(16'b0000000000100000, "n20");
+    set_base; hidden_units=44; parti_scope_code=0; npar=1256; run_case(16'b0000000000100000, "mlp_hid44");
+    set_base; hidden_units=16; npar=5486; run_case(16'b0000000000100000, "hid16");
+    set_base; wd_micro=10000; run_case(16'b0000000000100000, "wd1e2");
+    set_base; wd_micro=0; run_case(16'b0000000000100000, "wd0");
+    set_base; parti_mode_code=3; run_case(16'b0000000000100000, "mode_backup_noent");
+    set_base; parti_mode_code=1; run_case(16'b0000000000100000, "mode_backup_max");
+    set_base; parti_mode_code=2; run_case(16'b0000000000100000, "mode_backup_sarsa");
+    set_base; parti_mode_code=5; run_case(16'b0000000000100000, "mode_backup_online");
+    set_base; parti_mode_code=6; run_case(16'b0000000000100000, "mode_backup_bc");
+    set_base; parti_mode_code=8; run_case(16'b0000000000100000, "mode_backup_greedy");
+    set_base; parti_mode_code=9; run_case(16'b0000000000100000, "mode_backup_none");
+    set_base; parti_delay=2; run_case(16'b0000000000100000, "delay2");
+    set_base; parti_delay=4; run_case(16'b0000000000100000, "delay4");
+    set_base; parti_delay=0; parti_actor_updates=0; run_case(16'b0000000000100000, "delay_never");
+    set_base; parti_noise_milli=200; run_case(16'b0000000000100000, "noise02");
+    set_base; parti_noise_milli=500; run_case(16'b0000000000100000, "noise05");
+    set_base; parti_clip_milli=100; run_case(16'b0000000000100000, "clip_dial01");
+    set_base; parti_clip_milli=10000; run_case(16'b0000000000100000, "clip_dial10");
+    set_base; parti_norm_code=0; run_case(16'b0000000000100000, "norm_meanabs");
+    set_base; parti_norm_code=2; run_case(16'b0000000000100000, "norm_meanq");
+    set_base; parti_norm_code=4; run_case(16'b0000000000100000, "norm_std");
+    set_base; parti_norm_code=5; run_case(16'b0000000000100000, "norm_persample");
+    set_base; parti_scope_code=0; npar=248; run_case(16'b0000000000100000, "arch_mlp");
+    set_base; parti_scope_code=2; run_case(16'b0000000000100000, "arch_raw_token");
+    set_base; parti_scope_code=3; run_case(16'b0000000000100000, "arch_nozsa");
+    set_base; parti_scope_code=4; run_case(16'b0000000000100000, "arch_nozs");
+    set_base; parti_scope_code=5; run_case(16'b0000000000100000, "arch_snapshot_post");
+    set_base; parti_scope_code=6; run_case(16'b0000000000100000, "arch_wmonly_enc");
+    set_base; parti_scope_code=7; run_case(16'b0000000000100000, "arch_nounroll");
+    set_base; parti_scope_code=8; run_case(16'b0000000000100000, "arch_no_kl");
+    set_base; parti_scope_code=9; run_case(16'b0000000000100000, "arch_frozenenc");
+    set_base; parti_twin_code=1; run_case(16'b0000000000100000, "agg_mean");
+    set_base; parti_twin_code=2; run_case(16'b0000000000100000, "agg_max");
+    set_base; parti_twin_code=5; run_case(16'b0000000000100000, "agg_median");
+    set_base; parti_twin_code=6; run_case(16'b0000000000100000, "agg_trfmed");
+    set_base; parti_alr_micro=100000; run_case(16'b0000000000100000, "alr01");
+    set_base; boot_code=1; run_case(16'b0000000000100000, "boot_min");
+    set_base; boot_code=2; run_case(16'b0000000000100000, "boot_uniform");
+    set_base; boot_code=4; run_case(16'b0000000000100000, "boot_mu");
+    set_base; replay_code=4; run_case(16'b0000000000100000, "replay_lap");
+    set_base; target_code=0; run_case(16'b0000000000100000, "target_hard");
+    set_base; scheme_code=9; run_case(16'b0000000000100000, "scheme_bad");
+    set_base; coeff_code=1; run_case(16'b0000000000100000, "coeff_half");
+    set_base; delta_code=2; run_case(16'b0000000000100000, "delta_max");
+    set_base; rho_code=1; wess0_permille=1000; wess1_permille=1000; wess2_permille=1000; run_case(16'b0000000000100000, "rho_none");
+    set_base; opt_code=1; run_case(16'b0000000000100000, "opt_sgd");
+    set_base; opt_code=2; run_case(16'b0000000000100000, "opt_adam");
+    set_base; init_code=1; run_case(16'b0000000000100000, "init_small");
+    set_base; init_code=2; run_case(16'b0000000000100000, "init_large");
+    set_base; init_code=4; run_case(16'b0000000000100000, "tgtinit_zero");
+    set_base; base_code=1; run_case(16'b0000000000100000, "base_max");
+    set_base; parti_pred_loss_milli=-1; run_case(16'b0010000000000000, "pred_neg");
+    set_base; parti_pred_loss_milli=0; run_case(16'b0, "pred_zero_bound");
+    set_base; parti_blockmode_code=9; run_case(16'b0000000000100000, "no_cfg");
+    set_base; parti_blockmode_code=10; run_case(16'b0000000000100000, "no_rerank");
+    set_base; parti_blockmode_code=11; run_case(16'b0010000000100000, "blockmode_big");
+    set_base; parti_pred_loss_milli=60000; run_case(16'b0, "pred_at_bound");
+    set_base; parti_pred_loss_milli=60001; run_case(16'b0010000000000000, "pred_big");
+    set_base; pterms=0; run_case(16'b0000000001000000, "pterms0");
+    set_base; pterms=4; run_case(16'b0000000001000000, "pterms4");
+    set_base; horizon=0; run_case(16'b0000000001000000, "horizon0");
+    set_base; horizon=4; run_case(16'b0000000001000000, "horizon4");
+    set_base; pterms=1; run_case(16'b0000000001000000, "pterms1_corr");
+    set_base; pterms=2; run_case(16'b0000000001000000, "pterms2_corr");
+    set_base; hidden_units=65; npar=81098; run_case(16'b0000000010100000, "hidden65");
+    set_base; state_dim=8; npar=1774; run_case(16'b0000000010000000, "state_dim8");
+    set_base; npar=1741; run_case(16'b0000000010000000, "npar_wrong");
+    set_base; var_micro=-1; mse_micro=-1; run_case(16'b0000000100000000, "var_neg");
+    set_base; mse_micro=200000; run_case(16'b0000000100000000, "mse_far");
+    set_base; dual_declared=0; run_case(16'b0000001000000000, "dual_undeclared");
+    set_base; iter_declared=0; run_case(16'b0000001000000000, "iter_undeclared");
+    set_base; horizon_declared=0; run_case(16'b0000001000000000, "horizon_undeclared");
+    set_base; censor_declared=0; run_case(16'b0000001000000000, "censor_undeclared");
+    set_base; split_carrier=0; run_case(16'b0000001000000000, "claim_no_split");
+    set_base; v_lo=215; v_hi=95; run_case(16'b0000010000000000, "interval_inverted");
+    set_base; v_dr=255; run_case(16'b0000010000000000, "dr_outside");
+    set_base; buffer_size=2; capacity=2; batch_size=2; run_case(16'b0000100000000000, "buffer_small");
+    set_base; capacity=901; run_case(16'b0000100000000000, "capacity_big");
+    set_base; seen_permille=0; run_case(16'b0000100000000000, "seen_zero");
+    set_base; seen_permille=1001; run_case(16'b0000100000000000, "seen_big");
+    set_base; capacity=100; seen_permille=500; run_case(16'b0000100000000000, "seen_exceeds_window");
+    set_base; seen_permille=500; run_case(16'b0000100000000000, "seen_low_full");
+    set_base; sel_disagree_permille=1001; run_case(16'b0001000000000000, "sel_disagree_big");
+    set_base; tr_disagree_permille=1001; run_case(16'b0001000000000000, "tr_disagree_big");
+    set_base; gap_van_milli=-1; run_case(16'b0001000000000000, "gap_van_neg");
+    set_base; tr_gap_milli=-1; run_case(16'b0001000000000000, "tr_gap_neg");
+    set_base; ot_rms_milli=0; sel_disagree_permille=100; run_case(16'b0001000000000000, "ot0_disagree");
+    set_base; ot_rms_milli=0; gap_van_milli=5; run_case(16'b0001000000000000, "ot0_gap");
+    set_base; abs_td_milli=-1; run_case(16'b0001000000000000, "abs_td_neg");
+    set_base; qadv_milli=-1; run_case(16'b0001000000000000, "qadv_neg");
+    set_base; qmean_milli=3000; run_case(16'b0001000000000000, "qmean_huge");
+    set_base; parti_qdata_milli=1500; run_case(16'b0010000000000000, "qdata_above_qabs");
+    set_base; parti_qabs_milli=-5; parti_qdata_milli=0; run_case(16'b0010000000000000, "qabs_neg");
+    set_base; parti_bc_term_permille=1001; run_case(16'b0010000000000000, "bc_term_big");
+    set_base; parti_pi_mean_permille=1001; run_case(16'b0010000000000000, "pi_mean_big");
+    set_base; parti_argnot_permille=1001; run_case(16'b0010000000000000, "argnot_big");
+    set_base; parti_twingap_milli=-1; run_case(16'b0010000000000000, "twingap_neg");
+    set_base; parti_qdiff_milli=-3000; run_case(16'b0010000000000000, "qdiff_huge");
+    set_base; parti_obj_milli=3000000; run_case(16'b0010000000000000, "obj_huge");
+    set_base; parti_actor_updates=2001; run_case(16'b0010000000000000, "actor_updates_big");
+    set_base; parti_qdiff_milli=3000; run_case(16'b0010000000000000, "qdiff_pos_huge");
+    set_base; parti_ent_milli=695; run_case(16'b0010000000000000, "ent_above_ln2");
+    set_base; parti_ent_milli=-1; run_case(16'b0010000000000000, "ent_neg");
+    set_base; parti_spread_milli=-1; run_case(16'b0010000000000000, "spread_neg");
+    set_base; parti_spread_milli=5001; run_case(16'b0010000000000000, "spread_huge");
+    if (errors==0) $display("ALL PASS (%0d checks)", checks);
+    else $display("FAILURES %0d of %0d", errors, checks);
+    $finish;
+  end
+  always #5 clk=~clk;
+endmodule
+```
+
+
+
+### 16. Formal properties: what SBY would prove, and what was actually checked
+
+
+The formal harness (below) elaborates under Icarus; no SymbiYosys proof is claimed in this run. What was actually checked: gradcheck finite-differences the Python surrogate of exactly the declared formulas — world-model gradient worst FD error 5.433e-09, discriminator gradient including the spectral-normalization reparameterization 6.648e-10, generator gradient 1.472e-10, with the power-iteration pair frozen at center as the declared gradient requires; sigma_est <= sigma_true with 1-iteration gap mean 0.189; demodulation row-norm identity error 4.441e-16; alpha on the simplex, attention rows stochastic, pooling linear; and no_tokenizer, no_encoder, no_cfg and no_rerank each delete exactly their named term, deletion error 4.441e-16. A future SBY run would prove segmenter fail-bit properties (no clean audit with out-of-range codes, accounting identities) over all inputs; until then those properties are tested, not proven, and the article says so.
+
+
+```systemverilog
+// Formal harness for fc_cureparti_report (SymbiYosys/SBY).
+// Symbolic inputs; asserts the contract the testbench
+// samples. Elaboration-checked with Icarus Verilog where
+// yosys/sby are unavailable; prove with an .sby script
+// naming fc_cureparti_report.sv and this file, bounded
+// depth >= 4. No SBY proof is claimed in the article.
+/* verilator lint_off SYNCASYNCNET */
+module formal_check (
+    input  logic               clk,
+    input  logic               rst_n,
+    input  logic               valid_in,
+    input  logic signed [11:0] v_plug,
+    input  logic signed [11:0] v_dr,
+    input  logic signed [11:0] v_lo,
+    input  logic signed [11:0] v_hi,
+    input  logic signed [11:0] threshold,
+    input  logic signed [11:0] dm_plug,
+    input  logic signed [11:0] u100_plug,
+    input  logic signed [11:0] u20000_plug,
+    input  logic signed [11:0] proj_plug,
+    input  logic signed [11:0] v0_plug,
+    input  logic signed [11:0] corr0,
+    input  logic signed [11:0] corr1,
+    input  logic signed [11:0] corr2,
+    input  logic [15:0]        updates,
+    input  logic [15:0]        sync_period,
+    input  logic [15:0]        syncs_done,
+    input  logic [15:0]        pol_change_permille,
+    input  logic signed [31:0] q_change_milli,
+    input  logic               converged,
+    input  logic [7:0]         replay_code,
+    input  logic [7:0]         target_code,
+    input  logic signed [31:0] tau_micro,
+    input  logic [7:0]         hidden_units,
+    input  logic [7:0]         state_dim,
+    input  logic signed [31:0] parti_alpha_milli,
+    input  logic [7:0]         parti_mode_code,
+    input  logic [15:0]        parti_delay,
+    input  logic signed [31:0] parti_noise_milli,
+    input  logic [7:0]         parti_norm_code,
+    input  logic [7:0]         parti_form_code,
+    input  logic [7:0]         parti_scope_code,
+    input  logic [7:0]         parti_twin_code,
+    input  logic signed [31:0] parti_clip_milli,
+    input  logic signed [31:0] parti_alr_micro,
+    input  logic signed [31:0] parti_bc_coef_milli,
+    input  logic signed [31:0] parti_qabs_milli,
+    input  logic signed [31:0] parti_qdata_milli,
+    input  logic [15:0]        parti_bc_term_permille,
+    input  logic [15:0]        parti_pi_mean_permille,
+    input  logic signed [31:0] parti_obj_milli,
+    input  logic [15:0]        parti_argnot_permille,
+    input  logic signed [31:0] parti_twingap_milli,
+    input  logic signed [31:0] parti_qdiff_milli,
+    input  logic [15:0]        parti_actor_updates,
+    input  logic [7:0]         parti_init_code,
+    input  logic signed [31:0] parti_ent_milli,
+    input  logic signed [31:0] parti_alpha_final_milli,
+    input  logic signed [31:0] parti_spread_milli,
+    input  logic [7:0]         parti_blockmode_code,
+    input  logic [7:0]         parti_n_heads,
+    input  logic signed [31:0] parti_pred_loss_milli,
+    input  logic [15:0]        npar,
+    input  logic [15:0]        batch_size,
+    input  logic [15:0]        buffer_size,
+    input  logic [15:0]        capacity,
+    input  logic [15:0]        seen_permille,
+    input  logic signed [31:0] lr_micro,
+    input  logic signed [31:0] huber_milli,
+    input  logic signed [31:0] wd_micro,
+    input  logic signed [31:0] td_mse_micro,
+    input  logic signed [31:0] ot_rms_milli,
+    input  logic signed [31:0] weight_change_milli,
+    input  logic signed [31:0] weight_norm_milli,
+    input  logic signed [31:0] grad_norm_milli,
+    input  logic signed [15:0] gamma_milli,
+    input  logic [31:0]        wmean0_milli,
+    input  logic [31:0]        wmean1_milli,
+    input  logic [31:0]        wmean2_milli,
+    input  logic [15:0]        wess0_permille,
+    input  logic [15:0]        wess1_permille,
+    input  logic [15:0]        wess2_permille,
+    input  logic signed [31:0] var_micro,
+    input  logic signed [31:0] mse_micro,
+    input  logic [7:0]         scheme_code,
+    input  logic [7:0]         coeff_code,
+    input  logic [7:0]         delta_code,
+    input  logic [7:0]         rho_code,
+    input  logic [7:0]         opt_code,
+    input  logic [7:0]         act_code,
+    input  logic [7:0]         init_code,
+    input  logic [7:0]         boot_code,
+    input  logic [7:0]         base_code,
+    input  logic [7:0]         horizon,
+    input  logic [7:0]         pterms,
+    input  logic               dual_declared,
+    input  logic               iter_declared,
+    input  logic               horizon_declared,
+    input  logic               censor_declared,
+    input  logic               split_carrier,
+    input  logic [15:0]        sel_disagree_permille,
+    input  logic signed [31:0] gap_van_milli,
+    input  logic [15:0]        tr_disagree_permille,
+    input  logic signed [31:0] tr_gap_milli,
+    input  logic signed [31:0] qmean_milli,
+    input  logic signed [31:0] abs_td_milli,
+    input  logic signed [31:0] qadv_milli,
+    input  logic               claim_in,
+    output logic               valid_out,
+    output logic               audit_ok,
+    output logic               claim_scored,
+    output logic [15:0]        fail_bits
+);
+  fc_cureparti_report dut (.*);
+  logic past_valid_in, past_rst_n;
+  logic signed [11:0] past_lo, past_threshold;
+  logic past_claim, past_split;
+  always_ff @(posedge clk) begin
+    past_valid_in <= valid_in; past_rst_n <= rst_n;
+    past_lo <= v_lo; past_threshold <= threshold;
+    past_claim <= claim_in; past_split <= split_carrier;
+  end
+  always @(posedge clk) begin
+    if (past_rst_n) begin
+      assert (valid_out == past_valid_in);
+      if (past_valid_in) begin
+        assert (audit_ok == (fail_bits == 16'b0));
+        if (claim_scored) begin
+          assert (fail_bits == 16'b0);
+          assert (past_claim && past_split);
+          assert (past_lo > past_threshold);
+        end
+      end
+    end
+  end
+  // Combinational contract pinned by testbench mutations:
+  // updates outside [1,20000], gamma != 990, sync
+  // period < 1, syncs_done != updates/sync_period,
+  // tau_micro != 5000, convergence with syncs < horizon or
+  // nonzero policy change / online-target RMS, wd
+  // outside [0,100000] micro, batch outside
+  // [1,buffer], lr outside (0,20000] micro, Huber
+  // outside [0,1000] milli, negative TD MSE / RMS /
+  // weight change / grad norm, endpoint plug
+  // mismatch, ESS above 1000, any non-declared code
+  // (only replay=0 uniform, target_code=1
+  // Polyak, entropy coef parti_alpha_milli=0
+  // (magnitude actor, no entropy term),
+  // LAP carrier parti_bc_coef_milli=
+  // parti_alpha_final_milli=400 inert under
+  // uniform replay, mode=0, delay=1, noise=0,
+  // norm=1, form=2 mean-twin actor, scope=1
+  // MeanFlow declared tanh latent +
+  // average-velocity identity dynamics
+  // (logit-normal (r,t), 25% r!=t cap,
+  // sin-hash pseudo-noise),
+  // twin=0 twin-min (K=2 declared),
+  // clip=500 inert, actor lr=20000 micro,
+  // blockmode=0, n_heads=2, parti_init=0 zero,
+  // hidden=8, wd=100 micro, boot=0, base=0 audit
+  // clean; init-seed clean), MeanFlow-leg violations
+  // (arch scope>9, bmode blockmode>10, twin>8,
+  // form>6, mode/norm/init codes out of range,
+  // delay above 1000, noise/clip/alr out of range,
+  // LAP carrier milli outside [0,2000], entropy
+  // coef milli outside [0,1000], world-model
+  // pred loss milli outside [0,60000] (declared
+  // wide audit bound: MeanFlow
+  // average-velocity MSE plus reward CE
+  // and continue BCE over
+  // up to 3 unrolled steps; observed declared
+  // loss a few k milli), |qdata| above qabs+2, permille
+  // diagnostics above 1000, negative twin gap,
+  // spread outside [0,5000] or |spread-twingap|>2,
+  // actor_updates above updates or nonzero at
+  // delay=0, measured entropy above ln2=694
+  // milli, n_heads outside [1,64]),
+  // selection-accounting violations (negative gaps,
+  // disagreement above 1000, nonzero disagreement/gap
+  // at zero online-target RMS), truncated pterms with
+  // nonzero tail corrections, state_dim != 7, hidden
+  // outside [1,64], npar != 2*(H*ds+H+3*K*(H+1)
+  // +(scope!=0 ? H*ds+8H^2+21H+11 : 0))+12 (1742
+  // declared at ds=7,H=8,K=2,scope=1; 248 at
+  // scope=0), capacity outside [1,buffer], seen
+  // fraction above capacity window or below 990 after
+  // 20x draws, or undeclared dual/iteration/horizon/
+  // censoring leg can never audit clean.
+  // Sampling-budget generation is not executed
+  // in the offline plug evaluation this
+  // segmenter audits; the unroll is trained.
+endmodule
+/* verilator lint_on SYNCASYNCNET */
+```
+
+
+
+### 17. Pitfalls and one-line summary
+
+
+First, loss comparison across contrast rows: no_rerank loss 5.4110 deletes terms from the loss definition, so a lower loss there is accounting, not quality. Second, crediting a tokenizer or Transformer that never ran: emb_a is a deterministic formula, the tokenizer is a soft-VQ squash at the same dimension, cross-attention is fixed-token attention, and codebook, causal sampling, guidance scale and FID are declared not executed. Third, mistaking CFG sharpening for classifier-free guidance: pred_pre = raw + 0.2*(raw - mean(raw)) extrapolates against a coordinate mean, with no dropped-condition training and no unconditional model, so no_cfg prices sharpening, not guidance quality. Fourth, reading trimmed-grid rates finely: main claim 0.50 and safe 0.00 move in 50% steps over 2 reps; a 0.50 gap is one rep. Fifth, scale transfer: an 8192-entry codebook, 1024 tokens, a 20B encoder-decoder and COCO FID 7.23 are Parti, declared not executed here; the three pooled scales are scoring, not synthesis. Sixth, claim-rate reading without safe-claim rate and family-wise control: best grid claim 1.00 with best safe 0.50 and selected true gain +0.0102 is selection arithmetic, not a tokenization effect — reranking winners is only honest when the selection is declared and priced.
+
+One-line summary: declared Parti miniature (E = H = 8, soft-VQ tokenizer u = 0.6*tanh(2z) + 0.4z, w = tanh(Wm u + bm), s = Wa w_mix + ba crossover, decoder step-mask mixing alpha = softmax(Asel^T w) over two fixed masks, modulation/demodulation, encoder cross-attention eta = zsa + 0.5 self + 0.5 cross over four fixed encoder tokens, CFG sharpening pred_pre = raw + 0.2*(raw - mean(raw)), three pooled token scales with text score, matching hinge and contrastive reranking, simultaneous declared gradient, trimmed 2-rep grid) trains cleanly and changes nothing the audit can certify — parti tv 0.334 against identity 0.331, no_tokenizer 0.334, no_encoder 0.334, no_cfg 0.333, no_rerank 0.333 — because estimator, extraction and support are first-order in an offline audit and a discrete token vocabulary, however exactly quantized, only ever reaches the encoder gradient; Parti's actual claim is that text-to-image is translation into a learned image vocabulary and scales like one, which a frozen binary-action buffer cannot express.
+
+## Formal Fibre Channel clock synchronization cure-model offline RL / Muse (masked generative Transformer, semantic image tokens, iterative parallel decoding and classifier-free guidance) verification — proving masked-token, parallel-decoding, guidance and tokenization effects on family-wise false-alarm rate, MTD/OBD step selection and target-effect estimation for CSR/CSU TIE step claims across drive-strength, equalization and lane populations under insufficient follow-up, informative censoring, heteroskedastic and dependent innovations, and the testbench for proving FC clock-sync cure-Muse segmenter correctness with SymbiYosys (SBY)
+
+
+*Area: Testbenches / Formal · Date: 2026-12-30*
+
+
+### 1. What it is, and when you reach for it
+
+
+Muse — Chang et al. 2023 (arXiv:2301.00704), text-to-image generation via masked generative Transformers — replaces both diffusion denoising and autoregressive token-by-token generation with masked modeling in discrete token space: a frozen T5-XXL language model embeds the text, semantic VQGAN tokenizers encode images as discrete tokens from a codebook of 8192 entries (16x16 tokens for 256x256 images in the base model, 64x64 for 512x512 in the super-resolution model), and a Transformer is trained to predict randomly masked image tokens given the text embedding and the unmasked tokens, with a variable masking rate whose expected value is 0.64 and cross-entropy loss on the masked positions. Because training conditions on arbitrary subsets — P(x_i | x_Lambda) rather than the autoregressive P(x_i | x_<i) — inference can decode iteratively in parallel: start fully masked, predict all positions, keep the most confident tokens, remask the rest, and repeat for 24 base steps and 8 super-resolution steps, with classifier-free guidance (10% text dropout in training, guidance scale rising during sampling) steering alignment. The 900M-parameter model reaches CC3M FID 6.06 and the 3B model zero-shot COCO FID 7.88 with CLIP score 0.32, at a fraction of the sampling cost of diffusion or autoregressive models, and the same masked formulation gives zero-shot inpainting, outpainting and mask-free editing without fine-tuning or inversion. This run asks the series' narrower audit question of that machinery, transplanted into a binary-action offline world model where the prompt is the binary action: do masked semantic tokens, frozen-text cross-attention, parallel step mixing, classifier-free guidance and text-conditioning terms change anything a frozen buffer can measure, and what does each cost when deleted one at a time? Reach for this topic when a claim credits a generative architecture — masking schedule, semantic tokenization, parallel decoding, guidance — for an offline policy audit result, and you need the accounting that separates architecture from estimator.
+
+
+### 2. The declared miniature, exactly
+
+
+The declared adaptation is binary-action and offline, declared before results in TRIM-DECLARED.txt, with a TRIMMED grid sized to the hourly slot from the predecessor's measured wall clock (run942 overran and resumed, so this run trims further): main 2 reps, stress scenarios 1 rep each (n100 2 reps), all scenarios retained, main rates moving in 50% steps and stress rates in 100% steps (n100 50%) — coarser, declared. Latent E = H = 8. The frozen T5-XXL analogue is emb_a[e] = tanh(sin(3.7*(a+1)*((e mod 4)+1) + 1.1) + 0.5*cos(0.9*(a+1)*(e+1))) for binary prompt/action a (declared: not T5-XXL, no SentencePiece vocabulary). Masked semantic-token input map: u_e = 0.36*(0.6*tanh(2*zsa_e) + 0.4*zsa_e) + 0.64*emb_a[e] and ualt_e = 0.36*(0.6*tanh(2*zalt_e) + 0.4*zalt_e) + 0.64*emb_{1-a}[e] — the soft-VQ squash retained at weight 0.36 = 1 minus the expected masking rate, the masked 0.64 fraction replaced by the frozen text token, gradient du/dz = 0.36*(1.2*sech^2(2z) + 0.4) — declared: there is no discrete codebook, no 8192 entries, no 16x16 or 64x64 token grid and no random mask sampling. Then w = tanh(Wm u + bm), walt from ualt, and s = Wa w_mix + ba with crossover (i<4 from w, i>=4 from walt) and ba initialized to 1. Iterative-parallel-decoding analogue: alpha = softmax(Asel^T w) mixes two fixed parallel step masks m0/m1 (offsets 1 and 11) in the modulation A_je = s_j * Wp_je * (alpha0*m0 + alpha1*m1), demodulated by sigma_j = sqrt(sum_j A_je^2 + 1e-8) — declared soft mixing of two fixed step masks; there is no confidence-ordered unmasking, no 24+8 step schedule and no many-at-once sampling, and alpha is executed but not separately contrasted. T5 cross-attention analogue: eta = zsa + 0.35*self + 0.65*cross with L2-distance attention over the 8 coordinates and four frozen text tokens key_m = emb_a[m], val_m = emb_a[m+4] — the declared analogue of image tokens attending to frozen text embeddings; there are no Transformer layers. Classifier-free-guidance analogue: raw_j = sum_j (A_je/sigma_j) eta_j + bp_j, then pred_pre = raw + 0.35*(raw - mean(raw)), a logit-sharpening analogue of conditional/unconditional extrapolation with the unconditional prediction represented by the coordinate mean — declared: no 10% text-dropout training, no rising guidance schedule, no sampling; fake = tanh(pred_pre), real is the target latent zs'. Base/super-resolution scoring analogue: the discriminator scores three pooled scales (identity, pair-average, global mean) with one shared spectral-normalized D, score_s = vbar . tanh(Wbar pool_s(x) + bc) + dc + 0.5*(emb_a . pool_s(x))/sqrt(E), hinge loss the mean over scales. Text-conditioning terms: that text score, a mismatched-prompt hinge 0.5*max(0, 1 + score(xr, 1-a)) per scale, and a contrastive term 0.5*softplus(-(emb_a - emb_{1-a}) . fake/sqrt(E)) — deterministic terms; no CLIP model and no editing are executed. The world-model loss is the three-scale hinge including matching plus the contrastive term. The latent segment is 160 parameters (Wm 64, bm 8, Wa 64, ba 8, Asel 16, bn 8 with bn inert and declared) after the 81-parameter critic inside the 747-parameter encoder segment, 1742 total, simultaneous declared gradient. Contrast rows price the executed mechanisms: bmode3 no_masking (u = zsa, ualt = zalt identity; masked-token map deleted, alpha mixing retained), bmode8 no_t5 (eta = zsa; T5 cross-attention deleted, text score retained), bmode9 no_cfg (pred_pre = raw exactly), bmode10 no_textscore (text score, matching hinge and contrastive term deleted), bmode7 xpred plain latent prediction. Not executed, declared: images and text, the VQGAN codebook and token grids, Transformer layers, masked-token cross-entropy, random masking, confidence-ordered parallel sampling, guidance-dropout training and guidance schedule, the super-resolution cascade, editing, and FID/CLIP themselves.
+
+
+### 3. The reference system and the learners
+
+
+The audit system is the series system unchanged: a frozen logged buffer (n=300 main), cure-model endpoint with family-wise false-alarm control, MTD/OBD step selection and target-effect estimation across drive-strength, equalization and lane populations, under insufficient follow-up, informative censoring and heteroskedastic dependent innovations in the stress scenarios. The declared learner muse is the series offline learner (retrace scheme, twin-min critic, uniform replay, 2000 updates, entropy 0) whose encoder carries the miniature above; sac_like is the identity-scope MLP control, actor0 the no-delay control, and 278 learners per main rep span extraction, bootstrap, dual-function, rollout-horizon and misspecification rows. Main numbers below are means over the declared 2 reps, so claim and safe rates move in 50% steps and a single rep flipping moves a rate by 0.50 — read them as coarse, declared. Declared muse main: plug 0.344, bias +0.014, claim 0.00, safe 0.00, tv 0.331, world-model loss 5.5814, DR split 0.385, coverage 1.00. Identity sac_like tv 0.332 loss 0.0000; actor0 tv 0.330; bc tv 0.333.
+
+
+### 4. Main result: the tokens mask, the audit does not move
+
+
+Declared muse tv 0.331 against identity 0.332, no_masking 0.331, no_t5 0.329, no_cfg 0.329 and no_textscore 0.330, with losses 5.5814 declared, 5.6679 no_masking, 5.6115 no_t5, 5.7043 no_cfg and 5.4188 no_textscore. The losses differ because the deleted terms are part of the loss definition — no_textscore deletes the matching and contrastive terms by construction — so loss ordering across contrast rows prices definitions, not quality. The policy-side quantities (tv, plug, claim, safe) are the audit's, and they move at the resolution the trimmed grid allows: with 2 main reps, equality and 0.50 gaps are both weak evidence, declared. That is not a refutation of Chang et al.; their claim is that masked modeling over semantic tokens, conditioned on a frozen large language model, matches diffusion and autoregressive quality at far fewer sampling steps — CC3M FID 6.06 at 900M, COCO FID 7.88 at 3B — there are no images to tokenize, no token subsets to condition on and no sampling budget in a binary-action buffer, so masking has no arbitrary-subset structure to exploit here. What the miniature does prove is mechanical: masked-token input map, parallel step-mask mixing, T5 cross-attention, CFG sharpening and text-score terms all train through one simultaneous gradient (gradcheck below) and reach the encoder, and none of them reaches the logged data, the behavior policy, or the estimand.
+
+
+### 5. Surgery: masking, snapshot, unroll, width
+
+
+arch_nomuse tv 0.330 loss 1.4186 deletes the world-model loss entirely; arch_frozenenc tv 0.329 freezes the encoder; arch_mlp tv 0.328, arch_rawlatent tv 0.330, arch_nozsa tv 0.328, arch_nozs tv 0.330, arch_snapshotlatent tv 0.327, arch_wmonlyenc tv 0.329, arch_nounroll tv 0.330. Width rows hid1 tv 0.331, hid2 0.328, hid4 0.329, hid16 0.330, hid32 0.330, mlp_hid44 0.329 price capacity near the declared parameter count. Muse's scale axis is Transformer parameter count (632M base to 3B), codebook size and token-grid resolution (16x16 base, 64x64 super-resolution), all frozen out of the miniature; at hid32 the masked-token map, step-mask matrix and discriminator are 32-wide and attention runs over 32 coordinates, which is a width change, not a vocabulary, masking-rate or scale change. A wider latent does not widen the buffer.
+
+
+### 6. Replay ratio and update scaling
+
+
+u100 tv 0.330, u500 0.329, u1000 0.329, u5000 0.329, u20000 0.324, muse_u500 0.329, muse_sync250 0.329, sync1 0.327, sync_never 0.328, polyak001 0.330, polyak01 0.330. More updates on the same frozen buffer sharpen the fit to the logger's distribution; they cannot manufacture the counterfactual lanes the audit needs. Iterative parallel decoding in the paper trades sampling steps (24 base + 8 super-resolution) for confidence-ordered unmasking at generation time; update count here trades variance for overfit at training time, and neither trade is visible to the estimand except through the extracted policy.
+
+
+### 7. Experience replay: uniform declared
+
+
+replay_seq tv 0.330, replay_epoch 0.328, replay_strat 0.329, cap100 0.327, cap300 0.327, cap900 0.329, batch1 0.333, batch8 0.329, batch128 0.330, batch_full 0.329, lap0 0.329, lap1 0.330. The buffer is the whole world: every learner, however exactly token-conditioned, is fit to the same logged transitions, and replay reweighting changes the emphasis, not the support. Parallel step-mask mixing alpha really does reweight two masks per sample, but it selects within the model, not within the data; confidence-ordered unmasking in the paper likewise selects within the model's own token predictions, never within logged evidence.
+
+
+### 8. Bootstrap operator and regression class
+
+
+boot_eps01 tv 0.330, boot_eps03 0.329, boot_softmax005 0.330, boot_mixtarget 0.330, boot_min 0.329, boot_mu 0.330, boot_shuffle 0.329, boot_uniform 0.329, agg_mean 0.329, agg_max 0.329, agg_median 0.330, aq_min 0.330, aq_max 0.330. The level is absorbed by the regression class and the advantage is scarce in a cure endpoint; bootstrap choices move the extracted policy at first order while the masked-token architecture moves only the encoder gradient. That ordering — estimator and extraction first, architecture second — is the series result, and masked parallel decoding does not disturb it.
+
+
+### 9. Dual-function class and rollout horizon
+
+
+dual_const tv 0.329, dual_noX 0.329, dual_noL 0.329, dual_nohist 0.331, dual_rich 0.338, h1_pterms 0.329, h2_pterms 0.329, h1_boot 0.328, h2_boot 0.325, h1_model 0.329, h2_model 0.328, oracle_model 0.332, plac_shufmodel 0.332. The stream repairs what a richer dual class can express; it cannot repair support. A semantic token vocabulary with a masking schedule is, in audit terms, another function class for the representation — expressive, trainable, and bounded by the same logged support as every other row.
+
+
+### 10. Behaviour-model misspecification and target distance
+
+
+mu_uniform tv 0.328, mu_const 0.329, mu_invert 0.333, mu_oracle 0.330, mu_noL 0.330, mu_noX 0.330, tgt_mild 0.331, tgt_strong 0.330, tgt_boost 0.329, tgt_noboost 0.331, extract_wbc 0.338, extract_greedy 0.325, extract_softmax 0.330, extract_tabular 0.334. Where the prompt enters is the representation; where it does not enter is the behavior model, the censoring mechanism, or the target estimand. Text-score terms align fake latents with emb_a; they do not align the logger with the target population, and guidance sharpening extrapolates logits, not support. Masking 64% of a representation does not mask the confounding: the unmasked fraction is still the logger's.
+
+
+### 11. Sample size and the two nulls
+
+
+Declared muse by scenario (plug / bias / claim / safe / tv / loss / DR / coverage): main300 0.344 / +0.014 / 0.00 / 0.00 / 0.331 / 5.5814 / 0.385 / 1.00; n100 0.336 / +0.002 / 0.00 / 0.00 / 0.334 / 5.5863 / 0.349 / 1.00; n1200 0.359 / +0.028 / 0.00 / 0.00 / 0.331 / 5.6390 / 0.335 / 1.00; null_cost 0.173 / +0.023 / 1.00 / 0.00 / 0.150 / 5.6423 / 0.343 / 1.00; null_nocost 0.186 / -0.125 / 0.00 / 0.00 / 0.311 / 5.5644 / 0.256 / 1.00. The nulls price the claim machinery when there is nothing to claim: cost is the whole null, and a text-score term cannot create an effect the DGP removed. Sample size moves rates at the declared resolution — n100 is 2 reps (50% steps), the other stress scenarios 1 rep (100% steps), main 2 reps (50% steps) — so cross-scenario rate comparisons are coarse by declaration, not by discovery.
+
+
+### 12. Logger extrapolation, censoring, dependent lanes
+
+
+bshift_m15 0.322 / -0.011 / 0.00 / 0.00 / 0.333 / 5.4365 / 0.053 / 1.00; bshift_p15 0.324 / -0.011 / 0.00 / 0.00 / 0.334 / 5.9586 / 0.110 / 1.00; cens_mnar 0.406 / +0.080 / 0.00 / 0.00 / 0.326 / 5.5855 / 0.458 / 1.00; cluster 0.303 / -0.026 / 0.00 / 0.00 / 0.330 / 5.6007 / 0.269 / 1.00; het 0.355 / +0.020 / 0.00 / 0.00 / 0.336 / 5.6386 / 0.457 / 1.00. Informative censoring, clustered lanes and heteroskedastic innovations attack the estimand's identification, not the representation's expressiveness. A masked-token model that fills unlogged prompts smoothly is extrapolation with a nicer name; inpainting a region the logger never visited is still invention, however confident the unmasking order; the audit prices it the same way it prices any extrapolation, through bias and coverage, and the trimmed grid measures those coarsely.
+
+
+### 13. Stress scenarios, numerically
+
+
+muse_dm tv 0.328, muse_w 0.329, dr 0.338, dm 0.338, wdr 0.338, pdis 0.338, snis 0.338, rho_clip1 0.328, rho_clip2 0.331, coeff_half 0.330, coeff_double 0.331, delta_sarsa 0.329, delta_max 0.328, base_max 0.331, trace_shuffle 0.331, censzero 0.329. Direct-method, doubly-robust and importance-weighted rows bracket the declared learner; their spread is the estimator uncertainty the architecture cannot shrink. Report the bracket, not the point.
+
+
+### 14. Step claims: scanning, family-wise false alarms, MTD and OBD
+
+
+Scan over the grid: best claim 1.00, best safe 0.50, selected-grid frequencies u100 0.50, muse 0.50, selected true gain -0.0094, Bonferroni split claim 0.00, any-split safe 1.00. Capped-step accounting: true capped values 0.311, 0.317, 0.339, 0.348; DM OBD frequencies [0.5, 0.5, 0.0, 0.0], DR-split OBD [0.5, 0.0, 0.5, 0.0]. Scanning a grid for the best claim rate is selection, and selection without family-wise control manufactures false alarms at exactly the rate the cure-model audit exists to catch — the same selection arithmetic as unmasking the most confident tokens first and reporting only the filled grid, except that Muse declares its confidence ordering and this audit must declare its scanning. Parallel step-mask mixing is inside the model and declared; grid selection is outside the model and must be paid for in the error budget. MTD/OBD step claims inherit that budget: a step is claimable only when the family-wise rate, not the best cell, says so.
+
+
+### 15. Audit discipline and the segmenter
+
+
+The report segmenter fc_curemuse_report (synthesizable SystemVerilog, below) audits a coded report of the run: identity codes, scope and block-mode codes (3 no_masking, 8 no_t5, 9 no_cfg, 10 no_textscore, 7 xpred), parameter accounting (segment 160, encoder 747, total 1742; sac_like 248; mlp_hid44 1256), diagnostics (LAP carrier inert, spread equal to twin gap by construction, pred_loss the final world-model loss in milli-units) and sixteen fail bits covering identity, accounting, legality ranges and consistency. Accounting is not validation: the segmenter proves the report is internally consistent and in-range, not that the miniature is a masked generative Transformer or that the audit conclusion holds. Verilator --lint-only -Wall is clean on the RTL; the self-checking testbench (simulation-only) passes 172 checks under Icarus Verilog.
+
+
+```systemverilog
+// fc_curemuse_report: audit
+// segmenter, FC clock-sync cure
+// system, declared Muse
+// miniature (TRIM-DECLARED.txt).
+// Chang et al. 2023,
+// arXiv:2301.00704. Binary-
+// action OFFLINE: actor init
+// ZERO (muse_init_code=0),
+// entropy 0 (muse_alpha_milli
+// =0), Polyak tau=0.005
+// (target_code=1, tau_micro=
+// 5000), gamma=0.99, twin K=2,
+// batch 32, updates 2000,
+// RMSProp lr=0.001, clip 20,
+// actor SGD lr 20000 micro,
+// wd_micro=100, uniform replay.
+// Latent E=H=8: masked semantic-
+// token input map, w/s, alpha
+// parallel-decoding step-mask
+// mixing, eta T5 cross-
+// attention, CFG sharpening,
+// 3 pooled scales SN
+// discriminator, text-score
+// terms; segment 160, enc 747,
+// total npar=1742, sac_like 248,
+// mlp_hid44 1256.
+// bmode: 3 no_masking, 8 no_t5,
+// 9 no_cfg, 10 no_textscore,
+// 7 xpred.
+// Real VQGAN codebook/
+// Transformer/masked-token CE/
+// parallel sampling/CFG
+// training/editing/FID NOT
+// executed.
+// Diagnostics: muse_alpha_final
+// LAP carrier inert, spread =
+// twingap by construction,
+// pred_loss final WM loss x1000.
+// Legality legs as coded below;
+// accounting is not validation.
+module fc_curemuse_report (
+    input  logic               clk,
+    input  logic               rst_n,
+    input  logic               valid_in,
+    input  logic signed [11:0] v_plug,
+    input  logic signed [11:0] v_dr,
+    input  logic signed [11:0] v_lo,
+    input  logic signed [11:0] v_hi,
+    input  logic signed [11:0] threshold,
+    input  logic signed [11:0] dm_plug,
+    input  logic signed [11:0] u100_plug,
+    input  logic signed [11:0] u20000_plug,
+    input  logic signed [11:0] proj_plug,
+    input  logic signed [11:0] v0_plug,
+    input  logic signed [11:0] corr0,
+    input  logic signed [11:0] corr1,
+    input  logic signed [11:0] corr2,
+    input  logic [15:0]        updates,
+    input  logic [15:0]        sync_period,
+    input  logic [15:0]        syncs_done,
+    input  logic [15:0]        pol_change_permille,
+    input  logic signed [31:0] q_change_milli,
+    input  logic               converged,
+    input  logic [7:0]         replay_code,
+    input  logic [7:0]         target_code,
+    input  logic signed [31:0] tau_micro,
+    input  logic [7:0]         hidden_units,
+    input  logic [7:0]         state_dim,
+    input  logic signed [31:0] muse_alpha_milli,
+    input  logic [7:0]         muse_mode_code,
+    input  logic [15:0]        muse_delay,
+    input  logic signed [31:0] muse_noise_milli,
+    input  logic [7:0]         muse_norm_code,
+    input  logic [7:0]         muse_form_code,
+    input  logic [7:0]         muse_scope_code,
+    input  logic [7:0]         muse_twin_code,
+    input  logic signed [31:0] muse_clip_milli,
+    input  logic signed [31:0] muse_alr_micro,
+    input  logic signed [31:0] muse_bc_coef_milli,
+    input  logic signed [31:0] muse_qabs_milli,
+    input  logic signed [31:0] muse_qdata_milli,
+    input  logic [15:0]        muse_bc_term_permille,
+    input  logic [15:0]        muse_pi_mean_permille,
+    input  logic signed [31:0] muse_obj_milli,
+    input  logic [15:0]        muse_argnot_permille,
+    input  logic signed [31:0] muse_twingap_milli,
+    input  logic signed [31:0] muse_qdiff_milli,
+    input  logic [15:0]        muse_actor_updates,
+    input  logic [7:0]         muse_init_code,
+    input  logic signed [31:0] muse_ent_milli,
+    input  logic signed [31:0] muse_alpha_final_milli,
+    input  logic signed [31:0] muse_spread_milli,
+    input  logic [7:0]         muse_blockmode_code,
+    input  logic [7:0]         muse_n_heads,
+    input  logic signed [31:0] muse_pred_loss_milli,
+    input  logic [15:0]        npar,
+    input  logic [15:0]        batch_size,
+    input  logic [15:0]        buffer_size,
+    input  logic [15:0]        capacity,
+    input  logic [15:0]        seen_permille,
+    input  logic signed [31:0] lr_micro,
+    input  logic signed [31:0] huber_milli,
+    input  logic signed [31:0] wd_micro,
+    input  logic signed [31:0] td_mse_micro,
+    input  logic signed [31:0] ot_rms_milli,
+    input  logic signed [31:0] weight_change_milli,
+    input  logic signed [31:0] weight_norm_milli,
+    input  logic signed [31:0] grad_norm_milli,
+    input  logic signed [15:0] gamma_milli,
+    input  logic [31:0]        wmean0_milli,
+    input  logic [31:0]        wmean1_milli,
+    input  logic [31:0]        wmean2_milli,
+    input  logic [15:0]        wess0_permille,
+    input  logic [15:0]        wess1_permille,
+    input  logic [15:0]        wess2_permille,
+    input  logic signed [31:0] var_micro,
+    input  logic signed [31:0] mse_micro,
+    input  logic [7:0]         scheme_code,
+    input  logic [7:0]         coeff_code,
+    input  logic [7:0]         delta_code,
+    input  logic [7:0]         rho_code,
+    input  logic [7:0]         opt_code,
+    input  logic [7:0]         act_code,
+    input  logic [7:0]         init_code,
+    input  logic [7:0]         boot_code,
+    input  logic [7:0]         base_code,
+    input  logic [7:0]         horizon,
+    input  logic [7:0]         pterms,
+    input  logic               dual_declared,
+    input  logic               iter_declared,
+    input  logic               horizon_declared,
+    input  logic               censor_declared,
+    input  logic               split_carrier,
+    input  logic [15:0]        sel_disagree_permille,
+    input  logic signed [31:0] gap_van_milli,
+    input  logic [15:0]        tr_disagree_permille,
+    input  logic signed [31:0] tr_gap_milli,
+    input  logic signed [31:0] qmean_milli,
+    input  logic signed [31:0] abs_td_milli,
+    input  logic signed [31:0] qadv_milli,
+    input  logic               claim_in,
+    output logic               valid_out,
+    output logic               audit_ok,
+    output logic               claim_scored,
+    output logic [15:0]        fail_bits
+);
+  function automatic logic signed [31:0] abs32(input logic signed [31:0] x);
+    return (x < 0) ? -x : x;
+  endfunction
+  logic [15:0] fail_c;
+  logic [31:0] npar_expect;
+  always_comb begin
+    fail_c = 16'b0;
+    if (abs32(32'(v_plug) - 32'(v0_plug) - 32'(corr0) - 32'(corr1) - 32'(corr2)) > 2)
+      fail_c[0] = 1'b1;
+    if (abs32(32'(dm_plug) - 32'(v0_plug)) > 2) fail_c[0] = 1'b1;
+    if (abs32(32'(proj_plug) - 32'(v_plug)) > 200) fail_c[0] = 1'b1;
+    if (updates < 1 || updates > 20000) fail_c[1] = 1'b1;
+    if (gamma_milli != 990) fail_c[1] = 1'b1;
+    if (sync_period < 1) fail_c[1] = 1'b1;
+    if (sync_period >= 1 && 32'(syncs_done) != 32'(updates) / 32'(sync_period))
+      fail_c[1] = 1'b1;
+    if (tau_micro != 5000) fail_c[1] = 1'b1;
+    if (q_change_milli < 0) fail_c[1] = 1'b1;
+    if (pol_change_permille > 1000) fail_c[1] = 1'b1;
+    if (converged && (pol_change_permille != 0 || ot_rms_milli != 0)) fail_c[1] = 1'b1;
+    if (converged && 32'(syncs_done) < 32'(horizon)) fail_c[1] = 1'b1;
+    if (wd_micro < 0 || wd_micro > 100000) fail_c[2] = 1'b1;
+    if (batch_size < 1 || batch_size > buffer_size) fail_c[2] = 1'b1;
+    if (lr_micro <= 0 || lr_micro > 20000) fail_c[2] = 1'b1;
+    if (huber_milli < 0 || huber_milli > 1000) fail_c[2] = 1'b1;
+    if (td_mse_micro < 0 || td_mse_micro > 1000000) fail_c[2] = 1'b1;
+    if (ot_rms_milli < 0) fail_c[2] = 1'b1;
+    if (weight_change_milli < 0 || weight_norm_milli < 0) fail_c[2] = 1'b1;
+    if (grad_norm_milli < 0) fail_c[2] = 1'b1;
+    if (updates == 100 && abs32(32'(v_plug) - 32'(u100_plug)) > 2) fail_c[3] = 1'b1;
+    if (updates == 20000 && abs32(32'(v_plug) - 32'(u20000_plug)) > 2) fail_c[3] = 1'b1;
+    if (abs32(32'(u100_plug) - 32'(u20000_plug)) > 200) fail_c[3] = 1'b1;
+    if (wmean0_milli < 800 || wmean0_milli > 1250) fail_c[4] = 1'b1;
+    if (wmean1_milli < 800 || wmean1_milli > 1250) fail_c[4] = 1'b1;
+    if (wmean2_milli < 800 || wmean2_milli > 1250) fail_c[4] = 1'b1;
+    if (wess0_permille == 0 || wess0_permille > 1000) fail_c[4] = 1'b1;
+    if (wess1_permille == 0 || wess1_permille > 1000) fail_c[4] = 1'b1;
+    if (wess2_permille == 0 || wess2_permille > 1000) fail_c[4] = 1'b1;
+    if (rho_code == 1 && (wess0_permille != 1000 || wess2_permille != 1000))
+      fail_c[4] = 1'b1;
+    if (scheme_code > 3) fail_c[5] = 1'b1;
+    if (coeff_code != 0) fail_c[5] = 1'b1;
+    if (delta_code != 0) fail_c[5] = 1'b1;
+    if (rho_code != 0) fail_c[5] = 1'b1;
+    if (opt_code != 0) fail_c[5] = 1'b1;
+    if (act_code != 0) fail_c[5] = 1'b1;
+    if (init_code != 0 && init_code != 3) fail_c[5] = 1'b1;
+    if (replay_code != 0) fail_c[5] = 1'b1;
+    if (target_code != 1) fail_c[5] = 1'b1;
+    if (muse_alpha_milli != 0) fail_c[5] = 1'b1;
+    if (muse_alpha_final_milli != 400) fail_c[5] = 1'b1;
+    if (muse_mode_code != 0) fail_c[5] = 1'b1;
+    if (muse_delay != 1) fail_c[5] = 1'b1;
+    if (muse_noise_milli != 0) fail_c[5] = 1'b1;
+    if (muse_norm_code != 1) fail_c[5] = 1'b1;
+    if (muse_form_code != 2) fail_c[5] = 1'b1;
+    if (muse_scope_code != 1) fail_c[5] = 1'b1;
+    if (muse_twin_code != 0) fail_c[5] = 1'b1;
+    if (muse_clip_milli != 500) fail_c[5] = 1'b1;
+    if (muse_alr_micro != 20000) fail_c[5] = 1'b1;
+    if (muse_bc_coef_milli != 400) fail_c[5] = 1'b1;
+    if (muse_blockmode_code != 0) fail_c[5] = 1'b1;
+    if (hidden_units != 8) fail_c[5] = 1'b1;
+    if (wd_micro != 100) fail_c[5] = 1'b1;
+    if (muse_n_heads != 2) fail_c[5] = 1'b1;
+    if (muse_init_code != 0) fail_c[5] = 1'b1;
+    if (boot_code != 0) fail_c[5] = 1'b1;
+    if (base_code != 0) fail_c[5] = 1'b1;
+    if (pterms < 1 || pterms > 3) fail_c[6] = 1'b1;
+    if (horizon < 1 || horizon > 3) fail_c[6] = 1'b1;
+    if (pterms == 1 && (corr1 != 0 || corr2 != 0)) fail_c[6] = 1'b1;
+    if (pterms == 2 && corr2 != 0) fail_c[6] = 1'b1;
+    npar_expect = 2 * (32'(hidden_units) * 32'(state_dim)
+                  + 32'(hidden_units)
+                  + 3 * 32'(muse_n_heads) * (32'(hidden_units) + 1)
+                  + ((muse_scope_code != 0)
+                     ? (32'(hidden_units) * 32'(state_dim)
+                        + 8 * 32'(hidden_units) * 32'(hidden_units)
+                        + 21 * 32'(hidden_units) + 11) : 0)) + 12;
+    if (state_dim != 7) fail_c[7] = 1'b1;
+    if (hidden_units < 1 || hidden_units > 64) fail_c[7] = 1'b1;
+    if (32'(npar) != npar_expect) fail_c[7] = 1'b1;
+    if (var_micro < 0 || mse_micro < 0) fail_c[8] = 1'b1;
+    if (abs32(mse_micro - var_micro) > var_micro / 2 + 200) fail_c[8] = 1'b1;
+    if (!dual_declared || !iter_declared || !horizon_declared || !censor_declared)
+      fail_c[9] = 1'b1;
+    if (claim_in && !split_carrier) fail_c[9] = 1'b1;
+    if (v_lo > v_hi || v_dr < v_lo || v_dr > v_hi) fail_c[10] = 1'b1;
+    if (buffer_size < 3) fail_c[11] = 1'b1;
+    if (capacity < 1 || capacity > buffer_size) fail_c[11] = 1'b1;
+    if (seen_permille == 0 || seen_permille > 1000) fail_c[11] = 1'b1;
+    if (32'(seen_permille) * 32'(buffer_size)
+        > (32'(capacity) + 1) * 1000) fail_c[11] = 1'b1;
+    if (32'(updates) * 32'(batch_size) >= 20 * 32'(capacity)
+        && capacity == buffer_size && seen_permille < 990) fail_c[11] = 1'b1;
+    if (sel_disagree_permille > 1000) fail_c[12] = 1'b1;
+    if (tr_disagree_permille > 1000) fail_c[12] = 1'b1;
+    if (gap_van_milli < 0 || tr_gap_milli < 0) fail_c[12] = 1'b1;
+    if (ot_rms_milli == 0 && sel_disagree_permille != 0) fail_c[12] = 1'b1;
+    if (ot_rms_milli == 0 && gap_van_milli != 0) fail_c[12] = 1'b1;
+    if (abs_td_milli < 0 || qadv_milli < 0) fail_c[12] = 1'b1;
+    if (abs32(qmean_milli) > 2000) fail_c[12] = 1'b1;
+    // STYLEGAN2 leg
+    if (muse_alpha_milli < 0 || muse_alpha_milli > 1000)
+      fail_c[13] = 1'b1;
+    if (muse_mode_code > 9) fail_c[13] = 1'b1;
+    if (muse_delay > 1000) fail_c[13] = 1'b1;
+    if (muse_noise_milli < 0 || muse_noise_milli > 10000)
+      fail_c[13] = 1'b1;
+    if (muse_norm_code > 7) fail_c[13] = 1'b1;
+    if (muse_form_code > 6) fail_c[13] = 1'b1;
+    if (muse_scope_code > 9) fail_c[13] = 1'b1;
+    if (muse_twin_code > 8) fail_c[13] = 1'b1;
+    if (muse_clip_milli < 0 || muse_clip_milli > 100000)
+      fail_c[13] = 1'b1;
+    if (muse_alr_micro <= 0 || muse_alr_micro > 1000000)
+      fail_c[13] = 1'b1;
+    if (muse_bc_coef_milli < 0 || muse_bc_coef_milli > 2000)
+      fail_c[13] = 1'b1;
+    if (muse_qabs_milli < 0) fail_c[13] = 1'b1;
+    if (abs32(muse_qdata_milli) > muse_qabs_milli + 2)
+      fail_c[13] = 1'b1;
+    if (muse_bc_term_permille > 1000) fail_c[13] = 1'b1;
+    if (muse_pi_mean_permille > 1000) fail_c[13] = 1'b1;
+    if (muse_argnot_permille > 1000) fail_c[13] = 1'b1;
+    if (muse_twingap_milli < 0) fail_c[13] = 1'b1;
+    if (abs32(muse_qdiff_milli) > 2000) fail_c[13] = 1'b1;
+    if (abs32(muse_obj_milli) > 2000000) fail_c[13] = 1'b1;
+    if (muse_actor_updates > updates) fail_c[13] = 1'b1;
+    if (muse_delay == 0 && muse_actor_updates != 0)
+      fail_c[13] = 1'b1;
+    if (muse_ent_milli < 0 || muse_ent_milli > 694)
+      fail_c[13] = 1'b1;
+    if (muse_alpha_final_milli < 0
+        || muse_alpha_final_milli > 2000)
+      fail_c[13] = 1'b1;
+    if (muse_spread_milli < 0 || muse_spread_milli > 5000)
+      fail_c[13] = 1'b1;
+    if (abs32(muse_spread_milli - muse_twingap_milli) > 2)
+      fail_c[13] = 1'b1;
+    if (muse_blockmode_code > 10) fail_c[13] = 1'b1;
+    if (muse_pred_loss_milli < 0 || muse_pred_loss_milli > 60000) fail_c[13] = 1'b1;
+    if (muse_n_heads < 1 || muse_n_heads > 64) fail_c[13] = 1'b1;
+    if (muse_init_code > 4) fail_c[13] = 1'b1;
+    if (boot_code > 10) fail_c[13] = 1'b1;
+  end
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      valid_out <= 1'b0; audit_ok <= 1'b0;
+      claim_scored <= 1'b0; fail_bits <= 16'b0;
+    end else begin
+      valid_out <= valid_in;
+      if (valid_in) begin
+        fail_bits <= fail_c;
+        audit_ok <= (fail_c == 16'b0);
+        claim_scored <= claim_in && split_carrier && (fail_c == 16'b0)
+                        && (v_lo > threshold);
+      end
+    end
+  end
+endmodule
+```
+
+
+
+```systemverilog
+// tb_fc_curemuse_report:
+// self-checking testbench
+// (simulation-only) for the
+// declared Muse miniature
+// audit segmenter, Chang et al.
+// 2023 arXiv:2301.00704.
+// bmode: 3 no_masking, 8 no_t5,
+// 9 no_cfg, 10 no_textscore,
+// 7 xpred.
+`timescale 1ns/1ps
+module tb_fc_curemuse_report;
+  logic clk=0, rst_n=0, valid_in=0;
+  logic signed [31:0] updates;
+  logic signed [31:0] sync_period;
+  logic signed [31:0] syncs_done;
+  logic signed [31:0] converged;
+  logic signed [31:0] replay_code;
+  logic signed [31:0] target_code;
+  logic signed [31:0] tau_micro;
+  logic signed [31:0] hidden_units;
+  logic signed [31:0] state_dim;
+  logic signed [31:0] muse_alpha_milli;
+  logic signed [31:0] muse_mode_code;
+  logic signed [31:0] muse_delay;
+  logic signed [31:0] muse_noise_milli;
+  logic signed [31:0] muse_norm_code;
+  logic signed [31:0] muse_form_code;
+  logic signed [31:0] muse_scope_code;
+  logic signed [31:0] muse_twin_code;
+  logic signed [31:0] muse_clip_milli;
+  logic signed [31:0] muse_alr_micro;
+  logic signed [31:0] muse_bc_coef_milli;
+  logic signed [31:0] muse_init_code;
+  logic signed [31:0] muse_blockmode_code;
+  logic signed [31:0] muse_n_heads;
+  logic signed [31:0] npar;
+  logic signed [31:0] batch_size;
+  logic signed [31:0] buffer_size;
+  logic signed [31:0] capacity;
+  logic signed [31:0] lr_micro;
+  logic signed [31:0] huber_milli;
+  logic signed [31:0] wd_micro;
+  logic signed [31:0] gamma_milli;
+  logic signed [31:0] scheme_code;
+  logic signed [31:0] coeff_code;
+  logic signed [31:0] delta_code;
+  logic signed [31:0] rho_code;
+  logic signed [31:0] opt_code;
+  logic signed [31:0] act_code;
+  logic signed [31:0] init_code;
+  logic signed [31:0] boot_code;
+  logic signed [31:0] base_code;
+  logic signed [31:0] horizon;
+  logic signed [31:0] pterms;
+  logic signed [31:0] dual_declared;
+  logic signed [31:0] iter_declared;
+  logic signed [31:0] horizon_declared;
+  logic signed [31:0] censor_declared;
+  logic signed [31:0] split_carrier;
+  logic signed [31:0] claim_in;
+  logic signed [31:0] v_plug;
+  logic signed [31:0] v_dr;
+  logic signed [31:0] u100_plug;
+  logic signed [31:0] u20000_plug;
+  logic signed [31:0] proj_plug;
+  logic signed [31:0] v0_plug;
+  logic signed [31:0] corr0;
+  logic signed [31:0] corr1;
+  logic signed [31:0] corr2;
+  logic signed [31:0] weight_norm_milli;
+  logic signed [31:0] td_mse_micro;
+  logic signed [31:0] ot_rms_milli;
+  logic signed [31:0] weight_change_milli;
+  logic signed [31:0] grad_norm_milli;
+  logic signed [31:0] q_change_milli;
+  logic signed [31:0] pol_change_permille;
+  logic signed [31:0] var_micro;
+  logic signed [31:0] wmean0_milli;
+  logic signed [31:0] wmean1_milli;
+  logic signed [31:0] wmean2_milli;
+  logic signed [31:0] wess0_permille;
+  logic signed [31:0] wess1_permille;
+  logic signed [31:0] wess2_permille;
+  logic signed [31:0] sel_disagree_permille;
+  logic signed [31:0] gap_van_milli;
+  logic signed [31:0] tr_disagree_permille;
+  logic signed [31:0] tr_gap_milli;
+  logic signed [31:0] qmean_milli;
+  logic signed [31:0] abs_td_milli;
+  logic signed [31:0] qadv_milli;
+  logic signed [31:0] muse_qabs_milli;
+  logic signed [31:0] muse_qdata_milli;
+  logic signed [31:0] muse_bc_term_permille;
+  logic signed [31:0] muse_pi_mean_permille;
+  logic signed [31:0] muse_obj_milli;
+  logic signed [31:0] muse_argnot_permille;
+  logic signed [31:0] muse_twingap_milli;
+  logic signed [31:0] muse_qdiff_milli;
+  logic signed [31:0] muse_actor_updates;
+  logic signed [31:0] muse_ent_milli;
+  logic signed [31:0] muse_alpha_final_milli;
+  logic signed [31:0] muse_spread_milli;
+  logic signed [31:0] muse_pred_loss_milli;
+  logic signed [31:0] seen_permille;
+  logic signed [31:0] dm_plug;
+  logic signed [31:0] v_lo;
+  logic signed [31:0] v_hi;
+  logic signed [31:0] threshold;
+  logic signed [31:0] mse_micro;
+  logic valid_out, audit_ok, claim_scored;
+  logic [15:0] fail_bits;
+  integer errors=0, checks=0;
+  fc_curemuse_report dut (.clk(clk),.rst_n(rst_n),.valid_in(valid_in),.updates(updates), .sync_period(sync_period), .syncs_done(syncs_done), .converged(converged), .replay_code(replay_code), .target_code(target_code), .tau_micro(tau_micro), .hidden_units(hidden_units), .state_dim(state_dim), .muse_alpha_milli(muse_alpha_milli), .muse_mode_code(muse_mode_code), .muse_delay(muse_delay), .muse_noise_milli(muse_noise_milli), .muse_norm_code(muse_norm_code), .muse_form_code(muse_form_code), .muse_scope_code(muse_scope_code), .muse_twin_code(muse_twin_code), .muse_clip_milli(muse_clip_milli), .muse_alr_micro(muse_alr_micro), .muse_bc_coef_milli(muse_bc_coef_milli), .muse_init_code(muse_init_code), .muse_blockmode_code(muse_blockmode_code), .muse_n_heads(muse_n_heads), .npar(npar), .batch_size(batch_size), .buffer_size(buffer_size), .capacity(capacity), .lr_micro(lr_micro), .huber_milli(huber_milli), .wd_micro(wd_micro), .gamma_milli(gamma_milli), .scheme_code(scheme_code), .coeff_code(coeff_code), .delta_code(delta_code), .rho_code(rho_code), .opt_code(opt_code), .act_code(act_code), .init_code(init_code), .boot_code(boot_code), .base_code(base_code), .horizon(horizon), .pterms(pterms), .dual_declared(dual_declared), .iter_declared(iter_declared), .horizon_declared(horizon_declared), .censor_declared(censor_declared), .split_carrier(split_carrier), .claim_in(claim_in), .v_plug(v_plug), .v_dr(v_dr), .u100_plug(u100_plug), .u20000_plug(u20000_plug), .proj_plug(proj_plug), .v0_plug(v0_plug), .corr0(corr0), .corr1(corr1), .corr2(corr2), .weight_norm_milli(weight_norm_milli), .td_mse_micro(td_mse_micro), .ot_rms_milli(ot_rms_milli), .weight_change_milli(weight_change_milli), .grad_norm_milli(grad_norm_milli), .q_change_milli(q_change_milli), .pol_change_permille(pol_change_permille), .var_micro(var_micro), .wmean0_milli(wmean0_milli), .wmean1_milli(wmean1_milli), .wmean2_milli(wmean2_milli), .wess0_permille(wess0_permille), .wess1_permille(wess1_permille), .wess2_permille(wess2_permille), .sel_disagree_permille(sel_disagree_permille), .gap_van_milli(gap_van_milli), .tr_disagree_permille(tr_disagree_permille), .tr_gap_milli(tr_gap_milli), .qmean_milli(qmean_milli), .abs_td_milli(abs_td_milli), .qadv_milli(qadv_milli), .muse_qabs_milli(muse_qabs_milli), .muse_qdata_milli(muse_qdata_milli), .muse_bc_term_permille(muse_bc_term_permille), .muse_pi_mean_permille(muse_pi_mean_permille), .muse_obj_milli(muse_obj_milli), .muse_argnot_permille(muse_argnot_permille), .muse_twingap_milli(muse_twingap_milli), .muse_qdiff_milli(muse_qdiff_milli), .muse_actor_updates(muse_actor_updates), .muse_ent_milli(muse_ent_milli), .muse_alpha_final_milli(muse_alpha_final_milli), .muse_spread_milli(muse_spread_milli), .muse_pred_loss_milli(muse_pred_loss_milli), .seen_permille(seen_permille), .dm_plug(dm_plug), .v_lo(v_lo), .v_hi(v_hi), .threshold(threshold), .mse_micro(mse_micro),
+    .valid_out(valid_out),.audit_ok(audit_ok),.claim_scored(claim_scored),.fail_bits(fail_bits));
+  task automatic run_case(input [15:0] exp_bits, input [8*32-1:0] name);
+    begin
+      valid_in=1; @(posedge clk); #1; valid_in=0;
+      checks=checks+1;
+      if (fail_bits !== exp_bits) begin errors=errors+1;
+        $display("FAIL %s exp %b got %b", name, exp_bits, fail_bits); end
+      if (exp_bits==0 && !audit_ok) begin errors=errors+1;
+        $display("FAIL %s audit_ok low", name); end
+    end
+  endtask
+  task automatic set_base; begin
+    updates=2000;
+    sync_period=1;
+    syncs_done=2000;
+    converged=0;
+    replay_code=0;
+    target_code=1;
+    tau_micro=5000;
+    hidden_units=8;
+    state_dim=7;
+    muse_alpha_milli=0;
+    muse_mode_code=0;
+    muse_delay=1;
+    muse_noise_milli=0;
+    muse_norm_code=1;
+    muse_form_code=2;
+    muse_scope_code=1;
+    muse_twin_code=0;
+    muse_clip_milli=500;
+    muse_alr_micro=20000;
+    muse_bc_coef_milli=400;
+    muse_init_code=0;
+    muse_blockmode_code=0;
+    muse_n_heads=2;
+    npar=1742;
+    batch_size=32;
+    buffer_size=900;
+    capacity=900;
+    lr_micro=1000;
+    huber_milli=1000;
+    wd_micro=100;
+    gamma_milli=990;
+    scheme_code=0;
+    coeff_code=0;
+    delta_code=0;
+    rho_code=0;
+    opt_code=0;
+    act_code=0;
+    init_code=0;
+    boot_code=0;
+    base_code=0;
+    horizon=3;
+    pterms=3;
+    dual_declared=1;
+    iter_declared=1;
+    horizon_declared=1;
+    censor_declared=1;
+    split_carrier=1;
+    claim_in=1;
+    v_plug=160;
+    v_dr=155;
+    u100_plug=140;
+    u20000_plug=170;
+    proj_plug=150;
+    v0_plug=100;
+    corr0=10;
+    corr1=20;
+    corr2=30;
+    weight_norm_milli=1000;
+    td_mse_micro=100000;
+    ot_rms_milli=10;
+    weight_change_milli=10;
+    grad_norm_milli=10;
+    q_change_milli=10;
+    pol_change_permille=10;
+    var_micro=100000;
+    wmean0_milli=1000;
+    wmean1_milli=1000;
+    wmean2_milli=1000;
+    wess0_permille=500;
+    wess1_permille=500;
+    wess2_permille=500;
+    sel_disagree_permille=10;
+    gap_van_milli=10;
+    tr_disagree_permille=10;
+    tr_gap_milli=10;
+    qmean_milli=100;
+    abs_td_milli=100;
+    qadv_milli=50;
+    muse_qabs_milli=1000;
+    muse_qdata_milli=500;
+    muse_bc_term_permille=100;
+    muse_pi_mean_permille=500;
+    muse_obj_milli=100;
+    muse_argnot_permille=100;
+    muse_twingap_milli=100;
+    muse_qdiff_milli=0;
+    muse_actor_updates=2000;
+    muse_ent_milli=0;
+    muse_alpha_final_milli=400;
+    muse_spread_milli=100;
+    muse_pred_loss_milli=1500;
+    seen_permille=1000;
+    dm_plug=100;
+    v_lo=115;
+    v_hi=195;
+    threshold=100;
+    mse_micro=100000;
+  end endtask
+  initial begin
+    rst_n=0; @(posedge clk); #1; rst_n=1;
+    set_base; run_case(16'b0, "default");
+    set_base; init_code=3; run_case(16'b0, "init_seed");
+    set_base; v_plug=200; run_case(16'b0000000000000001, "plug_accounting");
+    set_base; dm_plug=140; run_case(16'b0000000000000001, "dm_not_v0");
+    set_base; proj_plug=450; run_case(16'b0000000000000001, "proj_far");
+    set_base; updates=0; syncs_done=0; muse_actor_updates=0; run_case(16'b0000000000000010, "updates0");
+    set_base; updates=20001; syncs_done=20001; run_case(16'b0000000000000010, "updates_big");
+    set_base; gamma_milli=1000; run_case(16'b0000000000000010, "gamma1");
+    set_base; sync_period=0; run_case(16'b0000000000000010, "sync_period0");
+    set_base; syncs_done=1999; run_case(16'b0000000000000010, "syncs_wrong");
+    set_base; tau_micro=1000; run_case(16'b0000000000000010, "tau_wrong");
+    set_base; tau_micro=0; run_case(16'b0000000000000010, "tau_zero_hard");
+    set_base; converged=1; run_case(16'b0000000000000010, "converged_changing");
+    set_base; converged=1; updates=100; syncs_done=2; pol_change_permille=0; ot_rms_milli=0; sel_disagree_permille=0; gap_van_milli=0; v_plug=140; corr2=10; muse_actor_updates=100; run_case(16'b0000000000000010, "converged_few_syncs");
+    set_base; pol_change_permille=1200; run_case(16'b0000000000000010, "pol_change_big");
+    set_base; q_change_milli=-5; run_case(16'b0000000000000010, "q_change_neg");
+    set_base; wd_micro=-10000; run_case(16'b0000000000100100, "wd_neg");
+    set_base; wd_micro=1000000; run_case(16'b0000000000100100, "wd_big");
+    set_base; batch_size=0; run_case(16'b0000000000000100, "batch0");
+    set_base; batch_size=901; run_case(16'b0000000000000100, "batch_big");
+    set_base; lr_micro=0; run_case(16'b0000000000000100, "lr0");
+    set_base; lr_micro=100000; run_case(16'b0000000000000100, "lr_big");
+    set_base; huber_milli=2000; run_case(16'b0000000000000100, "huber_big");
+    set_base; td_mse_micro=-100; run_case(16'b0000000000000100, "td_mse_neg");
+    set_base; td_mse_micro=2000000; run_case(16'b0000000000000100, "td_mse_huge");
+    set_base; ot_rms_milli=-1; run_case(16'b0000000000000100, "ot_rms_neg");
+    set_base; weight_change_milli=-1; run_case(16'b0000000000000100, "weight_change_neg");
+    set_base; grad_norm_milli=-1; run_case(16'b0000000000000100, "grad_norm_neg");
+    set_base; updates=100; syncs_done=100; muse_actor_updates=100; v_plug=180; corr2=50; run_case(16'b0000000000001000, "u100_corner");
+    set_base; updates=20000; syncs_done=20000; v_plug=210; corr2=80; run_case(16'b0000000000001000, "u20000_corner");
+    set_base; wmean2_milli=2222; run_case(16'b0000000000010000, "wmean2_big");
+    set_base; wess2_permille=1200; run_case(16'b0000000000010000, "ess_big");
+    set_base; wess0_permille=0; run_case(16'b0000000000010000, "ess_zero");
+    set_base; muse_alpha_milli=50; run_case(16'b0000000000100000, "alpha50_ent_dial");
+    set_base; muse_alpha_milli=10; run_case(16'b0000000000100000, "alpha001");
+    set_base; muse_alpha_milli=100; run_case(16'b0000000000100000, "alpha01");
+    set_base; muse_alpha_milli=200; run_case(16'b0000000000100000, "alpha02");
+    set_base; muse_alpha_milli=1000; run_case(16'b0000000000100000, "alpha1");
+    set_base; muse_alpha_milli=-50; run_case(16'b0010000000100000, "alpha_neg");
+    set_base; muse_alpha_final_milli=0; run_case(16'b0000000000100000, "lap_carrier_final0");
+    set_base; muse_alpha_final_milli=200; run_case(16'b0000000000100000, "lap_carrier_final200");
+    set_base; muse_init_code=1; run_case(16'b0000000000100000, "init_bc");
+    set_base; muse_init_code=2; run_case(16'b0000000000100000, "init_const");
+    set_base; muse_init_code=3; run_case(16'b0000000000100000, "init_negbc");
+    set_base; muse_init_code=4; run_case(16'b0000000000100000, "init_halfbc");
+    set_base; muse_form_code=0; run_case(16'b0000000000100000, "aq_head1");
+    set_base; muse_form_code=1; run_case(16'b0000000000100000, "aq_min");
+    set_base; muse_form_code=3; run_case(16'b0000000000100000, "aq_max");
+    set_base; muse_form_code=4; run_case(16'b0000000000100000, "aq_head2");
+    set_base; muse_bc_coef_milli=0; run_case(16'b0000000000100000, "lap0");
+    set_base; muse_bc_coef_milli=200; run_case(16'b0000000000100000, "lap02");
+    set_base; muse_bc_coef_milli=600; run_case(16'b0000000000100000, "lap06");
+    set_base; muse_bc_coef_milli=1000; run_case(16'b0000000000100000, "lap1");
+    set_base; muse_bc_coef_milli=1500; run_case(16'b0000000000100000, "lap15");
+    set_base; muse_blockmode_code=1; run_case(16'b0000000000100000, "rew_mse");
+    set_base; muse_blockmode_code=2; run_case(16'b0000000000100000, "rew_coef01");
+    set_base; muse_blockmode_code=3; run_case(16'b0000000000100000, "kl_unbalanced");
+    set_base; muse_blockmode_code=4; run_case(16'b0000000000100000, "continue_off");
+    set_base; muse_blockmode_code=5; run_case(16'b0000000000100000, "wm_grad01");
+    set_base; muse_blockmode_code=6; run_case(16'b0000000000100000, "wm_grad10");
+    set_base; muse_blockmode_code=7; run_case(16'b0000000000100000, "raw_prior");
+    set_base; muse_blockmode_code=8; run_case(16'b0000000000100000, "actor_magnitude");
+    set_base; muse_n_heads=1; npar=1688; run_case(16'b0000000000100000, "n1");
+    set_base; muse_n_heads=3; npar=1796; run_case(16'b0000000000100000, "n3");
+    set_base; muse_n_heads=5; npar=1904; run_case(16'b0000000000100000, "n5");
+    set_base; muse_n_heads=10; npar=2174; run_case(16'b0000000000100000, "n10");
+    set_base; muse_n_heads=20; npar=2714; run_case(16'b0000000000100000, "n20");
+    set_base; hidden_units=44; muse_scope_code=0; npar=1256; run_case(16'b0000000000100000, "mlp_hid44");
+    set_base; hidden_units=16; npar=5486; run_case(16'b0000000000100000, "hid16");
+    set_base; wd_micro=10000; run_case(16'b0000000000100000, "wd1e2");
+    set_base; wd_micro=0; run_case(16'b0000000000100000, "wd0");
+    set_base; muse_mode_code=3; run_case(16'b0000000000100000, "mode_backup_noent");
+    set_base; muse_mode_code=1; run_case(16'b0000000000100000, "mode_backup_max");
+    set_base; muse_mode_code=2; run_case(16'b0000000000100000, "mode_backup_sarsa");
+    set_base; muse_mode_code=5; run_case(16'b0000000000100000, "mode_backup_online");
+    set_base; muse_mode_code=6; run_case(16'b0000000000100000, "mode_backup_bc");
+    set_base; muse_mode_code=8; run_case(16'b0000000000100000, "mode_backup_greedy");
+    set_base; muse_mode_code=9; run_case(16'b0000000000100000, "mode_backup_none");
+    set_base; muse_delay=2; run_case(16'b0000000000100000, "delay2");
+    set_base; muse_delay=4; run_case(16'b0000000000100000, "delay4");
+    set_base; muse_delay=0; muse_actor_updates=0; run_case(16'b0000000000100000, "delay_never");
+    set_base; muse_noise_milli=200; run_case(16'b0000000000100000, "noise02");
+    set_base; muse_noise_milli=500; run_case(16'b0000000000100000, "noise05");
+    set_base; muse_clip_milli=100; run_case(16'b0000000000100000, "clip_dial01");
+    set_base; muse_clip_milli=10000; run_case(16'b0000000000100000, "clip_dial10");
+    set_base; muse_norm_code=0; run_case(16'b0000000000100000, "norm_meanabs");
+    set_base; muse_norm_code=2; run_case(16'b0000000000100000, "norm_meanq");
+    set_base; muse_norm_code=4; run_case(16'b0000000000100000, "norm_std");
+    set_base; muse_norm_code=5; run_case(16'b0000000000100000, "norm_persample");
+    set_base; muse_scope_code=0; npar=248; run_case(16'b0000000000100000, "arch_mlp");
+    set_base; muse_scope_code=2; run_case(16'b0000000000100000, "arch_raw_token");
+    set_base; muse_scope_code=3; run_case(16'b0000000000100000, "arch_nozsa");
+    set_base; muse_scope_code=4; run_case(16'b0000000000100000, "arch_nozs");
+    set_base; muse_scope_code=5; run_case(16'b0000000000100000, "arch_snapshot_post");
+    set_base; muse_scope_code=6; run_case(16'b0000000000100000, "arch_wmonly_enc");
+    set_base; muse_scope_code=7; run_case(16'b0000000000100000, "arch_nounroll");
+    set_base; muse_scope_code=8; run_case(16'b0000000000100000, "arch_no_kl");
+    set_base; muse_scope_code=9; run_case(16'b0000000000100000, "arch_frozenenc");
+    set_base; muse_twin_code=1; run_case(16'b0000000000100000, "agg_mean");
+    set_base; muse_twin_code=2; run_case(16'b0000000000100000, "agg_max");
+    set_base; muse_twin_code=5; run_case(16'b0000000000100000, "agg_median");
+    set_base; muse_twin_code=6; run_case(16'b0000000000100000, "agg_trfmed");
+    set_base; muse_alr_micro=100000; run_case(16'b0000000000100000, "alr01");
+    set_base; boot_code=1; run_case(16'b0000000000100000, "boot_min");
+    set_base; boot_code=2; run_case(16'b0000000000100000, "boot_uniform");
+    set_base; boot_code=4; run_case(16'b0000000000100000, "boot_mu");
+    set_base; replay_code=4; run_case(16'b0000000000100000, "replay_lap");
+    set_base; target_code=0; run_case(16'b0000000000100000, "target_hard");
+    set_base; scheme_code=9; run_case(16'b0000000000100000, "scheme_bad");
+    set_base; coeff_code=1; run_case(16'b0000000000100000, "coeff_half");
+    set_base; delta_code=2; run_case(16'b0000000000100000, "delta_max");
+    set_base; rho_code=1; wess0_permille=1000; wess1_permille=1000; wess2_permille=1000; run_case(16'b0000000000100000, "rho_none");
+    set_base; opt_code=1; run_case(16'b0000000000100000, "opt_sgd");
+    set_base; opt_code=2; run_case(16'b0000000000100000, "opt_adam");
+    set_base; init_code=1; run_case(16'b0000000000100000, "init_small");
+    set_base; init_code=2; run_case(16'b0000000000100000, "init_large");
+    set_base; init_code=4; run_case(16'b0000000000100000, "tgtinit_zero");
+    set_base; base_code=1; run_case(16'b0000000000100000, "base_max");
+    set_base; muse_pred_loss_milli=-1; run_case(16'b0010000000000000, "pred_neg");
+    set_base; muse_pred_loss_milli=0; run_case(16'b0, "pred_zero_bound");
+    set_base; muse_blockmode_code=9; run_case(16'b0000000000100000, "no_cfg");
+    set_base; muse_blockmode_code=10; run_case(16'b0000000000100000, "no_textscore");
+    set_base; muse_blockmode_code=11; run_case(16'b0010000000100000, "blockmode_big");
+    set_base; muse_pred_loss_milli=60000; run_case(16'b0, "pred_at_bound");
+    set_base; muse_pred_loss_milli=60001; run_case(16'b0010000000000000, "pred_big");
+    set_base; pterms=0; run_case(16'b0000000001000000, "pterms0");
+    set_base; pterms=4; run_case(16'b0000000001000000, "pterms4");
+    set_base; horizon=0; run_case(16'b0000000001000000, "horizon0");
+    set_base; horizon=4; run_case(16'b0000000001000000, "horizon4");
+    set_base; pterms=1; run_case(16'b0000000001000000, "pterms1_corr");
+    set_base; pterms=2; run_case(16'b0000000001000000, "pterms2_corr");
+    set_base; hidden_units=65; npar=81098; run_case(16'b0000000010100000, "hidden65");
+    set_base; state_dim=8; npar=1774; run_case(16'b0000000010000000, "state_dim8");
+    set_base; npar=1741; run_case(16'b0000000010000000, "npar_wrong");
+    set_base; var_micro=-1; mse_micro=-1; run_case(16'b0000000100000000, "var_neg");
+    set_base; mse_micro=200000; run_case(16'b0000000100000000, "mse_far");
+    set_base; dual_declared=0; run_case(16'b0000001000000000, "dual_undeclared");
+    set_base; iter_declared=0; run_case(16'b0000001000000000, "iter_undeclared");
+    set_base; horizon_declared=0; run_case(16'b0000001000000000, "horizon_undeclared");
+    set_base; censor_declared=0; run_case(16'b0000001000000000, "censor_undeclared");
+    set_base; split_carrier=0; run_case(16'b0000001000000000, "claim_no_split");
+    set_base; v_lo=215; v_hi=95; run_case(16'b0000010000000000, "interval_inverted");
+    set_base; v_dr=255; run_case(16'b0000010000000000, "dr_outside");
+    set_base; buffer_size=2; capacity=2; batch_size=2; run_case(16'b0000100000000000, "buffer_small");
+    set_base; capacity=901; run_case(16'b0000100000000000, "capacity_big");
+    set_base; seen_permille=0; run_case(16'b0000100000000000, "seen_zero");
+    set_base; seen_permille=1001; run_case(16'b0000100000000000, "seen_big");
+    set_base; capacity=100; seen_permille=500; run_case(16'b0000100000000000, "seen_exceeds_window");
+    set_base; seen_permille=500; run_case(16'b0000100000000000, "seen_low_full");
+    set_base; sel_disagree_permille=1001; run_case(16'b0001000000000000, "sel_disagree_big");
+    set_base; tr_disagree_permille=1001; run_case(16'b0001000000000000, "tr_disagree_big");
+    set_base; gap_van_milli=-1; run_case(16'b0001000000000000, "gap_van_neg");
+    set_base; tr_gap_milli=-1; run_case(16'b0001000000000000, "tr_gap_neg");
+    set_base; ot_rms_milli=0; sel_disagree_permille=100; run_case(16'b0001000000000000, "ot0_disagree");
+    set_base; ot_rms_milli=0; gap_van_milli=5; run_case(16'b0001000000000000, "ot0_gap");
+    set_base; abs_td_milli=-1; run_case(16'b0001000000000000, "abs_td_neg");
+    set_base; qadv_milli=-1; run_case(16'b0001000000000000, "qadv_neg");
+    set_base; qmean_milli=3000; run_case(16'b0001000000000000, "qmean_huge");
+    set_base; muse_qdata_milli=1500; run_case(16'b0010000000000000, "qdata_above_qabs");
+    set_base; muse_qabs_milli=-5; muse_qdata_milli=0; run_case(16'b0010000000000000, "qabs_neg");
+    set_base; muse_bc_term_permille=1001; run_case(16'b0010000000000000, "bc_term_big");
+    set_base; muse_pi_mean_permille=1001; run_case(16'b0010000000000000, "pi_mean_big");
+    set_base; muse_argnot_permille=1001; run_case(16'b0010000000000000, "argnot_big");
+    set_base; muse_twingap_milli=-1; run_case(16'b0010000000000000, "twingap_neg");
+    set_base; muse_qdiff_milli=-3000; run_case(16'b0010000000000000, "qdiff_huge");
+    set_base; muse_obj_milli=3000000; run_case(16'b0010000000000000, "obj_huge");
+    set_base; muse_actor_updates=2001; run_case(16'b0010000000000000, "actor_updates_big");
+    set_base; muse_qdiff_milli=3000; run_case(16'b0010000000000000, "qdiff_pos_huge");
+    set_base; muse_ent_milli=695; run_case(16'b0010000000000000, "ent_above_ln2");
+    set_base; muse_ent_milli=-1; run_case(16'b0010000000000000, "ent_neg");
+    set_base; muse_spread_milli=-1; run_case(16'b0010000000000000, "spread_neg");
+    set_base; muse_spread_milli=5001; run_case(16'b0010000000000000, "spread_huge");
+    if (errors==0) $display("ALL PASS (%0d checks)", checks);
+    else $display("FAILURES %0d of %0d", errors, checks);
+    $finish;
+  end
+  always #5 clk=~clk;
+endmodule
+```
+
+
+
+### 16. Formal properties: what SBY would prove, and what was actually checked
+
+
+The formal harness (below) elaborates under Icarus; no SymbiYosys proof is claimed in this run. What was actually checked: gradcheck finite-differences the Python surrogate of exactly the declared formulas — world-model gradient worst FD error 4.861e-09, discriminator gradient including the spectral-normalization reparameterization 6.269e-10, generator gradient 1.391e-10, with the power-iteration pair frozen at center as the declared gradient requires; sigma_est <= sigma_true with 1-iteration gap mean 0.200; demodulation row-norm identity error 4.441e-16; alpha on the simplex, attention rows stochastic, pooling linear; and no_masking, no_t5, no_cfg and no_textscore each delete exactly their named term, deletion error 4.441e-16. A future SBY run would prove segmenter fail-bit properties (no clean audit with out-of-range codes, accounting identities) over all inputs; until then those properties are tested, not proven, and the article says so.
+
+
+```systemverilog
+// formal_check: formal harness
+// for fc_curemuse_report,
+// declared Muse miniature,
+// Chang et al. 2023
+// arXiv:2301.00704. Elaborates
+// under Icarus; no SBY proof
+// claimed unless run.
+/* verilator lint_off SYNCASYNCNET */
+module formal_check (
+    input  logic               clk,
+    input  logic               rst_n,
+    input  logic               valid_in,
+    input  logic signed [11:0] v_plug,
+    input  logic signed [11:0] v_dr,
+    input  logic signed [11:0] v_lo,
+    input  logic signed [11:0] v_hi,
+    input  logic signed [11:0] threshold,
+    input  logic signed [11:0] dm_plug,
+    input  logic signed [11:0] u100_plug,
+    input  logic signed [11:0] u20000_plug,
+    input  logic signed [11:0] proj_plug,
+    input  logic signed [11:0] v0_plug,
+    input  logic signed [11:0] corr0,
+    input  logic signed [11:0] corr1,
+    input  logic signed [11:0] corr2,
+    input  logic [15:0]        updates,
+    input  logic [15:0]        sync_period,
+    input  logic [15:0]        syncs_done,
+    input  logic [15:0]        pol_change_permille,
+    input  logic signed [31:0] q_change_milli,
+    input  logic               converged,
+    input  logic [7:0]         replay_code,
+    input  logic [7:0]         target_code,
+    input  logic signed [31:0] tau_micro,
+    input  logic [7:0]         hidden_units,
+    input  logic [7:0]         state_dim,
+    input  logic signed [31:0] muse_alpha_milli,
+    input  logic [7:0]         muse_mode_code,
+    input  logic [15:0]        muse_delay,
+    input  logic signed [31:0] muse_noise_milli,
+    input  logic [7:0]         muse_norm_code,
+    input  logic [7:0]         muse_form_code,
+    input  logic [7:0]         muse_scope_code,
+    input  logic [7:0]         muse_twin_code,
+    input  logic signed [31:0] muse_clip_milli,
+    input  logic signed [31:0] muse_alr_micro,
+    input  logic signed [31:0] muse_bc_coef_milli,
+    input  logic signed [31:0] muse_qabs_milli,
+    input  logic signed [31:0] muse_qdata_milli,
+    input  logic [15:0]        muse_bc_term_permille,
+    input  logic [15:0]        muse_pi_mean_permille,
+    input  logic signed [31:0] muse_obj_milli,
+    input  logic [15:0]        muse_argnot_permille,
+    input  logic signed [31:0] muse_twingap_milli,
+    input  logic signed [31:0] muse_qdiff_milli,
+    input  logic [15:0]        muse_actor_updates,
+    input  logic [7:0]         muse_init_code,
+    input  logic signed [31:0] muse_ent_milli,
+    input  logic signed [31:0] muse_alpha_final_milli,
+    input  logic signed [31:0] muse_spread_milli,
+    input  logic [7:0]         muse_blockmode_code,
+    input  logic [7:0]         muse_n_heads,
+    input  logic signed [31:0] muse_pred_loss_milli,
+    input  logic [15:0]        npar,
+    input  logic [15:0]        batch_size,
+    input  logic [15:0]        buffer_size,
+    input  logic [15:0]        capacity,
+    input  logic [15:0]        seen_permille,
+    input  logic signed [31:0] lr_micro,
+    input  logic signed [31:0] huber_milli,
+    input  logic signed [31:0] wd_micro,
+    input  logic signed [31:0] td_mse_micro,
+    input  logic signed [31:0] ot_rms_milli,
+    input  logic signed [31:0] weight_change_milli,
+    input  logic signed [31:0] weight_norm_milli,
+    input  logic signed [31:0] grad_norm_milli,
+    input  logic signed [15:0] gamma_milli,
+    input  logic [31:0]        wmean0_milli,
+    input  logic [31:0]        wmean1_milli,
+    input  logic [31:0]        wmean2_milli,
+    input  logic [15:0]        wess0_permille,
+    input  logic [15:0]        wess1_permille,
+    input  logic [15:0]        wess2_permille,
+    input  logic signed [31:0] var_micro,
+    input  logic signed [31:0] mse_micro,
+    input  logic [7:0]         scheme_code,
+    input  logic [7:0]         coeff_code,
+    input  logic [7:0]         delta_code,
+    input  logic [7:0]         rho_code,
+    input  logic [7:0]         opt_code,
+    input  logic [7:0]         act_code,
+    input  logic [7:0]         init_code,
+    input  logic [7:0]         boot_code,
+    input  logic [7:0]         base_code,
+    input  logic [7:0]         horizon,
+    input  logic [7:0]         pterms,
+    input  logic               dual_declared,
+    input  logic               iter_declared,
+    input  logic               horizon_declared,
+    input  logic               censor_declared,
+    input  logic               split_carrier,
+    input  logic [15:0]        sel_disagree_permille,
+    input  logic signed [31:0] gap_van_milli,
+    input  logic [15:0]        tr_disagree_permille,
+    input  logic signed [31:0] tr_gap_milli,
+    input  logic signed [31:0] qmean_milli,
+    input  logic signed [31:0] abs_td_milli,
+    input  logic signed [31:0] qadv_milli,
+    input  logic               claim_in,
+    output logic               valid_out,
+    output logic               audit_ok,
+    output logic               claim_scored,
+    output logic [15:0]        fail_bits
+);
+  fc_curemuse_report dut (.*);
+  logic past_valid_in, past_rst_n;
+  logic signed [11:0] past_lo, past_threshold;
+  logic past_claim, past_split;
+  always_ff @(posedge clk) begin
+    past_valid_in <= valid_in; past_rst_n <= rst_n;
+    past_lo <= v_lo; past_threshold <= threshold;
+    past_claim <= claim_in; past_split <= split_carrier;
+  end
+  always @(posedge clk) begin
+    if (past_rst_n) begin
+      assert (valid_out == past_valid_in);
+      if (past_valid_in) begin
+        assert (audit_ok == (fail_bits == 16'b0));
+        if (claim_scored) begin
+          assert (fail_bits == 16'b0);
+          assert (past_claim && past_split);
+          assert (past_lo > past_threshold);
+        end
+      end
+    end
+  end
+  // Combinational contract pinned by testbench mutations:
+  // updates outside [1,20000], gamma != 990, sync
+  // period < 1, syncs_done != updates/sync_period,
+  // tau_micro != 5000, convergence with syncs < horizon or
+  // nonzero policy change / online-target RMS, wd
+  // outside [0,100000] micro, batch outside
+  // [1,buffer], lr outside (0,20000] micro, Huber
+  // outside [0,1000] milli, negative TD MSE / RMS /
+  // weight change / grad norm, endpoint plug
+  // mismatch, ESS above 1000, any non-declared code
+  // (only replay=0 uniform, target_code=1
+  // Polyak, entropy coef muse_alpha_milli=0
+  // (magnitude actor, no entropy term),
+  // LAP carrier muse_bc_coef_milli=
+  // muse_alpha_final_milli=400 inert under
+  // uniform replay, mode=0, delay=1, noise=0,
+  // norm=1, form=2 mean-twin actor, scope=1
+  // MeanFlow declared tanh latent +
+  // average-velocity identity dynamics
+  // (logit-normal (r,t), 25% r!=t cap,
+  // sin-hash pseudo-noise),
+  // twin=0 twin-min (K=2 declared),
+  // clip=500 inert, actor lr=20000 micro,
+  // blockmode=0, n_heads=2, muse_init=0 zero,
+  // hidden=8, wd=100 micro, boot=0, base=0 audit
+  // clean; init-seed clean), MeanFlow-leg violations
+  // (arch scope>9, bmode blockmode>10, twin>8,
+  // form>6, mode/norm/init codes out of range,
+  // delay above 1000, noise/clip/alr out of range,
+  // LAP carrier milli outside [0,2000], entropy
+  // coef milli outside [0,1000], world-model
+  // pred loss milli outside [0,60000] (declared
+  // wide audit bound: MeanFlow
+  // average-velocity MSE plus reward CE
+  // and continue BCE over
+  // up to 3 unrolled steps; observed declared
+  // loss a few k milli), |qdata| above qabs+2, permille
+  // diagnostics above 1000, negative twin gap,
+  // spread outside [0,5000] or |spread-twingap|>2,
+  // actor_updates above updates or nonzero at
+  // delay=0, measured entropy above ln2=694
+  // milli, n_heads outside [1,64]),
+  // selection-accounting violations (negative gaps,
+  // disagreement above 1000, nonzero disagreement/gap
+  // at zero online-target RMS), truncated pterms with
+  // nonzero tail corrections, state_dim != 7, hidden
+  // outside [1,64], npar != 2*(H*ds+H+3*K*(H+1)
+  // +(scope!=0 ? H*ds+8H^2+21H+11 : 0))+12 (1742
+  // declared at ds=7,H=8,K=2,scope=1; 248 at
+  // scope=0), capacity outside [1,buffer], seen
+  // fraction above capacity window or below 990 after
+  // 20x draws, or undeclared dual/iteration/horizon/
+  // censoring leg can never audit clean.
+  // Sampling-budget generation is not executed
+  // in the offline plug evaluation this
+  // segmenter audits; the unroll is trained.
+endmodule
+/* verilator lint_on SYNCASYNCNET */
+```
+
+
+
+### 17. Pitfalls and one-line summary
+
+
+First, loss comparison across contrast rows: no_textscore loss 5.4188 deletes terms from the loss definition, so a lower loss there is accounting, not quality. Second, crediting a masked Transformer that never ran: emb_a is a deterministic formula, the masked-token map is a fixed 0.36/0.64 blend at the same dimension, cross-attention is fixed-token attention, and codebook, random masking, confidence-ordered unmasking, guidance schedule and FID are declared not executed. Third, mistaking CFG sharpening for classifier-free guidance: pred_pre = raw + 0.35*(raw - mean(raw)) extrapolates against a coordinate mean, with no text-dropout training and no unconditional model, so no_cfg prices sharpening, not guidance quality. Fourth, reading trimmed-grid rates finely: main claim 0.00 and safe 0.00 move in 50% steps over 2 reps and stress rates in 100% steps over 1 rep; a 0.50 main gap is one rep. Fifth, scale transfer: an 8192-entry codebook, 16x16 and 64x64 token grids, a 3B masked Transformer and COCO FID 7.88 are Muse, declared not executed here; the three pooled scales are scoring, not a super-resolution cascade. Sixth, claim-rate reading without safe-claim rate and family-wise control: best grid claim 1.00 with best safe 0.50 and selected true gain -0.0094 is selection arithmetic, not a masking effect — keeping the most confident fills is only honest when the selection is declared and priced.
+
+One-line summary: declared Muse miniature (E = H = 8, masked semantic-token map u = 0.36*(0.6*tanh(2z) + 0.4z) + 0.64*emb_a, w = tanh(Wm u + bm), s = Wa w_mix + ba crossover, parallel step-mask mixing alpha = softmax(Asel^T w) over two fixed masks, modulation/demodulation, T5 cross-attention eta = zsa + 0.35 self + 0.65 cross over four frozen text tokens, CFG sharpening pred_pre = raw + 0.35*(raw - mean(raw)), three pooled scales with text score, matching hinge and contrastive terms, simultaneous declared gradient, trimmed 2-rep main grid) trains cleanly and changes nothing the audit can certify — muse tv 0.331 against identity 0.332, no_masking 0.331, no_t5 0.329, no_cfg 0.329, no_textscore 0.330 — because estimator, extraction and support are first-order in an offline audit and a masking schedule, however exactly blended, only ever reaches the encoder gradient; Muse's actual claim is that masked modeling over semantic tokens decodes in parallel at diffusion quality, which a frozen binary-action buffer cannot express.
+
+## Formal Fibre Channel clock synchronization cure-model offline RL / DALL-E 2 (hierarchical text-conditional image generation with CLIP image embeddings, a diffusion prior and a diffusion decoder) verification — proving prior, decoder, CLIP-latent and text-conditioning effects on family-wise false-alarm rate, MTD/OBD step selection and target-effect estimation for CSR/CSU TIE step claims across drive-strength, equalization and lane populations under insufficient follow-up, informative censoring, heteroskedastic and dependent innovations, and the testbench for proving FC clock-sync cure-DALL-E 2 segmenter correctness with SymbiYosys (SBY)
+
+
+*Area: Testbenches / Formal · Date: 2026-12-30*
+
+
+### 1. What it is, and when you reach for it
+
+
+DALL-E 2, also called unCLIP — Ramesh, Dhariwal, Nichol, Chu and Chen (OpenAI, April 2022, arXiv:2204.06125, Hierarchical Text-Conditional Image Generation with CLIP Latents) — generates images in two stages through a CLIP latent space instead of conditioning pixels on text directly: a prior P(z_i | y) first generates a CLIP image embedding z_i from the caption y, and a diffusion decoder P(x | z_i, y) then renders the image x conditioned on that embedding and the caption, with the CLIP text and image encoders kept frozen throughout. The paper compares two priors: an autoregressive prior (the CLIP image embedding reduced by PCA to 319 components, each quantized to 1024 buckets, modeled by a Transformer) and a diffusion prior (a decoder-only Transformer with causal attention trained to predict the clean embedding x0 under mean-squared error rather than the noise, sampling two candidate embeddings and keeping the one with the higher dot product with the text embedding); the diffusion prior wins on FID and human preference at less compute. The decoder is a modified 3.5B-parameter GLIDE diffusion model: the CLIP image embedding is projected and added to the timestep embedding and also projected into four extra context tokens for the text-conditioning sequence, and training randomly drops the CLIP embedding 10% of the time and the caption 50% of the time so classifier-free guidance can be applied at sampling. The decoder renders 64x64 images, and two further text-blind diffusion upsamplers take them 64 to 256 to 1024 pixels. On zero-shot MS-COCO the diffusion-prior model reaches FID 10.39, against 10.63 for the autoregressive prior, 12.24 for GLIDE and about 28 for the original DALL-E; human evaluators preferred DALL-E 2 over GLIDE for diversity 70.5% of the time but for realism only 48.9% and caption matching only 45.3%, and the authors note attribute binding — which object gets which color or count — is worse than GLIDE. Because generation passes through a CLIP embedding, the same machinery gives image variations (encode an image with CLIP, decode with DDIM inversion noise) and interpolations between captions in CLIP space. This run asks the series' narrower audit question of that machinery, transplanted into a binary-action offline world model where the prompt is the binary action: do a CLIP-latent prior, decoder CLIP conditioning, classifier-free guidance and CLIP-score terms change anything a frozen buffer can measure, and what does each cost when deleted one at a time? Reach for this topic when a claim credits a generative architecture — a latent prior, a frozen multimodal embedding, guidance — for an offline policy audit result, and you need the accounting that separates architecture from estimator.
+
+
+### 2. The declared miniature, exactly
+
+
+The declared adaptation is binary-action and offline, declared before results in TRIM-DECLARED.txt, with a TRIMMED grid the same as the predecessor run (main chunks are the wall-clock driver and run parallel, so reps are not trimmed further): main 2 reps, stress scenarios 1 rep each (n100 2 reps), all scenarios retained, main rates moving in 50% steps and stress rates in 100% steps (n100 50%) — coarser, declared. Latent E = H = 8. The frozen CLIP text-embedding analogue is emb_a[e] = tanh(sin(4.3*(a+1)*((e mod 4)+1) + 0.7) + 0.5*cos(1.3*(a+1)*(e+1))) for binary prompt/action a (declared: not CLIP, no BPE text encoder, no image encoder). Diffusion-prior analogue: u_e = 0.75*zsa_e + 0.25*emb_a[e] and ualt_e = 0.75*zalt_e + 0.25*emb_{1-a}[e] — one declared denoising contraction of the latent toward the text embedding, standing in for a prior that predicts a clean CLIP image embedding, gradient du/dz = 0.75 exactly — declared: there is no Transformer prior, no x0-MSE training of a prior network, no two-candidate dot-product selection, no autoregressive PCA/quantization prior and no 1024-dimensional CLIP space. Then w = tanh(Wm u + bm), walt from ualt, and s = Wa w_mix + ba with crossover (i<4 from w, i>=4 from walt) and ba initialized to 1. Decoder timestep-mask mixing: alpha = softmax(Asel^T w) mixes two fixed masks m0/m1 (offsets 2 and 13) in the modulation A_je = s_j * Wp_je * (alpha0*m0 + alpha1*m1), demodulated by sigma_j = sqrt(sum_j A_je^2 + 1e-8) — declared soft mixing of two fixed masks; there is no diffusion timestep schedule and no noise prediction, and alpha is executed but not separately contrasted. Decoder CLIP-conditioning analogue: eta = zsa + 0.45*self + 0.55*cross with L2-distance attention over the 8 coordinates and four frozen CLIP tokens key_m = emb_a[m], val_m = emb_a[m+4], mirroring the paper's four extra context tokens — declared: no timestep-embedding projection is executed separately, and there is no GLIDE UNet and no Transformer layers. Classifier-free-guidance analogue: raw_j = sum_j (A_je/sigma_j) eta_j + bp_j, then pred_pre = raw + 0.25*(raw - mean(raw)), a logit-sharpening analogue of conditional/unconditional extrapolation with the unconditional prediction represented by the coordinate mean, backward dr = 1.25*dp - 0.25*mean(dp) — declared: no 10%/50% dropout training and no guidance-scale sampling; fake = tanh(pred_pre), real is the target latent zs'. Upsampler-cascade scoring analogue: the discriminator scores three pooled scales (identity, pair-average, global mean; the paper's 64/256/1024 resolutions are declared not executed) with one shared spectral-normalized D, score_s = vbar . tanh(Wbar pool_s(x) + bc) + dc + 0.5*(emb_a . pool_s(x))/sqrt(E), the last term the CLIP dot-product analogue, hinge loss the mean over scales. Text-conditioning terms: that text score, a mismatched-prompt hinge 0.5*max(0, 1 + score(xr, 1-a)) per scale, and a contrastive term 0.5*softplus(-(emb_a - emb_{1-a}) . fake/sqrt(E)) — deterministic terms; no CLIP model is executed. The world-model loss is the three-scale hinge including matching plus the contrastive term. The latent segment is 160 parameters (Wm 64, bm 8, Wa 64, ba 8, Asel 16, bn 8 with bn inert and declared) after the 81-parameter critic inside the 747-parameter encoder segment, 1742 total, simultaneous declared gradient. Contrast rows price the executed mechanisms: bmode3 no_prior (u = zsa, ualt = zalt identity; prior contraction deleted, alpha mixing retained), bmode8 no_clipcond (eta = zsa; decoder CLIP conditioning deleted, text score retained), bmode9 no_guidance (pred_pre = raw exactly), bmode10 no_clipscore (text score, matching hinge and contrastive term deleted), bmode7 xpred plain latent prediction. Not executed, declared: images and text, real CLIP encoders, the prior Transformer and autoregressive prior, the GLIDE decoder/UNet, diffusion sampling and DDIM, the upsamplers, variations, interpolations and editing, and FID and human evaluation themselves.
+
+
+### 3. The reference system and the learners
+
+
+The audit system is the series system unchanged: a frozen logged buffer (n=300 main), cure-model endpoint with family-wise false-alarm control, MTD/OBD step selection and target-effect estimation across drive-strength, equalization and lane populations, under insufficient follow-up, informative censoring and heteroskedastic dependent innovations in the stress scenarios. The declared learner dalle2 is the series offline learner (retrace scheme, twin-min critic, uniform replay, 2000 updates, entropy 0) whose encoder carries the miniature above; sac_like is the identity-scope MLP control, actor0 the no-delay control, and 278 learners per main rep span extraction, bootstrap, dual-function, rollout-horizon and misspecification rows. Main numbers below are means over the declared 2 reps, so claim and safe rates move in 50% steps and a single rep flipping moves a rate by 0.50 — read them as coarse, declared. Declared dalle2 main: plug 0.326, bias -0.000, claim 0.50, safe 0.00, tv 0.326, world-model loss 5.7644, DR split 0.444, coverage 1.00. Identity sac_like tv 0.325 loss 0.0000; actor0 tv 0.330; bc tv 0.333.
+
+
+### 4. Main result: the prior contracts, the audit does not move
+
+
+Declared dalle2 tv 0.326 against identity 0.325, no_prior 0.326, no_clipcond 0.327, no_guidance 0.328 and no_clipscore 0.327, with losses 5.7644 declared, 5.8051 no_prior, 5.8784 no_clipcond, 5.7857 no_guidance and 5.4483 no_clipscore. The losses differ because the deleted terms are part of the loss definition — no_clipscore deletes the matching and contrastive terms by construction — so loss ordering across contrast rows prices definitions, not quality. The policy-side quantities (tv, plug, claim, safe) are the audit's, and they move at the resolution the trimmed grid allows: with 2 main reps, equality and 0.50 gaps are both weak evidence, declared. That is not a refutation of Ramesh et al.; their claim is that routing generation through a CLIP image embedding — prior first, decoder second — improves diversity and FID over conditioning pixels on text directly, zero-shot COCO FID 10.39 against GLIDE's 12.24, while conceding attribute binding; there are no captions to embed, no CLIP space to interpolate in and no pixels to render in a binary-action buffer, so the prior has no multimodal structure to exploit here. What the miniature does prove is mechanical: prior contraction, timestep-mask mixing, decoder CLIP conditioning, guidance sharpening and CLIP-score terms all train through one simultaneous gradient (gradcheck below) and reach the encoder, and none of them reaches the logged data, the behavior policy, or the estimand.
+
+
+### 5. Surgery: prior, snapshot, unroll, width
+
+
+arch_nodalle2 tv 0.328 loss 1.4414 deletes the world-model loss entirely; arch_frozenenc tv 0.327 freezes the encoder; arch_mlp tv 0.329, arch_rawlatent tv 0.329, arch_nozsa tv 0.326, arch_nozs tv 0.328, arch_snapshotlatent tv 0.329, arch_wmonlyenc tv 0.327, arch_nounroll tv 0.328. Width rows hid1 tv 0.329, hid2 0.328, hid4 0.327, hid16 0.328, hid32 0.327, mlp_hid44 0.329 price capacity near the declared parameter count. DALL-E 2's scale axis is prior and decoder parameter count (a 3.5B GLIDE decoder), CLIP embedding dimension and output resolution (64 to 256 to 1024 through text-blind upsamplers), all frozen out of the miniature; at hid32 the prior contraction, timestep-mask matrix and discriminator are 32-wide and attention runs over 32 coordinates, which is a width change, not a CLIP-space, prior-capacity or resolution change. A wider latent does not widen the buffer.
+
+
+### 6. Replay ratio and update scaling
+
+
+u100 tv 0.331, u500 0.331, u1000 0.327, u5000 0.325, u20000 0.320, dalle2_u500 0.331, dalle2_sync250 0.328, sync1 0.329, sync_never 0.329, polyak001 0.326, polyak01 0.327. More updates on the same frozen buffer sharpen the fit to the logger's distribution; they cannot manufacture the counterfactual lanes the audit needs. The diffusion prior in the paper trades sampling compute for a better CLIP latent (two candidates, keep the higher dot product) at generation time; update count here trades variance for overfit at training time, and neither trade is visible to the estimand except through the extracted policy.
+
+
+### 7. Experience replay: uniform declared
+
+
+replay_seq tv 0.326, replay_epoch 0.327, replay_strat 0.329, cap100 0.329, cap300 0.330, cap900 0.327, batch1 0.330, batch8 0.326, batch128 0.328, batch_full 0.327, lap0 0.326, lap1 0.327. The buffer is the whole world: every learner, however exactly CLIP-conditioned, is fit to the same logged transitions, and replay reweighting changes the emphasis, not the support. Timestep-mask mixing alpha really does reweight two masks per sample, but it selects within the model, not within the data; keeping the higher-dot-product prior candidate in the paper likewise selects within the model's own samples, never within logged evidence.
+
+
+### 8. Bootstrap operator and regression class
+
+
+boot_eps01 tv 0.327, boot_eps03 0.328, boot_softmax005 0.328, boot_mixtarget 0.328, boot_min 0.326, boot_mu 0.326, boot_shuffle 0.326, boot_uniform 0.327, agg_mean 0.327, agg_max 0.326, agg_median 0.326, aq_min 0.327, aq_max 0.328. The level is absorbed by the regression class and the advantage is scarce in a cure endpoint; bootstrap choices move the extracted policy at first order while the CLIP-latent architecture moves only the encoder gradient. That ordering — estimator and extraction first, architecture second — is the series result, and a two-stage prior-decoder split does not disturb it.
+
+
+### 9. Dual-function class and rollout horizon
+
+
+dual_const tv 0.328, dual_noX 0.327, dual_noL 0.327, dual_nohist 0.328, dual_rich 0.337, h1_pterms 0.328, h2_pterms 0.326, h1_boot 0.327, h2_boot 0.325, h1_model 0.328, h2_model 0.327, oracle_model 0.326, plac_shufmodel 0.327. The stream repairs what a richer dual class can express; it cannot repair support. A CLIP latent with a learned prior is, in audit terms, another function class for the representation — expressive, trainable, and bounded by the same logged support as every other row.
+
+
+### 10. Behaviour-model misspecification and target distance
+
+
+mu_uniform tv 0.328, mu_const 0.327, mu_invert 0.326, mu_oracle 0.328, mu_noL 0.328, mu_noX 0.327, tgt_mild 0.327, tgt_strong 0.327, tgt_boost 0.328, tgt_noboost 0.327, extract_wbc 0.337, extract_greedy 0.319, extract_softmax 0.330, extract_tabular 0.333. Where the prompt enters is the representation; where it does not enter is the behavior model, the censoring mechanism, or the target estimand. CLIP-score terms align fake latents with emb_a; they do not align the logger with the target population, and guidance sharpening extrapolates logits, not support. Contracting a latent 25% toward a text embedding does not contract the confounding: the remaining 75% is still the logger's, and attribute binding — the paper's own conceded weakness — is what a prompt-conditioned representation cannot be trusted to do unaudited.
+
+
+### 11. Sample size and the two nulls
+
+
+Declared dalle2 by scenario (plug / bias / claim / safe / tv / loss / DR / coverage): main300 0.326 / -0.000 / 0.50 / 0.00 / 0.326 / 5.7644 / 0.444 / 1.00; n100 0.401 / +0.071 / 0.50 / 0.00 / 0.330 / 5.7786 / 0.442 / 1.00; n1200 0.306 / -0.026 / 0.00 / 0.00 / 0.332 / 5.7200 / 0.321 / 1.00; null_cost 0.135 / -0.056 / 1.00 / 0.00 / 0.190 / 5.7444 / 0.339 / 1.00; null_nocost 0.153 / -0.158 / 0.00 / 0.00 / 0.311 / 5.8381 / 0.277 / 1.00. The nulls price the claim machinery when there is nothing to claim: cost is the whole null, and a CLIP-score term cannot create an effect the DGP removed. Sample size moves rates at the declared resolution — n100 is 2 reps (50% steps), the other stress scenarios 1 rep (100% steps), main 2 reps (50% steps) — so cross-scenario rate comparisons are coarse by declaration, not by discovery.
+
+
+### 12. Logger extrapolation, censoring, dependent lanes
+
+
+bshift_m15 0.339 / +0.008 / 0.00 / 0.00 / 0.332 / 5.4748 / -0.201 / 1.00; bshift_p15 0.344 / +0.016 / 1.00 / 0.00 / 0.328 / 6.2023 / 0.258 / 1.00; cens_mnar 0.405 / +0.081 / 0.00 / 0.00 / 0.323 / 5.7595 / 0.297 / 1.00; cluster 0.406 / +0.078 / 0.00 / 0.00 / 0.328 / 5.9298 / 0.338 / 1.00; het 0.417 / +0.081 / 1.00 / 0.00 / 0.336 / 5.9010 / 0.546 / 0.00. Informative censoring, clustered lanes and heteroskedastic innovations attack the estimand's identification, not the representation's expressiveness. A prior that fills unlogged prompts smoothly in CLIP space is extrapolation with a nicer name; interpolating between two logged embeddings still passes through regions the logger never visited, and the audit prices it the same way it prices any extrapolation, through bias and coverage, measured coarsely on the trimmed grid.
+
+
+### 13. Stress scenarios, numerically
+
+
+dalle2_dm tv 0.326, dalle2_w 0.327, dr 0.337, dm 0.337, wdr 0.337, pdis 0.337, snis 0.337, rho_clip1 0.328, rho_clip2 0.328, coeff_half 0.326, coeff_double 0.326, delta_sarsa 0.328, delta_max 0.326, base_max 0.328, trace_shuffle 0.329, censzero 0.326. Direct-method, doubly-robust and importance-weighted rows bracket the declared learner; their spread is the estimator uncertainty the architecture cannot shrink. Report the bracket, not the point.
+
+
+### 14. Step claims: scanning, family-wise false alarms, MTD and OBD
+
+
+Scan over the grid: best claim 1.00, best safe 0.50, selected-grid frequencies sac_like 0.50, dalle2 0.50, selected true gain -0.0075, Bonferroni split claim 0.00, any-split safe 0.50. Capped-step accounting: true capped values 0.311, 0.317, 0.339, 0.348; DM OBD frequencies [1.0, 0.0, 0.0, 0.0], DR-split OBD [0.5, 0.5, 0.0, 0.0]. Scanning a grid for the best claim rate is selection, and selection without family-wise control manufactures false alarms at exactly the rate the cure-model audit exists to catch — the same selection arithmetic as sampling two prior candidates and keeping the higher CLIP dot product, except that DALL-E 2 declares its selection and this audit must declare its scanning. Timestep-mask mixing is inside the model and declared; grid selection is outside the model and must be paid for in the error budget. MTD/OBD step claims inherit that budget: a step is claimable only when the family-wise rate, not the best cell, says so.
+
+
+### 15. Audit discipline and the segmenter
+
+
+The report segmenter fc_curedalle2_report (synthesizable SystemVerilog, below) audits a coded report of the run: identity codes, scope and block-mode codes (3 no_prior, 8 no_clipcond, 9 no_guidance, 10 no_clipscore, 7 xpred), parameter accounting (segment 160, encoder 747, total 1742; sac_like 248; mlp_hid44 1256), diagnostics (LAP carrier inert, spread equal to twin gap by construction, pred_loss the final world-model loss in milli-units) and sixteen fail bits covering identity, accounting, legality ranges and consistency. Accounting is not validation: the segmenter proves the report is internally consistent and in-range, not that the miniature is DALL-E 2 or that the audit conclusion holds. Verilator --lint-only -Wall is clean on the RTL; the self-checking testbench (simulation-only) passes 172 checks under Icarus Verilog.
+
+
+```systemverilog
+// fc_curedalle2_report: audit
+// segmenter, FC clock-sync cure
+// system, declared DALL-E 2
+// miniature (TRIM-DECLARED.txt).
+// Ramesh et al. 2022, OpenAI,
+// arXiv:2204.06125 (unCLIP).
+// Binary-action OFFLINE: actor
+// init ZERO (dalle2_init_code
+// =0), entropy 0
+// (dalle2_alpha_milli=0),
+// Polyak tau=0.005
+// (target_code=1, tau_micro=
+// 5000), gamma=0.99, twin K=2,
+// batch 32, updates 2000,
+// RMSProp lr=0.001, clip 20,
+// actor SGD lr 20000 micro,
+// wd_micro=100, uniform replay.
+// Latent E=H=8: diffusion-prior
+// contraction, w/s, alpha
+// decoder timestep-mask
+// mixing, eta decoder CLIP
+// conditioning, guidance
+// sharpening, 3 pooled scales
+// SN discriminator, text-score
+// terms; segment 160, enc 747,
+// total npar=1742, sac_like 248,
+// mlp_hid44 1256.
+// bmode: 3 no_prior, 8
+// no_clipcond, 9 no_guidance,
+// 10 no_clipscore, 7 xpred.
+// Real CLIP/prior Transformer/
+// GLIDE decoder/diffusion
+// sampling/upsamplers/
+// variations/FID NOT executed.
+// Diagnostics: dalle2_alpha_final
+// LAP carrier inert, spread =
+// twingap by construction,
+// pred_loss final WM loss x1000.
+// Legality legs as coded below;
+// accounting is not validation.
+module fc_curedalle2_report (
+    input  logic               clk,
+    input  logic               rst_n,
+    input  logic               valid_in,
+    input  logic signed [11:0] v_plug,
+    input  logic signed [11:0] v_dr,
+    input  logic signed [11:0] v_lo,
+    input  logic signed [11:0] v_hi,
+    input  logic signed [11:0] threshold,
+    input  logic signed [11:0] dm_plug,
+    input  logic signed [11:0] u100_plug,
+    input  logic signed [11:0] u20000_plug,
+    input  logic signed [11:0] proj_plug,
+    input  logic signed [11:0] v0_plug,
+    input  logic signed [11:0] corr0,
+    input  logic signed [11:0] corr1,
+    input  logic signed [11:0] corr2,
+    input  logic [15:0]        updates,
+    input  logic [15:0]        sync_period,
+    input  logic [15:0]        syncs_done,
+    input  logic [15:0]        pol_change_permille,
+    input  logic signed [31:0] q_change_milli,
+    input  logic               converged,
+    input  logic [7:0]         replay_code,
+    input  logic [7:0]         target_code,
+    input  logic signed [31:0] tau_micro,
+    input  logic [7:0]         hidden_units,
+    input  logic [7:0]         state_dim,
+    input  logic signed [31:0] dalle2_alpha_milli,
+    input  logic [7:0]         dalle2_mode_code,
+    input  logic [15:0]        dalle2_delay,
+    input  logic signed [31:0] dalle2_noise_milli,
+    input  logic [7:0]         dalle2_norm_code,
+    input  logic [7:0]         dalle2_form_code,
+    input  logic [7:0]         dalle2_scope_code,
+    input  logic [7:0]         dalle2_twin_code,
+    input  logic signed [31:0] dalle2_clip_milli,
+    input  logic signed [31:0] dalle2_alr_micro,
+    input  logic signed [31:0] dalle2_bc_coef_milli,
+    input  logic signed [31:0] dalle2_qabs_milli,
+    input  logic signed [31:0] dalle2_qdata_milli,
+    input  logic [15:0]        dalle2_bc_term_permille,
+    input  logic [15:0]        dalle2_pi_mean_permille,
+    input  logic signed [31:0] dalle2_obj_milli,
+    input  logic [15:0]        dalle2_argnot_permille,
+    input  logic signed [31:0] dalle2_twingap_milli,
+    input  logic signed [31:0] dalle2_qdiff_milli,
+    input  logic [15:0]        dalle2_actor_updates,
+    input  logic [7:0]         dalle2_init_code,
+    input  logic signed [31:0] dalle2_ent_milli,
+    input  logic signed [31:0] dalle2_alpha_final_milli,
+    input  logic signed [31:0] dalle2_spread_milli,
+    input  logic [7:0]         dalle2_blockmode_code,
+    input  logic [7:0]         dalle2_n_heads,
+    input  logic signed [31:0] dalle2_pred_loss_milli,
+    input  logic [15:0]        npar,
+    input  logic [15:0]        batch_size,
+    input  logic [15:0]        buffer_size,
+    input  logic [15:0]        capacity,
+    input  logic [15:0]        seen_permille,
+    input  logic signed [31:0] lr_micro,
+    input  logic signed [31:0] huber_milli,
+    input  logic signed [31:0] wd_micro,
+    input  logic signed [31:0] td_mse_micro,
+    input  logic signed [31:0] ot_rms_milli,
+    input  logic signed [31:0] weight_change_milli,
+    input  logic signed [31:0] weight_norm_milli,
+    input  logic signed [31:0] grad_norm_milli,
+    input  logic signed [15:0] gamma_milli,
+    input  logic [31:0]        wmean0_milli,
+    input  logic [31:0]        wmean1_milli,
+    input  logic [31:0]        wmean2_milli,
+    input  logic [15:0]        wess0_permille,
+    input  logic [15:0]        wess1_permille,
+    input  logic [15:0]        wess2_permille,
+    input  logic signed [31:0] var_micro,
+    input  logic signed [31:0] mse_micro,
+    input  logic [7:0]         scheme_code,
+    input  logic [7:0]         coeff_code,
+    input  logic [7:0]         delta_code,
+    input  logic [7:0]         rho_code,
+    input  logic [7:0]         opt_code,
+    input  logic [7:0]         act_code,
+    input  logic [7:0]         init_code,
+    input  logic [7:0]         boot_code,
+    input  logic [7:0]         base_code,
+    input  logic [7:0]         horizon,
+    input  logic [7:0]         pterms,
+    input  logic               dual_declared,
+    input  logic               iter_declared,
+    input  logic               horizon_declared,
+    input  logic               censor_declared,
+    input  logic               split_carrier,
+    input  logic [15:0]        sel_disagree_permille,
+    input  logic signed [31:0] gap_van_milli,
+    input  logic [15:0]        tr_disagree_permille,
+    input  logic signed [31:0] tr_gap_milli,
+    input  logic signed [31:0] qmean_milli,
+    input  logic signed [31:0] abs_td_milli,
+    input  logic signed [31:0] qadv_milli,
+    input  logic               claim_in,
+    output logic               valid_out,
+    output logic               audit_ok,
+    output logic               claim_scored,
+    output logic [15:0]        fail_bits
+);
+  function automatic logic signed [31:0] abs32(input logic signed [31:0] x);
+    return (x < 0) ? -x : x;
+  endfunction
+  logic [15:0] fail_c;
+  logic [31:0] npar_expect;
+  always_comb begin
+    fail_c = 16'b0;
+    if (abs32(32'(v_plug) - 32'(v0_plug) - 32'(corr0) - 32'(corr1) - 32'(corr2)) > 2)
+      fail_c[0] = 1'b1;
+    if (abs32(32'(dm_plug) - 32'(v0_plug)) > 2) fail_c[0] = 1'b1;
+    if (abs32(32'(proj_plug) - 32'(v_plug)) > 200) fail_c[0] = 1'b1;
+    if (updates < 1 || updates > 20000) fail_c[1] = 1'b1;
+    if (gamma_milli != 990) fail_c[1] = 1'b1;
+    if (sync_period < 1) fail_c[1] = 1'b1;
+    if (sync_period >= 1 && 32'(syncs_done) != 32'(updates) / 32'(sync_period))
+      fail_c[1] = 1'b1;
+    if (tau_micro != 5000) fail_c[1] = 1'b1;
+    if (q_change_milli < 0) fail_c[1] = 1'b1;
+    if (pol_change_permille > 1000) fail_c[1] = 1'b1;
+    if (converged && (pol_change_permille != 0 || ot_rms_milli != 0)) fail_c[1] = 1'b1;
+    if (converged && 32'(syncs_done) < 32'(horizon)) fail_c[1] = 1'b1;
+    if (wd_micro < 0 || wd_micro > 100000) fail_c[2] = 1'b1;
+    if (batch_size < 1 || batch_size > buffer_size) fail_c[2] = 1'b1;
+    if (lr_micro <= 0 || lr_micro > 20000) fail_c[2] = 1'b1;
+    if (huber_milli < 0 || huber_milli > 1000) fail_c[2] = 1'b1;
+    if (td_mse_micro < 0 || td_mse_micro > 1000000) fail_c[2] = 1'b1;
+    if (ot_rms_milli < 0) fail_c[2] = 1'b1;
+    if (weight_change_milli < 0 || weight_norm_milli < 0) fail_c[2] = 1'b1;
+    if (grad_norm_milli < 0) fail_c[2] = 1'b1;
+    if (updates == 100 && abs32(32'(v_plug) - 32'(u100_plug)) > 2) fail_c[3] = 1'b1;
+    if (updates == 20000 && abs32(32'(v_plug) - 32'(u20000_plug)) > 2) fail_c[3] = 1'b1;
+    if (abs32(32'(u100_plug) - 32'(u20000_plug)) > 200) fail_c[3] = 1'b1;
+    if (wmean0_milli < 800 || wmean0_milli > 1250) fail_c[4] = 1'b1;
+    if (wmean1_milli < 800 || wmean1_milli > 1250) fail_c[4] = 1'b1;
+    if (wmean2_milli < 800 || wmean2_milli > 1250) fail_c[4] = 1'b1;
+    if (wess0_permille == 0 || wess0_permille > 1000) fail_c[4] = 1'b1;
+    if (wess1_permille == 0 || wess1_permille > 1000) fail_c[4] = 1'b1;
+    if (wess2_permille == 0 || wess2_permille > 1000) fail_c[4] = 1'b1;
+    if (rho_code == 1 && (wess0_permille != 1000 || wess2_permille != 1000))
+      fail_c[4] = 1'b1;
+    if (scheme_code > 3) fail_c[5] = 1'b1;
+    if (coeff_code != 0) fail_c[5] = 1'b1;
+    if (delta_code != 0) fail_c[5] = 1'b1;
+    if (rho_code != 0) fail_c[5] = 1'b1;
+    if (opt_code != 0) fail_c[5] = 1'b1;
+    if (act_code != 0) fail_c[5] = 1'b1;
+    if (init_code != 0 && init_code != 3) fail_c[5] = 1'b1;
+    if (replay_code != 0) fail_c[5] = 1'b1;
+    if (target_code != 1) fail_c[5] = 1'b1;
+    if (dalle2_alpha_milli != 0) fail_c[5] = 1'b1;
+    if (dalle2_alpha_final_milli != 400) fail_c[5] = 1'b1;
+    if (dalle2_mode_code != 0) fail_c[5] = 1'b1;
+    if (dalle2_delay != 1) fail_c[5] = 1'b1;
+    if (dalle2_noise_milli != 0) fail_c[5] = 1'b1;
+    if (dalle2_norm_code != 1) fail_c[5] = 1'b1;
+    if (dalle2_form_code != 2) fail_c[5] = 1'b1;
+    if (dalle2_scope_code != 1) fail_c[5] = 1'b1;
+    if (dalle2_twin_code != 0) fail_c[5] = 1'b1;
+    if (dalle2_clip_milli != 500) fail_c[5] = 1'b1;
+    if (dalle2_alr_micro != 20000) fail_c[5] = 1'b1;
+    if (dalle2_bc_coef_milli != 400) fail_c[5] = 1'b1;
+    if (dalle2_blockmode_code != 0) fail_c[5] = 1'b1;
+    if (hidden_units != 8) fail_c[5] = 1'b1;
+    if (wd_micro != 100) fail_c[5] = 1'b1;
+    if (dalle2_n_heads != 2) fail_c[5] = 1'b1;
+    if (dalle2_init_code != 0) fail_c[5] = 1'b1;
+    if (boot_code != 0) fail_c[5] = 1'b1;
+    if (base_code != 0) fail_c[5] = 1'b1;
+    if (pterms < 1 || pterms > 3) fail_c[6] = 1'b1;
+    if (horizon < 1 || horizon > 3) fail_c[6] = 1'b1;
+    if (pterms == 1 && (corr1 != 0 || corr2 != 0)) fail_c[6] = 1'b1;
+    if (pterms == 2 && corr2 != 0) fail_c[6] = 1'b1;
+    npar_expect = 2 * (32'(hidden_units) * 32'(state_dim)
+                  + 32'(hidden_units)
+                  + 3 * 32'(dalle2_n_heads) * (32'(hidden_units) + 1)
+                  + ((dalle2_scope_code != 0)
+                     ? (32'(hidden_units) * 32'(state_dim)
+                        + 8 * 32'(hidden_units) * 32'(hidden_units)
+                        + 21 * 32'(hidden_units) + 11) : 0)) + 12;
+    if (state_dim != 7) fail_c[7] = 1'b1;
+    if (hidden_units < 1 || hidden_units > 64) fail_c[7] = 1'b1;
+    if (32'(npar) != npar_expect) fail_c[7] = 1'b1;
+    if (var_micro < 0 || mse_micro < 0) fail_c[8] = 1'b1;
+    if (abs32(mse_micro - var_micro) > var_micro / 2 + 200) fail_c[8] = 1'b1;
+    if (!dual_declared || !iter_declared || !horizon_declared || !censor_declared)
+      fail_c[9] = 1'b1;
+    if (claim_in && !split_carrier) fail_c[9] = 1'b1;
+    if (v_lo > v_hi || v_dr < v_lo || v_dr > v_hi) fail_c[10] = 1'b1;
+    if (buffer_size < 3) fail_c[11] = 1'b1;
+    if (capacity < 1 || capacity > buffer_size) fail_c[11] = 1'b1;
+    if (seen_permille == 0 || seen_permille > 1000) fail_c[11] = 1'b1;
+    if (32'(seen_permille) * 32'(buffer_size)
+        > (32'(capacity) + 1) * 1000) fail_c[11] = 1'b1;
+    if (32'(updates) * 32'(batch_size) >= 20 * 32'(capacity)
+        && capacity == buffer_size && seen_permille < 990) fail_c[11] = 1'b1;
+    if (sel_disagree_permille > 1000) fail_c[12] = 1'b1;
+    if (tr_disagree_permille > 1000) fail_c[12] = 1'b1;
+    if (gap_van_milli < 0 || tr_gap_milli < 0) fail_c[12] = 1'b1;
+    if (ot_rms_milli == 0 && sel_disagree_permille != 0) fail_c[12] = 1'b1;
+    if (ot_rms_milli == 0 && gap_van_milli != 0) fail_c[12] = 1'b1;
+    if (abs_td_milli < 0 || qadv_milli < 0) fail_c[12] = 1'b1;
+    if (abs32(qmean_milli) > 2000) fail_c[12] = 1'b1;
+    // STYLEGAN2 leg
+    if (dalle2_alpha_milli < 0 || dalle2_alpha_milli > 1000)
+      fail_c[13] = 1'b1;
+    if (dalle2_mode_code > 9) fail_c[13] = 1'b1;
+    if (dalle2_delay > 1000) fail_c[13] = 1'b1;
+    if (dalle2_noise_milli < 0 || dalle2_noise_milli > 10000)
+      fail_c[13] = 1'b1;
+    if (dalle2_norm_code > 7) fail_c[13] = 1'b1;
+    if (dalle2_form_code > 6) fail_c[13] = 1'b1;
+    if (dalle2_scope_code > 9) fail_c[13] = 1'b1;
+    if (dalle2_twin_code > 8) fail_c[13] = 1'b1;
+    if (dalle2_clip_milli < 0 || dalle2_clip_milli > 100000)
+      fail_c[13] = 1'b1;
+    if (dalle2_alr_micro <= 0 || dalle2_alr_micro > 1000000)
+      fail_c[13] = 1'b1;
+    if (dalle2_bc_coef_milli < 0 || dalle2_bc_coef_milli > 2000)
+      fail_c[13] = 1'b1;
+    if (dalle2_qabs_milli < 0) fail_c[13] = 1'b1;
+    if (abs32(dalle2_qdata_milli) > dalle2_qabs_milli + 2)
+      fail_c[13] = 1'b1;
+    if (dalle2_bc_term_permille > 1000) fail_c[13] = 1'b1;
+    if (dalle2_pi_mean_permille > 1000) fail_c[13] = 1'b1;
+    if (dalle2_argnot_permille > 1000) fail_c[13] = 1'b1;
+    if (dalle2_twingap_milli < 0) fail_c[13] = 1'b1;
+    if (abs32(dalle2_qdiff_milli) > 2000) fail_c[13] = 1'b1;
+    if (abs32(dalle2_obj_milli) > 2000000) fail_c[13] = 1'b1;
+    if (dalle2_actor_updates > updates) fail_c[13] = 1'b1;
+    if (dalle2_delay == 0 && dalle2_actor_updates != 0)
+      fail_c[13] = 1'b1;
+    if (dalle2_ent_milli < 0 || dalle2_ent_milli > 694)
+      fail_c[13] = 1'b1;
+    if (dalle2_alpha_final_milli < 0
+        || dalle2_alpha_final_milli > 2000)
+      fail_c[13] = 1'b1;
+    if (dalle2_spread_milli < 0 || dalle2_spread_milli > 5000)
+      fail_c[13] = 1'b1;
+    if (abs32(dalle2_spread_milli - dalle2_twingap_milli) > 2)
+      fail_c[13] = 1'b1;
+    if (dalle2_blockmode_code > 10) fail_c[13] = 1'b1;
+    if (dalle2_pred_loss_milli < 0 || dalle2_pred_loss_milli > 60000) fail_c[13] = 1'b1;
+    if (dalle2_n_heads < 1 || dalle2_n_heads > 64) fail_c[13] = 1'b1;
+    if (dalle2_init_code > 4) fail_c[13] = 1'b1;
+    if (boot_code > 10) fail_c[13] = 1'b1;
+  end
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      valid_out <= 1'b0; audit_ok <= 1'b0;
+      claim_scored <= 1'b0; fail_bits <= 16'b0;
+    end else begin
+      valid_out <= valid_in;
+      if (valid_in) begin
+        fail_bits <= fail_c;
+        audit_ok <= (fail_c == 16'b0);
+        claim_scored <= claim_in && split_carrier && (fail_c == 16'b0)
+                        && (v_lo > threshold);
+      end
+    end
+  end
+endmodule
+```
+
+
+
+```systemverilog
+// tb_fc_curedalle2_report:
+// self-checking testbench
+// (simulation-only) for the
+// declared DALL-E 2 miniature
+// audit segmenter, Ramesh et al.
+// 2022 arXiv:2204.06125.
+// bmode: 3 no_prior, 8
+// no_clipcond, 9 no_guidance,
+// 10 no_clipscore, 7 xpred.
+`timescale 1ns/1ps
+module tb_fc_curedalle2_report;
+  logic clk=0, rst_n=0, valid_in=0;
+  logic signed [31:0] updates;
+  logic signed [31:0] sync_period;
+  logic signed [31:0] syncs_done;
+  logic signed [31:0] converged;
+  logic signed [31:0] replay_code;
+  logic signed [31:0] target_code;
+  logic signed [31:0] tau_micro;
+  logic signed [31:0] hidden_units;
+  logic signed [31:0] state_dim;
+  logic signed [31:0] dalle2_alpha_milli;
+  logic signed [31:0] dalle2_mode_code;
+  logic signed [31:0] dalle2_delay;
+  logic signed [31:0] dalle2_noise_milli;
+  logic signed [31:0] dalle2_norm_code;
+  logic signed [31:0] dalle2_form_code;
+  logic signed [31:0] dalle2_scope_code;
+  logic signed [31:0] dalle2_twin_code;
+  logic signed [31:0] dalle2_clip_milli;
+  logic signed [31:0] dalle2_alr_micro;
+  logic signed [31:0] dalle2_bc_coef_milli;
+  logic signed [31:0] dalle2_init_code;
+  logic signed [31:0] dalle2_blockmode_code;
+  logic signed [31:0] dalle2_n_heads;
+  logic signed [31:0] npar;
+  logic signed [31:0] batch_size;
+  logic signed [31:0] buffer_size;
+  logic signed [31:0] capacity;
+  logic signed [31:0] lr_micro;
+  logic signed [31:0] huber_milli;
+  logic signed [31:0] wd_micro;
+  logic signed [31:0] gamma_milli;
+  logic signed [31:0] scheme_code;
+  logic signed [31:0] coeff_code;
+  logic signed [31:0] delta_code;
+  logic signed [31:0] rho_code;
+  logic signed [31:0] opt_code;
+  logic signed [31:0] act_code;
+  logic signed [31:0] init_code;
+  logic signed [31:0] boot_code;
+  logic signed [31:0] base_code;
+  logic signed [31:0] horizon;
+  logic signed [31:0] pterms;
+  logic signed [31:0] dual_declared;
+  logic signed [31:0] iter_declared;
+  logic signed [31:0] horizon_declared;
+  logic signed [31:0] censor_declared;
+  logic signed [31:0] split_carrier;
+  logic signed [31:0] claim_in;
+  logic signed [31:0] v_plug;
+  logic signed [31:0] v_dr;
+  logic signed [31:0] u100_plug;
+  logic signed [31:0] u20000_plug;
+  logic signed [31:0] proj_plug;
+  logic signed [31:0] v0_plug;
+  logic signed [31:0] corr0;
+  logic signed [31:0] corr1;
+  logic signed [31:0] corr2;
+  logic signed [31:0] weight_norm_milli;
+  logic signed [31:0] td_mse_micro;
+  logic signed [31:0] ot_rms_milli;
+  logic signed [31:0] weight_change_milli;
+  logic signed [31:0] grad_norm_milli;
+  logic signed [31:0] q_change_milli;
+  logic signed [31:0] pol_change_permille;
+  logic signed [31:0] var_micro;
+  logic signed [31:0] wmean0_milli;
+  logic signed [31:0] wmean1_milli;
+  logic signed [31:0] wmean2_milli;
+  logic signed [31:0] wess0_permille;
+  logic signed [31:0] wess1_permille;
+  logic signed [31:0] wess2_permille;
+  logic signed [31:0] sel_disagree_permille;
+  logic signed [31:0] gap_van_milli;
+  logic signed [31:0] tr_disagree_permille;
+  logic signed [31:0] tr_gap_milli;
+  logic signed [31:0] qmean_milli;
+  logic signed [31:0] abs_td_milli;
+  logic signed [31:0] qadv_milli;
+  logic signed [31:0] dalle2_qabs_milli;
+  logic signed [31:0] dalle2_qdata_milli;
+  logic signed [31:0] dalle2_bc_term_permille;
+  logic signed [31:0] dalle2_pi_mean_permille;
+  logic signed [31:0] dalle2_obj_milli;
+  logic signed [31:0] dalle2_argnot_permille;
+  logic signed [31:0] dalle2_twingap_milli;
+  logic signed [31:0] dalle2_qdiff_milli;
+  logic signed [31:0] dalle2_actor_updates;
+  logic signed [31:0] dalle2_ent_milli;
+  logic signed [31:0] dalle2_alpha_final_milli;
+  logic signed [31:0] dalle2_spread_milli;
+  logic signed [31:0] dalle2_pred_loss_milli;
+  logic signed [31:0] seen_permille;
+  logic signed [31:0] dm_plug;
+  logic signed [31:0] v_lo;
+  logic signed [31:0] v_hi;
+  logic signed [31:0] threshold;
+  logic signed [31:0] mse_micro;
+  logic valid_out, audit_ok, claim_scored;
+  logic [15:0] fail_bits;
+  integer errors=0, checks=0;
+  fc_curedalle2_report dut (.clk(clk),.rst_n(rst_n),.valid_in(valid_in),.updates(updates), .sync_period(sync_period), .syncs_done(syncs_done), .converged(converged), .replay_code(replay_code), .target_code(target_code), .tau_micro(tau_micro), .hidden_units(hidden_units), .state_dim(state_dim), .dalle2_alpha_milli(dalle2_alpha_milli), .dalle2_mode_code(dalle2_mode_code), .dalle2_delay(dalle2_delay), .dalle2_noise_milli(dalle2_noise_milli), .dalle2_norm_code(dalle2_norm_code), .dalle2_form_code(dalle2_form_code), .dalle2_scope_code(dalle2_scope_code), .dalle2_twin_code(dalle2_twin_code), .dalle2_clip_milli(dalle2_clip_milli), .dalle2_alr_micro(dalle2_alr_micro), .dalle2_bc_coef_milli(dalle2_bc_coef_milli), .dalle2_init_code(dalle2_init_code), .dalle2_blockmode_code(dalle2_blockmode_code), .dalle2_n_heads(dalle2_n_heads), .npar(npar), .batch_size(batch_size), .buffer_size(buffer_size), .capacity(capacity), .lr_micro(lr_micro), .huber_milli(huber_milli), .wd_micro(wd_micro), .gamma_milli(gamma_milli), .scheme_code(scheme_code), .coeff_code(coeff_code), .delta_code(delta_code), .rho_code(rho_code), .opt_code(opt_code), .act_code(act_code), .init_code(init_code), .boot_code(boot_code), .base_code(base_code), .horizon(horizon), .pterms(pterms), .dual_declared(dual_declared), .iter_declared(iter_declared), .horizon_declared(horizon_declared), .censor_declared(censor_declared), .split_carrier(split_carrier), .claim_in(claim_in), .v_plug(v_plug), .v_dr(v_dr), .u100_plug(u100_plug), .u20000_plug(u20000_plug), .proj_plug(proj_plug), .v0_plug(v0_plug), .corr0(corr0), .corr1(corr1), .corr2(corr2), .weight_norm_milli(weight_norm_milli), .td_mse_micro(td_mse_micro), .ot_rms_milli(ot_rms_milli), .weight_change_milli(weight_change_milli), .grad_norm_milli(grad_norm_milli), .q_change_milli(q_change_milli), .pol_change_permille(pol_change_permille), .var_micro(var_micro), .wmean0_milli(wmean0_milli), .wmean1_milli(wmean1_milli), .wmean2_milli(wmean2_milli), .wess0_permille(wess0_permille), .wess1_permille(wess1_permille), .wess2_permille(wess2_permille), .sel_disagree_permille(sel_disagree_permille), .gap_van_milli(gap_van_milli), .tr_disagree_permille(tr_disagree_permille), .tr_gap_milli(tr_gap_milli), .qmean_milli(qmean_milli), .abs_td_milli(abs_td_milli), .qadv_milli(qadv_milli), .dalle2_qabs_milli(dalle2_qabs_milli), .dalle2_qdata_milli(dalle2_qdata_milli), .dalle2_bc_term_permille(dalle2_bc_term_permille), .dalle2_pi_mean_permille(dalle2_pi_mean_permille), .dalle2_obj_milli(dalle2_obj_milli), .dalle2_argnot_permille(dalle2_argnot_permille), .dalle2_twingap_milli(dalle2_twingap_milli), .dalle2_qdiff_milli(dalle2_qdiff_milli), .dalle2_actor_updates(dalle2_actor_updates), .dalle2_ent_milli(dalle2_ent_milli), .dalle2_alpha_final_milli(dalle2_alpha_final_milli), .dalle2_spread_milli(dalle2_spread_milli), .dalle2_pred_loss_milli(dalle2_pred_loss_milli), .seen_permille(seen_permille), .dm_plug(dm_plug), .v_lo(v_lo), .v_hi(v_hi), .threshold(threshold), .mse_micro(mse_micro),
+    .valid_out(valid_out),.audit_ok(audit_ok),.claim_scored(claim_scored),.fail_bits(fail_bits));
+  task automatic run_case(input [15:0] exp_bits, input [8*32-1:0] name);
+    begin
+      valid_in=1; @(posedge clk); #1; valid_in=0;
+      checks=checks+1;
+      if (fail_bits !== exp_bits) begin errors=errors+1;
+        $display("FAIL %s exp %b got %b", name, exp_bits, fail_bits); end
+      if (exp_bits==0 && !audit_ok) begin errors=errors+1;
+        $display("FAIL %s audit_ok low", name); end
+    end
+  endtask
+  task automatic set_base; begin
+    updates=2000;
+    sync_period=1;
+    syncs_done=2000;
+    converged=0;
+    replay_code=0;
+    target_code=1;
+    tau_micro=5000;
+    hidden_units=8;
+    state_dim=7;
+    dalle2_alpha_milli=0;
+    dalle2_mode_code=0;
+    dalle2_delay=1;
+    dalle2_noise_milli=0;
+    dalle2_norm_code=1;
+    dalle2_form_code=2;
+    dalle2_scope_code=1;
+    dalle2_twin_code=0;
+    dalle2_clip_milli=500;
+    dalle2_alr_micro=20000;
+    dalle2_bc_coef_milli=400;
+    dalle2_init_code=0;
+    dalle2_blockmode_code=0;
+    dalle2_n_heads=2;
+    npar=1742;
+    batch_size=32;
+    buffer_size=900;
+    capacity=900;
+    lr_micro=1000;
+    huber_milli=1000;
+    wd_micro=100;
+    gamma_milli=990;
+    scheme_code=0;
+    coeff_code=0;
+    delta_code=0;
+    rho_code=0;
+    opt_code=0;
+    act_code=0;
+    init_code=0;
+    boot_code=0;
+    base_code=0;
+    horizon=3;
+    pterms=3;
+    dual_declared=1;
+    iter_declared=1;
+    horizon_declared=1;
+    censor_declared=1;
+    split_carrier=1;
+    claim_in=1;
+    v_plug=160;
+    v_dr=155;
+    u100_plug=140;
+    u20000_plug=170;
+    proj_plug=150;
+    v0_plug=100;
+    corr0=10;
+    corr1=20;
+    corr2=30;
+    weight_norm_milli=1000;
+    td_mse_micro=100000;
+    ot_rms_milli=10;
+    weight_change_milli=10;
+    grad_norm_milli=10;
+    q_change_milli=10;
+    pol_change_permille=10;
+    var_micro=100000;
+    wmean0_milli=1000;
+    wmean1_milli=1000;
+    wmean2_milli=1000;
+    wess0_permille=500;
+    wess1_permille=500;
+    wess2_permille=500;
+    sel_disagree_permille=10;
+    gap_van_milli=10;
+    tr_disagree_permille=10;
+    tr_gap_milli=10;
+    qmean_milli=100;
+    abs_td_milli=100;
+    qadv_milli=50;
+    dalle2_qabs_milli=1000;
+    dalle2_qdata_milli=500;
+    dalle2_bc_term_permille=100;
+    dalle2_pi_mean_permille=500;
+    dalle2_obj_milli=100;
+    dalle2_argnot_permille=100;
+    dalle2_twingap_milli=100;
+    dalle2_qdiff_milli=0;
+    dalle2_actor_updates=2000;
+    dalle2_ent_milli=0;
+    dalle2_alpha_final_milli=400;
+    dalle2_spread_milli=100;
+    dalle2_pred_loss_milli=1500;
+    seen_permille=1000;
+    dm_plug=100;
+    v_lo=115;
+    v_hi=195;
+    threshold=100;
+    mse_micro=100000;
+  end endtask
+  initial begin
+    rst_n=0; @(posedge clk); #1; rst_n=1;
+    set_base; run_case(16'b0, "default");
+    set_base; init_code=3; run_case(16'b0, "init_seed");
+    set_base; v_plug=200; run_case(16'b0000000000000001, "plug_accounting");
+    set_base; dm_plug=140; run_case(16'b0000000000000001, "dm_not_v0");
+    set_base; proj_plug=450; run_case(16'b0000000000000001, "proj_far");
+    set_base; updates=0; syncs_done=0; dalle2_actor_updates=0; run_case(16'b0000000000000010, "updates0");
+    set_base; updates=20001; syncs_done=20001; run_case(16'b0000000000000010, "updates_big");
+    set_base; gamma_milli=1000; run_case(16'b0000000000000010, "gamma1");
+    set_base; sync_period=0; run_case(16'b0000000000000010, "sync_period0");
+    set_base; syncs_done=1999; run_case(16'b0000000000000010, "syncs_wrong");
+    set_base; tau_micro=1000; run_case(16'b0000000000000010, "tau_wrong");
+    set_base; tau_micro=0; run_case(16'b0000000000000010, "tau_zero_hard");
+    set_base; converged=1; run_case(16'b0000000000000010, "converged_changing");
+    set_base; converged=1; updates=100; syncs_done=2; pol_change_permille=0; ot_rms_milli=0; sel_disagree_permille=0; gap_van_milli=0; v_plug=140; corr2=10; dalle2_actor_updates=100; run_case(16'b0000000000000010, "converged_few_syncs");
+    set_base; pol_change_permille=1200; run_case(16'b0000000000000010, "pol_change_big");
+    set_base; q_change_milli=-5; run_case(16'b0000000000000010, "q_change_neg");
+    set_base; wd_micro=-10000; run_case(16'b0000000000100100, "wd_neg");
+    set_base; wd_micro=1000000; run_case(16'b0000000000100100, "wd_big");
+    set_base; batch_size=0; run_case(16'b0000000000000100, "batch0");
+    set_base; batch_size=901; run_case(16'b0000000000000100, "batch_big");
+    set_base; lr_micro=0; run_case(16'b0000000000000100, "lr0");
+    set_base; lr_micro=100000; run_case(16'b0000000000000100, "lr_big");
+    set_base; huber_milli=2000; run_case(16'b0000000000000100, "huber_big");
+    set_base; td_mse_micro=-100; run_case(16'b0000000000000100, "td_mse_neg");
+    set_base; td_mse_micro=2000000; run_case(16'b0000000000000100, "td_mse_huge");
+    set_base; ot_rms_milli=-1; run_case(16'b0000000000000100, "ot_rms_neg");
+    set_base; weight_change_milli=-1; run_case(16'b0000000000000100, "weight_change_neg");
+    set_base; grad_norm_milli=-1; run_case(16'b0000000000000100, "grad_norm_neg");
+    set_base; updates=100; syncs_done=100; dalle2_actor_updates=100; v_plug=180; corr2=50; run_case(16'b0000000000001000, "u100_corner");
+    set_base; updates=20000; syncs_done=20000; v_plug=210; corr2=80; run_case(16'b0000000000001000, "u20000_corner");
+    set_base; wmean2_milli=2222; run_case(16'b0000000000010000, "wmean2_big");
+    set_base; wess2_permille=1200; run_case(16'b0000000000010000, "ess_big");
+    set_base; wess0_permille=0; run_case(16'b0000000000010000, "ess_zero");
+    set_base; dalle2_alpha_milli=50; run_case(16'b0000000000100000, "alpha50_ent_dial");
+    set_base; dalle2_alpha_milli=10; run_case(16'b0000000000100000, "alpha001");
+    set_base; dalle2_alpha_milli=100; run_case(16'b0000000000100000, "alpha01");
+    set_base; dalle2_alpha_milli=200; run_case(16'b0000000000100000, "alpha02");
+    set_base; dalle2_alpha_milli=1000; run_case(16'b0000000000100000, "alpha1");
+    set_base; dalle2_alpha_milli=-50; run_case(16'b0010000000100000, "alpha_neg");
+    set_base; dalle2_alpha_final_milli=0; run_case(16'b0000000000100000, "lap_carrier_final0");
+    set_base; dalle2_alpha_final_milli=200; run_case(16'b0000000000100000, "lap_carrier_final200");
+    set_base; dalle2_init_code=1; run_case(16'b0000000000100000, "init_bc");
+    set_base; dalle2_init_code=2; run_case(16'b0000000000100000, "init_const");
+    set_base; dalle2_init_code=3; run_case(16'b0000000000100000, "init_negbc");
+    set_base; dalle2_init_code=4; run_case(16'b0000000000100000, "init_halfbc");
+    set_base; dalle2_form_code=0; run_case(16'b0000000000100000, "aq_head1");
+    set_base; dalle2_form_code=1; run_case(16'b0000000000100000, "aq_min");
+    set_base; dalle2_form_code=3; run_case(16'b0000000000100000, "aq_max");
+    set_base; dalle2_form_code=4; run_case(16'b0000000000100000, "aq_head2");
+    set_base; dalle2_bc_coef_milli=0; run_case(16'b0000000000100000, "lap0");
+    set_base; dalle2_bc_coef_milli=200; run_case(16'b0000000000100000, "lap02");
+    set_base; dalle2_bc_coef_milli=600; run_case(16'b0000000000100000, "lap06");
+    set_base; dalle2_bc_coef_milli=1000; run_case(16'b0000000000100000, "lap1");
+    set_base; dalle2_bc_coef_milli=1500; run_case(16'b0000000000100000, "lap15");
+    set_base; dalle2_blockmode_code=1; run_case(16'b0000000000100000, "rew_mse");
+    set_base; dalle2_blockmode_code=2; run_case(16'b0000000000100000, "rew_coef01");
+    set_base; dalle2_blockmode_code=3; run_case(16'b0000000000100000, "kl_unbalanced");
+    set_base; dalle2_blockmode_code=4; run_case(16'b0000000000100000, "continue_off");
+    set_base; dalle2_blockmode_code=5; run_case(16'b0000000000100000, "wm_grad01");
+    set_base; dalle2_blockmode_code=6; run_case(16'b0000000000100000, "wm_grad10");
+    set_base; dalle2_blockmode_code=7; run_case(16'b0000000000100000, "raw_prior");
+    set_base; dalle2_blockmode_code=8; run_case(16'b0000000000100000, "actor_magnitude");
+    set_base; dalle2_n_heads=1; npar=1688; run_case(16'b0000000000100000, "n1");
+    set_base; dalle2_n_heads=3; npar=1796; run_case(16'b0000000000100000, "n3");
+    set_base; dalle2_n_heads=5; npar=1904; run_case(16'b0000000000100000, "n5");
+    set_base; dalle2_n_heads=10; npar=2174; run_case(16'b0000000000100000, "n10");
+    set_base; dalle2_n_heads=20; npar=2714; run_case(16'b0000000000100000, "n20");
+    set_base; hidden_units=44; dalle2_scope_code=0; npar=1256; run_case(16'b0000000000100000, "mlp_hid44");
+    set_base; hidden_units=16; npar=5486; run_case(16'b0000000000100000, "hid16");
+    set_base; wd_micro=10000; run_case(16'b0000000000100000, "wd1e2");
+    set_base; wd_micro=0; run_case(16'b0000000000100000, "wd0");
+    set_base; dalle2_mode_code=3; run_case(16'b0000000000100000, "mode_backup_noent");
+    set_base; dalle2_mode_code=1; run_case(16'b0000000000100000, "mode_backup_max");
+    set_base; dalle2_mode_code=2; run_case(16'b0000000000100000, "mode_backup_sarsa");
+    set_base; dalle2_mode_code=5; run_case(16'b0000000000100000, "mode_backup_online");
+    set_base; dalle2_mode_code=6; run_case(16'b0000000000100000, "mode_backup_bc");
+    set_base; dalle2_mode_code=8; run_case(16'b0000000000100000, "mode_backup_greedy");
+    set_base; dalle2_mode_code=9; run_case(16'b0000000000100000, "mode_backup_none");
+    set_base; dalle2_delay=2; run_case(16'b0000000000100000, "delay2");
+    set_base; dalle2_delay=4; run_case(16'b0000000000100000, "delay4");
+    set_base; dalle2_delay=0; dalle2_actor_updates=0; run_case(16'b0000000000100000, "delay_never");
+    set_base; dalle2_noise_milli=200; run_case(16'b0000000000100000, "noise02");
+    set_base; dalle2_noise_milli=500; run_case(16'b0000000000100000, "noise05");
+    set_base; dalle2_clip_milli=100; run_case(16'b0000000000100000, "clip_dial01");
+    set_base; dalle2_clip_milli=10000; run_case(16'b0000000000100000, "clip_dial10");
+    set_base; dalle2_norm_code=0; run_case(16'b0000000000100000, "norm_meanabs");
+    set_base; dalle2_norm_code=2; run_case(16'b0000000000100000, "norm_meanq");
+    set_base; dalle2_norm_code=4; run_case(16'b0000000000100000, "norm_std");
+    set_base; dalle2_norm_code=5; run_case(16'b0000000000100000, "norm_persample");
+    set_base; dalle2_scope_code=0; npar=248; run_case(16'b0000000000100000, "arch_mlp");
+    set_base; dalle2_scope_code=2; run_case(16'b0000000000100000, "arch_raw_token");
+    set_base; dalle2_scope_code=3; run_case(16'b0000000000100000, "arch_nozsa");
+    set_base; dalle2_scope_code=4; run_case(16'b0000000000100000, "arch_nozs");
+    set_base; dalle2_scope_code=5; run_case(16'b0000000000100000, "arch_snapshot_post");
+    set_base; dalle2_scope_code=6; run_case(16'b0000000000100000, "arch_wmonly_enc");
+    set_base; dalle2_scope_code=7; run_case(16'b0000000000100000, "arch_nounroll");
+    set_base; dalle2_scope_code=8; run_case(16'b0000000000100000, "arch_no_kl");
+    set_base; dalle2_scope_code=9; run_case(16'b0000000000100000, "arch_frozenenc");
+    set_base; dalle2_twin_code=1; run_case(16'b0000000000100000, "agg_mean");
+    set_base; dalle2_twin_code=2; run_case(16'b0000000000100000, "agg_max");
+    set_base; dalle2_twin_code=5; run_case(16'b0000000000100000, "agg_median");
+    set_base; dalle2_twin_code=6; run_case(16'b0000000000100000, "agg_trfmed");
+    set_base; dalle2_alr_micro=100000; run_case(16'b0000000000100000, "alr01");
+    set_base; boot_code=1; run_case(16'b0000000000100000, "boot_min");
+    set_base; boot_code=2; run_case(16'b0000000000100000, "boot_uniform");
+    set_base; boot_code=4; run_case(16'b0000000000100000, "boot_mu");
+    set_base; replay_code=4; run_case(16'b0000000000100000, "replay_lap");
+    set_base; target_code=0; run_case(16'b0000000000100000, "target_hard");
+    set_base; scheme_code=9; run_case(16'b0000000000100000, "scheme_bad");
+    set_base; coeff_code=1; run_case(16'b0000000000100000, "coeff_half");
+    set_base; delta_code=2; run_case(16'b0000000000100000, "delta_max");
+    set_base; rho_code=1; wess0_permille=1000; wess1_permille=1000; wess2_permille=1000; run_case(16'b0000000000100000, "rho_none");
+    set_base; opt_code=1; run_case(16'b0000000000100000, "opt_sgd");
+    set_base; opt_code=2; run_case(16'b0000000000100000, "opt_adam");
+    set_base; init_code=1; run_case(16'b0000000000100000, "init_small");
+    set_base; init_code=2; run_case(16'b0000000000100000, "init_large");
+    set_base; init_code=4; run_case(16'b0000000000100000, "tgtinit_zero");
+    set_base; base_code=1; run_case(16'b0000000000100000, "base_max");
+    set_base; dalle2_pred_loss_milli=-1; run_case(16'b0010000000000000, "pred_neg");
+    set_base; dalle2_pred_loss_milli=0; run_case(16'b0, "pred_zero_bound");
+    set_base; dalle2_blockmode_code=9; run_case(16'b0000000000100000, "no_guidance");
+    set_base; dalle2_blockmode_code=10; run_case(16'b0000000000100000, "no_clipscore");
+    set_base; dalle2_blockmode_code=11; run_case(16'b0010000000100000, "blockmode_big");
+    set_base; dalle2_pred_loss_milli=60000; run_case(16'b0, "pred_at_bound");
+    set_base; dalle2_pred_loss_milli=60001; run_case(16'b0010000000000000, "pred_big");
+    set_base; pterms=0; run_case(16'b0000000001000000, "pterms0");
+    set_base; pterms=4; run_case(16'b0000000001000000, "pterms4");
+    set_base; horizon=0; run_case(16'b0000000001000000, "horizon0");
+    set_base; horizon=4; run_case(16'b0000000001000000, "horizon4");
+    set_base; pterms=1; run_case(16'b0000000001000000, "pterms1_corr");
+    set_base; pterms=2; run_case(16'b0000000001000000, "pterms2_corr");
+    set_base; hidden_units=65; npar=81098; run_case(16'b0000000010100000, "hidden65");
+    set_base; state_dim=8; npar=1774; run_case(16'b0000000010000000, "state_dim8");
+    set_base; npar=1741; run_case(16'b0000000010000000, "npar_wrong");
+    set_base; var_micro=-1; mse_micro=-1; run_case(16'b0000000100000000, "var_neg");
+    set_base; mse_micro=200000; run_case(16'b0000000100000000, "mse_far");
+    set_base; dual_declared=0; run_case(16'b0000001000000000, "dual_undeclared");
+    set_base; iter_declared=0; run_case(16'b0000001000000000, "iter_undeclared");
+    set_base; horizon_declared=0; run_case(16'b0000001000000000, "horizon_undeclared");
+    set_base; censor_declared=0; run_case(16'b0000001000000000, "censor_undeclared");
+    set_base; split_carrier=0; run_case(16'b0000001000000000, "claim_no_split");
+    set_base; v_lo=215; v_hi=95; run_case(16'b0000010000000000, "interval_inverted");
+    set_base; v_dr=255; run_case(16'b0000010000000000, "dr_outside");
+    set_base; buffer_size=2; capacity=2; batch_size=2; run_case(16'b0000100000000000, "buffer_small");
+    set_base; capacity=901; run_case(16'b0000100000000000, "capacity_big");
+    set_base; seen_permille=0; run_case(16'b0000100000000000, "seen_zero");
+    set_base; seen_permille=1001; run_case(16'b0000100000000000, "seen_big");
+    set_base; capacity=100; seen_permille=500; run_case(16'b0000100000000000, "seen_exceeds_window");
+    set_base; seen_permille=500; run_case(16'b0000100000000000, "seen_low_full");
+    set_base; sel_disagree_permille=1001; run_case(16'b0001000000000000, "sel_disagree_big");
+    set_base; tr_disagree_permille=1001; run_case(16'b0001000000000000, "tr_disagree_big");
+    set_base; gap_van_milli=-1; run_case(16'b0001000000000000, "gap_van_neg");
+    set_base; tr_gap_milli=-1; run_case(16'b0001000000000000, "tr_gap_neg");
+    set_base; ot_rms_milli=0; sel_disagree_permille=100; run_case(16'b0001000000000000, "ot0_disagree");
+    set_base; ot_rms_milli=0; gap_van_milli=5; run_case(16'b0001000000000000, "ot0_gap");
+    set_base; abs_td_milli=-1; run_case(16'b0001000000000000, "abs_td_neg");
+    set_base; qadv_milli=-1; run_case(16'b0001000000000000, "qadv_neg");
+    set_base; qmean_milli=3000; run_case(16'b0001000000000000, "qmean_huge");
+    set_base; dalle2_qdata_milli=1500; run_case(16'b0010000000000000, "qdata_above_qabs");
+    set_base; dalle2_qabs_milli=-5; dalle2_qdata_milli=0; run_case(16'b0010000000000000, "qabs_neg");
+    set_base; dalle2_bc_term_permille=1001; run_case(16'b0010000000000000, "bc_term_big");
+    set_base; dalle2_pi_mean_permille=1001; run_case(16'b0010000000000000, "pi_mean_big");
+    set_base; dalle2_argnot_permille=1001; run_case(16'b0010000000000000, "argnot_big");
+    set_base; dalle2_twingap_milli=-1; run_case(16'b0010000000000000, "twingap_neg");
+    set_base; dalle2_qdiff_milli=-3000; run_case(16'b0010000000000000, "qdiff_huge");
+    set_base; dalle2_obj_milli=3000000; run_case(16'b0010000000000000, "obj_huge");
+    set_base; dalle2_actor_updates=2001; run_case(16'b0010000000000000, "actor_updates_big");
+    set_base; dalle2_qdiff_milli=3000; run_case(16'b0010000000000000, "qdiff_pos_huge");
+    set_base; dalle2_ent_milli=695; run_case(16'b0010000000000000, "ent_above_ln2");
+    set_base; dalle2_ent_milli=-1; run_case(16'b0010000000000000, "ent_neg");
+    set_base; dalle2_spread_milli=-1; run_case(16'b0010000000000000, "spread_neg");
+    set_base; dalle2_spread_milli=5001; run_case(16'b0010000000000000, "spread_huge");
+    if (errors==0) $display("ALL PASS (%0d checks)", checks);
+    else $display("FAILURES %0d of %0d", errors, checks);
+    $finish;
+  end
+  always #5 clk=~clk;
+endmodule
+```
+
+
+
+### 16. Formal properties: what SBY would prove, and what was actually checked
+
+
+The formal harness (below) elaborates under Icarus; no SymbiYosys proof is claimed in this run. What was actually checked: gradcheck finite-differences the Python surrogate of exactly the declared formulas — world-model gradient worst FD error 4.968e-09, discriminator gradient including the spectral-normalization reparameterization 7.279e-10, generator gradient 1.322e-10, tanh latent backward 1.062e-09, with the power-iteration pair frozen at center as the declared gradient requires; sigma_est <= sigma_true with 1-iteration gap mean 0.204 and max 0.588; demodulation row-norm identity error 5.551e-16; alpha on the simplex, attention rows stochastic, pooling linear; and no_prior, no_clipcond, no_guidance and no_clipscore each delete exactly their named term, deletion error 4.441e-16. A future SBY run would prove segmenter fail-bit properties (no clean audit with out-of-range codes, accounting identities) over all inputs; until then those properties are tested, not proven, and the article says so.
+
+
+```systemverilog
+// formal_check: formal harness
+// for fc_curedalle2_report,
+// declared DALL-E 2 miniature,
+// Ramesh et al. 2022
+// arXiv:2204.06125. Elaborates
+// under Icarus; no SBY proof
+// claimed unless run.
+/* verilator lint_off SYNCASYNCNET */
+module formal_check (
+    input  logic               clk,
+    input  logic               rst_n,
+    input  logic               valid_in,
+    input  logic signed [11:0] v_plug,
+    input  logic signed [11:0] v_dr,
+    input  logic signed [11:0] v_lo,
+    input  logic signed [11:0] v_hi,
+    input  logic signed [11:0] threshold,
+    input  logic signed [11:0] dm_plug,
+    input  logic signed [11:0] u100_plug,
+    input  logic signed [11:0] u20000_plug,
+    input  logic signed [11:0] proj_plug,
+    input  logic signed [11:0] v0_plug,
+    input  logic signed [11:0] corr0,
+    input  logic signed [11:0] corr1,
+    input  logic signed [11:0] corr2,
+    input  logic [15:0]        updates,
+    input  logic [15:0]        sync_period,
+    input  logic [15:0]        syncs_done,
+    input  logic [15:0]        pol_change_permille,
+    input  logic signed [31:0] q_change_milli,
+    input  logic               converged,
+    input  logic [7:0]         replay_code,
+    input  logic [7:0]         target_code,
+    input  logic signed [31:0] tau_micro,
+    input  logic [7:0]         hidden_units,
+    input  logic [7:0]         state_dim,
+    input  logic signed [31:0] dalle2_alpha_milli,
+    input  logic [7:0]         dalle2_mode_code,
+    input  logic [15:0]        dalle2_delay,
+    input  logic signed [31:0] dalle2_noise_milli,
+    input  logic [7:0]         dalle2_norm_code,
+    input  logic [7:0]         dalle2_form_code,
+    input  logic [7:0]         dalle2_scope_code,
+    input  logic [7:0]         dalle2_twin_code,
+    input  logic signed [31:0] dalle2_clip_milli,
+    input  logic signed [31:0] dalle2_alr_micro,
+    input  logic signed [31:0] dalle2_bc_coef_milli,
+    input  logic signed [31:0] dalle2_qabs_milli,
+    input  logic signed [31:0] dalle2_qdata_milli,
+    input  logic [15:0]        dalle2_bc_term_permille,
+    input  logic [15:0]        dalle2_pi_mean_permille,
+    input  logic signed [31:0] dalle2_obj_milli,
+    input  logic [15:0]        dalle2_argnot_permille,
+    input  logic signed [31:0] dalle2_twingap_milli,
+    input  logic signed [31:0] dalle2_qdiff_milli,
+    input  logic [15:0]        dalle2_actor_updates,
+    input  logic [7:0]         dalle2_init_code,
+    input  logic signed [31:0] dalle2_ent_milli,
+    input  logic signed [31:0] dalle2_alpha_final_milli,
+    input  logic signed [31:0] dalle2_spread_milli,
+    input  logic [7:0]         dalle2_blockmode_code,
+    input  logic [7:0]         dalle2_n_heads,
+    input  logic signed [31:0] dalle2_pred_loss_milli,
+    input  logic [15:0]        npar,
+    input  logic [15:0]        batch_size,
+    input  logic [15:0]        buffer_size,
+    input  logic [15:0]        capacity,
+    input  logic [15:0]        seen_permille,
+    input  logic signed [31:0] lr_micro,
+    input  logic signed [31:0] huber_milli,
+    input  logic signed [31:0] wd_micro,
+    input  logic signed [31:0] td_mse_micro,
+    input  logic signed [31:0] ot_rms_milli,
+    input  logic signed [31:0] weight_change_milli,
+    input  logic signed [31:0] weight_norm_milli,
+    input  logic signed [31:0] grad_norm_milli,
+    input  logic signed [15:0] gamma_milli,
+    input  logic [31:0]        wmean0_milli,
+    input  logic [31:0]        wmean1_milli,
+    input  logic [31:0]        wmean2_milli,
+    input  logic [15:0]        wess0_permille,
+    input  logic [15:0]        wess1_permille,
+    input  logic [15:0]        wess2_permille,
+    input  logic signed [31:0] var_micro,
+    input  logic signed [31:0] mse_micro,
+    input  logic [7:0]         scheme_code,
+    input  logic [7:0]         coeff_code,
+    input  logic [7:0]         delta_code,
+    input  logic [7:0]         rho_code,
+    input  logic [7:0]         opt_code,
+    input  logic [7:0]         act_code,
+    input  logic [7:0]         init_code,
+    input  logic [7:0]         boot_code,
+    input  logic [7:0]         base_code,
+    input  logic [7:0]         horizon,
+    input  logic [7:0]         pterms,
+    input  logic               dual_declared,
+    input  logic               iter_declared,
+    input  logic               horizon_declared,
+    input  logic               censor_declared,
+    input  logic               split_carrier,
+    input  logic [15:0]        sel_disagree_permille,
+    input  logic signed [31:0] gap_van_milli,
+    input  logic [15:0]        tr_disagree_permille,
+    input  logic signed [31:0] tr_gap_milli,
+    input  logic signed [31:0] qmean_milli,
+    input  logic signed [31:0] abs_td_milli,
+    input  logic signed [31:0] qadv_milli,
+    input  logic               claim_in,
+    output logic               valid_out,
+    output logic               audit_ok,
+    output logic               claim_scored,
+    output logic [15:0]        fail_bits
+);
+  fc_curedalle2_report dut (.*);
+  logic past_valid_in, past_rst_n;
+  logic signed [11:0] past_lo, past_threshold;
+  logic past_claim, past_split;
+  always_ff @(posedge clk) begin
+    past_valid_in <= valid_in; past_rst_n <= rst_n;
+    past_lo <= v_lo; past_threshold <= threshold;
+    past_claim <= claim_in; past_split <= split_carrier;
+  end
+  always @(posedge clk) begin
+    if (past_rst_n) begin
+      assert (valid_out == past_valid_in);
+      if (past_valid_in) begin
+        assert (audit_ok == (fail_bits == 16'b0));
+        if (claim_scored) begin
+          assert (fail_bits == 16'b0);
+          assert (past_claim && past_split);
+          assert (past_lo > past_threshold);
+        end
+      end
+    end
+  end
+  // Combinational contract pinned by testbench mutations:
+  // updates outside [1,20000], gamma != 990, sync
+  // period < 1, syncs_done != updates/sync_period,
+  // tau_micro != 5000, convergence with syncs < horizon or
+  // nonzero policy change / online-target RMS, wd
+  // outside [0,100000] micro, batch outside
+  // [1,buffer], lr outside (0,20000] micro, Huber
+  // outside [0,1000] milli, negative TD MSE / RMS /
+  // weight change / grad norm, endpoint plug
+  // mismatch, ESS above 1000, any non-declared code
+  // (only replay=0 uniform, target_code=1
+  // Polyak, entropy coef dalle2_alpha_milli=0
+  // (magnitude actor, no entropy term),
+  // LAP carrier dalle2_bc_coef_milli=
+  // dalle2_alpha_final_milli=400 inert under
+  // uniform replay, mode=0, delay=1, noise=0,
+  // norm=1, form=2 mean-twin actor, scope=1
+  // MeanFlow declared tanh latent +
+  // average-velocity identity dynamics
+  // (logit-normal (r,t), 25% r!=t cap,
+  // sin-hash pseudo-noise),
+  // twin=0 twin-min (K=2 declared),
+  // clip=500 inert, actor lr=20000 micro,
+  // blockmode=0, n_heads=2, dalle2_init=0 zero,
+  // hidden=8, wd=100 micro, boot=0, base=0 audit
+  // clean; init-seed clean), MeanFlow-leg violations
+  // (arch scope>9, bmode blockmode>10, twin>8,
+  // form>6, mode/norm/init codes out of range,
+  // delay above 1000, noise/clip/alr out of range,
+  // LAP carrier milli outside [0,2000], entropy
+  // coef milli outside [0,1000], world-model
+  // pred loss milli outside [0,60000] (declared
+  // wide audit bound: MeanFlow
+  // average-velocity MSE plus reward CE
+  // and continue BCE over
+  // up to 3 unrolled steps; observed declared
+  // loss a few k milli), |qdata| above qabs+2, permille
+  // diagnostics above 1000, negative twin gap,
+  // spread outside [0,5000] or |spread-twingap|>2,
+  // actor_updates above updates or nonzero at
+  // delay=0, measured entropy above ln2=694
+  // milli, n_heads outside [1,64]),
+  // selection-accounting violations (negative gaps,
+  // disagreement above 1000, nonzero disagreement/gap
+  // at zero online-target RMS), truncated pterms with
+  // nonzero tail corrections, state_dim != 7, hidden
+  // outside [1,64], npar != 2*(H*ds+H+3*K*(H+1)
+  // +(scope!=0 ? H*ds+8H^2+21H+11 : 0))+12 (1742
+  // declared at ds=7,H=8,K=2,scope=1; 248 at
+  // scope=0), capacity outside [1,buffer], seen
+  // fraction above capacity window or below 990 after
+  // 20x draws, or undeclared dual/iteration/horizon/
+  // censoring leg can never audit clean.
+  // Sampling-budget generation is not executed
+  // in the offline plug evaluation this
+  // segmenter audits; the unroll is trained.
+endmodule
+/* verilator lint_on SYNCASYNCNET */
+```
+
+
+
+### 17. Pitfalls and one-line summary
+
+
+First, loss comparison across contrast rows: no_clipscore loss 5.4483 deletes terms from the loss definition, so a lower loss there is accounting, not quality. Second, crediting a prior and decoder that never ran: emb_a is a deterministic formula, the prior is a fixed 0.75/0.25 contraction at the same dimension, decoder conditioning is fixed-token attention, and the CLIP encoders, prior Transformer, GLIDE UNet, diffusion sampling, upsamplers and FID are declared not executed. Third, mistaking guidance sharpening for classifier-free guidance: pred_pre = raw + 0.25*(raw - mean(raw)) extrapolates against a coordinate mean, with no 10%/50% dropout training and no unconditional model, so no_guidance prices sharpening, not guidance quality. Fourth, reading trimmed-grid rates finely: main claim 0.50 and safe 0.00 move in 50% steps over 2 reps and stress rates in 100% steps over 1 rep; a 0.50 main gap is one rep. Fifth, scale transfer: a 3.5B GLIDE decoder, four CLIP context tokens, 64-to-1024 upsampling and COCO FID 10.39 are DALL-E 2, declared not executed here; the three pooled scales are scoring, not an upsampler cascade. Sixth, claim-rate reading without safe-claim rate and family-wise control: best grid claim 1.00 with best safe 0.50 and selected true gain -0.0075 is selection arithmetic, not a prior effect — keeping the better of two candidates is only honest when the selection is declared and priced.
+
+One-line summary: declared DALL-E 2 miniature (E = H = 8, diffusion-prior contraction u = 0.75z + 0.25*emb_a, w = tanh(Wm u + bm), s = Wa w_mix + ba crossover, decoder timestep-mask mixing alpha = softmax(Asel^T w) over two fixed masks, modulation/demodulation, decoder CLIP conditioning eta = zsa + 0.45 self + 0.55 cross over four frozen CLIP tokens, guidance sharpening pred_pre = raw + 0.25*(raw - mean(raw)), three pooled scales with CLIP text score, matching hinge and contrastive terms, simultaneous declared gradient, trimmed 2-rep main grid) trains cleanly and changes nothing the audit can certify — dalle2 tv 0.326 against identity 0.325, no_prior 0.326, no_clipcond 0.327, no_guidance 0.328, no_clipscore 0.327 — because estimator, extraction and support are first-order in an offline audit and a CLIP-latent prior, however exactly contracted, only ever reaches the encoder gradient; DALL-E 2's actual claim is that generating a CLIP image embedding first and decoding pixels second beats direct text conditioning on diversity and FID, which a frozen binary-action buffer cannot express.
+
+## Formal Fibre Channel clock synchronization cure-model offline RL / Latent Diffusion Models (perceptual compression into a learned latent space, cross-attention conditioning and DDIM sampling) verification — proving latent-compression, cross-attention-conditioning and DDIM-sampling effects on family-wise false-alarm rate, MTD/OBD step selection and target-effect estimation for CSR/CSU TIE step claims across drive-strength, equalization and lane populations under insufficient follow-up, informative censoring, heteroskedastic and dependent innovations, and the testbench for proving FC clock-sync cure-LDM segmenter correctness with SymbiYosys (SBY)
+
+
+*Area: Testbenches / Formal · Date: 2026-12-30*
+
+
+### 1. What it is, and when you reach for it
+
+
+Latent Diffusion Models — Rombach, Blattmann, Lorenz, Esser and Ommer (LMU Munich and Runway, CVPR 2022, arXiv:2112.10752, High-Resolution Image Synthesis with Latent Diffusion Models), the architecture Stable Diffusion is built on — separate image generation into perceptual compression and semantic compression. Most bits of an image encode imperceptible high-frequency detail, so a pixel-space diffusion model spends its capacity and compute on pixels rather than meaning, at a training cost the paper puts at hundreds of V100 GPU-days for the most powerful models. Instead, a pretrained autoencoder first compresses the image x into a latent z = E(x) and can decode it back in one pass, x-tilde = D(z); the autoencoder is trained once with a perceptual loss plus a patch-based adversarial objective (so reconstructions stay on the image manifold instead of blurring under a pixel loss), with the latent regularized either by a very weak KL penalty toward a standard normal (KL-reg.) or by a vector-quantization layer (VQ-reg.), and then frozen and reused. The diffusion model — a time-conditional UNet trained with the standard noise-prediction objective — then runs entirely in that learned latent space, which the authors call perceptually equivalent to image space but computationally far cheaper, because every denoising step operates on a much smaller grid. The encoder downsamples spatially by a factor f = H/h = W/w, a power of two; the paper's central ablation is that mild compression wins: f = 4 and f = 8 give the best balance of sample quality and speed, f = 16 and f = 32 discard too much detail, and pixel-space f = 1 is slow — Stable Diffusion v1 later settled on an f = 8 autoencoder, 64x64x4 latents for 512x512 images. Conditioning is added by cross-attention: a domain-specific encoder tau_theta projects the conditioning input y — text, bounding boxes, semantic maps — into a sequence of embeddings, and inside the UNet the queries come from the latent features while keys and values come from tau_theta(y), Attention(Q,K,V) = softmax(QK^T/sqrt(d)) V, which turns one diffusion architecture into a flexible conditional generator. Sampling is commonly DDIM, the deterministic sampler; the paper's text-to-image samples use 200 DDIM steps with eta = 1.0 and unconditional guidance scale s = 10.0. Headline results: class-conditional ImageNet at 256x256 reaches FID 3.60 with classifier-free guidance (LDM-4-G, 400M parameters, inception score 247.67) against ADM-G's FID 4.59 at 608M parameters; CelebA-HQ at 256x256 reaches FID 5.11, state of the art at publication; inpainting sets a new state of the art on Places while running at least 2.7x faster than a matched pixel-based diffusion model with FID improved by at least 1.6x; and a text-to-image model trained on LAION-400M reaches FID 12.63 on MS-COCO with guidance. The authors are explicit about the limits: sampling is still sequential and slower than a GAN's single forward pass, and the autoencoder's reconstruction ceiling can limit tasks that demand exact pixel-level accuracy. This run asks the series' narrower audit question of that machinery, transplanted into a binary-action offline world model where the prompt is the binary action: do latent compression, cross-attention conditioning, a deterministic DDIM-style step and conditioning-score terms change anything a frozen buffer can measure, and what does each cost when deleted one at a time? Reach for this topic when a claim credits a generative architecture — a compressed latent space, cross-attention conditioning, deterministic sampling — for an offline policy audit result, and you need the accounting that separates architecture from estimator.
+
+
+### 2. The declared miniature, exactly
+
+
+The declared adaptation is binary-action and offline, declared before results in TRIM-DECLARED.txt, with a TRIMMED grid the same as the predecessor run (main chunks are the wall-clock driver and run parallel, so reps are not trimmed further): main 2 reps, stress scenarios 1 rep each (n100 2 reps), all scenarios retained, main rates moving in 50% steps and stress rates in 100% steps (n100 50%) — coarser, declared. Latent E = H = 8. The frozen condition-encoder tau analogue is emb_a[e] = tanh(sin(5.1*(a+1)*((e mod 4)+1) + 1.9) + 0.5*cos(1.7*(a+1)*(e+1))) for binary prompt/action a (declared: not tau_theta, no text encoder, no image encoder). Latent perceptual-compression analogue: u_e = 0.68*zsa_e + 0.32*tanh(0.8*zsa_e + 0.5*emb_a[e]) and ualt_e = 0.68*zalt_e + 0.32*tanh(0.8*zalt_e + 0.5*emb_{1-a}[e]) — one declared compressive contraction of the latent toward a bounded, condition-shifted code, gradient du/dz = 0.68 + 0.256*(1 - t^2) with t = tanh(0.8z + 0.5*emb_a) exactly — declared: there is no autoencoder E or D, no spatial downsampling factor f is executed (the latent stays 8-wide), no perceptual or adversarial loss, and no KL or VQ regularization. Then w = tanh(Wm u + bm), walt from ualt, and s = Wa w_mix + ba with crossover (i<4 from w, i>=4 from walt) and ba initialized to 1. Timestep-mask mixing: alpha = softmax(Asel^T w) mixes two fixed masks m0/m1 (offsets 5 and 17) in the modulation A_je = s_j * Wp_je * (alpha0*m0 + alpha1*m1), demodulated by sigma_j = sqrt(sum_j A_je^2 + 1e-8) — declared soft mixing of two fixed masks; there is no diffusion timestep schedule and no noise prediction, and alpha is executed but not separately contrasted. Cross-attention conditioning analogue: eta = zsa + 0.30*self + 0.70*cross with L2-distance attention over the 8 coordinates and four frozen condition tokens key_m = emb_a[m], val_m = emb_a[m+4] — queries from the latent coordinates, keys and values from the condition tokens, as in the paper's cross-attention — declared: no tau_theta encoder, no UNet, no Transformer layers, and no learned Q/K/V projection matrices. DDIM deterministic-step analogue: raw_j = sum_j (A_je/sigma_j) eta_j + bp_j, then pred_pre = raw + 0.40*(raw - mean(raw)), one deterministic sharpening step with coefficient 0.40 standing in for an eta = 0 DDIM step toward the predicted clean latent, the coordinate mean as the step's reference, backward dr = 1.40*dp - 0.40*mean(dp) — declared: no DDIM or DDPM sampling trajectory, no noise schedule and no classifier-free guidance scale; fake = tanh(pred_pre), real is the target latent zs'. Multi-scale scoring analogue: the discriminator scores three pooled scales (identity, pair-average, global mean; declared not image resolutions) with one shared spectral-normalized D, score_s = vbar . tanh(Wbar pool_s(x) + bc) + dc + 0.5*(emb_a . pool_s(x))/sqrt(E), the last term the conditioning-score analogue, hinge loss the mean over scales. Conditioning terms: that conditioning score, a mismatched-condition hinge 0.5*max(0, 1 + score(xr, 1-a)) per scale, and a contrastive term 0.5*softplus(-(emb_a - emb_{1-a}) . fake/sqrt(E)) — deterministic terms; no text or image model is executed. The world-model loss is the three-scale hinge including matching plus the contrastive term. The latent segment is 160 parameters (Wm 64, bm 8, Wa 64, ba 8, Asel 16, bn 8 with bn inert and declared) after the 81-parameter critic inside the 747-parameter encoder segment, 1742 total, simultaneous declared gradient. Contrast rows price the executed mechanisms: bmode3 no_latent (u = zsa, ualt = zalt identity; latent compression deleted, alpha mixing retained), bmode8 no_crossattn (eta = zsa; cross-attention conditioning deleted, conditioning score retained), bmode9 no_ddim (pred_pre = raw exactly), bmode10 no_condscore (conditioning score, matching hinge and contrastive term deleted), bmode7 xpred plain latent prediction. Not executed, declared: images and text, the real autoencoder E/D, the UNet denoiser, the tau_theta condition encoder, diffusion and DDIM sampling trajectories, Stable Diffusion weights, inpainting, super-resolution and text-to-image generation, and FID and human evaluation themselves.
+
+
+### 3. The reference system and the learners
+
+
+The audit system is the series system unchanged: a frozen logged buffer (n=300 main), cure-model endpoint with family-wise false-alarm control, MTD/OBD step selection and target-effect estimation across drive-strength, equalization and lane populations, under insufficient follow-up, informative censoring and heteroskedastic dependent innovations in the stress scenarios. The declared learner ldm is the series offline learner (retrace scheme, twin-min critic, uniform replay, 2000 updates, entropy 0) whose encoder carries the miniature above; sac_like is the identity-scope MLP control, actor0 the no-delay control, and 278 learners per main rep span extraction, bootstrap, dual-function, rollout-horizon and misspecification rows. Main numbers below are means over the declared 2 reps, so claim and safe rates move in 50% steps and a single rep flipping moves a rate by 0.50 — read them as coarse, declared. Declared ldm main: plug 0.304, bias -0.026, claim 0.50, safe 0.00, tv 0.330, world-model loss 5.7258, DR split 0.300, coverage 1.00. Identity sac_like tv 0.331 loss 0.0000; actor0 tv 0.330; bc tv 0.332.
+
+
+### 4. Main result: the latent compresses, the audit does not move
+
+
+Declared ldm tv 0.330 against identity 0.331, no_latent 0.331, no_crossattn 0.332, no_ddim 0.332 and no_condscore 0.331, with losses 5.7258 declared, 5.6074 no_latent, 5.6499 no_crossattn, 5.6615 no_ddim and 5.3883 no_condscore. The losses differ because the deleted terms are part of the loss definition — no_condscore deletes the matching and contrastive terms by construction — so loss ordering across contrast rows prices definitions, not quality. The policy-side quantities (tv, plug, claim, safe) are the audit's, and they move at the resolution the trimmed grid allows: with 2 main reps, equality and 0.50 gaps are both weak evidence, declared. That is not a refutation of Rombach et al.; their claim is that moving iterative denoising into a mildly compressed, perceptually equivalent latent space (f = 4 to 8, not f = 32 and not pixels) buys quality and speed together — ImageNet FID 3.60 at 400M parameters against ADM-G's 4.59 at 608M — and that cross-attention makes the same architecture condition on text, layouts or maps; there are no images to compress, no spatial grid to downsample and no captions to attend to in a binary-action buffer, so the latent has no perceptual structure to exploit here. What the miniature does prove is mechanical: latent compression, timestep-mask mixing, cross-attention conditioning, the DDIM step and conditioning-score terms all train through one simultaneous gradient (gradcheck below) and reach the encoder, and none of them reaches the logged data, the behavior policy, or the estimand.
+
+
+### 5. Surgery: latent, snapshot, unroll, width
+
+
+arch_noldm tv 0.331 loss 1.3925 deletes the world-model loss entirely; arch_frozenenc tv 0.332 freezes the encoder; arch_mlp tv 0.330, arch_rawlatent tv 0.330, arch_nozsa tv 0.331, arch_nozs tv 0.330, arch_snapshotlatent tv 0.331, arch_wmonlyenc tv 0.329, arch_nounroll tv 0.330. Width rows hid1 tv 0.332, hid2 0.330, hid4 0.330, hid16 0.332, hid32 0.332, mlp_hid44 0.331 price capacity near the declared parameter count. LDM's scale axis is the downsampling factor f, latent channel count, UNet parameter count and sampling steps (200 DDIM steps for text-to-image in the paper), all frozen out of the miniature; at hid32 the compression map, timestep-mask matrix and discriminator are 32-wide and attention runs over 32 coordinates, which is a width change, not an f change, a resolution change or a sampling-step change. A wider latent does not widen the buffer, and compressing it harder would only discard logged detail faster — the f = 32 lesson, in miniature.
+
+
+### 6. Replay ratio and update scaling
+
+
+u100 tv 0.330, u500 0.328, u1000 0.330, u5000 0.334, u20000 0.337, ldm_u500 0.328, ldm_sync250 0.332, sync1 0.330, sync_never 0.331, polyak001 0.332, polyak01 0.331. More updates on the same frozen buffer sharpen the fit to the logger's distribution; they cannot manufacture the counterfactual lanes the audit needs. DDIM sampling in the paper trades sampling steps for fidelity at generation time — fewer, deterministic steps in a cheaper latent space; update count here trades variance for overfit at training time, and neither trade is visible to the estimand except through the extracted policy.
+
+
+### 7. Experience replay: uniform declared
+
+
+replay_seq tv 0.330, replay_epoch 0.330, replay_strat 0.330, cap100 0.335, cap300 0.333, cap900 0.332, batch1 0.332, batch8 0.333, batch128 0.331, batch_full 0.332, lap0 0.332, lap1 0.331. The buffer is the whole world: every learner, however exactly cross-attention-conditioned, is fit to the same logged transitions, and replay reweighting changes the emphasis, not the support. Timestep-mask mixing alpha really does reweight two masks per sample, but it selects within the model, not within the data; the autoencoder in the paper likewise selects what to keep of an image, never what evidence exists.
+
+
+### 8. Bootstrap operator and regression class
+
+
+boot_eps01 tv 0.331, boot_eps03 0.328, boot_softmax005 0.329, boot_mixtarget 0.332, boot_min 0.332, boot_mu 0.331, boot_shuffle 0.331, boot_uniform 0.331, agg_mean 0.331, agg_max 0.331, agg_median 0.329, aq_min 0.330, aq_max 0.331. The level is absorbed by the regression class and the advantage is scarce in a cure endpoint; bootstrap choices move the extracted policy at first order while the latent-diffusion architecture moves only the encoder gradient. That ordering — estimator and extraction first, architecture second — is the series result, and a perceptual/semantic compression split does not disturb it.
+
+
+### 9. Dual-function class and rollout horizon
+
+
+dual_const tv 0.330, dual_noX 0.330, dual_noL 0.332, dual_nohist 0.331, dual_rich 0.336, h1_pterms 0.332, h2_pterms 0.331, h1_boot 0.330, h2_boot 0.328, h1_model 0.332, h2_model 0.330, oracle_model 0.330, plac_shufmodel 0.332. The stream repairs what a richer dual class can express; it cannot repair support. A compressed latent with cross-attention conditioning is, in audit terms, another function class for the representation — expressive, trainable, and bounded by the same logged support as every other row.
+
+
+### 10. Behaviour-model misspecification and target distance
+
+
+mu_uniform tv 0.331, mu_const 0.330, mu_invert 0.331, mu_oracle 0.330, mu_noL 0.333, mu_noX 0.332, tgt_mild 0.330, tgt_strong 0.331, tgt_boost 0.330, tgt_noboost 0.331, extract_wbc 0.337, extract_greedy 0.344, extract_softmax 0.331, extract_tabular 0.333. Where the condition enters is the representation; where it does not enter is the behavior model, the censoring mechanism, or the target estimand. Conditioning-score terms align fake latents with emb_a; they do not align the logger with the target population, and the DDIM step extrapolates logits, not support. Compressing a latent toward a bounded code does not compress the confounding: what the contraction discards is detail, and the reconstruction ceiling the authors concede for pixels applies here to lanes — whatever the latent cannot represent, the audit cannot recover.
+
+
+### 11. Sample size and the two nulls
+
+
+Declared ldm by scenario (plug / bias / claim / safe / tv / loss / DR / coverage): main300 0.304 / -0.026 / 0.50 / 0.00 / 0.330 / 5.7258 / 0.300 / 1.00; n100 0.326 / -0.011 / 1.00 / 0.00 / 0.337 / 5.5749 / 0.324 / 1.00; n1200 0.338 / +0.006 / 0.00 / 0.00 / 0.333 / 5.9075 / 0.417 / 1.00; null_cost 0.171 / -0.016 / 1.00 / 0.00 / 0.187 / 5.6828 / 0.253 / 1.00; null_nocost 0.166 / -0.145 / 0.00 / 0.00 / 0.311 / 5.7671 / 0.313 / 1.00. The nulls price the claim machinery when there is nothing to claim: cost is the whole null, and a conditioning-score term cannot create an effect the DGP removed. Sample size moves rates at the declared resolution — n100 is 2 reps (50% steps), the other stress scenarios 1 rep (100% steps), main 2 reps (50% steps) — so cross-scenario rate comparisons are coarse by declaration, not by discovery.
+
+
+### 12. Logger extrapolation, censoring, dependent lanes
+
+
+bshift_m15 0.265 / -0.071 / 0.00 / 0.00 / 0.336 / 5.3150 / 0.583 / 1.00; bshift_p15 0.348 / +0.017 / 1.00 / 0.00 / 0.331 / 6.0230 / 0.174 / 1.00; cens_mnar 0.456 / +0.124 / 1.00 / 0.00 / 0.333 / 5.7106 / 0.223 / 1.00; cluster 0.295 / -0.032 / 0.00 / 0.00 / 0.327 / 5.6436 / 0.300 / 1.00; het 0.280 / -0.058 / 0.00 / 0.00 / 0.338 / 5.7061 / 0.422 / 1.00. Informative censoring, clustered lanes and heteroskedastic innovations attack the estimand's identification, not the representation's expressiveness. A latent space that fills unlogged conditions smoothly is extrapolation with a nicer name; interpolating between two logged latents still passes through regions the logger never visited, and the audit prices it the same way it prices any extrapolation, through bias and coverage, measured coarsely on the trimmed grid.
+
+
+### 13. Stress scenarios, numerically
+
+
+ldm_dm tv 0.330, ldm_w 0.331, dr 0.336, dm 0.336, wdr 0.336, pdis 0.336, snis 0.336, rho_clip1 0.330, rho_clip2 0.331, coeff_half 0.332, coeff_double 0.332, delta_sarsa 0.330, delta_max 0.329, base_max 0.333, trace_shuffle 0.331, censzero 0.331. Direct-method, doubly-robust and importance-weighted rows bracket the declared learner; their spread is the estimator uncertainty the architecture cannot shrink. Report the bracket, not the point.
+
+
+### 14. Step claims: scanning, family-wise false alarms, MTD and OBD
+
+
+Scan over the grid: best claim 1.00, best safe 0.50, selected-grid frequencies u20000 1.00, selected true gain +0.0012, Bonferroni split claim 0.00, any-split safe 0.00. Capped-step accounting: true capped values 0.311, 0.317, 0.339, 0.348; DM OBD frequencies [0.0, 1.0, 0.0, 0.0], DR-split OBD [0.5, 0.5, 0.0, 0.0]. Scanning a grid for the best claim rate is selection, and selection without family-wise control manufactures false alarms at exactly the rate the cure-model audit exists to catch — the same selection arithmetic as choosing the best downsampling factor, guidance scale or sampling-step count on the evaluation set, except that Rombach et al. declare their ablations and this audit must declare its scanning. Timestep-mask mixing is inside the model and declared; grid selection is outside the model and must be paid for in the error budget. MTD/OBD step claims inherit that budget: a step is claimable only when the family-wise rate, not the best cell, says so.
+
+
+### 15. Audit discipline and the segmenter
+
+
+The report segmenter fc_cureldm_report (synthesizable SystemVerilog, below) audits a coded report of the run: identity codes, scope and block-mode codes (3 no_latent, 8 no_crossattn, 9 no_ddim, 10 no_condscore, 7 xpred), parameter accounting (segment 160, encoder 747, total 1742; sac_like 248; mlp_hid44 1256), diagnostics (LAP carrier inert, spread equal to twin gap by construction, pred_loss the final world-model loss in milli-units) and sixteen fail bits covering identity, accounting, legality ranges and consistency. Accounting is not validation: the segmenter proves the report is internally consistent and in-range, not that the miniature is a Latent Diffusion Model or that the audit conclusion holds. Verilator --lint-only -Wall is clean on the RTL; the self-checking testbench (simulation-only) passes 172 checks under Icarus Verilog.
+
+
+```systemverilog
+// fc_cureldm_report: audit
+// segmenter, FC clock-sync cure
+// system, declared Latent
+// Diffusion Models miniature
+// (TRIM-DECLARED.txt).
+// Rombach et al. 2022,
+// arXiv:2112.10752.
+// Binary-action OFFLINE: actor
+// init ZERO (ldm_init_code
+// =0), entropy 0
+// (ldm_alpha_milli=0),
+// Polyak tau=0.005
+// (target_code=1, tau_micro=
+// 5000), gamma=0.99, twin K=2,
+// batch 32, updates 2000,
+// RMSProp lr=0.001, clip 20,
+// actor SGD lr 20000 micro,
+// wd_micro=100, uniform replay.
+// Latent E=H=8: latent
+// compression, w/s, alpha
+// timestep-mask mixing, eta
+// cross-attention conditioning,
+// DDIM deterministic step, 3
+// pooled scales SN discriminator,
+// conditioning-score terms;
+// segment 160, enc 747, total
+// npar=1742, sac_like 248,
+// mlp_hid44 1256.
+// bmode: 3 no_latent, 8
+// no_crossattn, 9 no_ddim,
+// 10 no_condscore, 7 xpred.
+// Real autoencoder/UNet/DDIM
+// sampling/images/text/FID
+// NOT executed.
+// Diagnostics: ldm_alpha_final
+// LAP carrier inert, spread =
+// twingap by construction,
+// pred_loss final WM loss x1000.
+// Legality legs as coded below;
+// accounting is not validation.
+module fc_cureldm_report (
+    input  logic               clk,
+    input  logic               rst_n,
+    input  logic               valid_in,
+    input  logic signed [11:0] v_plug,
+    input  logic signed [11:0] v_dr,
+    input  logic signed [11:0] v_lo,
+    input  logic signed [11:0] v_hi,
+    input  logic signed [11:0] threshold,
+    input  logic signed [11:0] dm_plug,
+    input  logic signed [11:0] u100_plug,
+    input  logic signed [11:0] u20000_plug,
+    input  logic signed [11:0] proj_plug,
+    input  logic signed [11:0] v0_plug,
+    input  logic signed [11:0] corr0,
+    input  logic signed [11:0] corr1,
+    input  logic signed [11:0] corr2,
+    input  logic [15:0]        updates,
+    input  logic [15:0]        sync_period,
+    input  logic [15:0]        syncs_done,
+    input  logic [15:0]        pol_change_permille,
+    input  logic signed [31:0] q_change_milli,
+    input  logic               converged,
+    input  logic [7:0]         replay_code,
+    input  logic [7:0]         target_code,
+    input  logic signed [31:0] tau_micro,
+    input  logic [7:0]         hidden_units,
+    input  logic [7:0]         state_dim,
+    input  logic signed [31:0] ldm_alpha_milli,
+    input  logic [7:0]         ldm_mode_code,
+    input  logic [15:0]        ldm_delay,
+    input  logic signed [31:0] ldm_noise_milli,
+    input  logic [7:0]         ldm_norm_code,
+    input  logic [7:0]         ldm_form_code,
+    input  logic [7:0]         ldm_scope_code,
+    input  logic [7:0]         ldm_twin_code,
+    input  logic signed [31:0] ldm_clip_milli,
+    input  logic signed [31:0] ldm_alr_micro,
+    input  logic signed [31:0] ldm_bc_coef_milli,
+    input  logic signed [31:0] ldm_qabs_milli,
+    input  logic signed [31:0] ldm_qdata_milli,
+    input  logic [15:0]        ldm_bc_term_permille,
+    input  logic [15:0]        ldm_pi_mean_permille,
+    input  logic signed [31:0] ldm_obj_milli,
+    input  logic [15:0]        ldm_argnot_permille,
+    input  logic signed [31:0] ldm_twingap_milli,
+    input  logic signed [31:0] ldm_qdiff_milli,
+    input  logic [15:0]        ldm_actor_updates,
+    input  logic [7:0]         ldm_init_code,
+    input  logic signed [31:0] ldm_ent_milli,
+    input  logic signed [31:0] ldm_alpha_final_milli,
+    input  logic signed [31:0] ldm_spread_milli,
+    input  logic [7:0]         ldm_blockmode_code,
+    input  logic [7:0]         ldm_n_heads,
+    input  logic signed [31:0] ldm_pred_loss_milli,
+    input  logic [15:0]        npar,
+    input  logic [15:0]        batch_size,
+    input  logic [15:0]        buffer_size,
+    input  logic [15:0]        capacity,
+    input  logic [15:0]        seen_permille,
+    input  logic signed [31:0] lr_micro,
+    input  logic signed [31:0] huber_milli,
+    input  logic signed [31:0] wd_micro,
+    input  logic signed [31:0] td_mse_micro,
+    input  logic signed [31:0] ot_rms_milli,
+    input  logic signed [31:0] weight_change_milli,
+    input  logic signed [31:0] weight_norm_milli,
+    input  logic signed [31:0] grad_norm_milli,
+    input  logic signed [15:0] gamma_milli,
+    input  logic [31:0]        wmean0_milli,
+    input  logic [31:0]        wmean1_milli,
+    input  logic [31:0]        wmean2_milli,
+    input  logic [15:0]        wess0_permille,
+    input  logic [15:0]        wess1_permille,
+    input  logic [15:0]        wess2_permille,
+    input  logic signed [31:0] var_micro,
+    input  logic signed [31:0] mse_micro,
+    input  logic [7:0]         scheme_code,
+    input  logic [7:0]         coeff_code,
+    input  logic [7:0]         delta_code,
+    input  logic [7:0]         rho_code,
+    input  logic [7:0]         opt_code,
+    input  logic [7:0]         act_code,
+    input  logic [7:0]         init_code,
+    input  logic [7:0]         boot_code,
+    input  logic [7:0]         base_code,
+    input  logic [7:0]         horizon,
+    input  logic [7:0]         pterms,
+    input  logic               dual_declared,
+    input  logic               iter_declared,
+    input  logic               horizon_declared,
+    input  logic               censor_declared,
+    input  logic               split_carrier,
+    input  logic [15:0]        sel_disagree_permille,
+    input  logic signed [31:0] gap_van_milli,
+    input  logic [15:0]        tr_disagree_permille,
+    input  logic signed [31:0] tr_gap_milli,
+    input  logic signed [31:0] qmean_milli,
+    input  logic signed [31:0] abs_td_milli,
+    input  logic signed [31:0] qadv_milli,
+    input  logic               claim_in,
+    output logic               valid_out,
+    output logic               audit_ok,
+    output logic               claim_scored,
+    output logic [15:0]        fail_bits
+);
+  function automatic logic signed [31:0] abs32(input logic signed [31:0] x);
+    return (x < 0) ? -x : x;
+  endfunction
+  logic [15:0] fail_c;
+  logic [31:0] npar_expect;
+  always_comb begin
+    fail_c = 16'b0;
+    if (abs32(32'(v_plug) - 32'(v0_plug) - 32'(corr0) - 32'(corr1) - 32'(corr2)) > 2)
+      fail_c[0] = 1'b1;
+    if (abs32(32'(dm_plug) - 32'(v0_plug)) > 2) fail_c[0] = 1'b1;
+    if (abs32(32'(proj_plug) - 32'(v_plug)) > 200) fail_c[0] = 1'b1;
+    if (updates < 1 || updates > 20000) fail_c[1] = 1'b1;
+    if (gamma_milli != 990) fail_c[1] = 1'b1;
+    if (sync_period < 1) fail_c[1] = 1'b1;
+    if (sync_period >= 1 && 32'(syncs_done) != 32'(updates) / 32'(sync_period))
+      fail_c[1] = 1'b1;
+    if (tau_micro != 5000) fail_c[1] = 1'b1;
+    if (q_change_milli < 0) fail_c[1] = 1'b1;
+    if (pol_change_permille > 1000) fail_c[1] = 1'b1;
+    if (converged && (pol_change_permille != 0 || ot_rms_milli != 0)) fail_c[1] = 1'b1;
+    if (converged && 32'(syncs_done) < 32'(horizon)) fail_c[1] = 1'b1;
+    if (wd_micro < 0 || wd_micro > 100000) fail_c[2] = 1'b1;
+    if (batch_size < 1 || batch_size > buffer_size) fail_c[2] = 1'b1;
+    if (lr_micro <= 0 || lr_micro > 20000) fail_c[2] = 1'b1;
+    if (huber_milli < 0 || huber_milli > 1000) fail_c[2] = 1'b1;
+    if (td_mse_micro < 0 || td_mse_micro > 1000000) fail_c[2] = 1'b1;
+    if (ot_rms_milli < 0) fail_c[2] = 1'b1;
+    if (weight_change_milli < 0 || weight_norm_milli < 0) fail_c[2] = 1'b1;
+    if (grad_norm_milli < 0) fail_c[2] = 1'b1;
+    if (updates == 100 && abs32(32'(v_plug) - 32'(u100_plug)) > 2) fail_c[3] = 1'b1;
+    if (updates == 20000 && abs32(32'(v_plug) - 32'(u20000_plug)) > 2) fail_c[3] = 1'b1;
+    if (abs32(32'(u100_plug) - 32'(u20000_plug)) > 200) fail_c[3] = 1'b1;
+    if (wmean0_milli < 800 || wmean0_milli > 1250) fail_c[4] = 1'b1;
+    if (wmean1_milli < 800 || wmean1_milli > 1250) fail_c[4] = 1'b1;
+    if (wmean2_milli < 800 || wmean2_milli > 1250) fail_c[4] = 1'b1;
+    if (wess0_permille == 0 || wess0_permille > 1000) fail_c[4] = 1'b1;
+    if (wess1_permille == 0 || wess1_permille > 1000) fail_c[4] = 1'b1;
+    if (wess2_permille == 0 || wess2_permille > 1000) fail_c[4] = 1'b1;
+    if (rho_code == 1 && (wess0_permille != 1000 || wess2_permille != 1000))
+      fail_c[4] = 1'b1;
+    if (scheme_code > 3) fail_c[5] = 1'b1;
+    if (coeff_code != 0) fail_c[5] = 1'b1;
+    if (delta_code != 0) fail_c[5] = 1'b1;
+    if (rho_code != 0) fail_c[5] = 1'b1;
+    if (opt_code != 0) fail_c[5] = 1'b1;
+    if (act_code != 0) fail_c[5] = 1'b1;
+    if (init_code != 0 && init_code != 3) fail_c[5] = 1'b1;
+    if (replay_code != 0) fail_c[5] = 1'b1;
+    if (target_code != 1) fail_c[5] = 1'b1;
+    if (ldm_alpha_milli != 0) fail_c[5] = 1'b1;
+    if (ldm_alpha_final_milli != 400) fail_c[5] = 1'b1;
+    if (ldm_mode_code != 0) fail_c[5] = 1'b1;
+    if (ldm_delay != 1) fail_c[5] = 1'b1;
+    if (ldm_noise_milli != 0) fail_c[5] = 1'b1;
+    if (ldm_norm_code != 1) fail_c[5] = 1'b1;
+    if (ldm_form_code != 2) fail_c[5] = 1'b1;
+    if (ldm_scope_code != 1) fail_c[5] = 1'b1;
+    if (ldm_twin_code != 0) fail_c[5] = 1'b1;
+    if (ldm_clip_milli != 500) fail_c[5] = 1'b1;
+    if (ldm_alr_micro != 20000) fail_c[5] = 1'b1;
+    if (ldm_bc_coef_milli != 400) fail_c[5] = 1'b1;
+    if (ldm_blockmode_code != 0) fail_c[5] = 1'b1;
+    if (hidden_units != 8) fail_c[5] = 1'b1;
+    if (wd_micro != 100) fail_c[5] = 1'b1;
+    if (ldm_n_heads != 2) fail_c[5] = 1'b1;
+    if (ldm_init_code != 0) fail_c[5] = 1'b1;
+    if (boot_code != 0) fail_c[5] = 1'b1;
+    if (base_code != 0) fail_c[5] = 1'b1;
+    if (pterms < 1 || pterms > 3) fail_c[6] = 1'b1;
+    if (horizon < 1 || horizon > 3) fail_c[6] = 1'b1;
+    if (pterms == 1 && (corr1 != 0 || corr2 != 0)) fail_c[6] = 1'b1;
+    if (pterms == 2 && corr2 != 0) fail_c[6] = 1'b1;
+    npar_expect = 2 * (32'(hidden_units) * 32'(state_dim)
+                  + 32'(hidden_units)
+                  + 3 * 32'(ldm_n_heads) * (32'(hidden_units) + 1)
+                  + ((ldm_scope_code != 0)
+                     ? (32'(hidden_units) * 32'(state_dim)
+                        + 8 * 32'(hidden_units) * 32'(hidden_units)
+                        + 21 * 32'(hidden_units) + 11) : 0)) + 12;
+    if (state_dim != 7) fail_c[7] = 1'b1;
+    if (hidden_units < 1 || hidden_units > 64) fail_c[7] = 1'b1;
+    if (32'(npar) != npar_expect) fail_c[7] = 1'b1;
+    if (var_micro < 0 || mse_micro < 0) fail_c[8] = 1'b1;
+    if (abs32(mse_micro - var_micro) > var_micro / 2 + 200) fail_c[8] = 1'b1;
+    if (!dual_declared || !iter_declared || !horizon_declared || !censor_declared)
+      fail_c[9] = 1'b1;
+    if (claim_in && !split_carrier) fail_c[9] = 1'b1;
+    if (v_lo > v_hi || v_dr < v_lo || v_dr > v_hi) fail_c[10] = 1'b1;
+    if (buffer_size < 3) fail_c[11] = 1'b1;
+    if (capacity < 1 || capacity > buffer_size) fail_c[11] = 1'b1;
+    if (seen_permille == 0 || seen_permille > 1000) fail_c[11] = 1'b1;
+    if (32'(seen_permille) * 32'(buffer_size)
+        > (32'(capacity) + 1) * 1000) fail_c[11] = 1'b1;
+    if (32'(updates) * 32'(batch_size) >= 20 * 32'(capacity)
+        && capacity == buffer_size && seen_permille < 990) fail_c[11] = 1'b1;
+    if (sel_disagree_permille > 1000) fail_c[12] = 1'b1;
+    if (tr_disagree_permille > 1000) fail_c[12] = 1'b1;
+    if (gap_van_milli < 0 || tr_gap_milli < 0) fail_c[12] = 1'b1;
+    if (ot_rms_milli == 0 && sel_disagree_permille != 0) fail_c[12] = 1'b1;
+    if (ot_rms_milli == 0 && gap_van_milli != 0) fail_c[12] = 1'b1;
+    if (abs_td_milli < 0 || qadv_milli < 0) fail_c[12] = 1'b1;
+    if (abs32(qmean_milli) > 2000) fail_c[12] = 1'b1;
+    // STYLEGAN2 leg
+    if (ldm_alpha_milli < 0 || ldm_alpha_milli > 1000)
+      fail_c[13] = 1'b1;
+    if (ldm_mode_code > 9) fail_c[13] = 1'b1;
+    if (ldm_delay > 1000) fail_c[13] = 1'b1;
+    if (ldm_noise_milli < 0 || ldm_noise_milli > 10000)
+      fail_c[13] = 1'b1;
+    if (ldm_norm_code > 7) fail_c[13] = 1'b1;
+    if (ldm_form_code > 6) fail_c[13] = 1'b1;
+    if (ldm_scope_code > 9) fail_c[13] = 1'b1;
+    if (ldm_twin_code > 8) fail_c[13] = 1'b1;
+    if (ldm_clip_milli < 0 || ldm_clip_milli > 100000)
+      fail_c[13] = 1'b1;
+    if (ldm_alr_micro <= 0 || ldm_alr_micro > 1000000)
+      fail_c[13] = 1'b1;
+    if (ldm_bc_coef_milli < 0 || ldm_bc_coef_milli > 2000)
+      fail_c[13] = 1'b1;
+    if (ldm_qabs_milli < 0) fail_c[13] = 1'b1;
+    if (abs32(ldm_qdata_milli) > ldm_qabs_milli + 2)
+      fail_c[13] = 1'b1;
+    if (ldm_bc_term_permille > 1000) fail_c[13] = 1'b1;
+    if (ldm_pi_mean_permille > 1000) fail_c[13] = 1'b1;
+    if (ldm_argnot_permille > 1000) fail_c[13] = 1'b1;
+    if (ldm_twingap_milli < 0) fail_c[13] = 1'b1;
+    if (abs32(ldm_qdiff_milli) > 2000) fail_c[13] = 1'b1;
+    if (abs32(ldm_obj_milli) > 2000000) fail_c[13] = 1'b1;
+    if (ldm_actor_updates > updates) fail_c[13] = 1'b1;
+    if (ldm_delay == 0 && ldm_actor_updates != 0)
+      fail_c[13] = 1'b1;
+    if (ldm_ent_milli < 0 || ldm_ent_milli > 694)
+      fail_c[13] = 1'b1;
+    if (ldm_alpha_final_milli < 0
+        || ldm_alpha_final_milli > 2000)
+      fail_c[13] = 1'b1;
+    if (ldm_spread_milli < 0 || ldm_spread_milli > 5000)
+      fail_c[13] = 1'b1;
+    if (abs32(ldm_spread_milli - ldm_twingap_milli) > 2)
+      fail_c[13] = 1'b1;
+    if (ldm_blockmode_code > 10) fail_c[13] = 1'b1;
+    if (ldm_pred_loss_milli < 0 || ldm_pred_loss_milli > 60000) fail_c[13] = 1'b1;
+    if (ldm_n_heads < 1 || ldm_n_heads > 64) fail_c[13] = 1'b1;
+    if (ldm_init_code > 4) fail_c[13] = 1'b1;
+    if (boot_code > 10) fail_c[13] = 1'b1;
+  end
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      valid_out <= 1'b0; audit_ok <= 1'b0;
+      claim_scored <= 1'b0; fail_bits <= 16'b0;
+    end else begin
+      valid_out <= valid_in;
+      if (valid_in) begin
+        fail_bits <= fail_c;
+        audit_ok <= (fail_c == 16'b0);
+        claim_scored <= claim_in && split_carrier && (fail_c == 16'b0)
+                        && (v_lo > threshold);
+      end
+    end
+  end
+endmodule
+```
+
+
+
+```systemverilog
+// tb_fc_cureldm_report:
+// self-checking testbench
+// (simulation-only) for the
+// declared Latent Diffusion
+// Models miniature audit
+// segmenter, Rombach et al.
+// 2022 arXiv:2112.10752.
+// bmode: 3 no_latent, 8
+// no_crossattn, 9 no_ddim,
+// 10 no_condscore, 7 xpred.
+`timescale 1ns/1ps
+module tb_fc_cureldm_report;
+  logic clk=0, rst_n=0, valid_in=0;
+  logic signed [31:0] updates;
+  logic signed [31:0] sync_period;
+  logic signed [31:0] syncs_done;
+  logic signed [31:0] converged;
+  logic signed [31:0] replay_code;
+  logic signed [31:0] target_code;
+  logic signed [31:0] tau_micro;
+  logic signed [31:0] hidden_units;
+  logic signed [31:0] state_dim;
+  logic signed [31:0] ldm_alpha_milli;
+  logic signed [31:0] ldm_mode_code;
+  logic signed [31:0] ldm_delay;
+  logic signed [31:0] ldm_noise_milli;
+  logic signed [31:0] ldm_norm_code;
+  logic signed [31:0] ldm_form_code;
+  logic signed [31:0] ldm_scope_code;
+  logic signed [31:0] ldm_twin_code;
+  logic signed [31:0] ldm_clip_milli;
+  logic signed [31:0] ldm_alr_micro;
+  logic signed [31:0] ldm_bc_coef_milli;
+  logic signed [31:0] ldm_init_code;
+  logic signed [31:0] ldm_blockmode_code;
+  logic signed [31:0] ldm_n_heads;
+  logic signed [31:0] npar;
+  logic signed [31:0] batch_size;
+  logic signed [31:0] buffer_size;
+  logic signed [31:0] capacity;
+  logic signed [31:0] lr_micro;
+  logic signed [31:0] huber_milli;
+  logic signed [31:0] wd_micro;
+  logic signed [31:0] gamma_milli;
+  logic signed [31:0] scheme_code;
+  logic signed [31:0] coeff_code;
+  logic signed [31:0] delta_code;
+  logic signed [31:0] rho_code;
+  logic signed [31:0] opt_code;
+  logic signed [31:0] act_code;
+  logic signed [31:0] init_code;
+  logic signed [31:0] boot_code;
+  logic signed [31:0] base_code;
+  logic signed [31:0] horizon;
+  logic signed [31:0] pterms;
+  logic signed [31:0] dual_declared;
+  logic signed [31:0] iter_declared;
+  logic signed [31:0] horizon_declared;
+  logic signed [31:0] censor_declared;
+  logic signed [31:0] split_carrier;
+  logic signed [31:0] claim_in;
+  logic signed [31:0] v_plug;
+  logic signed [31:0] v_dr;
+  logic signed [31:0] u100_plug;
+  logic signed [31:0] u20000_plug;
+  logic signed [31:0] proj_plug;
+  logic signed [31:0] v0_plug;
+  logic signed [31:0] corr0;
+  logic signed [31:0] corr1;
+  logic signed [31:0] corr2;
+  logic signed [31:0] weight_norm_milli;
+  logic signed [31:0] td_mse_micro;
+  logic signed [31:0] ot_rms_milli;
+  logic signed [31:0] weight_change_milli;
+  logic signed [31:0] grad_norm_milli;
+  logic signed [31:0] q_change_milli;
+  logic signed [31:0] pol_change_permille;
+  logic signed [31:0] var_micro;
+  logic signed [31:0] wmean0_milli;
+  logic signed [31:0] wmean1_milli;
+  logic signed [31:0] wmean2_milli;
+  logic signed [31:0] wess0_permille;
+  logic signed [31:0] wess1_permille;
+  logic signed [31:0] wess2_permille;
+  logic signed [31:0] sel_disagree_permille;
+  logic signed [31:0] gap_van_milli;
+  logic signed [31:0] tr_disagree_permille;
+  logic signed [31:0] tr_gap_milli;
+  logic signed [31:0] qmean_milli;
+  logic signed [31:0] abs_td_milli;
+  logic signed [31:0] qadv_milli;
+  logic signed [31:0] ldm_qabs_milli;
+  logic signed [31:0] ldm_qdata_milli;
+  logic signed [31:0] ldm_bc_term_permille;
+  logic signed [31:0] ldm_pi_mean_permille;
+  logic signed [31:0] ldm_obj_milli;
+  logic signed [31:0] ldm_argnot_permille;
+  logic signed [31:0] ldm_twingap_milli;
+  logic signed [31:0] ldm_qdiff_milli;
+  logic signed [31:0] ldm_actor_updates;
+  logic signed [31:0] ldm_ent_milli;
+  logic signed [31:0] ldm_alpha_final_milli;
+  logic signed [31:0] ldm_spread_milli;
+  logic signed [31:0] ldm_pred_loss_milli;
+  logic signed [31:0] seen_permille;
+  logic signed [31:0] dm_plug;
+  logic signed [31:0] v_lo;
+  logic signed [31:0] v_hi;
+  logic signed [31:0] threshold;
+  logic signed [31:0] mse_micro;
+  logic valid_out, audit_ok, claim_scored;
+  logic [15:0] fail_bits;
+  integer errors=0, checks=0;
+  fc_cureldm_report dut (.clk(clk),.rst_n(rst_n),.valid_in(valid_in),.updates(updates), .sync_period(sync_period), .syncs_done(syncs_done), .converged(converged), .replay_code(replay_code), .target_code(target_code), .tau_micro(tau_micro), .hidden_units(hidden_units), .state_dim(state_dim), .ldm_alpha_milli(ldm_alpha_milli), .ldm_mode_code(ldm_mode_code), .ldm_delay(ldm_delay), .ldm_noise_milli(ldm_noise_milli), .ldm_norm_code(ldm_norm_code), .ldm_form_code(ldm_form_code), .ldm_scope_code(ldm_scope_code), .ldm_twin_code(ldm_twin_code), .ldm_clip_milli(ldm_clip_milli), .ldm_alr_micro(ldm_alr_micro), .ldm_bc_coef_milli(ldm_bc_coef_milli), .ldm_init_code(ldm_init_code), .ldm_blockmode_code(ldm_blockmode_code), .ldm_n_heads(ldm_n_heads), .npar(npar), .batch_size(batch_size), .buffer_size(buffer_size), .capacity(capacity), .lr_micro(lr_micro), .huber_milli(huber_milli), .wd_micro(wd_micro), .gamma_milli(gamma_milli), .scheme_code(scheme_code), .coeff_code(coeff_code), .delta_code(delta_code), .rho_code(rho_code), .opt_code(opt_code), .act_code(act_code), .init_code(init_code), .boot_code(boot_code), .base_code(base_code), .horizon(horizon), .pterms(pterms), .dual_declared(dual_declared), .iter_declared(iter_declared), .horizon_declared(horizon_declared), .censor_declared(censor_declared), .split_carrier(split_carrier), .claim_in(claim_in), .v_plug(v_plug), .v_dr(v_dr), .u100_plug(u100_plug), .u20000_plug(u20000_plug), .proj_plug(proj_plug), .v0_plug(v0_plug), .corr0(corr0), .corr1(corr1), .corr2(corr2), .weight_norm_milli(weight_norm_milli), .td_mse_micro(td_mse_micro), .ot_rms_milli(ot_rms_milli), .weight_change_milli(weight_change_milli), .grad_norm_milli(grad_norm_milli), .q_change_milli(q_change_milli), .pol_change_permille(pol_change_permille), .var_micro(var_micro), .wmean0_milli(wmean0_milli), .wmean1_milli(wmean1_milli), .wmean2_milli(wmean2_milli), .wess0_permille(wess0_permille), .wess1_permille(wess1_permille), .wess2_permille(wess2_permille), .sel_disagree_permille(sel_disagree_permille), .gap_van_milli(gap_van_milli), .tr_disagree_permille(tr_disagree_permille), .tr_gap_milli(tr_gap_milli), .qmean_milli(qmean_milli), .abs_td_milli(abs_td_milli), .qadv_milli(qadv_milli), .ldm_qabs_milli(ldm_qabs_milli), .ldm_qdata_milli(ldm_qdata_milli), .ldm_bc_term_permille(ldm_bc_term_permille), .ldm_pi_mean_permille(ldm_pi_mean_permille), .ldm_obj_milli(ldm_obj_milli), .ldm_argnot_permille(ldm_argnot_permille), .ldm_twingap_milli(ldm_twingap_milli), .ldm_qdiff_milli(ldm_qdiff_milli), .ldm_actor_updates(ldm_actor_updates), .ldm_ent_milli(ldm_ent_milli), .ldm_alpha_final_milli(ldm_alpha_final_milli), .ldm_spread_milli(ldm_spread_milli), .ldm_pred_loss_milli(ldm_pred_loss_milli), .seen_permille(seen_permille), .dm_plug(dm_plug), .v_lo(v_lo), .v_hi(v_hi), .threshold(threshold), .mse_micro(mse_micro),
+    .valid_out(valid_out),.audit_ok(audit_ok),.claim_scored(claim_scored),.fail_bits(fail_bits));
+  task automatic run_case(input [15:0] exp_bits, input [8*32-1:0] name);
+    begin
+      valid_in=1; @(posedge clk); #1; valid_in=0;
+      checks=checks+1;
+      if (fail_bits !== exp_bits) begin errors=errors+1;
+        $display("FAIL %s exp %b got %b", name, exp_bits, fail_bits); end
+      if (exp_bits==0 && !audit_ok) begin errors=errors+1;
+        $display("FAIL %s audit_ok low", name); end
+    end
+  endtask
+  task automatic set_base; begin
+    updates=2000;
+    sync_period=1;
+    syncs_done=2000;
+    converged=0;
+    replay_code=0;
+    target_code=1;
+    tau_micro=5000;
+    hidden_units=8;
+    state_dim=7;
+    ldm_alpha_milli=0;
+    ldm_mode_code=0;
+    ldm_delay=1;
+    ldm_noise_milli=0;
+    ldm_norm_code=1;
+    ldm_form_code=2;
+    ldm_scope_code=1;
+    ldm_twin_code=0;
+    ldm_clip_milli=500;
+    ldm_alr_micro=20000;
+    ldm_bc_coef_milli=400;
+    ldm_init_code=0;
+    ldm_blockmode_code=0;
+    ldm_n_heads=2;
+    npar=1742;
+    batch_size=32;
+    buffer_size=900;
+    capacity=900;
+    lr_micro=1000;
+    huber_milli=1000;
+    wd_micro=100;
+    gamma_milli=990;
+    scheme_code=0;
+    coeff_code=0;
+    delta_code=0;
+    rho_code=0;
+    opt_code=0;
+    act_code=0;
+    init_code=0;
+    boot_code=0;
+    base_code=0;
+    horizon=3;
+    pterms=3;
+    dual_declared=1;
+    iter_declared=1;
+    horizon_declared=1;
+    censor_declared=1;
+    split_carrier=1;
+    claim_in=1;
+    v_plug=160;
+    v_dr=155;
+    u100_plug=140;
+    u20000_plug=170;
+    proj_plug=150;
+    v0_plug=100;
+    corr0=10;
+    corr1=20;
+    corr2=30;
+    weight_norm_milli=1000;
+    td_mse_micro=100000;
+    ot_rms_milli=10;
+    weight_change_milli=10;
+    grad_norm_milli=10;
+    q_change_milli=10;
+    pol_change_permille=10;
+    var_micro=100000;
+    wmean0_milli=1000;
+    wmean1_milli=1000;
+    wmean2_milli=1000;
+    wess0_permille=500;
+    wess1_permille=500;
+    wess2_permille=500;
+    sel_disagree_permille=10;
+    gap_van_milli=10;
+    tr_disagree_permille=10;
+    tr_gap_milli=10;
+    qmean_milli=100;
+    abs_td_milli=100;
+    qadv_milli=50;
+    ldm_qabs_milli=1000;
+    ldm_qdata_milli=500;
+    ldm_bc_term_permille=100;
+    ldm_pi_mean_permille=500;
+    ldm_obj_milli=100;
+    ldm_argnot_permille=100;
+    ldm_twingap_milli=100;
+    ldm_qdiff_milli=0;
+    ldm_actor_updates=2000;
+    ldm_ent_milli=0;
+    ldm_alpha_final_milli=400;
+    ldm_spread_milli=100;
+    ldm_pred_loss_milli=1500;
+    seen_permille=1000;
+    dm_plug=100;
+    v_lo=115;
+    v_hi=195;
+    threshold=100;
+    mse_micro=100000;
+  end endtask
+  initial begin
+    rst_n=0; @(posedge clk); #1; rst_n=1;
+    set_base; run_case(16'b0, "default");
+    set_base; init_code=3; run_case(16'b0, "init_seed");
+    set_base; v_plug=200; run_case(16'b0000000000000001, "plug_accounting");
+    set_base; dm_plug=140; run_case(16'b0000000000000001, "dm_not_v0");
+    set_base; proj_plug=450; run_case(16'b0000000000000001, "proj_far");
+    set_base; updates=0; syncs_done=0; ldm_actor_updates=0; run_case(16'b0000000000000010, "updates0");
+    set_base; updates=20001; syncs_done=20001; run_case(16'b0000000000000010, "updates_big");
+    set_base; gamma_milli=1000; run_case(16'b0000000000000010, "gamma1");
+    set_base; sync_period=0; run_case(16'b0000000000000010, "sync_period0");
+    set_base; syncs_done=1999; run_case(16'b0000000000000010, "syncs_wrong");
+    set_base; tau_micro=1000; run_case(16'b0000000000000010, "tau_wrong");
+    set_base; tau_micro=0; run_case(16'b0000000000000010, "tau_zero_hard");
+    set_base; converged=1; run_case(16'b0000000000000010, "converged_changing");
+    set_base; converged=1; updates=100; syncs_done=2; pol_change_permille=0; ot_rms_milli=0; sel_disagree_permille=0; gap_van_milli=0; v_plug=140; corr2=10; ldm_actor_updates=100; run_case(16'b0000000000000010, "converged_few_syncs");
+    set_base; pol_change_permille=1200; run_case(16'b0000000000000010, "pol_change_big");
+    set_base; q_change_milli=-5; run_case(16'b0000000000000010, "q_change_neg");
+    set_base; wd_micro=-10000; run_case(16'b0000000000100100, "wd_neg");
+    set_base; wd_micro=1000000; run_case(16'b0000000000100100, "wd_big");
+    set_base; batch_size=0; run_case(16'b0000000000000100, "batch0");
+    set_base; batch_size=901; run_case(16'b0000000000000100, "batch_big");
+    set_base; lr_micro=0; run_case(16'b0000000000000100, "lr0");
+    set_base; lr_micro=100000; run_case(16'b0000000000000100, "lr_big");
+    set_base; huber_milli=2000; run_case(16'b0000000000000100, "huber_big");
+    set_base; td_mse_micro=-100; run_case(16'b0000000000000100, "td_mse_neg");
+    set_base; td_mse_micro=2000000; run_case(16'b0000000000000100, "td_mse_huge");
+    set_base; ot_rms_milli=-1; run_case(16'b0000000000000100, "ot_rms_neg");
+    set_base; weight_change_milli=-1; run_case(16'b0000000000000100, "weight_change_neg");
+    set_base; grad_norm_milli=-1; run_case(16'b0000000000000100, "grad_norm_neg");
+    set_base; updates=100; syncs_done=100; ldm_actor_updates=100; v_plug=180; corr2=50; run_case(16'b0000000000001000, "u100_corner");
+    set_base; updates=20000; syncs_done=20000; v_plug=210; corr2=80; run_case(16'b0000000000001000, "u20000_corner");
+    set_base; wmean2_milli=2222; run_case(16'b0000000000010000, "wmean2_big");
+    set_base; wess2_permille=1200; run_case(16'b0000000000010000, "ess_big");
+    set_base; wess0_permille=0; run_case(16'b0000000000010000, "ess_zero");
+    set_base; ldm_alpha_milli=50; run_case(16'b0000000000100000, "alpha50_ent_dial");
+    set_base; ldm_alpha_milli=10; run_case(16'b0000000000100000, "alpha001");
+    set_base; ldm_alpha_milli=100; run_case(16'b0000000000100000, "alpha01");
+    set_base; ldm_alpha_milli=200; run_case(16'b0000000000100000, "alpha02");
+    set_base; ldm_alpha_milli=1000; run_case(16'b0000000000100000, "alpha1");
+    set_base; ldm_alpha_milli=-50; run_case(16'b0010000000100000, "alpha_neg");
+    set_base; ldm_alpha_final_milli=0; run_case(16'b0000000000100000, "lap_carrier_final0");
+    set_base; ldm_alpha_final_milli=200; run_case(16'b0000000000100000, "lap_carrier_final200");
+    set_base; ldm_init_code=1; run_case(16'b0000000000100000, "init_bc");
+    set_base; ldm_init_code=2; run_case(16'b0000000000100000, "init_const");
+    set_base; ldm_init_code=3; run_case(16'b0000000000100000, "init_negbc");
+    set_base; ldm_init_code=4; run_case(16'b0000000000100000, "init_halfbc");
+    set_base; ldm_form_code=0; run_case(16'b0000000000100000, "aq_head1");
+    set_base; ldm_form_code=1; run_case(16'b0000000000100000, "aq_min");
+    set_base; ldm_form_code=3; run_case(16'b0000000000100000, "aq_max");
+    set_base; ldm_form_code=4; run_case(16'b0000000000100000, "aq_head2");
+    set_base; ldm_bc_coef_milli=0; run_case(16'b0000000000100000, "lap0");
+    set_base; ldm_bc_coef_milli=200; run_case(16'b0000000000100000, "lap02");
+    set_base; ldm_bc_coef_milli=600; run_case(16'b0000000000100000, "lap06");
+    set_base; ldm_bc_coef_milli=1000; run_case(16'b0000000000100000, "lap1");
+    set_base; ldm_bc_coef_milli=1500; run_case(16'b0000000000100000, "lap15");
+    set_base; ldm_blockmode_code=1; run_case(16'b0000000000100000, "rew_mse");
+    set_base; ldm_blockmode_code=2; run_case(16'b0000000000100000, "rew_coef01");
+    set_base; ldm_blockmode_code=3; run_case(16'b0000000000100000, "kl_unbalanced");
+    set_base; ldm_blockmode_code=4; run_case(16'b0000000000100000, "continue_off");
+    set_base; ldm_blockmode_code=5; run_case(16'b0000000000100000, "wm_grad01");
+    set_base; ldm_blockmode_code=6; run_case(16'b0000000000100000, "wm_grad10");
+    set_base; ldm_blockmode_code=7; run_case(16'b0000000000100000, "raw_prior");
+    set_base; ldm_blockmode_code=8; run_case(16'b0000000000100000, "actor_magnitude");
+    set_base; ldm_n_heads=1; npar=1688; run_case(16'b0000000000100000, "n1");
+    set_base; ldm_n_heads=3; npar=1796; run_case(16'b0000000000100000, "n3");
+    set_base; ldm_n_heads=5; npar=1904; run_case(16'b0000000000100000, "n5");
+    set_base; ldm_n_heads=10; npar=2174; run_case(16'b0000000000100000, "n10");
+    set_base; ldm_n_heads=20; npar=2714; run_case(16'b0000000000100000, "n20");
+    set_base; hidden_units=44; ldm_scope_code=0; npar=1256; run_case(16'b0000000000100000, "mlp_hid44");
+    set_base; hidden_units=16; npar=5486; run_case(16'b0000000000100000, "hid16");
+    set_base; wd_micro=10000; run_case(16'b0000000000100000, "wd1e2");
+    set_base; wd_micro=0; run_case(16'b0000000000100000, "wd0");
+    set_base; ldm_mode_code=3; run_case(16'b0000000000100000, "mode_backup_noent");
+    set_base; ldm_mode_code=1; run_case(16'b0000000000100000, "mode_backup_max");
+    set_base; ldm_mode_code=2; run_case(16'b0000000000100000, "mode_backup_sarsa");
+    set_base; ldm_mode_code=5; run_case(16'b0000000000100000, "mode_backup_online");
+    set_base; ldm_mode_code=6; run_case(16'b0000000000100000, "mode_backup_bc");
+    set_base; ldm_mode_code=8; run_case(16'b0000000000100000, "mode_backup_greedy");
+    set_base; ldm_mode_code=9; run_case(16'b0000000000100000, "mode_backup_none");
+    set_base; ldm_delay=2; run_case(16'b0000000000100000, "delay2");
+    set_base; ldm_delay=4; run_case(16'b0000000000100000, "delay4");
+    set_base; ldm_delay=0; ldm_actor_updates=0; run_case(16'b0000000000100000, "delay_never");
+    set_base; ldm_noise_milli=200; run_case(16'b0000000000100000, "noise02");
+    set_base; ldm_noise_milli=500; run_case(16'b0000000000100000, "noise05");
+    set_base; ldm_clip_milli=100; run_case(16'b0000000000100000, "clip_dial01");
+    set_base; ldm_clip_milli=10000; run_case(16'b0000000000100000, "clip_dial10");
+    set_base; ldm_norm_code=0; run_case(16'b0000000000100000, "norm_meanabs");
+    set_base; ldm_norm_code=2; run_case(16'b0000000000100000, "norm_meanq");
+    set_base; ldm_norm_code=4; run_case(16'b0000000000100000, "norm_std");
+    set_base; ldm_norm_code=5; run_case(16'b0000000000100000, "norm_persample");
+    set_base; ldm_scope_code=0; npar=248; run_case(16'b0000000000100000, "arch_mlp");
+    set_base; ldm_scope_code=2; run_case(16'b0000000000100000, "arch_raw_token");
+    set_base; ldm_scope_code=3; run_case(16'b0000000000100000, "arch_nozsa");
+    set_base; ldm_scope_code=4; run_case(16'b0000000000100000, "arch_nozs");
+    set_base; ldm_scope_code=5; run_case(16'b0000000000100000, "arch_snapshot_post");
+    set_base; ldm_scope_code=6; run_case(16'b0000000000100000, "arch_wmonly_enc");
+    set_base; ldm_scope_code=7; run_case(16'b0000000000100000, "arch_nounroll");
+    set_base; ldm_scope_code=8; run_case(16'b0000000000100000, "arch_no_kl");
+    set_base; ldm_scope_code=9; run_case(16'b0000000000100000, "arch_frozenenc");
+    set_base; ldm_twin_code=1; run_case(16'b0000000000100000, "agg_mean");
+    set_base; ldm_twin_code=2; run_case(16'b0000000000100000, "agg_max");
+    set_base; ldm_twin_code=5; run_case(16'b0000000000100000, "agg_median");
+    set_base; ldm_twin_code=6; run_case(16'b0000000000100000, "agg_trfmed");
+    set_base; ldm_alr_micro=100000; run_case(16'b0000000000100000, "alr01");
+    set_base; boot_code=1; run_case(16'b0000000000100000, "boot_min");
+    set_base; boot_code=2; run_case(16'b0000000000100000, "boot_uniform");
+    set_base; boot_code=4; run_case(16'b0000000000100000, "boot_mu");
+    set_base; replay_code=4; run_case(16'b0000000000100000, "replay_lap");
+    set_base; target_code=0; run_case(16'b0000000000100000, "target_hard");
+    set_base; scheme_code=9; run_case(16'b0000000000100000, "scheme_bad");
+    set_base; coeff_code=1; run_case(16'b0000000000100000, "coeff_half");
+    set_base; delta_code=2; run_case(16'b0000000000100000, "delta_max");
+    set_base; rho_code=1; wess0_permille=1000; wess1_permille=1000; wess2_permille=1000; run_case(16'b0000000000100000, "rho_none");
+    set_base; opt_code=1; run_case(16'b0000000000100000, "opt_sgd");
+    set_base; opt_code=2; run_case(16'b0000000000100000, "opt_adam");
+    set_base; init_code=1; run_case(16'b0000000000100000, "init_small");
+    set_base; init_code=2; run_case(16'b0000000000100000, "init_large");
+    set_base; init_code=4; run_case(16'b0000000000100000, "tgtinit_zero");
+    set_base; base_code=1; run_case(16'b0000000000100000, "base_max");
+    set_base; ldm_pred_loss_milli=-1; run_case(16'b0010000000000000, "pred_neg");
+    set_base; ldm_pred_loss_milli=0; run_case(16'b0, "pred_zero_bound");
+    set_base; ldm_blockmode_code=9; run_case(16'b0000000000100000, "no_ddim");
+    set_base; ldm_blockmode_code=10; run_case(16'b0000000000100000, "no_condscore");
+    set_base; ldm_blockmode_code=11; run_case(16'b0010000000100000, "blockmode_big");
+    set_base; ldm_pred_loss_milli=60000; run_case(16'b0, "pred_at_bound");
+    set_base; ldm_pred_loss_milli=60001; run_case(16'b0010000000000000, "pred_big");
+    set_base; pterms=0; run_case(16'b0000000001000000, "pterms0");
+    set_base; pterms=4; run_case(16'b0000000001000000, "pterms4");
+    set_base; horizon=0; run_case(16'b0000000001000000, "horizon0");
+    set_base; horizon=4; run_case(16'b0000000001000000, "horizon4");
+    set_base; pterms=1; run_case(16'b0000000001000000, "pterms1_corr");
+    set_base; pterms=2; run_case(16'b0000000001000000, "pterms2_corr");
+    set_base; hidden_units=65; npar=81098; run_case(16'b0000000010100000, "hidden65");
+    set_base; state_dim=8; npar=1774; run_case(16'b0000000010000000, "state_dim8");
+    set_base; npar=1741; run_case(16'b0000000010000000, "npar_wrong");
+    set_base; var_micro=-1; mse_micro=-1; run_case(16'b0000000100000000, "var_neg");
+    set_base; mse_micro=200000; run_case(16'b0000000100000000, "mse_far");
+    set_base; dual_declared=0; run_case(16'b0000001000000000, "dual_undeclared");
+    set_base; iter_declared=0; run_case(16'b0000001000000000, "iter_undeclared");
+    set_base; horizon_declared=0; run_case(16'b0000001000000000, "horizon_undeclared");
+    set_base; censor_declared=0; run_case(16'b0000001000000000, "censor_undeclared");
+    set_base; split_carrier=0; run_case(16'b0000001000000000, "claim_no_split");
+    set_base; v_lo=215; v_hi=95; run_case(16'b0000010000000000, "interval_inverted");
+    set_base; v_dr=255; run_case(16'b0000010000000000, "dr_outside");
+    set_base; buffer_size=2; capacity=2; batch_size=2; run_case(16'b0000100000000000, "buffer_small");
+    set_base; capacity=901; run_case(16'b0000100000000000, "capacity_big");
+    set_base; seen_permille=0; run_case(16'b0000100000000000, "seen_zero");
+    set_base; seen_permille=1001; run_case(16'b0000100000000000, "seen_big");
+    set_base; capacity=100; seen_permille=500; run_case(16'b0000100000000000, "seen_exceeds_window");
+    set_base; seen_permille=500; run_case(16'b0000100000000000, "seen_low_full");
+    set_base; sel_disagree_permille=1001; run_case(16'b0001000000000000, "sel_disagree_big");
+    set_base; tr_disagree_permille=1001; run_case(16'b0001000000000000, "tr_disagree_big");
+    set_base; gap_van_milli=-1; run_case(16'b0001000000000000, "gap_van_neg");
+    set_base; tr_gap_milli=-1; run_case(16'b0001000000000000, "tr_gap_neg");
+    set_base; ot_rms_milli=0; sel_disagree_permille=100; run_case(16'b0001000000000000, "ot0_disagree");
+    set_base; ot_rms_milli=0; gap_van_milli=5; run_case(16'b0001000000000000, "ot0_gap");
+    set_base; abs_td_milli=-1; run_case(16'b0001000000000000, "abs_td_neg");
+    set_base; qadv_milli=-1; run_case(16'b0001000000000000, "qadv_neg");
+    set_base; qmean_milli=3000; run_case(16'b0001000000000000, "qmean_huge");
+    set_base; ldm_qdata_milli=1500; run_case(16'b0010000000000000, "qdata_above_qabs");
+    set_base; ldm_qabs_milli=-5; ldm_qdata_milli=0; run_case(16'b0010000000000000, "qabs_neg");
+    set_base; ldm_bc_term_permille=1001; run_case(16'b0010000000000000, "bc_term_big");
+    set_base; ldm_pi_mean_permille=1001; run_case(16'b0010000000000000, "pi_mean_big");
+    set_base; ldm_argnot_permille=1001; run_case(16'b0010000000000000, "argnot_big");
+    set_base; ldm_twingap_milli=-1; run_case(16'b0010000000000000, "twingap_neg");
+    set_base; ldm_qdiff_milli=-3000; run_case(16'b0010000000000000, "qdiff_huge");
+    set_base; ldm_obj_milli=3000000; run_case(16'b0010000000000000, "obj_huge");
+    set_base; ldm_actor_updates=2001; run_case(16'b0010000000000000, "actor_updates_big");
+    set_base; ldm_qdiff_milli=3000; run_case(16'b0010000000000000, "qdiff_pos_huge");
+    set_base; ldm_ent_milli=695; run_case(16'b0010000000000000, "ent_above_ln2");
+    set_base; ldm_ent_milli=-1; run_case(16'b0010000000000000, "ent_neg");
+    set_base; ldm_spread_milli=-1; run_case(16'b0010000000000000, "spread_neg");
+    set_base; ldm_spread_milli=5001; run_case(16'b0010000000000000, "spread_huge");
+    if (errors==0) $display("ALL PASS (%0d checks)", checks);
+    else $display("FAILURES %0d of %0d", errors, checks);
+    $finish;
+  end
+  always #5 clk=~clk;
+endmodule
+```
+
+
+
+### 16. Formal properties: what SBY would prove, and what was actually checked
+
+
+The formal harness (below) elaborates under Icarus; no SymbiYosys proof is claimed in this run. What was actually checked: gradcheck finite-differences the Python surrogate of exactly the declared formulas — world-model gradient worst FD error 5.900e-09, discriminator gradient including the spectral-normalization reparameterization 7.343e-10, generator gradient 1.170e-10, tanh latent backward 3.272e-10, with the power-iteration pair frozen at center as the declared gradient requires; sigma_est <= sigma_true with 1-iteration gap mean 0.188 and max 0.551; demodulation row-norm identity error 5.551e-16; alpha on the simplex, attention rows stochastic, pooling linear; and no_latent, no_crossattn, no_ddim and no_condscore each delete exactly their named term, deletion error 4.441e-16. A future SBY run would prove segmenter fail-bit properties (no clean audit with out-of-range codes, accounting identities) over all inputs; until then those properties are tested, not proven, and the article says so.
+
+
+```systemverilog
+// formal_check: formal harness
+// for fc_cureldm_report,
+// declared Latent Diffusion
+// Models miniature, Rombach
+// et al. 2022 arXiv:2112.10752.
+// Elaborates under Icarus; no
+// SBY proof claimed unless run.
+/* verilator lint_off SYNCASYNCNET */
+module formal_check (
+    input  logic               clk,
+    input  logic               rst_n,
+    input  logic               valid_in,
+    input  logic signed [11:0] v_plug,
+    input  logic signed [11:0] v_dr,
+    input  logic signed [11:0] v_lo,
+    input  logic signed [11:0] v_hi,
+    input  logic signed [11:0] threshold,
+    input  logic signed [11:0] dm_plug,
+    input  logic signed [11:0] u100_plug,
+    input  logic signed [11:0] u20000_plug,
+    input  logic signed [11:0] proj_plug,
+    input  logic signed [11:0] v0_plug,
+    input  logic signed [11:0] corr0,
+    input  logic signed [11:0] corr1,
+    input  logic signed [11:0] corr2,
+    input  logic [15:0]        updates,
+    input  logic [15:0]        sync_period,
+    input  logic [15:0]        syncs_done,
+    input  logic [15:0]        pol_change_permille,
+    input  logic signed [31:0] q_change_milli,
+    input  logic               converged,
+    input  logic [7:0]         replay_code,
+    input  logic [7:0]         target_code,
+    input  logic signed [31:0] tau_micro,
+    input  logic [7:0]         hidden_units,
+    input  logic [7:0]         state_dim,
+    input  logic signed [31:0] ldm_alpha_milli,
+    input  logic [7:0]         ldm_mode_code,
+    input  logic [15:0]        ldm_delay,
+    input  logic signed [31:0] ldm_noise_milli,
+    input  logic [7:0]         ldm_norm_code,
+    input  logic [7:0]         ldm_form_code,
+    input  logic [7:0]         ldm_scope_code,
+    input  logic [7:0]         ldm_twin_code,
+    input  logic signed [31:0] ldm_clip_milli,
+    input  logic signed [31:0] ldm_alr_micro,
+    input  logic signed [31:0] ldm_bc_coef_milli,
+    input  logic signed [31:0] ldm_qabs_milli,
+    input  logic signed [31:0] ldm_qdata_milli,
+    input  logic [15:0]        ldm_bc_term_permille,
+    input  logic [15:0]        ldm_pi_mean_permille,
+    input  logic signed [31:0] ldm_obj_milli,
+    input  logic [15:0]        ldm_argnot_permille,
+    input  logic signed [31:0] ldm_twingap_milli,
+    input  logic signed [31:0] ldm_qdiff_milli,
+    input  logic [15:0]        ldm_actor_updates,
+    input  logic [7:0]         ldm_init_code,
+    input  logic signed [31:0] ldm_ent_milli,
+    input  logic signed [31:0] ldm_alpha_final_milli,
+    input  logic signed [31:0] ldm_spread_milli,
+    input  logic [7:0]         ldm_blockmode_code,
+    input  logic [7:0]         ldm_n_heads,
+    input  logic signed [31:0] ldm_pred_loss_milli,
+    input  logic [15:0]        npar,
+    input  logic [15:0]        batch_size,
+    input  logic [15:0]        buffer_size,
+    input  logic [15:0]        capacity,
+    input  logic [15:0]        seen_permille,
+    input  logic signed [31:0] lr_micro,
+    input  logic signed [31:0] huber_milli,
+    input  logic signed [31:0] wd_micro,
+    input  logic signed [31:0] td_mse_micro,
+    input  logic signed [31:0] ot_rms_milli,
+    input  logic signed [31:0] weight_change_milli,
+    input  logic signed [31:0] weight_norm_milli,
+    input  logic signed [31:0] grad_norm_milli,
+    input  logic signed [15:0] gamma_milli,
+    input  logic [31:0]        wmean0_milli,
+    input  logic [31:0]        wmean1_milli,
+    input  logic [31:0]        wmean2_milli,
+    input  logic [15:0]        wess0_permille,
+    input  logic [15:0]        wess1_permille,
+    input  logic [15:0]        wess2_permille,
+    input  logic signed [31:0] var_micro,
+    input  logic signed [31:0] mse_micro,
+    input  logic [7:0]         scheme_code,
+    input  logic [7:0]         coeff_code,
+    input  logic [7:0]         delta_code,
+    input  logic [7:0]         rho_code,
+    input  logic [7:0]         opt_code,
+    input  logic [7:0]         act_code,
+    input  logic [7:0]         init_code,
+    input  logic [7:0]         boot_code,
+    input  logic [7:0]         base_code,
+    input  logic [7:0]         horizon,
+    input  logic [7:0]         pterms,
+    input  logic               dual_declared,
+    input  logic               iter_declared,
+    input  logic               horizon_declared,
+    input  logic               censor_declared,
+    input  logic               split_carrier,
+    input  logic [15:0]        sel_disagree_permille,
+    input  logic signed [31:0] gap_van_milli,
+    input  logic [15:0]        tr_disagree_permille,
+    input  logic signed [31:0] tr_gap_milli,
+    input  logic signed [31:0] qmean_milli,
+    input  logic signed [31:0] abs_td_milli,
+    input  logic signed [31:0] qadv_milli,
+    input  logic               claim_in,
+    output logic               valid_out,
+    output logic               audit_ok,
+    output logic               claim_scored,
+    output logic [15:0]        fail_bits
+);
+  fc_cureldm_report dut (.*);
+  logic past_valid_in, past_rst_n;
+  logic signed [11:0] past_lo, past_threshold;
+  logic past_claim, past_split;
+  always_ff @(posedge clk) begin
+    past_valid_in <= valid_in; past_rst_n <= rst_n;
+    past_lo <= v_lo; past_threshold <= threshold;
+    past_claim <= claim_in; past_split <= split_carrier;
+  end
+  always @(posedge clk) begin
+    if (past_rst_n) begin
+      assert (valid_out == past_valid_in);
+      if (past_valid_in) begin
+        assert (audit_ok == (fail_bits == 16'b0));
+        if (claim_scored) begin
+          assert (fail_bits == 16'b0);
+          assert (past_claim && past_split);
+          assert (past_lo > past_threshold);
+        end
+      end
+    end
+  end
+  // Combinational contract pinned by testbench mutations:
+  // updates outside [1,20000], gamma != 990, sync
+  // period < 1, syncs_done != updates/sync_period,
+  // tau_micro != 5000, convergence with syncs < horizon or
+  // nonzero policy change / online-target RMS, wd
+  // outside [0,100000] micro, batch outside
+  // [1,buffer], lr outside (0,20000] micro, Huber
+  // outside [0,1000] milli, negative TD MSE / RMS /
+  // weight change / grad norm, endpoint plug
+  // mismatch, ESS above 1000, any non-declared code
+  // (only replay=0 uniform, target_code=1
+  // Polyak, entropy coef ldm_alpha_milli=0
+  // (magnitude actor, no entropy term),
+  // LAP carrier ldm_bc_coef_milli=
+  // ldm_alpha_final_milli=400 inert under
+  // uniform replay, mode=0, delay=1, noise=0,
+  // norm=1, form=2 mean-twin actor, scope=1
+  // MeanFlow declared tanh latent +
+  // average-velocity identity dynamics
+  // (logit-normal (r,t), 25% r!=t cap,
+  // sin-hash pseudo-noise),
+  // twin=0 twin-min (K=2 declared),
+  // clip=500 inert, actor lr=20000 micro,
+  // blockmode=0, n_heads=2, ldm_init=0 zero,
+  // hidden=8, wd=100 micro, boot=0, base=0 audit
+  // clean; init-seed clean), MeanFlow-leg violations
+  // (arch scope>9, bmode blockmode>10, twin>8,
+  // form>6, mode/norm/init codes out of range,
+  // delay above 1000, noise/clip/alr out of range,
+  // LAP carrier milli outside [0,2000], entropy
+  // coef milli outside [0,1000], world-model
+  // pred loss milli outside [0,60000] (declared
+  // wide audit bound: MeanFlow
+  // average-velocity MSE plus reward CE
+  // and continue BCE over
+  // up to 3 unrolled steps; observed declared
+  // loss a few k milli), |qdata| above qabs+2, permille
+  // diagnostics above 1000, negative twin gap,
+  // spread outside [0,5000] or |spread-twingap|>2,
+  // actor_updates above updates or nonzero at
+  // delay=0, measured entropy above ln2=694
+  // milli, n_heads outside [1,64]),
+  // selection-accounting violations (negative gaps,
+  // disagreement above 1000, nonzero disagreement/gap
+  // at zero online-target RMS), truncated pterms with
+  // nonzero tail corrections, state_dim != 7, hidden
+  // outside [1,64], npar != 2*(H*ds+H+3*K*(H+1)
+  // +(scope!=0 ? H*ds+8H^2+21H+11 : 0))+12 (1742
+  // declared at ds=7,H=8,K=2,scope=1; 248 at
+  // scope=0), capacity outside [1,buffer], seen
+  // fraction above capacity window or below 990 after
+  // 20x draws, or undeclared dual/iteration/horizon/
+  // censoring leg can never audit clean.
+  // Sampling-budget generation is not executed
+  // in the offline plug evaluation this
+  // segmenter audits; the unroll is trained.
+endmodule
+/* verilator lint_on SYNCASYNCNET */
+```
+
+
+
+### 17. Pitfalls and one-line summary
+
+
+First, loss comparison across contrast rows: no_condscore loss 5.3883 deletes terms from the loss definition, so a lower loss there is accounting, not quality. Second, crediting an autoencoder and UNet that never ran: emb_a is a deterministic formula, latent compression is a fixed contraction at the same dimension with no downsampling factor f, cross-attention is fixed-token attention with no tau_theta or Q/K/V projections, and the autoencoder, UNet denoiser, diffusion/DDIM sampling and FID are declared not executed. Third, mistaking the DDIM step for DDIM sampling: pred_pre = raw + 0.40*(raw - mean(raw)) is one deterministic sharpening step against a coordinate mean, with no noise schedule, no eta and no trajectory, so no_ddim prices the step, not sampler quality. Fourth, reading trimmed-grid rates finely: main claim 0.50 and safe 0.00 move in 50% steps over 2 reps and stress rates in 100% steps over 1 rep; a 0.50 main gap is one rep. Fifth, scale transfer: f = 8 latents at 64x64x4 for 512x512 images, a 400M-parameter UNet, 200 DDIM steps and ImageNet FID 3.60 are Latent Diffusion Models, declared not executed here; the three pooled scales are scoring, not image resolutions. Sixth, claim-rate reading without safe-claim rate and family-wise control: best grid claim 1.00 with best safe 0.50 and selected true gain +0.0012 is selection arithmetic, not a latent-space effect — choosing the best f, guidance scale or grid cell is only honest when the selection is declared and priced.
+
+One-line summary: declared Latent Diffusion Models miniature (E = H = 8, latent compression u = 0.68z + 0.32*tanh(0.8z + 0.5*emb_a), w = tanh(Wm u + bm), s = Wa w_mix + ba crossover, timestep-mask mixing alpha = softmax(Asel^T w) over two fixed masks, modulation/demodulation, cross-attention conditioning eta = zsa + 0.30 self + 0.70 cross over four frozen condition tokens, DDIM deterministic step pred_pre = raw + 0.40*(raw - mean(raw)), three pooled scales with conditioning score, matching hinge and contrastive terms, simultaneous declared gradient, trimmed 2-rep main grid) trains cleanly and changes nothing the audit can certify — ldm tv 0.330 against identity 0.331, no_latent 0.331, no_crossattn 0.332, no_ddim 0.332, no_condscore 0.331 — because estimator, extraction and support are first-order in an offline audit and a compressed latent, however exactly contracted, only ever reaches the encoder gradient; LDM's actual claim is that mild perceptual compression (f = 4 to 8) plus cross-attention conditioning makes diffusion cheaper and more flexible without losing fidelity, which a frozen binary-action buffer cannot express.
+
+## Formal Fibre Channel clock synchronization cure-model offline RL / Imagen (photorealistic text-to-image diffusion with a frozen large language model text encoder, dynamic thresholding and noise conditioning augmentation) verification — proving text-encoder, dynamic-thresholding and noise-augmentation effects on family-wise false-alarm rate, MTD/OBD step selection and target-effect estimation for CSR/CSU TIE step claims across drive-strength, equalization and lane populations under insufficient follow-up, informative censoring, heteroskedastic and dependent innovations, and the testbench for proving FC clock-sync cure-Imagen segmenter correctness with SymbiYosys (SBY)
+
+
+*Area: Testbenches / Formal · Date: 2026-12-30*
+
+
+### 1. What it is, and when you reach for it
+
+
+Imagen — Saharia, Chan, Saxena, Li, Whang, Denton, Ghasemipour, Ayan, Mahdavi, Lopes, Salimans, Ho, Fleet and Norouzi (Google Research, NeurIPS 2022, arXiv:2205.11487, Photorealistic Text-to-Image Diffusion Models with Deep Language Understanding) — is a text-to-image diffusion cascade built on a separation of language understanding from image drawing. A frozen large language model pretrained on text only, T5-XXL, encodes the prompt into a sequence of embeddings that conditions every stage, and the paper's key discovery is that scaling that frozen text encoder boosts both sample fidelity and image-text alignment much more than scaling the image diffusion model itself — generic language understanding, learned without any images, transfers to synthesis. The image side is a cascade: a base 64x64 diffusion model of about 2 billion parameters, then two text-conditional super-resolution diffusion models that upsample 64x64 to 256x256 (about 600 million parameters) and 256x256 to 1024x1024 (about 400 million). Text enters each stage through a pooled embedding added to the timestep embedding and through cross-attention over the full text sequence at several resolutions, and text embeddings are dropped (zeroed) with 10 percent probability during training so that every stage can use classifier-free guidance at sampling time. Two sampling and training techniques make the cascade work at high guidance. Dynamic thresholding fixes the oversaturation that strong guidance otherwise causes: the guided prediction of the clean image leaves the [-1,1] range the model was trained on, static clipping back to [-1,1] squashes distinct bright values onto one ceiling and oversaturates, so instead at each sampling step the threshold s is set to a high percentile of the absolute predicted pixel values (p = 99.5 in the paper's example), and when s exceeds 1 the prediction is clipped to [-s, s] and divided by s, preserving relative contrast while returning to range — which lets very large guidance weights improve photorealism and alignment instead of destroying them. Noise conditioning augmentation, inherited from cascaded diffusion models, trains each super-resolution stage on noise-augmented low-resolution conditioning images with the noise level given as an input, so the upsampler is robust to artifacts the lower-resolution model produced; the authors call it critical for high-fidelity images. The paper also proposes an Efficient U-Net variant. Headline results: a new state-of-the-art COCO FID of 7.27 without ever training on COCO, against 10.39 for DALL-E 2 and 12.24 for GLIDE; human raters find Imagen samples on par with the COCO data itself in image-text alignment, with a photorealism preference of about 39.2 percent against real COCO images; and DrawBench, introduced in the paper as 200 prompts in 11 categories for exactly this evaluation, where raters prefer Imagen over DALL-E 2, GLIDE, Latent Diffusion and VQGAN+CLIP on both alignment and fidelity. Known limits the authors state: photorealistic people remain hard, and the large internal plus web-scraped image-text training data carries biases and limitations that the model inherits.
+
+
+### 2. The declared miniature, exactly
+
+
+The declared adaptation is binary-action and offline, declared before results in TRIM-DECLARED.txt, with a TRIMMED grid the same as the predecessor run (main chunks are the wall-clock driver and run parallel; reps are not trimmed further): main 2 reps (seeds 94601-94602), n100 2 reps, the other eight stress scenarios 1 rep each (seeds 94611-94619), SUB 18 names, GRID 14, 278 main learners per rep. The prompt is the binary action a, and the frozen text-encoder analogue is emb_a[e] = tanh(sin(6.3*(a+1)*((e%4)+1)+2.7) + 0.5*cos(2.1*(a+1)*(e+1))), frozen with no gradient — declared not T5-XXL, no language model, no token sequence, and the encoder-scaling discovery cannot be expressed at E = H = 8 with a fixed formula. Text-conditioning injection is u = 0.72*zsa + 0.28*tanh(0.9*zsa + 0.6*emb_a), with ualt the same map on zalt under the opposite prompt emb_{1-a}, and exact gradient du/dz = 0.72 + 0.252*(1-t^2) where t = tanh(0.9z + 0.6*emb_a); declared: no pooled-embedding-plus-timestep addition and no cascade stages are executed as such. Then w = tanh(Wm u + bm), walt from ualt, and s = Wa w_mix + ba with the crossover w_mix taking w for i < 4 and walt for i >= 4, ba initialized at 1. The noise-conditioning-augmentation analogue is alpha = softmax(Asel^T w) mixing two fixed noise-level masks m0 and m1, offsets 7 and 20, in the modulation A_je = s_j*Wp_je*(alpha0*m0 + alpha1*m1) with demodulation sigma_j = sqrt(sum_j A_je^2 + 1e-8); declared soft mixing over two fixed noise levels — no Gaussian noise is added to a conditioning image, no noise-level scalar is input, there is no super-resolution stage, and alpha is executed but not separately contrasted, declared. Text cross-attention is eta = zsa + 0.40*self + 0.60*cross, L2-distance attention over the 8 latent coordinates for self and over 4 frozen text tokens, keys emb_a[:4] and values emb_a[4:], for cross; declared: no T5 sequence, no UNet resolutions, no softmax(QK^T/sqrt(d)) projection matrices. The dynamic-thresholding analogue contracts the raw prediction toward its coordinate mean, pred_pre = mean(raw) + 0.65*(raw - mean(raw)), with backward dr = 0.65*dp + 0.35*mean(dp), and fake = tanh(pred_pre) against real zs prime; declared fixed contraction standing in for percentile clip-and-rescale — no percentile s is computed, nothing is clipped to [-s, s] or divided by s, and no guidance weight or classifier-free guidance extrapolation is executed. Scoring is three pooled scales (identity, pair-average, global mean — declared not the 64/256/1024 cascade resolutions) with a shared spectral-normalized discriminator, score_s = vbar.tanh(Wbar pool_s(x) + bc) + dc + 0.5*emb_a.pool_s(x)/sqrt(E) as the text-alignment score analogue, hinge averaged over scales, plus a mismatched-prompt hinge 0.5*max(0, 1 + score(xr, 1-a)) per scale and a contrastive term 0.5*softplus(-(emb_a - emb_{1-a}).fake/sqrt(E)); the world-model loss is the three-scale hinge including matching plus contrastive, trained by one simultaneous declared gradient. Contrasts: bmode 3 no_textenc deletes the text injection (u = zsa identity, alpha noise-level mixing and cross-attention retained, declared scope), bmode 8 no_crossattn deletes text cross-attention (eta = zsa, text injection and alignment score retained, declared scope), bmode 9 no_dynthr deletes the contraction (pred_pre = raw exactly), bmode 10 no_alignscore deletes the alignment score, matching hinge and contrastive terms, bmode 7 xpred; arch_noimagen (arch 8) and arch_frozenenc (arch 9) are the architecture rows. Segment 160 in encoder 747, total 1742 parameters, bn inert reserved. Not executed: images, text, a real T5-XXL encoder, cascade or super-resolution stages, Efficient U-Net, classifier-free guidance sampling, percentile thresholding, noise-augmented conditioning images, DrawBench, human evaluation, FID.
+
+
+### 3. The reference system and the learners
+
+
+The audit system is the series system unchanged: a frozen logged buffer (n=300 main), cure-model endpoint with family-wise false-alarm control, MTD/OBD step selection and target-effect estimation across drive-strength, equalization and lane populations, under insufficient follow-up, informative censoring and heteroskedastic dependent innovations in the stress scenarios. The declared learner imagen is the series offline learner (retrace scheme, twin-min critic, uniform replay, 2000 updates, entropy 0) whose encoder carries the miniature above; sac_like is the identity-scope MLP control, actor0 the no-delay control, and 278 learners per main rep span extraction, bootstrap, dual-function, rollout-horizon and misspecification rows. Main numbers below are means over the declared 2 reps, so claim and safe rates move in 50% steps and a single rep flipping moves a rate by 0.50 — read them as coarse, declared. Declared imagen main: plug 0.327, bias -0.005, claim 0.50, safe 0.00, tv 0.332, world-model loss 6.1103, DR split 0.370, coverage 1.00. Identity sac_like tv 0.334 loss 0.0000; actor0 tv 0.330; bc tv 0.332.
+
+
+### 4. Main result: the prompt is frozen, the audit does not move
+
+
+Declared imagen tv 0.332 against identity 0.334, no_textenc 0.334, no_crossattn 0.334, no_dynthr 0.332 and no_alignscore 0.334, with losses 6.1103 declared, 6.1080 no_textenc, 6.1125 no_crossattn, 6.0823 no_dynthr and 5.4236 no_alignscore. The losses differ because the deleted terms are part of the loss definition — no_alignscore deletes the matching and contrastive terms by construction — so loss ordering across contrast rows prices definitions, not quality. The policy-side quantities (tv, plug, claim, safe) are the audit's, and they move at the resolution the trimmed grid allows: with 2 main reps, equality and 0.50 gaps are both weak evidence, declared. That is not a refutation of Saharia et al.; their claim is that a large frozen text-only language model is a surprisingly effective text encoder and that scaling it beats scaling the image model — COCO FID 7.27 without training on COCO — and that dynamic thresholding plus noise conditioning augmentation let a guided cascade stay photorealistic at 1024x1024; there is no prompt to encode, no image to upsample and no guidance weight to raise in a binary-action buffer, so the frozen encoder has no language to understand here. What the miniature does prove is mechanical: text injection, noise-level mask mixing, text cross-attention, the dynamic-thresholding contraction and alignment-score terms all train through one simultaneous gradient (gradcheck below) and reach the encoder, and none of them reaches the logged data, the behavior policy, or the estimand.
+
+
+### 5. Surgery: text encoder, snapshot, unroll, width
+
+
+arch_noimagen tv 0.333 loss 1.4142 deletes the world-model loss entirely; arch_frozenenc tv 0.331 freezes the encoder; arch_mlp tv 0.333, arch_rawlatent tv 0.335, arch_nozsa tv 0.331, arch_nozs tv 0.334, arch_snapshotlatent tv 0.338, arch_wmonlyenc tv 0.333, arch_nounroll tv 0.332. Width rows hid1 tv 0.331, hid2 0.332, hid4 0.334, hid16 0.333, hid32 0.332, mlp_hid44 0.334 price capacity near the declared parameter count. Imagen's scale axes are the frozen text-encoder size, the cascade stage sizes (about 2B, 600M and 400M parameters) and the guidance weight, all frozen out of the miniature; at hid32 the text-injection map, noise-level mask matrix and discriminator are 32-wide and attention runs over 32 coordinates, which is a width change, not a T5 size change, a cascade stage, or a guidance change. A wider latent does not widen the buffer, and a larger frozen formula would still encode a binary action, not a prompt.
+
+
+### 6. Replay ratio and update scaling
+
+
+u100 tv 0.331, u500 0.332, u1000 0.330, u5000 0.336, u20000 0.342, imagen_u500 0.332, imagen_sync250 0.333, sync1 0.333, sync_never 0.334, polyak001 0.333, polyak01 0.333. More updates on the same frozen buffer sharpen the fit to the logger's distribution; they cannot manufacture the counterfactual lanes the audit needs. Guidance weight in the paper trades diversity for prompt alignment at sampling time, with dynamic thresholding keeping that trade photorealistic; update count here trades variance for overfit at training time, and neither trade is visible to the estimand except through the extracted policy.
+
+
+### 7. Experience replay: uniform declared
+
+
+replay_seq tv 0.333, replay_epoch 0.334, replay_strat 0.333, cap100 0.333, cap300 0.333, cap900 0.332, batch1 0.331, batch8 0.333, batch128 0.334, batch_full 0.334, lap0 0.333, lap1 0.333. The buffer is the whole world: every learner, however exactly cross-attention-conditioned, is fit to the same logged transitions, and replay reweighting changes the emphasis, not the support. Noise-level mask mixing alpha really does reweight two masks per sample, but it selects within the model, not within the data; noise conditioning augmentation in the paper likewise robustifies the upsampler against base-model artifacts, never creates evidence that was not logged.
+
+
+### 8. Bootstrap operator and regression class
+
+
+boot_eps01 tv 0.334, boot_eps03 0.333, boot_softmax005 0.333, boot_mixtarget 0.332, boot_min 0.334, boot_mu 0.334, boot_shuffle 0.333, boot_uniform 0.332, agg_mean 0.333, agg_max 0.332, agg_median 0.334, aq_min 0.333, aq_max 0.333. The level is absorbed by the regression class and the advantage is scarce in a cure endpoint; bootstrap choices move the extracted policy at first order while the Imagen architecture moves only the encoder gradient. That ordering — estimator and extraction first, architecture second — is the series result, and a frozen text encoder, however large in the paper, does not disturb it at binary-action scale.
+
+
+### 9. Dual-function class and rollout horizon
+
+
+dual_const tv 0.332, dual_noX 0.334, dual_noL 0.331, dual_nohist 0.333, dual_rich 0.336, h1_pterms 0.333, h2_pterms 0.333, h1_boot 0.329, h2_boot 0.331, h1_model 0.333, h2_model 0.334, oracle_model 0.334, plac_shufmodel 0.333. The stream repairs what a richer dual class can express; it cannot repair support. A text-conditioned latent with cross-attention is, in audit terms, another function class for the representation — expressive, trainable, and bounded by the same logged support as every other row.
+
+
+### 10. Behaviour-model misspecification and target distance
+
+
+mu_uniform tv 0.334, mu_const 0.333, mu_invert 0.333, mu_oracle 0.332, mu_noL 0.332, mu_noX 0.333, tgt_mild 0.334, tgt_strong 0.334, tgt_boost 0.333, tgt_noboost 0.333, extract_wbc 0.336, extract_greedy 0.345, extract_softmax 0.331, extract_tabular 0.333. Where the condition enters is the representation; where it does not enter is the behavior model, the censoring mechanism, or the target estimand. Alignment-score terms align fake latents with emb_a; they do not align the logger with the target population, and the dynamic-thresholding contraction rescales predictions, not support. Contracting a prediction toward its mean does not contract the confounding: what the contraction discards is spread, and the oversaturation the authors fix in pixels is a range problem, while the audit's problem is identification — whatever the buffer does not contain, no threshold recovers.
+
+
+### 11. Sample size and the two nulls
+
+
+Declared imagen by scenario (plug / bias / claim / safe / tv / loss / DR / coverage): main300 0.327 / -0.005 / 0.50 / 0.00 / 0.332 / 6.1103 / 0.370 / 1.00; n100 0.360 / +0.028 / 0.50 / 0.00 / 0.332 / 6.0613 / 0.178 / 1.00; n1200 0.321 / -0.009 / 0.00 / 0.00 / 0.330 / 6.1039 / 0.371 / 1.00; null_cost 0.079 / -0.104 / 1.00 / 0.00 / 0.183 / 6.0311 / 0.308 / 1.00; null_nocost 0.183 / -0.128 / 0.00 / 0.00 / 0.311 / 6.0695 / 0.388 / 1.00. The nulls price the claim machinery when there is nothing to claim: cost is the whole null, and an alignment-score term cannot create an effect the DGP removed. Sample size moves rates at the declared resolution — n100 is 2 reps (50% steps), the other stress scenarios 1 rep (100% steps), main 2 reps (50% steps) — so cross-scenario rate comparisons are coarse by declaration, not by discovery.
+
+
+### 12. Logger extrapolation, censoring, dependent lanes
+
+
+bshift_m15 0.274 / -0.057 / 0.00 / 0.00 / 0.331 / 5.6494 / 0.547 / 1.00; bshift_p15 0.332 / -0.005 / 0.00 / 0.00 / 0.337 / 6.4312 / 0.555 / 0.00; cens_mnar 0.409 / +0.080 / 0.00 / 0.00 / 0.329 / 6.0753 / 0.342 / 1.00; cluster 0.350 / +0.022 / 0.00 / 0.00 / 0.329 / 6.1272 / 0.307 / 1.00; het 0.355 / +0.022 / 1.00 / 0.00 / 0.333 / 6.1290 / 0.270 / 1.00. Informative censoring, clustered lanes and heteroskedastic innovations attack the estimand's identification, not the representation's expressiveness. A text-conditioned space that fills unlogged conditions smoothly is extrapolation with a nicer name; interpolating between two logged latents still passes through regions the logger never visited, and the audit prices it the same way it prices any extrapolation, through bias and coverage, measured coarsely on the trimmed grid.
+
+
+### 13. Stress scenarios, numerically
+
+
+imagen_dm tv 0.333, imagen_w 0.334, dr 0.336, dm 0.336, wdr 0.336, pdis 0.336, snis 0.336, rho_clip1 0.334, rho_clip2 0.333, coeff_half 0.334, coeff_double 0.334, delta_sarsa 0.334, delta_max 0.332, base_max 0.332, trace_shuffle 0.332, censzero 0.332. Direct-method, doubly-robust and importance-weighted rows bracket the declared learner; their spread is the estimator uncertainty the architecture cannot shrink. Report the bracket, not the point.
+
+
+### 14. Step claims: scanning, family-wise false alarms, MTD and OBD
+
+
+Scan over the grid: best claim 1.00, best safe 1.00, selected-grid frequencies imagen_dm 0.50, u100 0.50, selected true gain +0.0094, Bonferroni split claim 0.00, any-split safe 1.00. Capped-step accounting: true capped values 0.311, 0.316, 0.338, 0.347; DM OBD frequencies [0.5, 0.5, 0.0, 0.0], DR-split OBD [0.0, 0.5, 0.5, 0.0]. Scanning a grid for the best claim rate is selection, and selection without family-wise control manufactures false alarms at exactly the rate the cure-model audit exists to catch — the same selection arithmetic as choosing the best guidance weight, threshold percentile or cascade configuration on the evaluation set, except that Saharia et al. declare their ablations and this audit must declare its scanning. Noise-level mask mixing is inside the model and declared; grid selection is outside the model and must be paid for in the error budget. MTD/OBD step claims inherit that budget: a step is claimable only when the family-wise rate, not the best cell, says so.
+
+
+### 15. Audit discipline and the segmenter
+
+
+The report segmenter fc_cureimagen_report (synthesizable SystemVerilog, below) audits a coded report of the run: identity codes, scope and block-mode codes (3 no_textenc, 8 no_crossattn, 9 no_dynthr, 10 no_alignscore, 7 xpred), parameter accounting (segment 160, encoder 747, total 1742; sac_like 248; mlp_hid44 1256), diagnostics (LAP carrier inert, spread equal to twin gap by construction, pred_loss the final world-model loss in milli-units) and sixteen fail bits covering identity, accounting, legality ranges and consistency. Accounting is not validation: the segmenter proves the report is internally consistent and in-range, not that the miniature is Imagen or that the audit conclusion holds. Verilator --lint-only -Wall is clean on the RTL; the self-checking testbench (simulation-only) passes 172 checks under Icarus Verilog.
+
+
+```systemverilog
+// fc_cureimagen_report: audit
+// segmenter, FC clock-sync cure
+// system, declared Imagen
+// miniature (TRIM-DECLARED.txt).
+// Saharia et al. 2022,
+// arXiv:2205.11487.
+// Binary-action OFFLINE: actor
+// init ZERO (imagen_init_code
+// =0), entropy 0
+// (imagen_alpha_milli=0),
+// Polyak tau=0.005
+// (target_code=1, tau_micro=
+// 5000), gamma=0.99, twin K=2,
+// batch 32, updates 2000,
+// RMSProp lr=0.001, clip 20,
+// actor SGD lr 20000 micro,
+// wd_micro=100, uniform replay.
+// Latent E=H=8: text injection,
+// w/s, alpha noise-level mask
+// mixing, eta text cross-
+// attention, dynamic-
+// thresholding contraction, 3
+// pooled scales SN discriminator,
+// alignment-score terms;
+// segment 160, enc 747, total
+// npar=1742, sac_like 248,
+// mlp_hid44 1256.
+// bmode: 3 no_textenc, 8
+// no_crossattn, 9 no_dynthr,
+// 10 no_alignscore, 7 xpred.
+// Real T5-XXL/cascade/CFG/
+// percentile thresholding/
+// images/text/FID NOT executed.
+// Diagnostics: imagen_alpha_final
+// LAP carrier inert, spread =
+// twingap by construction,
+// pred_loss final WM loss x1000.
+// Legality legs as coded below;
+// accounting is not validation.
+module fc_cureimagen_report (
+    input  logic               clk,
+    input  logic               rst_n,
+    input  logic               valid_in,
+    input  logic signed [11:0] v_plug,
+    input  logic signed [11:0] v_dr,
+    input  logic signed [11:0] v_lo,
+    input  logic signed [11:0] v_hi,
+    input  logic signed [11:0] threshold,
+    input  logic signed [11:0] dm_plug,
+    input  logic signed [11:0] u100_plug,
+    input  logic signed [11:0] u20000_plug,
+    input  logic signed [11:0] proj_plug,
+    input  logic signed [11:0] v0_plug,
+    input  logic signed [11:0] corr0,
+    input  logic signed [11:0] corr1,
+    input  logic signed [11:0] corr2,
+    input  logic [15:0]        updates,
+    input  logic [15:0]        sync_period,
+    input  logic [15:0]        syncs_done,
+    input  logic [15:0]        pol_change_permille,
+    input  logic signed [31:0] q_change_milli,
+    input  logic               converged,
+    input  logic [7:0]         replay_code,
+    input  logic [7:0]         target_code,
+    input  logic signed [31:0] tau_micro,
+    input  logic [7:0]         hidden_units,
+    input  logic [7:0]         state_dim,
+    input  logic signed [31:0] imagen_alpha_milli,
+    input  logic [7:0]         imagen_mode_code,
+    input  logic [15:0]        imagen_delay,
+    input  logic signed [31:0] imagen_noise_milli,
+    input  logic [7:0]         imagen_norm_code,
+    input  logic [7:0]         imagen_form_code,
+    input  logic [7:0]         imagen_scope_code,
+    input  logic [7:0]         imagen_twin_code,
+    input  logic signed [31:0] imagen_clip_milli,
+    input  logic signed [31:0] imagen_alr_micro,
+    input  logic signed [31:0] imagen_bc_coef_milli,
+    input  logic signed [31:0] imagen_qabs_milli,
+    input  logic signed [31:0] imagen_qdata_milli,
+    input  logic [15:0]        imagen_bc_term_permille,
+    input  logic [15:0]        imagen_pi_mean_permille,
+    input  logic signed [31:0] imagen_obj_milli,
+    input  logic [15:0]        imagen_argnot_permille,
+    input  logic signed [31:0] imagen_twingap_milli,
+    input  logic signed [31:0] imagen_qdiff_milli,
+    input  logic [15:0]        imagen_actor_updates,
+    input  logic [7:0]         imagen_init_code,
+    input  logic signed [31:0] imagen_ent_milli,
+    input  logic signed [31:0] imagen_alpha_final_milli,
+    input  logic signed [31:0] imagen_spread_milli,
+    input  logic [7:0]         imagen_blockmode_code,
+    input  logic [7:0]         imagen_n_heads,
+    input  logic signed [31:0] imagen_pred_loss_milli,
+    input  logic [15:0]        npar,
+    input  logic [15:0]        batch_size,
+    input  logic [15:0]        buffer_size,
+    input  logic [15:0]        capacity,
+    input  logic [15:0]        seen_permille,
+    input  logic signed [31:0] lr_micro,
+    input  logic signed [31:0] huber_milli,
+    input  logic signed [31:0] wd_micro,
+    input  logic signed [31:0] td_mse_micro,
+    input  logic signed [31:0] ot_rms_milli,
+    input  logic signed [31:0] weight_change_milli,
+    input  logic signed [31:0] weight_norm_milli,
+    input  logic signed [31:0] grad_norm_milli,
+    input  logic signed [15:0] gamma_milli,
+    input  logic [31:0]        wmean0_milli,
+    input  logic [31:0]        wmean1_milli,
+    input  logic [31:0]        wmean2_milli,
+    input  logic [15:0]        wess0_permille,
+    input  logic [15:0]        wess1_permille,
+    input  logic [15:0]        wess2_permille,
+    input  logic signed [31:0] var_micro,
+    input  logic signed [31:0] mse_micro,
+    input  logic [7:0]         scheme_code,
+    input  logic [7:0]         coeff_code,
+    input  logic [7:0]         delta_code,
+    input  logic [7:0]         rho_code,
+    input  logic [7:0]         opt_code,
+    input  logic [7:0]         act_code,
+    input  logic [7:0]         init_code,
+    input  logic [7:0]         boot_code,
+    input  logic [7:0]         base_code,
+    input  logic [7:0]         horizon,
+    input  logic [7:0]         pterms,
+    input  logic               dual_declared,
+    input  logic               iter_declared,
+    input  logic               horizon_declared,
+    input  logic               censor_declared,
+    input  logic               split_carrier,
+    input  logic [15:0]        sel_disagree_permille,
+    input  logic signed [31:0] gap_van_milli,
+    input  logic [15:0]        tr_disagree_permille,
+    input  logic signed [31:0] tr_gap_milli,
+    input  logic signed [31:0] qmean_milli,
+    input  logic signed [31:0] abs_td_milli,
+    input  logic signed [31:0] qadv_milli,
+    input  logic               claim_in,
+    output logic               valid_out,
+    output logic               audit_ok,
+    output logic               claim_scored,
+    output logic [15:0]        fail_bits
+);
+  function automatic logic signed [31:0] abs32(input logic signed [31:0] x);
+    return (x < 0) ? -x : x;
+  endfunction
+  logic [15:0] fail_c;
+  logic [31:0] npar_expect;
+  always_comb begin
+    fail_c = 16'b0;
+    if (abs32(32'(v_plug) - 32'(v0_plug) - 32'(corr0) - 32'(corr1) - 32'(corr2)) > 2)
+      fail_c[0] = 1'b1;
+    if (abs32(32'(dm_plug) - 32'(v0_plug)) > 2) fail_c[0] = 1'b1;
+    if (abs32(32'(proj_plug) - 32'(v_plug)) > 200) fail_c[0] = 1'b1;
+    if (updates < 1 || updates > 20000) fail_c[1] = 1'b1;
+    if (gamma_milli != 990) fail_c[1] = 1'b1;
+    if (sync_period < 1) fail_c[1] = 1'b1;
+    if (sync_period >= 1 && 32'(syncs_done) != 32'(updates) / 32'(sync_period))
+      fail_c[1] = 1'b1;
+    if (tau_micro != 5000) fail_c[1] = 1'b1;
+    if (q_change_milli < 0) fail_c[1] = 1'b1;
+    if (pol_change_permille > 1000) fail_c[1] = 1'b1;
+    if (converged && (pol_change_permille != 0 || ot_rms_milli != 0)) fail_c[1] = 1'b1;
+    if (converged && 32'(syncs_done) < 32'(horizon)) fail_c[1] = 1'b1;
+    if (wd_micro < 0 || wd_micro > 100000) fail_c[2] = 1'b1;
+    if (batch_size < 1 || batch_size > buffer_size) fail_c[2] = 1'b1;
+    if (lr_micro <= 0 || lr_micro > 20000) fail_c[2] = 1'b1;
+    if (huber_milli < 0 || huber_milli > 1000) fail_c[2] = 1'b1;
+    if (td_mse_micro < 0 || td_mse_micro > 1000000) fail_c[2] = 1'b1;
+    if (ot_rms_milli < 0) fail_c[2] = 1'b1;
+    if (weight_change_milli < 0 || weight_norm_milli < 0) fail_c[2] = 1'b1;
+    if (grad_norm_milli < 0) fail_c[2] = 1'b1;
+    if (updates == 100 && abs32(32'(v_plug) - 32'(u100_plug)) > 2) fail_c[3] = 1'b1;
+    if (updates == 20000 && abs32(32'(v_plug) - 32'(u20000_plug)) > 2) fail_c[3] = 1'b1;
+    if (abs32(32'(u100_plug) - 32'(u20000_plug)) > 200) fail_c[3] = 1'b1;
+    if (wmean0_milli < 800 || wmean0_milli > 1250) fail_c[4] = 1'b1;
+    if (wmean1_milli < 800 || wmean1_milli > 1250) fail_c[4] = 1'b1;
+    if (wmean2_milli < 800 || wmean2_milli > 1250) fail_c[4] = 1'b1;
+    if (wess0_permille == 0 || wess0_permille > 1000) fail_c[4] = 1'b1;
+    if (wess1_permille == 0 || wess1_permille > 1000) fail_c[4] = 1'b1;
+    if (wess2_permille == 0 || wess2_permille > 1000) fail_c[4] = 1'b1;
+    if (rho_code == 1 && (wess0_permille != 1000 || wess2_permille != 1000))
+      fail_c[4] = 1'b1;
+    if (scheme_code > 3) fail_c[5] = 1'b1;
+    if (coeff_code != 0) fail_c[5] = 1'b1;
+    if (delta_code != 0) fail_c[5] = 1'b1;
+    if (rho_code != 0) fail_c[5] = 1'b1;
+    if (opt_code != 0) fail_c[5] = 1'b1;
+    if (act_code != 0) fail_c[5] = 1'b1;
+    if (init_code != 0 && init_code != 3) fail_c[5] = 1'b1;
+    if (replay_code != 0) fail_c[5] = 1'b1;
+    if (target_code != 1) fail_c[5] = 1'b1;
+    if (imagen_alpha_milli != 0) fail_c[5] = 1'b1;
+    if (imagen_alpha_final_milli != 400) fail_c[5] = 1'b1;
+    if (imagen_mode_code != 0) fail_c[5] = 1'b1;
+    if (imagen_delay != 1) fail_c[5] = 1'b1;
+    if (imagen_noise_milli != 0) fail_c[5] = 1'b1;
+    if (imagen_norm_code != 1) fail_c[5] = 1'b1;
+    if (imagen_form_code != 2) fail_c[5] = 1'b1;
+    if (imagen_scope_code != 1) fail_c[5] = 1'b1;
+    if (imagen_twin_code != 0) fail_c[5] = 1'b1;
+    if (imagen_clip_milli != 500) fail_c[5] = 1'b1;
+    if (imagen_alr_micro != 20000) fail_c[5] = 1'b1;
+    if (imagen_bc_coef_milli != 400) fail_c[5] = 1'b1;
+    if (imagen_blockmode_code != 0) fail_c[5] = 1'b1;
+    if (hidden_units != 8) fail_c[5] = 1'b1;
+    if (wd_micro != 100) fail_c[5] = 1'b1;
+    if (imagen_n_heads != 2) fail_c[5] = 1'b1;
+    if (imagen_init_code != 0) fail_c[5] = 1'b1;
+    if (boot_code != 0) fail_c[5] = 1'b1;
+    if (base_code != 0) fail_c[5] = 1'b1;
+    if (pterms < 1 || pterms > 3) fail_c[6] = 1'b1;
+    if (horizon < 1 || horizon > 3) fail_c[6] = 1'b1;
+    if (pterms == 1 && (corr1 != 0 || corr2 != 0)) fail_c[6] = 1'b1;
+    if (pterms == 2 && corr2 != 0) fail_c[6] = 1'b1;
+    npar_expect = 2 * (32'(hidden_units) * 32'(state_dim)
+                  + 32'(hidden_units)
+                  + 3 * 32'(imagen_n_heads) * (32'(hidden_units) + 1)
+                  + ((imagen_scope_code != 0)
+                     ? (32'(hidden_units) * 32'(state_dim)
+                        + 8 * 32'(hidden_units) * 32'(hidden_units)
+                        + 21 * 32'(hidden_units) + 11) : 0)) + 12;
+    if (state_dim != 7) fail_c[7] = 1'b1;
+    if (hidden_units < 1 || hidden_units > 64) fail_c[7] = 1'b1;
+    if (32'(npar) != npar_expect) fail_c[7] = 1'b1;
+    if (var_micro < 0 || mse_micro < 0) fail_c[8] = 1'b1;
+    if (abs32(mse_micro - var_micro) > var_micro / 2 + 200) fail_c[8] = 1'b1;
+    if (!dual_declared || !iter_declared || !horizon_declared || !censor_declared)
+      fail_c[9] = 1'b1;
+    if (claim_in && !split_carrier) fail_c[9] = 1'b1;
+    if (v_lo > v_hi || v_dr < v_lo || v_dr > v_hi) fail_c[10] = 1'b1;
+    if (buffer_size < 3) fail_c[11] = 1'b1;
+    if (capacity < 1 || capacity > buffer_size) fail_c[11] = 1'b1;
+    if (seen_permille == 0 || seen_permille > 1000) fail_c[11] = 1'b1;
+    if (32'(seen_permille) * 32'(buffer_size)
+        > (32'(capacity) + 1) * 1000) fail_c[11] = 1'b1;
+    if (32'(updates) * 32'(batch_size) >= 20 * 32'(capacity)
+        && capacity == buffer_size && seen_permille < 990) fail_c[11] = 1'b1;
+    if (sel_disagree_permille > 1000) fail_c[12] = 1'b1;
+    if (tr_disagree_permille > 1000) fail_c[12] = 1'b1;
+    if (gap_van_milli < 0 || tr_gap_milli < 0) fail_c[12] = 1'b1;
+    if (ot_rms_milli == 0 && sel_disagree_permille != 0) fail_c[12] = 1'b1;
+    if (ot_rms_milli == 0 && gap_van_milli != 0) fail_c[12] = 1'b1;
+    if (abs_td_milli < 0 || qadv_milli < 0) fail_c[12] = 1'b1;
+    if (abs32(qmean_milli) > 2000) fail_c[12] = 1'b1;
+    // STYLEGAN2 leg
+    if (imagen_alpha_milli < 0 || imagen_alpha_milli > 1000)
+      fail_c[13] = 1'b1;
+    if (imagen_mode_code > 9) fail_c[13] = 1'b1;
+    if (imagen_delay > 1000) fail_c[13] = 1'b1;
+    if (imagen_noise_milli < 0 || imagen_noise_milli > 10000)
+      fail_c[13] = 1'b1;
+    if (imagen_norm_code > 7) fail_c[13] = 1'b1;
+    if (imagen_form_code > 6) fail_c[13] = 1'b1;
+    if (imagen_scope_code > 9) fail_c[13] = 1'b1;
+    if (imagen_twin_code > 8) fail_c[13] = 1'b1;
+    if (imagen_clip_milli < 0 || imagen_clip_milli > 100000)
+      fail_c[13] = 1'b1;
+    if (imagen_alr_micro <= 0 || imagen_alr_micro > 1000000)
+      fail_c[13] = 1'b1;
+    if (imagen_bc_coef_milli < 0 || imagen_bc_coef_milli > 2000)
+      fail_c[13] = 1'b1;
+    if (imagen_qabs_milli < 0) fail_c[13] = 1'b1;
+    if (abs32(imagen_qdata_milli) > imagen_qabs_milli + 2)
+      fail_c[13] = 1'b1;
+    if (imagen_bc_term_permille > 1000) fail_c[13] = 1'b1;
+    if (imagen_pi_mean_permille > 1000) fail_c[13] = 1'b1;
+    if (imagen_argnot_permille > 1000) fail_c[13] = 1'b1;
+    if (imagen_twingap_milli < 0) fail_c[13] = 1'b1;
+    if (abs32(imagen_qdiff_milli) > 2000) fail_c[13] = 1'b1;
+    if (abs32(imagen_obj_milli) > 2000000) fail_c[13] = 1'b1;
+    if (imagen_actor_updates > updates) fail_c[13] = 1'b1;
+    if (imagen_delay == 0 && imagen_actor_updates != 0)
+      fail_c[13] = 1'b1;
+    if (imagen_ent_milli < 0 || imagen_ent_milli > 694)
+      fail_c[13] = 1'b1;
+    if (imagen_alpha_final_milli < 0
+        || imagen_alpha_final_milli > 2000)
+      fail_c[13] = 1'b1;
+    if (imagen_spread_milli < 0 || imagen_spread_milli > 5000)
+      fail_c[13] = 1'b1;
+    if (abs32(imagen_spread_milli - imagen_twingap_milli) > 2)
+      fail_c[13] = 1'b1;
+    if (imagen_blockmode_code > 10) fail_c[13] = 1'b1;
+    if (imagen_pred_loss_milli < 0 || imagen_pred_loss_milli > 60000) fail_c[13] = 1'b1;
+    if (imagen_n_heads < 1 || imagen_n_heads > 64) fail_c[13] = 1'b1;
+    if (imagen_init_code > 4) fail_c[13] = 1'b1;
+    if (boot_code > 10) fail_c[13] = 1'b1;
+  end
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      valid_out <= 1'b0; audit_ok <= 1'b0;
+      claim_scored <= 1'b0; fail_bits <= 16'b0;
+    end else begin
+      valid_out <= valid_in;
+      if (valid_in) begin
+        fail_bits <= fail_c;
+        audit_ok <= (fail_c == 16'b0);
+        claim_scored <= claim_in && split_carrier && (fail_c == 16'b0)
+                        && (v_lo > threshold);
+      end
+    end
+  end
+endmodule
+```
+
+
+
+```systemverilog
+// tb_fc_cureimagen_report:
+// self-checking testbench
+// (simulation-only) for the
+// declared Imagen miniature
+// audit segmenter, Saharia et
+// al. 2022 arXiv:2205.11487.
+// bmode: 3 no_textenc, 8
+// no_crossattn, 9 no_dynthr,
+// 10 no_alignscore, 7 xpred.
+`timescale 1ns/1ps
+module tb_fc_cureimagen_report;
+  logic clk=0, rst_n=0, valid_in=0;
+  logic signed [31:0] updates;
+  logic signed [31:0] sync_period;
+  logic signed [31:0] syncs_done;
+  logic signed [31:0] converged;
+  logic signed [31:0] replay_code;
+  logic signed [31:0] target_code;
+  logic signed [31:0] tau_micro;
+  logic signed [31:0] hidden_units;
+  logic signed [31:0] state_dim;
+  logic signed [31:0] imagen_alpha_milli;
+  logic signed [31:0] imagen_mode_code;
+  logic signed [31:0] imagen_delay;
+  logic signed [31:0] imagen_noise_milli;
+  logic signed [31:0] imagen_norm_code;
+  logic signed [31:0] imagen_form_code;
+  logic signed [31:0] imagen_scope_code;
+  logic signed [31:0] imagen_twin_code;
+  logic signed [31:0] imagen_clip_milli;
+  logic signed [31:0] imagen_alr_micro;
+  logic signed [31:0] imagen_bc_coef_milli;
+  logic signed [31:0] imagen_init_code;
+  logic signed [31:0] imagen_blockmode_code;
+  logic signed [31:0] imagen_n_heads;
+  logic signed [31:0] npar;
+  logic signed [31:0] batch_size;
+  logic signed [31:0] buffer_size;
+  logic signed [31:0] capacity;
+  logic signed [31:0] lr_micro;
+  logic signed [31:0] huber_milli;
+  logic signed [31:0] wd_micro;
+  logic signed [31:0] gamma_milli;
+  logic signed [31:0] scheme_code;
+  logic signed [31:0] coeff_code;
+  logic signed [31:0] delta_code;
+  logic signed [31:0] rho_code;
+  logic signed [31:0] opt_code;
+  logic signed [31:0] act_code;
+  logic signed [31:0] init_code;
+  logic signed [31:0] boot_code;
+  logic signed [31:0] base_code;
+  logic signed [31:0] horizon;
+  logic signed [31:0] pterms;
+  logic signed [31:0] dual_declared;
+  logic signed [31:0] iter_declared;
+  logic signed [31:0] horizon_declared;
+  logic signed [31:0] censor_declared;
+  logic signed [31:0] split_carrier;
+  logic signed [31:0] claim_in;
+  logic signed [31:0] v_plug;
+  logic signed [31:0] v_dr;
+  logic signed [31:0] u100_plug;
+  logic signed [31:0] u20000_plug;
+  logic signed [31:0] proj_plug;
+  logic signed [31:0] v0_plug;
+  logic signed [31:0] corr0;
+  logic signed [31:0] corr1;
+  logic signed [31:0] corr2;
+  logic signed [31:0] weight_norm_milli;
+  logic signed [31:0] td_mse_micro;
+  logic signed [31:0] ot_rms_milli;
+  logic signed [31:0] weight_change_milli;
+  logic signed [31:0] grad_norm_milli;
+  logic signed [31:0] q_change_milli;
+  logic signed [31:0] pol_change_permille;
+  logic signed [31:0] var_micro;
+  logic signed [31:0] wmean0_milli;
+  logic signed [31:0] wmean1_milli;
+  logic signed [31:0] wmean2_milli;
+  logic signed [31:0] wess0_permille;
+  logic signed [31:0] wess1_permille;
+  logic signed [31:0] wess2_permille;
+  logic signed [31:0] sel_disagree_permille;
+  logic signed [31:0] gap_van_milli;
+  logic signed [31:0] tr_disagree_permille;
+  logic signed [31:0] tr_gap_milli;
+  logic signed [31:0] qmean_milli;
+  logic signed [31:0] abs_td_milli;
+  logic signed [31:0] qadv_milli;
+  logic signed [31:0] imagen_qabs_milli;
+  logic signed [31:0] imagen_qdata_milli;
+  logic signed [31:0] imagen_bc_term_permille;
+  logic signed [31:0] imagen_pi_mean_permille;
+  logic signed [31:0] imagen_obj_milli;
+  logic signed [31:0] imagen_argnot_permille;
+  logic signed [31:0] imagen_twingap_milli;
+  logic signed [31:0] imagen_qdiff_milli;
+  logic signed [31:0] imagen_actor_updates;
+  logic signed [31:0] imagen_ent_milli;
+  logic signed [31:0] imagen_alpha_final_milli;
+  logic signed [31:0] imagen_spread_milli;
+  logic signed [31:0] imagen_pred_loss_milli;
+  logic signed [31:0] seen_permille;
+  logic signed [31:0] dm_plug;
+  logic signed [31:0] v_lo;
+  logic signed [31:0] v_hi;
+  logic signed [31:0] threshold;
+  logic signed [31:0] mse_micro;
+  logic valid_out, audit_ok, claim_scored;
+  logic [15:0] fail_bits;
+  integer errors=0, checks=0;
+  fc_cureimagen_report dut (.clk(clk),.rst_n(rst_n),.valid_in(valid_in),.updates(updates), .sync_period(sync_period), .syncs_done(syncs_done), .converged(converged), .replay_code(replay_code), .target_code(target_code), .tau_micro(tau_micro), .hidden_units(hidden_units), .state_dim(state_dim), .imagen_alpha_milli(imagen_alpha_milli), .imagen_mode_code(imagen_mode_code), .imagen_delay(imagen_delay), .imagen_noise_milli(imagen_noise_milli), .imagen_norm_code(imagen_norm_code), .imagen_form_code(imagen_form_code), .imagen_scope_code(imagen_scope_code), .imagen_twin_code(imagen_twin_code), .imagen_clip_milli(imagen_clip_milli), .imagen_alr_micro(imagen_alr_micro), .imagen_bc_coef_milli(imagen_bc_coef_milli), .imagen_init_code(imagen_init_code), .imagen_blockmode_code(imagen_blockmode_code), .imagen_n_heads(imagen_n_heads), .npar(npar), .batch_size(batch_size), .buffer_size(buffer_size), .capacity(capacity), .lr_micro(lr_micro), .huber_milli(huber_milli), .wd_micro(wd_micro), .gamma_milli(gamma_milli), .scheme_code(scheme_code), .coeff_code(coeff_code), .delta_code(delta_code), .rho_code(rho_code), .opt_code(opt_code), .act_code(act_code), .init_code(init_code), .boot_code(boot_code), .base_code(base_code), .horizon(horizon), .pterms(pterms), .dual_declared(dual_declared), .iter_declared(iter_declared), .horizon_declared(horizon_declared), .censor_declared(censor_declared), .split_carrier(split_carrier), .claim_in(claim_in), .v_plug(v_plug), .v_dr(v_dr), .u100_plug(u100_plug), .u20000_plug(u20000_plug), .proj_plug(proj_plug), .v0_plug(v0_plug), .corr0(corr0), .corr1(corr1), .corr2(corr2), .weight_norm_milli(weight_norm_milli), .td_mse_micro(td_mse_micro), .ot_rms_milli(ot_rms_milli), .weight_change_milli(weight_change_milli), .grad_norm_milli(grad_norm_milli), .q_change_milli(q_change_milli), .pol_change_permille(pol_change_permille), .var_micro(var_micro), .wmean0_milli(wmean0_milli), .wmean1_milli(wmean1_milli), .wmean2_milli(wmean2_milli), .wess0_permille(wess0_permille), .wess1_permille(wess1_permille), .wess2_permille(wess2_permille), .sel_disagree_permille(sel_disagree_permille), .gap_van_milli(gap_van_milli), .tr_disagree_permille(tr_disagree_permille), .tr_gap_milli(tr_gap_milli), .qmean_milli(qmean_milli), .abs_td_milli(abs_td_milli), .qadv_milli(qadv_milli), .imagen_qabs_milli(imagen_qabs_milli), .imagen_qdata_milli(imagen_qdata_milli), .imagen_bc_term_permille(imagen_bc_term_permille), .imagen_pi_mean_permille(imagen_pi_mean_permille), .imagen_obj_milli(imagen_obj_milli), .imagen_argnot_permille(imagen_argnot_permille), .imagen_twingap_milli(imagen_twingap_milli), .imagen_qdiff_milli(imagen_qdiff_milli), .imagen_actor_updates(imagen_actor_updates), .imagen_ent_milli(imagen_ent_milli), .imagen_alpha_final_milli(imagen_alpha_final_milli), .imagen_spread_milli(imagen_spread_milli), .imagen_pred_loss_milli(imagen_pred_loss_milli), .seen_permille(seen_permille), .dm_plug(dm_plug), .v_lo(v_lo), .v_hi(v_hi), .threshold(threshold), .mse_micro(mse_micro),
+    .valid_out(valid_out),.audit_ok(audit_ok),.claim_scored(claim_scored),.fail_bits(fail_bits));
+  task automatic run_case(input [15:0] exp_bits, input [8*32-1:0] name);
+    begin
+      valid_in=1; @(posedge clk); #1; valid_in=0;
+      checks=checks+1;
+      if (fail_bits !== exp_bits) begin errors=errors+1;
+        $display("FAIL %s exp %b got %b", name, exp_bits, fail_bits); end
+      if (exp_bits==0 && !audit_ok) begin errors=errors+1;
+        $display("FAIL %s audit_ok low", name); end
+    end
+  endtask
+  task automatic set_base; begin
+    updates=2000;
+    sync_period=1;
+    syncs_done=2000;
+    converged=0;
+    replay_code=0;
+    target_code=1;
+    tau_micro=5000;
+    hidden_units=8;
+    state_dim=7;
+    imagen_alpha_milli=0;
+    imagen_mode_code=0;
+    imagen_delay=1;
+    imagen_noise_milli=0;
+    imagen_norm_code=1;
+    imagen_form_code=2;
+    imagen_scope_code=1;
+    imagen_twin_code=0;
+    imagen_clip_milli=500;
+    imagen_alr_micro=20000;
+    imagen_bc_coef_milli=400;
+    imagen_init_code=0;
+    imagen_blockmode_code=0;
+    imagen_n_heads=2;
+    npar=1742;
+    batch_size=32;
+    buffer_size=900;
+    capacity=900;
+    lr_micro=1000;
+    huber_milli=1000;
+    wd_micro=100;
+    gamma_milli=990;
+    scheme_code=0;
+    coeff_code=0;
+    delta_code=0;
+    rho_code=0;
+    opt_code=0;
+    act_code=0;
+    init_code=0;
+    boot_code=0;
+    base_code=0;
+    horizon=3;
+    pterms=3;
+    dual_declared=1;
+    iter_declared=1;
+    horizon_declared=1;
+    censor_declared=1;
+    split_carrier=1;
+    claim_in=1;
+    v_plug=160;
+    v_dr=155;
+    u100_plug=140;
+    u20000_plug=170;
+    proj_plug=150;
+    v0_plug=100;
+    corr0=10;
+    corr1=20;
+    corr2=30;
+    weight_norm_milli=1000;
+    td_mse_micro=100000;
+    ot_rms_milli=10;
+    weight_change_milli=10;
+    grad_norm_milli=10;
+    q_change_milli=10;
+    pol_change_permille=10;
+    var_micro=100000;
+    wmean0_milli=1000;
+    wmean1_milli=1000;
+    wmean2_milli=1000;
+    wess0_permille=500;
+    wess1_permille=500;
+    wess2_permille=500;
+    sel_disagree_permille=10;
+    gap_van_milli=10;
+    tr_disagree_permille=10;
+    tr_gap_milli=10;
+    qmean_milli=100;
+    abs_td_milli=100;
+    qadv_milli=50;
+    imagen_qabs_milli=1000;
+    imagen_qdata_milli=500;
+    imagen_bc_term_permille=100;
+    imagen_pi_mean_permille=500;
+    imagen_obj_milli=100;
+    imagen_argnot_permille=100;
+    imagen_twingap_milli=100;
+    imagen_qdiff_milli=0;
+    imagen_actor_updates=2000;
+    imagen_ent_milli=0;
+    imagen_alpha_final_milli=400;
+    imagen_spread_milli=100;
+    imagen_pred_loss_milli=1500;
+    seen_permille=1000;
+    dm_plug=100;
+    v_lo=115;
+    v_hi=195;
+    threshold=100;
+    mse_micro=100000;
+  end endtask
+  initial begin
+    rst_n=0; @(posedge clk); #1; rst_n=1;
+    set_base; run_case(16'b0, "default");
+    set_base; init_code=3; run_case(16'b0, "init_seed");
+    set_base; v_plug=200; run_case(16'b0000000000000001, "plug_accounting");
+    set_base; dm_plug=140; run_case(16'b0000000000000001, "dm_not_v0");
+    set_base; proj_plug=450; run_case(16'b0000000000000001, "proj_far");
+    set_base; updates=0; syncs_done=0; imagen_actor_updates=0; run_case(16'b0000000000000010, "updates0");
+    set_base; updates=20001; syncs_done=20001; run_case(16'b0000000000000010, "updates_big");
+    set_base; gamma_milli=1000; run_case(16'b0000000000000010, "gamma1");
+    set_base; sync_period=0; run_case(16'b0000000000000010, "sync_period0");
+    set_base; syncs_done=1999; run_case(16'b0000000000000010, "syncs_wrong");
+    set_base; tau_micro=1000; run_case(16'b0000000000000010, "tau_wrong");
+    set_base; tau_micro=0; run_case(16'b0000000000000010, "tau_zero_hard");
+    set_base; converged=1; run_case(16'b0000000000000010, "converged_changing");
+    set_base; converged=1; updates=100; syncs_done=2; pol_change_permille=0; ot_rms_milli=0; sel_disagree_permille=0; gap_van_milli=0; v_plug=140; corr2=10; imagen_actor_updates=100; run_case(16'b0000000000000010, "converged_few_syncs");
+    set_base; pol_change_permille=1200; run_case(16'b0000000000000010, "pol_change_big");
+    set_base; q_change_milli=-5; run_case(16'b0000000000000010, "q_change_neg");
+    set_base; wd_micro=-10000; run_case(16'b0000000000100100, "wd_neg");
+    set_base; wd_micro=1000000; run_case(16'b0000000000100100, "wd_big");
+    set_base; batch_size=0; run_case(16'b0000000000000100, "batch0");
+    set_base; batch_size=901; run_case(16'b0000000000000100, "batch_big");
+    set_base; lr_micro=0; run_case(16'b0000000000000100, "lr0");
+    set_base; lr_micro=100000; run_case(16'b0000000000000100, "lr_big");
+    set_base; huber_milli=2000; run_case(16'b0000000000000100, "huber_big");
+    set_base; td_mse_micro=-100; run_case(16'b0000000000000100, "td_mse_neg");
+    set_base; td_mse_micro=2000000; run_case(16'b0000000000000100, "td_mse_huge");
+    set_base; ot_rms_milli=-1; run_case(16'b0000000000000100, "ot_rms_neg");
+    set_base; weight_change_milli=-1; run_case(16'b0000000000000100, "weight_change_neg");
+    set_base; grad_norm_milli=-1; run_case(16'b0000000000000100, "grad_norm_neg");
+    set_base; updates=100; syncs_done=100; imagen_actor_updates=100; v_plug=180; corr2=50; run_case(16'b0000000000001000, "u100_corner");
+    set_base; updates=20000; syncs_done=20000; v_plug=210; corr2=80; run_case(16'b0000000000001000, "u20000_corner");
+    set_base; wmean2_milli=2222; run_case(16'b0000000000010000, "wmean2_big");
+    set_base; wess2_permille=1200; run_case(16'b0000000000010000, "ess_big");
+    set_base; wess0_permille=0; run_case(16'b0000000000010000, "ess_zero");
+    set_base; imagen_alpha_milli=50; run_case(16'b0000000000100000, "alpha50_ent_dial");
+    set_base; imagen_alpha_milli=10; run_case(16'b0000000000100000, "alpha001");
+    set_base; imagen_alpha_milli=100; run_case(16'b0000000000100000, "alpha01");
+    set_base; imagen_alpha_milli=200; run_case(16'b0000000000100000, "alpha02");
+    set_base; imagen_alpha_milli=1000; run_case(16'b0000000000100000, "alpha1");
+    set_base; imagen_alpha_milli=-50; run_case(16'b0010000000100000, "alpha_neg");
+    set_base; imagen_alpha_final_milli=0; run_case(16'b0000000000100000, "lap_carrier_final0");
+    set_base; imagen_alpha_final_milli=200; run_case(16'b0000000000100000, "lap_carrier_final200");
+    set_base; imagen_init_code=1; run_case(16'b0000000000100000, "init_bc");
+    set_base; imagen_init_code=2; run_case(16'b0000000000100000, "init_const");
+    set_base; imagen_init_code=3; run_case(16'b0000000000100000, "init_negbc");
+    set_base; imagen_init_code=4; run_case(16'b0000000000100000, "init_halfbc");
+    set_base; imagen_form_code=0; run_case(16'b0000000000100000, "aq_head1");
+    set_base; imagen_form_code=1; run_case(16'b0000000000100000, "aq_min");
+    set_base; imagen_form_code=3; run_case(16'b0000000000100000, "aq_max");
+    set_base; imagen_form_code=4; run_case(16'b0000000000100000, "aq_head2");
+    set_base; imagen_bc_coef_milli=0; run_case(16'b0000000000100000, "lap0");
+    set_base; imagen_bc_coef_milli=200; run_case(16'b0000000000100000, "lap02");
+    set_base; imagen_bc_coef_milli=600; run_case(16'b0000000000100000, "lap06");
+    set_base; imagen_bc_coef_milli=1000; run_case(16'b0000000000100000, "lap1");
+    set_base; imagen_bc_coef_milli=1500; run_case(16'b0000000000100000, "lap15");
+    set_base; imagen_blockmode_code=1; run_case(16'b0000000000100000, "rew_mse");
+    set_base; imagen_blockmode_code=2; run_case(16'b0000000000100000, "rew_coef01");
+    set_base; imagen_blockmode_code=3; run_case(16'b0000000000100000, "kl_unbalanced");
+    set_base; imagen_blockmode_code=4; run_case(16'b0000000000100000, "continue_off");
+    set_base; imagen_blockmode_code=5; run_case(16'b0000000000100000, "wm_grad01");
+    set_base; imagen_blockmode_code=6; run_case(16'b0000000000100000, "wm_grad10");
+    set_base; imagen_blockmode_code=7; run_case(16'b0000000000100000, "raw_prior");
+    set_base; imagen_blockmode_code=8; run_case(16'b0000000000100000, "actor_magnitude");
+    set_base; imagen_n_heads=1; npar=1688; run_case(16'b0000000000100000, "n1");
+    set_base; imagen_n_heads=3; npar=1796; run_case(16'b0000000000100000, "n3");
+    set_base; imagen_n_heads=5; npar=1904; run_case(16'b0000000000100000, "n5");
+    set_base; imagen_n_heads=10; npar=2174; run_case(16'b0000000000100000, "n10");
+    set_base; imagen_n_heads=20; npar=2714; run_case(16'b0000000000100000, "n20");
+    set_base; hidden_units=44; imagen_scope_code=0; npar=1256; run_case(16'b0000000000100000, "mlp_hid44");
+    set_base; hidden_units=16; npar=5486; run_case(16'b0000000000100000, "hid16");
+    set_base; wd_micro=10000; run_case(16'b0000000000100000, "wd1e2");
+    set_base; wd_micro=0; run_case(16'b0000000000100000, "wd0");
+    set_base; imagen_mode_code=3; run_case(16'b0000000000100000, "mode_backup_noent");
+    set_base; imagen_mode_code=1; run_case(16'b0000000000100000, "mode_backup_max");
+    set_base; imagen_mode_code=2; run_case(16'b0000000000100000, "mode_backup_sarsa");
+    set_base; imagen_mode_code=5; run_case(16'b0000000000100000, "mode_backup_online");
+    set_base; imagen_mode_code=6; run_case(16'b0000000000100000, "mode_backup_bc");
+    set_base; imagen_mode_code=8; run_case(16'b0000000000100000, "mode_backup_greedy");
+    set_base; imagen_mode_code=9; run_case(16'b0000000000100000, "mode_backup_none");
+    set_base; imagen_delay=2; run_case(16'b0000000000100000, "delay2");
+    set_base; imagen_delay=4; run_case(16'b0000000000100000, "delay4");
+    set_base; imagen_delay=0; imagen_actor_updates=0; run_case(16'b0000000000100000, "delay_never");
+    set_base; imagen_noise_milli=200; run_case(16'b0000000000100000, "noise02");
+    set_base; imagen_noise_milli=500; run_case(16'b0000000000100000, "noise05");
+    set_base; imagen_clip_milli=100; run_case(16'b0000000000100000, "clip_dial01");
+    set_base; imagen_clip_milli=10000; run_case(16'b0000000000100000, "clip_dial10");
+    set_base; imagen_norm_code=0; run_case(16'b0000000000100000, "norm_meanabs");
+    set_base; imagen_norm_code=2; run_case(16'b0000000000100000, "norm_meanq");
+    set_base; imagen_norm_code=4; run_case(16'b0000000000100000, "norm_std");
+    set_base; imagen_norm_code=5; run_case(16'b0000000000100000, "norm_persample");
+    set_base; imagen_scope_code=0; npar=248; run_case(16'b0000000000100000, "arch_mlp");
+    set_base; imagen_scope_code=2; run_case(16'b0000000000100000, "arch_raw_token");
+    set_base; imagen_scope_code=3; run_case(16'b0000000000100000, "arch_nozsa");
+    set_base; imagen_scope_code=4; run_case(16'b0000000000100000, "arch_nozs");
+    set_base; imagen_scope_code=5; run_case(16'b0000000000100000, "arch_snapshot_post");
+    set_base; imagen_scope_code=6; run_case(16'b0000000000100000, "arch_wmonly_enc");
+    set_base; imagen_scope_code=7; run_case(16'b0000000000100000, "arch_nounroll");
+    set_base; imagen_scope_code=8; run_case(16'b0000000000100000, "arch_no_kl");
+    set_base; imagen_scope_code=9; run_case(16'b0000000000100000, "arch_frozenenc");
+    set_base; imagen_twin_code=1; run_case(16'b0000000000100000, "agg_mean");
+    set_base; imagen_twin_code=2; run_case(16'b0000000000100000, "agg_max");
+    set_base; imagen_twin_code=5; run_case(16'b0000000000100000, "agg_median");
+    set_base; imagen_twin_code=6; run_case(16'b0000000000100000, "agg_trfmed");
+    set_base; imagen_alr_micro=100000; run_case(16'b0000000000100000, "alr01");
+    set_base; boot_code=1; run_case(16'b0000000000100000, "boot_min");
+    set_base; boot_code=2; run_case(16'b0000000000100000, "boot_uniform");
+    set_base; boot_code=4; run_case(16'b0000000000100000, "boot_mu");
+    set_base; replay_code=4; run_case(16'b0000000000100000, "replay_lap");
+    set_base; target_code=0; run_case(16'b0000000000100000, "target_hard");
+    set_base; scheme_code=9; run_case(16'b0000000000100000, "scheme_bad");
+    set_base; coeff_code=1; run_case(16'b0000000000100000, "coeff_half");
+    set_base; delta_code=2; run_case(16'b0000000000100000, "delta_max");
+    set_base; rho_code=1; wess0_permille=1000; wess1_permille=1000; wess2_permille=1000; run_case(16'b0000000000100000, "rho_none");
+    set_base; opt_code=1; run_case(16'b0000000000100000, "opt_sgd");
+    set_base; opt_code=2; run_case(16'b0000000000100000, "opt_adam");
+    set_base; init_code=1; run_case(16'b0000000000100000, "init_small");
+    set_base; init_code=2; run_case(16'b0000000000100000, "init_large");
+    set_base; init_code=4; run_case(16'b0000000000100000, "tgtinit_zero");
+    set_base; base_code=1; run_case(16'b0000000000100000, "base_max");
+    set_base; imagen_pred_loss_milli=-1; run_case(16'b0010000000000000, "pred_neg");
+    set_base; imagen_pred_loss_milli=0; run_case(16'b0, "pred_zero_bound");
+    set_base; imagen_blockmode_code=9; run_case(16'b0000000000100000, "no_dynthr");
+    set_base; imagen_blockmode_code=10; run_case(16'b0000000000100000, "no_alignscore");
+    set_base; imagen_blockmode_code=11; run_case(16'b0010000000100000, "blockmode_big");
+    set_base; imagen_pred_loss_milli=60000; run_case(16'b0, "pred_at_bound");
+    set_base; imagen_pred_loss_milli=60001; run_case(16'b0010000000000000, "pred_big");
+    set_base; pterms=0; run_case(16'b0000000001000000, "pterms0");
+    set_base; pterms=4; run_case(16'b0000000001000000, "pterms4");
+    set_base; horizon=0; run_case(16'b0000000001000000, "horizon0");
+    set_base; horizon=4; run_case(16'b0000000001000000, "horizon4");
+    set_base; pterms=1; run_case(16'b0000000001000000, "pterms1_corr");
+    set_base; pterms=2; run_case(16'b0000000001000000, "pterms2_corr");
+    set_base; hidden_units=65; npar=81098; run_case(16'b0000000010100000, "hidden65");
+    set_base; state_dim=8; npar=1774; run_case(16'b0000000010000000, "state_dim8");
+    set_base; npar=1741; run_case(16'b0000000010000000, "npar_wrong");
+    set_base; var_micro=-1; mse_micro=-1; run_case(16'b0000000100000000, "var_neg");
+    set_base; mse_micro=200000; run_case(16'b0000000100000000, "mse_far");
+    set_base; dual_declared=0; run_case(16'b0000001000000000, "dual_undeclared");
+    set_base; iter_declared=0; run_case(16'b0000001000000000, "iter_undeclared");
+    set_base; horizon_declared=0; run_case(16'b0000001000000000, "horizon_undeclared");
+    set_base; censor_declared=0; run_case(16'b0000001000000000, "censor_undeclared");
+    set_base; split_carrier=0; run_case(16'b0000001000000000, "claim_no_split");
+    set_base; v_lo=215; v_hi=95; run_case(16'b0000010000000000, "interval_inverted");
+    set_base; v_dr=255; run_case(16'b0000010000000000, "dr_outside");
+    set_base; buffer_size=2; capacity=2; batch_size=2; run_case(16'b0000100000000000, "buffer_small");
+    set_base; capacity=901; run_case(16'b0000100000000000, "capacity_big");
+    set_base; seen_permille=0; run_case(16'b0000100000000000, "seen_zero");
+    set_base; seen_permille=1001; run_case(16'b0000100000000000, "seen_big");
+    set_base; capacity=100; seen_permille=500; run_case(16'b0000100000000000, "seen_exceeds_window");
+    set_base; seen_permille=500; run_case(16'b0000100000000000, "seen_low_full");
+    set_base; sel_disagree_permille=1001; run_case(16'b0001000000000000, "sel_disagree_big");
+    set_base; tr_disagree_permille=1001; run_case(16'b0001000000000000, "tr_disagree_big");
+    set_base; gap_van_milli=-1; run_case(16'b0001000000000000, "gap_van_neg");
+    set_base; tr_gap_milli=-1; run_case(16'b0001000000000000, "tr_gap_neg");
+    set_base; ot_rms_milli=0; sel_disagree_permille=100; run_case(16'b0001000000000000, "ot0_disagree");
+    set_base; ot_rms_milli=0; gap_van_milli=5; run_case(16'b0001000000000000, "ot0_gap");
+    set_base; abs_td_milli=-1; run_case(16'b0001000000000000, "abs_td_neg");
+    set_base; qadv_milli=-1; run_case(16'b0001000000000000, "qadv_neg");
+    set_base; qmean_milli=3000; run_case(16'b0001000000000000, "qmean_huge");
+    set_base; imagen_qdata_milli=1500; run_case(16'b0010000000000000, "qdata_above_qabs");
+    set_base; imagen_qabs_milli=-5; imagen_qdata_milli=0; run_case(16'b0010000000000000, "qabs_neg");
+    set_base; imagen_bc_term_permille=1001; run_case(16'b0010000000000000, "bc_term_big");
+    set_base; imagen_pi_mean_permille=1001; run_case(16'b0010000000000000, "pi_mean_big");
+    set_base; imagen_argnot_permille=1001; run_case(16'b0010000000000000, "argnot_big");
+    set_base; imagen_twingap_milli=-1; run_case(16'b0010000000000000, "twingap_neg");
+    set_base; imagen_qdiff_milli=-3000; run_case(16'b0010000000000000, "qdiff_huge");
+    set_base; imagen_obj_milli=3000000; run_case(16'b0010000000000000, "obj_huge");
+    set_base; imagen_actor_updates=2001; run_case(16'b0010000000000000, "actor_updates_big");
+    set_base; imagen_qdiff_milli=3000; run_case(16'b0010000000000000, "qdiff_pos_huge");
+    set_base; imagen_ent_milli=695; run_case(16'b0010000000000000, "ent_above_ln2");
+    set_base; imagen_ent_milli=-1; run_case(16'b0010000000000000, "ent_neg");
+    set_base; imagen_spread_milli=-1; run_case(16'b0010000000000000, "spread_neg");
+    set_base; imagen_spread_milli=5001; run_case(16'b0010000000000000, "spread_huge");
+    if (errors==0) $display("ALL PASS (%0d checks)", checks);
+    else $display("FAILURES %0d of %0d", errors, checks);
+    $finish;
+  end
+  always #5 clk=~clk;
+endmodule
+```
+
+
+
+### 16. Formal properties: what SBY would prove, and what was actually checked
+
+
+The formal harness (below) elaborates under Icarus; no SymbiYosys proof is claimed in this run. What was actually checked: gradcheck finite-differences the Python surrogate of exactly the declared formulas — world-model gradient worst FD error 5.085e-09, discriminator gradient including the spectral-normalization reparameterization 6.161e-10, generator gradient 1.056e-10, tanh latent backward 8.463e-10, with the power-iteration pair frozen at center as the declared gradient requires; sigma_est <= sigma_true with 1-iteration gap mean 0.195 and max 0.521; demodulation row-norm identity error 5.551e-16; alpha on the simplex, attention rows stochastic, pooling linear; and no_textenc, no_crossattn, no_dynthr and no_alignscore each delete exactly their named term, deletion error 4.441e-16. A future SBY run would prove segmenter fail-bit properties (no clean audit with out-of-range codes, accounting identities) over all inputs; until then those properties are tested, not proven, and the article says so.
+
+
+```systemverilog
+// formal_check: formal harness
+// for fc_cureimagen_report,
+// declared Imagen miniature,
+// Saharia et al. 2022
+// arXiv:2205.11487.
+// Elaborates under Icarus; no
+// SBY proof claimed unless run.
+/* verilator lint_off SYNCASYNCNET */
+module formal_check (
+    input  logic               clk,
+    input  logic               rst_n,
+    input  logic               valid_in,
+    input  logic signed [11:0] v_plug,
+    input  logic signed [11:0] v_dr,
+    input  logic signed [11:0] v_lo,
+    input  logic signed [11:0] v_hi,
+    input  logic signed [11:0] threshold,
+    input  logic signed [11:0] dm_plug,
+    input  logic signed [11:0] u100_plug,
+    input  logic signed [11:0] u20000_plug,
+    input  logic signed [11:0] proj_plug,
+    input  logic signed [11:0] v0_plug,
+    input  logic signed [11:0] corr0,
+    input  logic signed [11:0] corr1,
+    input  logic signed [11:0] corr2,
+    input  logic [15:0]        updates,
+    input  logic [15:0]        sync_period,
+    input  logic [15:0]        syncs_done,
+    input  logic [15:0]        pol_change_permille,
+    input  logic signed [31:0] q_change_milli,
+    input  logic               converged,
+    input  logic [7:0]         replay_code,
+    input  logic [7:0]         target_code,
+    input  logic signed [31:0] tau_micro,
+    input  logic [7:0]         hidden_units,
+    input  logic [7:0]         state_dim,
+    input  logic signed [31:0] imagen_alpha_milli,
+    input  logic [7:0]         imagen_mode_code,
+    input  logic [15:0]        imagen_delay,
+    input  logic signed [31:0] imagen_noise_milli,
+    input  logic [7:0]         imagen_norm_code,
+    input  logic [7:0]         imagen_form_code,
+    input  logic [7:0]         imagen_scope_code,
+    input  logic [7:0]         imagen_twin_code,
+    input  logic signed [31:0] imagen_clip_milli,
+    input  logic signed [31:0] imagen_alr_micro,
+    input  logic signed [31:0] imagen_bc_coef_milli,
+    input  logic signed [31:0] imagen_qabs_milli,
+    input  logic signed [31:0] imagen_qdata_milli,
+    input  logic [15:0]        imagen_bc_term_permille,
+    input  logic [15:0]        imagen_pi_mean_permille,
+    input  logic signed [31:0] imagen_obj_milli,
+    input  logic [15:0]        imagen_argnot_permille,
+    input  logic signed [31:0] imagen_twingap_milli,
+    input  logic signed [31:0] imagen_qdiff_milli,
+    input  logic [15:0]        imagen_actor_updates,
+    input  logic [7:0]         imagen_init_code,
+    input  logic signed [31:0] imagen_ent_milli,
+    input  logic signed [31:0] imagen_alpha_final_milli,
+    input  logic signed [31:0] imagen_spread_milli,
+    input  logic [7:0]         imagen_blockmode_code,
+    input  logic [7:0]         imagen_n_heads,
+    input  logic signed [31:0] imagen_pred_loss_milli,
+    input  logic [15:0]        npar,
+    input  logic [15:0]        batch_size,
+    input  logic [15:0]        buffer_size,
+    input  logic [15:0]        capacity,
+    input  logic [15:0]        seen_permille,
+    input  logic signed [31:0] lr_micro,
+    input  logic signed [31:0] huber_milli,
+    input  logic signed [31:0] wd_micro,
+    input  logic signed [31:0] td_mse_micro,
+    input  logic signed [31:0] ot_rms_milli,
+    input  logic signed [31:0] weight_change_milli,
+    input  logic signed [31:0] weight_norm_milli,
+    input  logic signed [31:0] grad_norm_milli,
+    input  logic signed [15:0] gamma_milli,
+    input  logic [31:0]        wmean0_milli,
+    input  logic [31:0]        wmean1_milli,
+    input  logic [31:0]        wmean2_milli,
+    input  logic [15:0]        wess0_permille,
+    input  logic [15:0]        wess1_permille,
+    input  logic [15:0]        wess2_permille,
+    input  logic signed [31:0] var_micro,
+    input  logic signed [31:0] mse_micro,
+    input  logic [7:0]         scheme_code,
+    input  logic [7:0]         coeff_code,
+    input  logic [7:0]         delta_code,
+    input  logic [7:0]         rho_code,
+    input  logic [7:0]         opt_code,
+    input  logic [7:0]         act_code,
+    input  logic [7:0]         init_code,
+    input  logic [7:0]         boot_code,
+    input  logic [7:0]         base_code,
+    input  logic [7:0]         horizon,
+    input  logic [7:0]         pterms,
+    input  logic               dual_declared,
+    input  logic               iter_declared,
+    input  logic               horizon_declared,
+    input  logic               censor_declared,
+    input  logic               split_carrier,
+    input  logic [15:0]        sel_disagree_permille,
+    input  logic signed [31:0] gap_van_milli,
+    input  logic [15:0]        tr_disagree_permille,
+    input  logic signed [31:0] tr_gap_milli,
+    input  logic signed [31:0] qmean_milli,
+    input  logic signed [31:0] abs_td_milli,
+    input  logic signed [31:0] qadv_milli,
+    input  logic               claim_in,
+    output logic               valid_out,
+    output logic               audit_ok,
+    output logic               claim_scored,
+    output logic [15:0]        fail_bits
+);
+  fc_cureimagen_report dut (.*);
+  logic past_valid_in, past_rst_n;
+  logic signed [11:0] past_lo, past_threshold;
+  logic past_claim, past_split;
+  always_ff @(posedge clk) begin
+    past_valid_in <= valid_in; past_rst_n <= rst_n;
+    past_lo <= v_lo; past_threshold <= threshold;
+    past_claim <= claim_in; past_split <= split_carrier;
+  end
+  always @(posedge clk) begin
+    if (past_rst_n) begin
+      assert (valid_out == past_valid_in);
+      if (past_valid_in) begin
+        assert (audit_ok == (fail_bits == 16'b0));
+        if (claim_scored) begin
+          assert (fail_bits == 16'b0);
+          assert (past_claim && past_split);
+          assert (past_lo > past_threshold);
+        end
+      end
+    end
+  end
+  // Combinational contract pinned by testbench mutations:
+  // updates outside [1,20000], gamma != 990, sync
+  // period < 1, syncs_done != updates/sync_period,
+  // tau_micro != 5000, convergence with syncs < horizon or
+  // nonzero policy change / online-target RMS, wd
+  // outside [0,100000] micro, batch outside
+  // [1,buffer], lr outside (0,20000] micro, Huber
+  // outside [0,1000] milli, negative TD MSE / RMS /
+  // weight change / grad norm, endpoint plug
+  // mismatch, ESS above 1000, any non-declared code
+  // (only replay=0 uniform, target_code=1
+  // Polyak, entropy coef imagen_alpha_milli=0
+  // (magnitude actor, no entropy term),
+  // LAP carrier imagen_bc_coef_milli=
+  // imagen_alpha_final_milli=400 inert under
+  // uniform replay, mode=0, delay=1, noise=0,
+  // norm=1, form=2 mean-twin actor, scope=1
+  // MeanFlow declared tanh latent +
+  // average-velocity identity dynamics
+  // (logit-normal (r,t), 25% r!=t cap,
+  // sin-hash pseudo-noise),
+  // twin=0 twin-min (K=2 declared),
+  // clip=500 inert, actor lr=20000 micro,
+  // blockmode=0, n_heads=2, imagen_init=0 zero,
+  // hidden=8, wd=100 micro, boot=0, base=0 audit
+  // clean; init-seed clean), MeanFlow-leg violations
+  // (arch scope>9, bmode blockmode>10, twin>8,
+  // form>6, mode/norm/init codes out of range,
+  // delay above 1000, noise/clip/alr out of range,
+  // LAP carrier milli outside [0,2000], entropy
+  // coef milli outside [0,1000], world-model
+  // pred loss milli outside [0,60000] (declared
+  // wide audit bound: MeanFlow
+  // average-velocity MSE plus reward CE
+  // and continue BCE over
+  // up to 3 unrolled steps; observed declared
+  // loss a few k milli), |qdata| above qabs+2, permille
+  // diagnostics above 1000, negative twin gap,
+  // spread outside [0,5000] or |spread-twingap|>2,
+  // actor_updates above updates or nonzero at
+  // delay=0, measured entropy above ln2=694
+  // milli, n_heads outside [1,64]),
+  // selection-accounting violations (negative gaps,
+  // disagreement above 1000, nonzero disagreement/gap
+  // at zero online-target RMS), truncated pterms with
+  // nonzero tail corrections, state_dim != 7, hidden
+  // outside [1,64], npar != 2*(H*ds+H+3*K*(H+1)
+  // +(scope!=0 ? H*ds+8H^2+21H+11 : 0))+12 (1742
+  // declared at ds=7,H=8,K=2,scope=1; 248 at
+  // scope=0), capacity outside [1,buffer], seen
+  // fraction above capacity window or below 990 after
+  // 20x draws, or undeclared dual/iteration/horizon/
+  // censoring leg can never audit clean.
+  // Sampling-budget generation is not executed
+  // in the offline plug evaluation this
+  // segmenter audits; the unroll is trained.
+endmodule
+/* verilator lint_on SYNCASYNCNET */
+```
+
+
+
+### 17. Pitfalls and one-line summary
+
+
+First, loss comparison across contrast rows: no_alignscore loss 5.4236 deletes terms from the loss definition, so a lower loss there is accounting, not quality. Second, crediting a T5-XXL encoder and cascade that never ran: emb_a is a deterministic formula over a binary action, text injection is a fixed contraction at the same dimension, cross-attention is fixed-token attention with no T5 sequence or Q/K/V projections, and the real encoder, super-resolution stages, classifier-free guidance sampling and FID are declared not executed. Third, mistaking the contraction for dynamic thresholding: pred_pre = mean(raw) + 0.65*(raw - mean(raw)) is one fixed shrinkage toward a coordinate mean, with no percentile s computed, no clip to [-s, s], no division by s and no guidance weight, so no_dynthr prices the contraction, not thresholding quality at high guidance. Fourth, reading trimmed-grid rates finely: main claim 0.50 and safe 0.00 move in 50% steps over 2 reps and stress rates in 100% steps over 1 rep; a 0.50 main gap is one rep. Fifth, scale transfer: a frozen T5-XXL, a 2B-parameter base model with 600M and 400M super-resolution stages to 1024x1024, COCO FID 7.27 and DrawBench preferences are Imagen, declared not executed here; the three pooled scales are scoring, not cascade resolutions. Sixth, claim-rate reading without safe-claim rate and family-wise control: best grid claim 1.00 with best safe 1.00 and selected true gain +0.0094 is selection arithmetic, not a text-encoder effect — choosing the best guidance weight, percentile or grid cell is only honest when the selection is declared and priced.
+
+One-line summary: declared Imagen miniature (E = H = 8, frozen text formula emb_a, text injection u = 0.72z + 0.28*tanh(0.9z + 0.6*emb_a), w = tanh(Wm u + bm), s = Wa w_mix + ba crossover, noise-level mask mixing alpha = softmax(Asel^T w) over two fixed masks, modulation/demodulation, text cross-attention eta = zsa + 0.40 self + 0.60 cross over four frozen text tokens, dynamic-thresholding contraction pred_pre = mean(raw) + 0.65*(raw - mean(raw)), three pooled scales with alignment score, matching hinge and contrastive terms, simultaneous declared gradient, trimmed 2-rep main grid) trains cleanly and changes nothing the audit can certify — imagen tv 0.332 against identity 0.334, no_textenc 0.334, no_crossattn 0.334, no_dynthr 0.332, no_alignscore 0.334 — because estimator, extraction and support are first-order in an offline audit and a frozen prompt embedding, however exactly contracted, only ever reaches the encoder gradient; Imagen's actual claim is that scaling a frozen text-only language model, with dynamic thresholding and noise conditioning augmentation in a guided cascade, buys fidelity and alignment together, which a frozen binary-action buffer cannot express.
+
+## Formal Fibre Channel clock synchronization cure-model offline RL / Parti (autoregressive text-to-image generation with a ViT-VQGAN image tokenizer, encoder-decoder Transformer, classifier-free guidance and CoCa contrastive reranking) verification — proving tokenizer, autoregressive-decoder, guidance and reranking effects on family-wise false-alarm rate, MTD/OBD step selection and target-effect estimation for CSR/CSU TIE step claims across drive-strength, equalization and lane populations under insufficient follow-up, informative censoring, heteroskedastic and dependent innovations, and the testbench for proving FC clock-sync cure-Parti segmenter correctness with SymbiYosys (SBY)
+
+
+*Area: Testbenches / Formal · Date: 2026-12-30*
+
+
+### 1. What it is, and when you reach for it
+
+
+Parti — Yu, Xu, Koh, Luong, Baid, Wang, Vasudevan, Ku, Yang, Ayan, Hutchinson, Han, Parekh, Li, Zhang, Baldridge and Wu (Google Research, TMLR 2022, arXiv:2206.10789, Scaling Autoregressive Models for Content-Rich Text-to-Image Generation) — is the Pathways Autoregressive Text-to-Image model, and its bet is that text-to-image generation is a sequence-to-sequence problem like machine translation: text tokens go in, discrete image tokens come out, and scaling a plain encoder-decoder Transformer is the lever. Stage one is the image tokenizer, a Transformer-based ViT-VQGAN that encodes a 256x256 image into a 32x32 grid of 1024 discrete tokens drawn from a codebook of 8192 entries, with higher-fidelity reconstructions and better codebook utilization than the dVAE, VQ-VAE and VQGAN tokenizers used before it; the tokenizer decoder is enlarged to about 600 million parameters for output quality, and a separate super-resolution module upsamples the result to 512x512 or 1024x1024. Stage two is a standard encoder-decoder Transformer: the encoder reads text tokens (a SentencePiece vocabulary of about 16,000, up to 128 tokens) and the decoder autoregressively predicts the 1024 image tokens one by one, each conditioned on the text and on the image tokens already produced. The authors scale that Transformer through 350M, 750M, 3B and 20B parameters — the 20B model's text side pretrained on text and image-text pairs — trained on LAION-400M, FIT400M and JFT-4B, and quality improves consistently at every step, which is the paper's central scaling claim. At inference the model uses classifier-free guidance (guidance scale about 1.2 in the headline FID numbers), draws 16 candidate images per prompt, and reranks them with a CoCa image-text model, keeping the sample that best matches the prompt. Headline results: a zero-shot MS-COCO FID of 7.23, a new state of the art at the time and essentially tied with the diffusion model Imagen at 7.27 against 10.39 for DALL-E 2, and a finetuned FID of 3.22; FID improves monotonically with size, 14.10 at 350M, 10.71 at 750M, 8.10 at 3B and 7.23 at 20B; finetuned Localized Narratives FID 8.39; human raters prefer Parti over the GAN baseline XMC-GAN on both realism and text match; and PartiPrompts (P2), a holistic benchmark of over 1600 English prompts across categories and difficulty aspects, introduced because FID alone does not measure content-rich synthesis. Known limits the authors state plainly: counting objects, left/right spatial relations, negation (drawing things the prompt says are absent), attribute and color binding between objects, spelling rendered text, and omitting, inventing or repeating details — all worse as prompts get more complex.
+
+
+### 2. The declared miniature, exactly
+
+
+The declared adaptation is binary-action and offline, declared before results in TRIM-DECLARED.txt, with a TRIMMED grid the same as the predecessor run (main chunks are the wall-clock driver and run parallel; reps are not trimmed further): main 2 reps (seeds 94701-94702), n100 2 reps, the other eight stress scenarios 1 rep each (seeds 94711-94719), SUB 18 names, GRID 14, 278 main learners per rep. The prompt is the binary action a, and the frozen prompt/codebook analogue is emb_a[e] = tanh(sin(7.1*(a+1)*((e%4)+1)+3.4) + 0.5*cos(2.5*(a+1)*(e+1))), frozen with no gradient — declared not a learned 8192-entry codebook, no ViT, no image, and codebook utilization cannot be expressed at E = H = 8 with a fixed formula. Soft codebook-tokenizer injection is u = 0.64*zsa + 0.36*tanh(1.1*zsa + 0.7*emb_a), with ualt the same map on zalt under the opposite prompt emb_{1-a}, and exact gradient du/dz = 0.64 + 0.396*(1-t^2) where t = tanh(1.1z + 0.7*emb_a); declared soft mixing toward a frozen token embedding standing in for discrete nearest-codebook quantization — no argmin over a codebook, no straight-through estimator, no reconstruction loss, no 1024-token sequence is executed. Then w = tanh(Wm u + bm), walt from ualt, and s = Wa w_mix + ba with the crossover w_mix taking w for i < 4 and walt for i >= 4, ba initialized at 1. The token-position mask mixing analogue is alpha = softmax(Asel^T w) mixing two fixed masks m0 and m1, offsets 8 and 21, in the modulation A_je = s_j*Wp_je*(alpha0*m0 + alpha1*m1) with demodulation sigma_j = sqrt(sum_j A_je^2 + 1e-8); declared soft mixing over two fixed position masks — no raster order and no causal mask over 1024 positions is executed as such, and alpha is executed but not separately contrasted, declared. Decoder attention is eta = zsa + 0.55*self + 0.45*cross, L2-distance attention over the 8 latent coordinates for the causal-self analogue (the heavier weight) and over 4 frozen text tokens, keys emb_a[:4] and values emb_a[4:], for the encoder cross-attention analogue; declared: no autoregressive token-by-token decoding, no causal masking, no softmax(QK^T/sqrt(d)) projection matrices, no SentencePiece. The classifier-free-guidance analogue extrapolates the raw prediction away from its coordinate mean, pred_pre = mean(raw) + 1.25*(raw - mean(raw)), with backward dr = 1.25*dp - 0.25*mean(dp), and fake = tanh(pred_pre) against real zs prime; declared: the coordinate mean stands in for the unconditional prediction, raw for the conditional prediction, and the fixed factor 1.25 for a guidance scale of about 1.2 — no conditional/unconditional model pair, no logit extrapolation over an 8192-entry codebook, and no sampling is executed. Scoring is three pooled scales (identity, pair-average, global mean — declared not image resolutions) with a shared spectral-normalized discriminator, score_s = vbar.tanh(Wbar pool_s(x) + bc) + dc + 0.5*emb_a.pool_s(x)/sqrt(E) as the CoCa rerank-score analogue, hinge averaged over scales, plus a mismatched-prompt hinge 0.5*max(0, 1 + score(xr, 1-a)) per scale and a contrastive term 0.5*softplus(-(emb_a - emb_{1-a}).fake/sqrt(E)); the world-model loss is the three-scale hinge including matching plus contrastive, trained by one simultaneous declared gradient; declared deterministic terms — no CoCa model and no best-of-16 selection is executed. Contrasts: bmode 3 no_tokenizer deletes the soft codebook injection (u = zsa identity, alpha mask mixing and decoder attention retained, declared scope), bmode 8 no_decoderattn deletes decoder attention (eta = zsa, tokenizer injection and rerank score retained, declared scope), bmode 9 no_cfg deletes the guidance extrapolation (pred_pre = raw exactly), bmode 10 no_rerank deletes the rerank score, matching hinge and contrastive terms, bmode 7 xpred; arch_noparti (arch 8) and arch_frozentok (arch 9) are the architecture rows. Segment 160 in encoder 747, total 1742 parameters, bn inert reserved. Not executed: images, text, a real ViT-VQGAN tokenizer or codebook, an encoder-decoder Transformer at any scale, autoregressive sampling, classifier-free guidance over codebook logits, CoCa reranking or best-of-16 selection, super-resolution, PartiPrompts, human evaluation, FID.
+
+
+### 3. The reference system and the learners
+
+
+The audit system is the series system unchanged: a frozen logged buffer (n=300 main), cure-model endpoint with family-wise false-alarm control, MTD/OBD step selection and target-effect estimation across drive-strength, equalization and lane populations, under insufficient follow-up, informative censoring and heteroskedastic dependent innovations in the stress scenarios. The declared learner parti is the series offline learner (retrace scheme, twin-min critic, uniform replay, 2000 updates, entropy 0) whose encoder carries the miniature above; sac_like is the identity-scope MLP control, actor0 the no-delay control, and 278 learners per main rep span extraction, bootstrap, dual-function, rollout-horizon and misspecification rows. Main numbers below are means over the declared 2 reps, so claim and safe rates move in 50% steps and a single rep flipping moves a rate by 0.50 — read them as coarse, declared. Declared parti main: plug 0.326, bias -0.004, claim 0.50, safe 0.00, tv 0.330, world-model loss 5.7279, DR split 0.399, coverage 1.00. Identity sac_like tv 0.332 loss 0.0000; actor0 tv 0.330; bc tv 0.334.
+
+
+### 4. Main result: the codebook is frozen, the audit does not move
+
+
+Declared parti tv 0.330 against identity 0.332, no_tokenizer 0.330, no_decoderattn 0.330, no_cfg 0.329 and no_rerank 0.330, with losses 5.7279 declared, 5.6803 no_tokenizer, 5.7448 no_decoderattn, 5.7550 no_cfg and 5.4541 no_rerank. The losses differ because the deleted terms are part of the loss definition — no_rerank deletes the matching and contrastive terms by construction — so loss ordering across contrast rows prices definitions, not quality. The policy-side quantities (tv, plug, claim, safe) are the audit's, and they move at the resolution the trimmed grid allows: with 2 main reps, equality and 0.50 gaps are both weak evidence, declared. That is not a refutation of Yu et al.; their claim is that scaling an encoder-decoder Transformer over ViT-VQGAN image tokens, with classifier-free guidance and CoCa reranking of 16 samples, matches diffusion on FID and wins on content-rich prompts — zero-shot COCO FID 7.23 at 20B — and there is no image to tokenize, no token sequence to decode and no candidate set to rerank in a binary-action buffer, so the codebook has nothing to quantize here. What the miniature does prove is mechanical: soft codebook injection, position-mask mixing, decoder attention, the guidance extrapolation and rerank-score terms all train through one simultaneous gradient (gradcheck below) and reach the encoder, and none of them reaches the logged data, the behavior policy, or the estimand.
+
+
+### 5. Surgery: tokenizer, snapshot, unroll, width
+
+
+arch_noparti tv 0.332 loss 1.4361 deletes the world-model loss entirely; arch_frozentok tv 0.327 freezes the encoder; arch_mlp tv 0.332, arch_rawlatent tv 0.329, arch_nozsa tv 0.330, arch_nozs tv 0.330, arch_snapshotlatent tv 0.333, arch_wmonlyenc tv 0.328, arch_nounroll tv 0.330. Width rows hid1 tv 0.330, hid2 0.328, hid4 0.331, hid16 0.330, hid32 0.330, mlp_hid44 0.332 price capacity near the declared parameter count. Parti's scale axes are the Transformer size (350M to 20B parameters), the codebook and token count (8192 entries, 1024 tokens), the guidance scale and the rerank candidate count (16), all frozen out of the miniature; at hid32 the codebook-injection map, position-mask matrix and discriminator are 32-wide and attention runs over 32 coordinates, which is a width change, not a Transformer size change, a codebook change, or a guidance change. A wider latent does not widen the buffer, and a larger frozen formula would still encode a binary action, not a prompt.
+
+
+### 6. Replay ratio and update scaling
+
+
+u100 tv 0.331, u500 0.329, u1000 0.331, u5000 0.330, u20000 0.334, parti_u500 0.329, parti_sync250 0.334, sync1 0.331, sync_never 0.330, polyak001 0.329, polyak01 0.331. More updates on the same frozen buffer sharpen the fit to the logger's distribution; they cannot manufacture the counterfactual lanes the audit needs. Guidance scale in the paper trades diversity for prompt alignment at sampling time, and reranking 16 candidates spends compute to pick the best match; update count here trades variance for overfit at training time, and neither trade is visible to the estimand except through the extracted policy.
+
+
+### 7. Experience replay: uniform declared
+
+
+replay_seq tv 0.330, replay_epoch 0.330, replay_strat 0.331, cap100 0.337, cap300 0.333, cap900 0.330, batch1 0.330, batch8 0.330, batch128 0.331, batch_full 0.330, lap0 0.330, lap1 0.332. The buffer is the whole world: every learner, however exactly decoder-attention-conditioned, is fit to the same logged transitions, and replay reweighting changes the emphasis, not the support. Position-mask mixing alpha really does reweight two masks per sample, but it selects within the model, not within the data; CoCa reranking in the paper likewise selects among generated candidates, never creates evidence that was not logged.
+
+
+### 8. Bootstrap operator and regression class
+
+
+boot_eps01 tv 0.329, boot_eps03 0.329, boot_softmax005 0.331, boot_mixtarget 0.331, boot_min 0.332, boot_mu 0.330, boot_shuffle 0.331, boot_uniform 0.330, agg_mean 0.330, agg_max 0.329, agg_median 0.329, aq_min 0.331, aq_max 0.330. The level is absorbed by the regression class and the advantage is scarce in a cure endpoint; bootstrap choices move the extracted policy at first order while the Parti architecture moves only the encoder gradient. That ordering — estimator and extraction first, architecture second — is the series result, and a 20B-parameter Transformer, however large in the paper, does not disturb it at binary-action scale.
+
+
+### 9. Dual-function class and rollout horizon
+
+
+dual_const tv 0.330, dual_noX 0.330, dual_noL 0.329, dual_nohist 0.331, dual_rich 0.338, h1_pterms 0.330, h2_pterms 0.329, h1_boot 0.330, h2_boot 0.329, h1_model 0.331, h2_model 0.328, oracle_model 0.330, plac_shufmodel 0.329. The stream repairs what a richer dual class can express; it cannot repair support. A token-conditioned latent with decoder attention is, in audit terms, another function class for the representation — expressive, trainable, and bounded by the same logged support as every other row.
+
+
+### 10. Behaviour-model misspecification and target distance
+
+
+mu_uniform tv 0.330, mu_const 0.330, mu_invert 0.332, mu_oracle 0.329, mu_noL 0.329, mu_noX 0.330, tgt_mild 0.329, tgt_strong 0.331, tgt_boost 0.330, tgt_noboost 0.330, extract_wbc 0.338, extract_greedy 0.334, extract_softmax 0.330, extract_tabular 0.335. Where the condition enters is the representation; where it does not enter is the behavior model, the censoring mechanism, or the target estimand. Rerank-score terms align fake latents with emb_a; they do not align the logger with the target population, and the guidance extrapolation rescales predictions, not support. Extrapolating a prediction away from its mean does not extrapolate past the confounding: what the extrapolation amplifies is spread, and the prompt-alignment the authors buy with guidance and reranking is a generation problem, while the audit's problem is identification — whatever the buffer does not contain, no guidance scale recovers.
+
+
+### 11. Sample size and the two nulls
+
+
+Declared parti by scenario (plug / bias / claim / safe / tv / loss / DR / coverage): main300 0.326 / -0.004 / 0.50 / 0.00 / 0.330 / 5.7279 / 0.399 / 1.00; n100 0.350 / +0.018 / 0.50 / 0.00 / 0.332 / 5.6300 / 0.273 / 1.00; n1200 0.335 / +0.002 / 0.00 / 0.00 / 0.333 / 5.6943 / 0.415 / 1.00; null_cost 0.140 / -0.057 / 0.00 / 0.00 / 0.197 / 5.6100 / 0.236 / 1.00; null_nocost 0.122 / -0.189 / 0.00 / 0.00 / 0.311 / 5.6032 / 0.244 / 1.00. The nulls price the claim machinery when there is nothing to claim: cost is the whole null, and a rerank-score term cannot create an effect the DGP removed. Sample size moves rates at the declared resolution — n100 is 2 reps (50% steps), the other stress scenarios 1 rep (100% steps), main 2 reps (50% steps) — so cross-scenario rate comparisons are coarse by declaration, not by discovery.
+
+
+### 12. Logger extrapolation, censoring, dependent lanes
+
+
+bshift_m15 0.347 / +0.011 / 1.00 / 0.00 / 0.335 / 5.3049 / 0.125 / 1.00; bshift_p15 0.326 / +0.000 / 1.00 / 0.00 / 0.326 / 6.1598 / 0.490 / 1.00; cens_mnar 0.447 / +0.119 / 0.00 / 0.00 / 0.328 / 5.7141 / 0.422 / 1.00; cluster 0.331 / -0.001 / 1.00 / 0.00 / 0.332 / 5.6790 / 0.326 / 1.00; het 0.301 / -0.035 / 0.00 / 0.00 / 0.336 / 5.6208 / 0.275 / 1.00. Informative censoring, clustered lanes and heteroskedastic innovations attack the estimand's identification, not the representation's expressiveness. A token-conditioned space that fills unlogged conditions smoothly is extrapolation with a nicer name; interpolating between two logged latents still passes through regions the logger never visited, and the audit prices it the same way it prices any extrapolation, through bias and coverage, measured coarsely on the trimmed grid.
+
+
+### 13. Stress scenarios, numerically
+
+
+parti_dm tv 0.329, parti_w 0.330, dr 0.338, dm 0.338, wdr 0.338, pdis 0.338, snis 0.338, rho_clip1 0.331, rho_clip2 0.329, coeff_half 0.331, coeff_double 0.330, delta_sarsa 0.331, delta_max 0.328, base_max 0.330, trace_shuffle 0.331, censzero 0.331. Direct-method, doubly-robust and importance-weighted rows bracket the declared learner; their spread is the estimator uncertainty the architecture cannot shrink. Report the bracket, not the point.
+
+
+### 14. Step claims: scanning, family-wise false alarms, MTD and OBD
+
+
+Scan over the grid: best claim 1.00, best safe 0.50, selected-grid frequencies parti_dm 0.50, dm 0.50, selected true gain +0.0171, Bonferroni split claim 0.00, any-split safe 0.50. Capped-step accounting: true capped values 0.311, 0.317, 0.339, 0.348; DM OBD frequencies [0.5, 0.0, 0.5, 0.0], DR-split OBD [0.5, 0.5, 0.0, 0.0]. Scanning a grid for the best claim rate is selection, and selection without family-wise control manufactures false alarms at exactly the rate the cure-model audit exists to catch — the same selection arithmetic as reranking 16 candidates and reporting only the best, or choosing the best guidance scale on the evaluation set, except that Yu et al. declare their reranking and this audit must declare its scanning. Position-mask mixing is inside the model and declared; grid selection is outside the model and must be paid for in the error budget. MTD/OBD step claims inherit that budget: a step is claimable only when the family-wise rate, not the best cell, says so.
+
+
+### 15. Audit discipline and the segmenter
+
+
+The report segmenter fc_cureparti_report (synthesizable SystemVerilog, below) audits a coded report of the run: identity codes, scope and block-mode codes (3 no_tokenizer, 8 no_decoderattn, 9 no_cfg, 10 no_rerank, 7 xpred), parameter accounting (segment 160, encoder 747, total 1742; sac_like 248; mlp_hid44 1256), diagnostics (LAP carrier inert, spread equal to twin gap by construction, pred_loss the final world-model loss in milli-units) and sixteen fail bits covering identity, accounting, legality ranges and consistency. Accounting is not validation: the segmenter proves the report is internally consistent and in-range, not that the miniature is Parti or that the audit conclusion holds. Verilator --lint-only -Wall is clean on the RTL; the self-checking testbench (simulation-only) passes 172 checks under Icarus Verilog.
+
+
+```systemverilog
+// fc_cureparti_report: audit
+// segmenter, FC clock-sync cure
+// system, declared Parti
+// miniature (TRIM-DECLARED.txt).
+// Yu et al. 2022,
+// arXiv:2206.10789.
+// Binary-action OFFLINE: actor
+// init ZERO (parti_init_code
+// =0), entropy 0
+// (parti_alpha_milli=0),
+// Polyak tau=0.005
+// (target_code=1, tau_micro=
+// 5000), gamma=0.99, twin K=2,
+// batch 32, updates 2000,
+// RMSProp lr=0.001, clip 20,
+// actor SGD lr 20000 micro,
+// wd_micro=100, uniform replay.
+// Latent E=H=8: soft codebook
+// injection, w/s, alpha mask
+// mixing, eta decoder attention,
+// CFG extrapolation, 3 pooled
+// scales SN discriminator, CoCa
+// rerank-score terms; segment
+// 160, enc 747, total npar=1742,
+// sac_like 248, mlp_hid44 1256.
+// bmode: 3 no_tokenizer, 8
+// no_decoderattn, 9 no_cfg,
+// 10 no_rerank, 7 xpred.
+// Real ViT-VQGAN/Transformer/
+// autoregressive sampling/CFG
+// logits/CoCa/images/text/FID
+// NOT executed.
+// Diagnostics: parti_alpha_final
+// LAP carrier inert, spread =
+// twingap by construction,
+// pred_loss final WM loss x1000.
+// Legality legs as coded below;
+// accounting is not validation.
+module fc_cureparti_report (
+    input  logic               clk,
+    input  logic               rst_n,
+    input  logic               valid_in,
+    input  logic signed [11:0] v_plug,
+    input  logic signed [11:0] v_dr,
+    input  logic signed [11:0] v_lo,
+    input  logic signed [11:0] v_hi,
+    input  logic signed [11:0] threshold,
+    input  logic signed [11:0] dm_plug,
+    input  logic signed [11:0] u100_plug,
+    input  logic signed [11:0] u20000_plug,
+    input  logic signed [11:0] proj_plug,
+    input  logic signed [11:0] v0_plug,
+    input  logic signed [11:0] corr0,
+    input  logic signed [11:0] corr1,
+    input  logic signed [11:0] corr2,
+    input  logic [15:0]        updates,
+    input  logic [15:0]        sync_period,
+    input  logic [15:0]        syncs_done,
+    input  logic [15:0]        pol_change_permille,
+    input  logic signed [31:0] q_change_milli,
+    input  logic               converged,
+    input  logic [7:0]         replay_code,
+    input  logic [7:0]         target_code,
+    input  logic signed [31:0] tau_micro,
+    input  logic [7:0]         hidden_units,
+    input  logic [7:0]         state_dim,
+    input  logic signed [31:0] parti_alpha_milli,
+    input  logic [7:0]         parti_mode_code,
+    input  logic [15:0]        parti_delay,
+    input  logic signed [31:0] parti_noise_milli,
+    input  logic [7:0]         parti_norm_code,
+    input  logic [7:0]         parti_form_code,
+    input  logic [7:0]         parti_scope_code,
+    input  logic [7:0]         parti_twin_code,
+    input  logic signed [31:0] parti_clip_milli,
+    input  logic signed [31:0] parti_alr_micro,
+    input  logic signed [31:0] parti_bc_coef_milli,
+    input  logic signed [31:0] parti_qabs_milli,
+    input  logic signed [31:0] parti_qdata_milli,
+    input  logic [15:0]        parti_bc_term_permille,
+    input  logic [15:0]        parti_pi_mean_permille,
+    input  logic signed [31:0] parti_obj_milli,
+    input  logic [15:0]        parti_argnot_permille,
+    input  logic signed [31:0] parti_twingap_milli,
+    input  logic signed [31:0] parti_qdiff_milli,
+    input  logic [15:0]        parti_actor_updates,
+    input  logic [7:0]         parti_init_code,
+    input  logic signed [31:0] parti_ent_milli,
+    input  logic signed [31:0] parti_alpha_final_milli,
+    input  logic signed [31:0] parti_spread_milli,
+    input  logic [7:0]         parti_blockmode_code,
+    input  logic [7:0]         parti_n_heads,
+    input  logic signed [31:0] parti_pred_loss_milli,
+    input  logic [15:0]        npar,
+    input  logic [15:0]        batch_size,
+    input  logic [15:0]        buffer_size,
+    input  logic [15:0]        capacity,
+    input  logic [15:0]        seen_permille,
+    input  logic signed [31:0] lr_micro,
+    input  logic signed [31:0] huber_milli,
+    input  logic signed [31:0] wd_micro,
+    input  logic signed [31:0] td_mse_micro,
+    input  logic signed [31:0] ot_rms_milli,
+    input  logic signed [31:0] weight_change_milli,
+    input  logic signed [31:0] weight_norm_milli,
+    input  logic signed [31:0] grad_norm_milli,
+    input  logic signed [15:0] gamma_milli,
+    input  logic [31:0]        wmean0_milli,
+    input  logic [31:0]        wmean1_milli,
+    input  logic [31:0]        wmean2_milli,
+    input  logic [15:0]        wess0_permille,
+    input  logic [15:0]        wess1_permille,
+    input  logic [15:0]        wess2_permille,
+    input  logic signed [31:0] var_micro,
+    input  logic signed [31:0] mse_micro,
+    input  logic [7:0]         scheme_code,
+    input  logic [7:0]         coeff_code,
+    input  logic [7:0]         delta_code,
+    input  logic [7:0]         rho_code,
+    input  logic [7:0]         opt_code,
+    input  logic [7:0]         act_code,
+    input  logic [7:0]         init_code,
+    input  logic [7:0]         boot_code,
+    input  logic [7:0]         base_code,
+    input  logic [7:0]         horizon,
+    input  logic [7:0]         pterms,
+    input  logic               dual_declared,
+    input  logic               iter_declared,
+    input  logic               horizon_declared,
+    input  logic               censor_declared,
+    input  logic               split_carrier,
+    input  logic [15:0]        sel_disagree_permille,
+    input  logic signed [31:0] gap_van_milli,
+    input  logic [15:0]        tr_disagree_permille,
+    input  logic signed [31:0] tr_gap_milli,
+    input  logic signed [31:0] qmean_milli,
+    input  logic signed [31:0] abs_td_milli,
+    input  logic signed [31:0] qadv_milli,
+    input  logic               claim_in,
+    output logic               valid_out,
+    output logic               audit_ok,
+    output logic               claim_scored,
+    output logic [15:0]        fail_bits
+);
+  function automatic logic signed [31:0] abs32(input logic signed [31:0] x);
+    return (x < 0) ? -x : x;
+  endfunction
+  logic [15:0] fail_c;
+  logic [31:0] npar_expect;
+  always_comb begin
+    fail_c = 16'b0;
+    if (abs32(32'(v_plug) - 32'(v0_plug) - 32'(corr0) - 32'(corr1) - 32'(corr2)) > 2)
+      fail_c[0] = 1'b1;
+    if (abs32(32'(dm_plug) - 32'(v0_plug)) > 2) fail_c[0] = 1'b1;
+    if (abs32(32'(proj_plug) - 32'(v_plug)) > 200) fail_c[0] = 1'b1;
+    if (updates < 1 || updates > 20000) fail_c[1] = 1'b1;
+    if (gamma_milli != 990) fail_c[1] = 1'b1;
+    if (sync_period < 1) fail_c[1] = 1'b1;
+    if (sync_period >= 1 && 32'(syncs_done) != 32'(updates) / 32'(sync_period))
+      fail_c[1] = 1'b1;
+    if (tau_micro != 5000) fail_c[1] = 1'b1;
+    if (q_change_milli < 0) fail_c[1] = 1'b1;
+    if (pol_change_permille > 1000) fail_c[1] = 1'b1;
+    if (converged && (pol_change_permille != 0 || ot_rms_milli != 0)) fail_c[1] = 1'b1;
+    if (converged && 32'(syncs_done) < 32'(horizon)) fail_c[1] = 1'b1;
+    if (wd_micro < 0 || wd_micro > 100000) fail_c[2] = 1'b1;
+    if (batch_size < 1 || batch_size > buffer_size) fail_c[2] = 1'b1;
+    if (lr_micro <= 0 || lr_micro > 20000) fail_c[2] = 1'b1;
+    if (huber_milli < 0 || huber_milli > 1000) fail_c[2] = 1'b1;
+    if (td_mse_micro < 0 || td_mse_micro > 1000000) fail_c[2] = 1'b1;
+    if (ot_rms_milli < 0) fail_c[2] = 1'b1;
+    if (weight_change_milli < 0 || weight_norm_milli < 0) fail_c[2] = 1'b1;
+    if (grad_norm_milli < 0) fail_c[2] = 1'b1;
+    if (updates == 100 && abs32(32'(v_plug) - 32'(u100_plug)) > 2) fail_c[3] = 1'b1;
+    if (updates == 20000 && abs32(32'(v_plug) - 32'(u20000_plug)) > 2) fail_c[3] = 1'b1;
+    if (abs32(32'(u100_plug) - 32'(u20000_plug)) > 200) fail_c[3] = 1'b1;
+    if (wmean0_milli < 800 || wmean0_milli > 1250) fail_c[4] = 1'b1;
+    if (wmean1_milli < 800 || wmean1_milli > 1250) fail_c[4] = 1'b1;
+    if (wmean2_milli < 800 || wmean2_milli > 1250) fail_c[4] = 1'b1;
+    if (wess0_permille == 0 || wess0_permille > 1000) fail_c[4] = 1'b1;
+    if (wess1_permille == 0 || wess1_permille > 1000) fail_c[4] = 1'b1;
+    if (wess2_permille == 0 || wess2_permille > 1000) fail_c[4] = 1'b1;
+    if (rho_code == 1 && (wess0_permille != 1000 || wess2_permille != 1000))
+      fail_c[4] = 1'b1;
+    if (scheme_code > 3) fail_c[5] = 1'b1;
+    if (coeff_code != 0) fail_c[5] = 1'b1;
+    if (delta_code != 0) fail_c[5] = 1'b1;
+    if (rho_code != 0) fail_c[5] = 1'b1;
+    if (opt_code != 0) fail_c[5] = 1'b1;
+    if (act_code != 0) fail_c[5] = 1'b1;
+    if (init_code != 0 && init_code != 3) fail_c[5] = 1'b1;
+    if (replay_code != 0) fail_c[5] = 1'b1;
+    if (target_code != 1) fail_c[5] = 1'b1;
+    if (parti_alpha_milli != 0) fail_c[5] = 1'b1;
+    if (parti_alpha_final_milli != 400) fail_c[5] = 1'b1;
+    if (parti_mode_code != 0) fail_c[5] = 1'b1;
+    if (parti_delay != 1) fail_c[5] = 1'b1;
+    if (parti_noise_milli != 0) fail_c[5] = 1'b1;
+    if (parti_norm_code != 1) fail_c[5] = 1'b1;
+    if (parti_form_code != 2) fail_c[5] = 1'b1;
+    if (parti_scope_code != 1) fail_c[5] = 1'b1;
+    if (parti_twin_code != 0) fail_c[5] = 1'b1;
+    if (parti_clip_milli != 500) fail_c[5] = 1'b1;
+    if (parti_alr_micro != 20000) fail_c[5] = 1'b1;
+    if (parti_bc_coef_milli != 400) fail_c[5] = 1'b1;
+    if (parti_blockmode_code != 0) fail_c[5] = 1'b1;
+    if (hidden_units != 8) fail_c[5] = 1'b1;
+    if (wd_micro != 100) fail_c[5] = 1'b1;
+    if (parti_n_heads != 2) fail_c[5] = 1'b1;
+    if (parti_init_code != 0) fail_c[5] = 1'b1;
+    if (boot_code != 0) fail_c[5] = 1'b1;
+    if (base_code != 0) fail_c[5] = 1'b1;
+    if (pterms < 1 || pterms > 3) fail_c[6] = 1'b1;
+    if (horizon < 1 || horizon > 3) fail_c[6] = 1'b1;
+    if (pterms == 1 && (corr1 != 0 || corr2 != 0)) fail_c[6] = 1'b1;
+    if (pterms == 2 && corr2 != 0) fail_c[6] = 1'b1;
+    npar_expect = 2 * (32'(hidden_units) * 32'(state_dim)
+                  + 32'(hidden_units)
+                  + 3 * 32'(parti_n_heads) * (32'(hidden_units) + 1)
+                  + ((parti_scope_code != 0)
+                     ? (32'(hidden_units) * 32'(state_dim)
+                        + 8 * 32'(hidden_units) * 32'(hidden_units)
+                        + 21 * 32'(hidden_units) + 11) : 0)) + 12;
+    if (state_dim != 7) fail_c[7] = 1'b1;
+    if (hidden_units < 1 || hidden_units > 64) fail_c[7] = 1'b1;
+    if (32'(npar) != npar_expect) fail_c[7] = 1'b1;
+    if (var_micro < 0 || mse_micro < 0) fail_c[8] = 1'b1;
+    if (abs32(mse_micro - var_micro) > var_micro / 2 + 200) fail_c[8] = 1'b1;
+    if (!dual_declared || !iter_declared || !horizon_declared || !censor_declared)
+      fail_c[9] = 1'b1;
+    if (claim_in && !split_carrier) fail_c[9] = 1'b1;
+    if (v_lo > v_hi || v_dr < v_lo || v_dr > v_hi) fail_c[10] = 1'b1;
+    if (buffer_size < 3) fail_c[11] = 1'b1;
+    if (capacity < 1 || capacity > buffer_size) fail_c[11] = 1'b1;
+    if (seen_permille == 0 || seen_permille > 1000) fail_c[11] = 1'b1;
+    if (32'(seen_permille) * 32'(buffer_size)
+        > (32'(capacity) + 1) * 1000) fail_c[11] = 1'b1;
+    if (32'(updates) * 32'(batch_size) >= 20 * 32'(capacity)
+        && capacity == buffer_size && seen_permille < 990) fail_c[11] = 1'b1;
+    if (sel_disagree_permille > 1000) fail_c[12] = 1'b1;
+    if (tr_disagree_permille > 1000) fail_c[12] = 1'b1;
+    if (gap_van_milli < 0 || tr_gap_milli < 0) fail_c[12] = 1'b1;
+    if (ot_rms_milli == 0 && sel_disagree_permille != 0) fail_c[12] = 1'b1;
+    if (ot_rms_milli == 0 && gap_van_milli != 0) fail_c[12] = 1'b1;
+    if (abs_td_milli < 0 || qadv_milli < 0) fail_c[12] = 1'b1;
+    if (abs32(qmean_milli) > 2000) fail_c[12] = 1'b1;
+    // STYLEGAN2 leg
+    if (parti_alpha_milli < 0 || parti_alpha_milli > 1000)
+      fail_c[13] = 1'b1;
+    if (parti_mode_code > 9) fail_c[13] = 1'b1;
+    if (parti_delay > 1000) fail_c[13] = 1'b1;
+    if (parti_noise_milli < 0 || parti_noise_milli > 10000)
+      fail_c[13] = 1'b1;
+    if (parti_norm_code > 7) fail_c[13] = 1'b1;
+    if (parti_form_code > 6) fail_c[13] = 1'b1;
+    if (parti_scope_code > 9) fail_c[13] = 1'b1;
+    if (parti_twin_code > 8) fail_c[13] = 1'b1;
+    if (parti_clip_milli < 0 || parti_clip_milli > 100000)
+      fail_c[13] = 1'b1;
+    if (parti_alr_micro <= 0 || parti_alr_micro > 1000000)
+      fail_c[13] = 1'b1;
+    if (parti_bc_coef_milli < 0 || parti_bc_coef_milli > 2000)
+      fail_c[13] = 1'b1;
+    if (parti_qabs_milli < 0) fail_c[13] = 1'b1;
+    if (abs32(parti_qdata_milli) > parti_qabs_milli + 2)
+      fail_c[13] = 1'b1;
+    if (parti_bc_term_permille > 1000) fail_c[13] = 1'b1;
+    if (parti_pi_mean_permille > 1000) fail_c[13] = 1'b1;
+    if (parti_argnot_permille > 1000) fail_c[13] = 1'b1;
+    if (parti_twingap_milli < 0) fail_c[13] = 1'b1;
+    if (abs32(parti_qdiff_milli) > 2000) fail_c[13] = 1'b1;
+    if (abs32(parti_obj_milli) > 2000000) fail_c[13] = 1'b1;
+    if (parti_actor_updates > updates) fail_c[13] = 1'b1;
+    if (parti_delay == 0 && parti_actor_updates != 0)
+      fail_c[13] = 1'b1;
+    if (parti_ent_milli < 0 || parti_ent_milli > 694)
+      fail_c[13] = 1'b1;
+    if (parti_alpha_final_milli < 0
+        || parti_alpha_final_milli > 2000)
+      fail_c[13] = 1'b1;
+    if (parti_spread_milli < 0 || parti_spread_milli > 5000)
+      fail_c[13] = 1'b1;
+    if (abs32(parti_spread_milli - parti_twingap_milli) > 2)
+      fail_c[13] = 1'b1;
+    if (parti_blockmode_code > 10) fail_c[13] = 1'b1;
+    if (parti_pred_loss_milli < 0 || parti_pred_loss_milli > 60000) fail_c[13] = 1'b1;
+    if (parti_n_heads < 1 || parti_n_heads > 64) fail_c[13] = 1'b1;
+    if (parti_init_code > 4) fail_c[13] = 1'b1;
+    if (boot_code > 10) fail_c[13] = 1'b1;
+  end
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      valid_out <= 1'b0; audit_ok <= 1'b0;
+      claim_scored <= 1'b0; fail_bits <= 16'b0;
+    end else begin
+      valid_out <= valid_in;
+      if (valid_in) begin
+        fail_bits <= fail_c;
+        audit_ok <= (fail_c == 16'b0);
+        claim_scored <= claim_in && split_carrier && (fail_c == 16'b0)
+                        && (v_lo > threshold);
+      end
+    end
+  end
+endmodule
+```
+
+
+
+```systemverilog
+// tb_fc_cureparti_report:
+// self-checking testbench
+// (simulation-only) for the
+// declared Parti miniature
+// audit segmenter, Yu et al.
+// 2022 arXiv:2206.10789.
+// bmode: 3 no_tokenizer, 8
+// no_decoderattn, 9 no_cfg,
+// 10 no_rerank, 7 xpred.
+`timescale 1ns/1ps
+module tb_fc_cureparti_report;
+  logic clk=0, rst_n=0, valid_in=0;
+  logic signed [31:0] updates;
+  logic signed [31:0] sync_period;
+  logic signed [31:0] syncs_done;
+  logic signed [31:0] converged;
+  logic signed [31:0] replay_code;
+  logic signed [31:0] target_code;
+  logic signed [31:0] tau_micro;
+  logic signed [31:0] hidden_units;
+  logic signed [31:0] state_dim;
+  logic signed [31:0] parti_alpha_milli;
+  logic signed [31:0] parti_mode_code;
+  logic signed [31:0] parti_delay;
+  logic signed [31:0] parti_noise_milli;
+  logic signed [31:0] parti_norm_code;
+  logic signed [31:0] parti_form_code;
+  logic signed [31:0] parti_scope_code;
+  logic signed [31:0] parti_twin_code;
+  logic signed [31:0] parti_clip_milli;
+  logic signed [31:0] parti_alr_micro;
+  logic signed [31:0] parti_bc_coef_milli;
+  logic signed [31:0] parti_init_code;
+  logic signed [31:0] parti_blockmode_code;
+  logic signed [31:0] parti_n_heads;
+  logic signed [31:0] npar;
+  logic signed [31:0] batch_size;
+  logic signed [31:0] buffer_size;
+  logic signed [31:0] capacity;
+  logic signed [31:0] lr_micro;
+  logic signed [31:0] huber_milli;
+  logic signed [31:0] wd_micro;
+  logic signed [31:0] gamma_milli;
+  logic signed [31:0] scheme_code;
+  logic signed [31:0] coeff_code;
+  logic signed [31:0] delta_code;
+  logic signed [31:0] rho_code;
+  logic signed [31:0] opt_code;
+  logic signed [31:0] act_code;
+  logic signed [31:0] init_code;
+  logic signed [31:0] boot_code;
+  logic signed [31:0] base_code;
+  logic signed [31:0] horizon;
+  logic signed [31:0] pterms;
+  logic signed [31:0] dual_declared;
+  logic signed [31:0] iter_declared;
+  logic signed [31:0] horizon_declared;
+  logic signed [31:0] censor_declared;
+  logic signed [31:0] split_carrier;
+  logic signed [31:0] claim_in;
+  logic signed [31:0] v_plug;
+  logic signed [31:0] v_dr;
+  logic signed [31:0] u100_plug;
+  logic signed [31:0] u20000_plug;
+  logic signed [31:0] proj_plug;
+  logic signed [31:0] v0_plug;
+  logic signed [31:0] corr0;
+  logic signed [31:0] corr1;
+  logic signed [31:0] corr2;
+  logic signed [31:0] weight_norm_milli;
+  logic signed [31:0] td_mse_micro;
+  logic signed [31:0] ot_rms_milli;
+  logic signed [31:0] weight_change_milli;
+  logic signed [31:0] grad_norm_milli;
+  logic signed [31:0] q_change_milli;
+  logic signed [31:0] pol_change_permille;
+  logic signed [31:0] var_micro;
+  logic signed [31:0] wmean0_milli;
+  logic signed [31:0] wmean1_milli;
+  logic signed [31:0] wmean2_milli;
+  logic signed [31:0] wess0_permille;
+  logic signed [31:0] wess1_permille;
+  logic signed [31:0] wess2_permille;
+  logic signed [31:0] sel_disagree_permille;
+  logic signed [31:0] gap_van_milli;
+  logic signed [31:0] tr_disagree_permille;
+  logic signed [31:0] tr_gap_milli;
+  logic signed [31:0] qmean_milli;
+  logic signed [31:0] abs_td_milli;
+  logic signed [31:0] qadv_milli;
+  logic signed [31:0] parti_qabs_milli;
+  logic signed [31:0] parti_qdata_milli;
+  logic signed [31:0] parti_bc_term_permille;
+  logic signed [31:0] parti_pi_mean_permille;
+  logic signed [31:0] parti_obj_milli;
+  logic signed [31:0] parti_argnot_permille;
+  logic signed [31:0] parti_twingap_milli;
+  logic signed [31:0] parti_qdiff_milli;
+  logic signed [31:0] parti_actor_updates;
+  logic signed [31:0] parti_ent_milli;
+  logic signed [31:0] parti_alpha_final_milli;
+  logic signed [31:0] parti_spread_milli;
+  logic signed [31:0] parti_pred_loss_milli;
+  logic signed [31:0] seen_permille;
+  logic signed [31:0] dm_plug;
+  logic signed [31:0] v_lo;
+  logic signed [31:0] v_hi;
+  logic signed [31:0] threshold;
+  logic signed [31:0] mse_micro;
+  logic valid_out, audit_ok, claim_scored;
+  logic [15:0] fail_bits;
+  integer errors=0, checks=0;
+  fc_cureparti_report dut (.clk(clk),.rst_n(rst_n),.valid_in(valid_in),.updates(updates), .sync_period(sync_period), .syncs_done(syncs_done), .converged(converged), .replay_code(replay_code), .target_code(target_code), .tau_micro(tau_micro), .hidden_units(hidden_units), .state_dim(state_dim), .parti_alpha_milli(parti_alpha_milli), .parti_mode_code(parti_mode_code), .parti_delay(parti_delay), .parti_noise_milli(parti_noise_milli), .parti_norm_code(parti_norm_code), .parti_form_code(parti_form_code), .parti_scope_code(parti_scope_code), .parti_twin_code(parti_twin_code), .parti_clip_milli(parti_clip_milli), .parti_alr_micro(parti_alr_micro), .parti_bc_coef_milli(parti_bc_coef_milli), .parti_init_code(parti_init_code), .parti_blockmode_code(parti_blockmode_code), .parti_n_heads(parti_n_heads), .npar(npar), .batch_size(batch_size), .buffer_size(buffer_size), .capacity(capacity), .lr_micro(lr_micro), .huber_milli(huber_milli), .wd_micro(wd_micro), .gamma_milli(gamma_milli), .scheme_code(scheme_code), .coeff_code(coeff_code), .delta_code(delta_code), .rho_code(rho_code), .opt_code(opt_code), .act_code(act_code), .init_code(init_code), .boot_code(boot_code), .base_code(base_code), .horizon(horizon), .pterms(pterms), .dual_declared(dual_declared), .iter_declared(iter_declared), .horizon_declared(horizon_declared), .censor_declared(censor_declared), .split_carrier(split_carrier), .claim_in(claim_in), .v_plug(v_plug), .v_dr(v_dr), .u100_plug(u100_plug), .u20000_plug(u20000_plug), .proj_plug(proj_plug), .v0_plug(v0_plug), .corr0(corr0), .corr1(corr1), .corr2(corr2), .weight_norm_milli(weight_norm_milli), .td_mse_micro(td_mse_micro), .ot_rms_milli(ot_rms_milli), .weight_change_milli(weight_change_milli), .grad_norm_milli(grad_norm_milli), .q_change_milli(q_change_milli), .pol_change_permille(pol_change_permille), .var_micro(var_micro), .wmean0_milli(wmean0_milli), .wmean1_milli(wmean1_milli), .wmean2_milli(wmean2_milli), .wess0_permille(wess0_permille), .wess1_permille(wess1_permille), .wess2_permille(wess2_permille), .sel_disagree_permille(sel_disagree_permille), .gap_van_milli(gap_van_milli), .tr_disagree_permille(tr_disagree_permille), .tr_gap_milli(tr_gap_milli), .qmean_milli(qmean_milli), .abs_td_milli(abs_td_milli), .qadv_milli(qadv_milli), .parti_qabs_milli(parti_qabs_milli), .parti_qdata_milli(parti_qdata_milli), .parti_bc_term_permille(parti_bc_term_permille), .parti_pi_mean_permille(parti_pi_mean_permille), .parti_obj_milli(parti_obj_milli), .parti_argnot_permille(parti_argnot_permille), .parti_twingap_milli(parti_twingap_milli), .parti_qdiff_milli(parti_qdiff_milli), .parti_actor_updates(parti_actor_updates), .parti_ent_milli(parti_ent_milli), .parti_alpha_final_milli(parti_alpha_final_milli), .parti_spread_milli(parti_spread_milli), .parti_pred_loss_milli(parti_pred_loss_milli), .seen_permille(seen_permille), .dm_plug(dm_plug), .v_lo(v_lo), .v_hi(v_hi), .threshold(threshold), .mse_micro(mse_micro),
+    .valid_out(valid_out),.audit_ok(audit_ok),.claim_scored(claim_scored),.fail_bits(fail_bits));
+  task automatic run_case(input [15:0] exp_bits, input [8*32-1:0] name);
+    begin
+      valid_in=1; @(posedge clk); #1; valid_in=0;
+      checks=checks+1;
+      if (fail_bits !== exp_bits) begin errors=errors+1;
+        $display("FAIL %s exp %b got %b", name, exp_bits, fail_bits); end
+      if (exp_bits==0 && !audit_ok) begin errors=errors+1;
+        $display("FAIL %s audit_ok low", name); end
+    end
+  endtask
+  task automatic set_base; begin
+    updates=2000;
+    sync_period=1;
+    syncs_done=2000;
+    converged=0;
+    replay_code=0;
+    target_code=1;
+    tau_micro=5000;
+    hidden_units=8;
+    state_dim=7;
+    parti_alpha_milli=0;
+    parti_mode_code=0;
+    parti_delay=1;
+    parti_noise_milli=0;
+    parti_norm_code=1;
+    parti_form_code=2;
+    parti_scope_code=1;
+    parti_twin_code=0;
+    parti_clip_milli=500;
+    parti_alr_micro=20000;
+    parti_bc_coef_milli=400;
+    parti_init_code=0;
+    parti_blockmode_code=0;
+    parti_n_heads=2;
+    npar=1742;
+    batch_size=32;
+    buffer_size=900;
+    capacity=900;
+    lr_micro=1000;
+    huber_milli=1000;
+    wd_micro=100;
+    gamma_milli=990;
+    scheme_code=0;
+    coeff_code=0;
+    delta_code=0;
+    rho_code=0;
+    opt_code=0;
+    act_code=0;
+    init_code=0;
+    boot_code=0;
+    base_code=0;
+    horizon=3;
+    pterms=3;
+    dual_declared=1;
+    iter_declared=1;
+    horizon_declared=1;
+    censor_declared=1;
+    split_carrier=1;
+    claim_in=1;
+    v_plug=160;
+    v_dr=155;
+    u100_plug=140;
+    u20000_plug=170;
+    proj_plug=150;
+    v0_plug=100;
+    corr0=10;
+    corr1=20;
+    corr2=30;
+    weight_norm_milli=1000;
+    td_mse_micro=100000;
+    ot_rms_milli=10;
+    weight_change_milli=10;
+    grad_norm_milli=10;
+    q_change_milli=10;
+    pol_change_permille=10;
+    var_micro=100000;
+    wmean0_milli=1000;
+    wmean1_milli=1000;
+    wmean2_milli=1000;
+    wess0_permille=500;
+    wess1_permille=500;
+    wess2_permille=500;
+    sel_disagree_permille=10;
+    gap_van_milli=10;
+    tr_disagree_permille=10;
+    tr_gap_milli=10;
+    qmean_milli=100;
+    abs_td_milli=100;
+    qadv_milli=50;
+    parti_qabs_milli=1000;
+    parti_qdata_milli=500;
+    parti_bc_term_permille=100;
+    parti_pi_mean_permille=500;
+    parti_obj_milli=100;
+    parti_argnot_permille=100;
+    parti_twingap_milli=100;
+    parti_qdiff_milli=0;
+    parti_actor_updates=2000;
+    parti_ent_milli=0;
+    parti_alpha_final_milli=400;
+    parti_spread_milli=100;
+    parti_pred_loss_milli=1500;
+    seen_permille=1000;
+    dm_plug=100;
+    v_lo=115;
+    v_hi=195;
+    threshold=100;
+    mse_micro=100000;
+  end endtask
+  initial begin
+    rst_n=0; @(posedge clk); #1; rst_n=1;
+    set_base; run_case(16'b0, "default");
+    set_base; init_code=3; run_case(16'b0, "init_seed");
+    set_base; v_plug=200; run_case(16'b0000000000000001, "plug_accounting");
+    set_base; dm_plug=140; run_case(16'b0000000000000001, "dm_not_v0");
+    set_base; proj_plug=450; run_case(16'b0000000000000001, "proj_far");
+    set_base; updates=0; syncs_done=0; parti_actor_updates=0; run_case(16'b0000000000000010, "updates0");
+    set_base; updates=20001; syncs_done=20001; run_case(16'b0000000000000010, "updates_big");
+    set_base; gamma_milli=1000; run_case(16'b0000000000000010, "gamma1");
+    set_base; sync_period=0; run_case(16'b0000000000000010, "sync_period0");
+    set_base; syncs_done=1999; run_case(16'b0000000000000010, "syncs_wrong");
+    set_base; tau_micro=1000; run_case(16'b0000000000000010, "tau_wrong");
+    set_base; tau_micro=0; run_case(16'b0000000000000010, "tau_zero_hard");
+    set_base; converged=1; run_case(16'b0000000000000010, "converged_changing");
+    set_base; converged=1; updates=100; syncs_done=2; pol_change_permille=0; ot_rms_milli=0; sel_disagree_permille=0; gap_van_milli=0; v_plug=140; corr2=10; parti_actor_updates=100; run_case(16'b0000000000000010, "converged_few_syncs");
+    set_base; pol_change_permille=1200; run_case(16'b0000000000000010, "pol_change_big");
+    set_base; q_change_milli=-5; run_case(16'b0000000000000010, "q_change_neg");
+    set_base; wd_micro=-10000; run_case(16'b0000000000100100, "wd_neg");
+    set_base; wd_micro=1000000; run_case(16'b0000000000100100, "wd_big");
+    set_base; batch_size=0; run_case(16'b0000000000000100, "batch0");
+    set_base; batch_size=901; run_case(16'b0000000000000100, "batch_big");
+    set_base; lr_micro=0; run_case(16'b0000000000000100, "lr0");
+    set_base; lr_micro=100000; run_case(16'b0000000000000100, "lr_big");
+    set_base; huber_milli=2000; run_case(16'b0000000000000100, "huber_big");
+    set_base; td_mse_micro=-100; run_case(16'b0000000000000100, "td_mse_neg");
+    set_base; td_mse_micro=2000000; run_case(16'b0000000000000100, "td_mse_huge");
+    set_base; ot_rms_milli=-1; run_case(16'b0000000000000100, "ot_rms_neg");
+    set_base; weight_change_milli=-1; run_case(16'b0000000000000100, "weight_change_neg");
+    set_base; grad_norm_milli=-1; run_case(16'b0000000000000100, "grad_norm_neg");
+    set_base; updates=100; syncs_done=100; parti_actor_updates=100; v_plug=180; corr2=50; run_case(16'b0000000000001000, "u100_corner");
+    set_base; updates=20000; syncs_done=20000; v_plug=210; corr2=80; run_case(16'b0000000000001000, "u20000_corner");
+    set_base; wmean2_milli=2222; run_case(16'b0000000000010000, "wmean2_big");
+    set_base; wess2_permille=1200; run_case(16'b0000000000010000, "ess_big");
+    set_base; wess0_permille=0; run_case(16'b0000000000010000, "ess_zero");
+    set_base; parti_alpha_milli=50; run_case(16'b0000000000100000, "alpha50_ent_dial");
+    set_base; parti_alpha_milli=10; run_case(16'b0000000000100000, "alpha001");
+    set_base; parti_alpha_milli=100; run_case(16'b0000000000100000, "alpha01");
+    set_base; parti_alpha_milli=200; run_case(16'b0000000000100000, "alpha02");
+    set_base; parti_alpha_milli=1000; run_case(16'b0000000000100000, "alpha1");
+    set_base; parti_alpha_milli=-50; run_case(16'b0010000000100000, "alpha_neg");
+    set_base; parti_alpha_final_milli=0; run_case(16'b0000000000100000, "lap_carrier_final0");
+    set_base; parti_alpha_final_milli=200; run_case(16'b0000000000100000, "lap_carrier_final200");
+    set_base; parti_init_code=1; run_case(16'b0000000000100000, "init_bc");
+    set_base; parti_init_code=2; run_case(16'b0000000000100000, "init_const");
+    set_base; parti_init_code=3; run_case(16'b0000000000100000, "init_negbc");
+    set_base; parti_init_code=4; run_case(16'b0000000000100000, "init_halfbc");
+    set_base; parti_form_code=0; run_case(16'b0000000000100000, "aq_head1");
+    set_base; parti_form_code=1; run_case(16'b0000000000100000, "aq_min");
+    set_base; parti_form_code=3; run_case(16'b0000000000100000, "aq_max");
+    set_base; parti_form_code=4; run_case(16'b0000000000100000, "aq_head2");
+    set_base; parti_bc_coef_milli=0; run_case(16'b0000000000100000, "lap0");
+    set_base; parti_bc_coef_milli=200; run_case(16'b0000000000100000, "lap02");
+    set_base; parti_bc_coef_milli=600; run_case(16'b0000000000100000, "lap06");
+    set_base; parti_bc_coef_milli=1000; run_case(16'b0000000000100000, "lap1");
+    set_base; parti_bc_coef_milli=1500; run_case(16'b0000000000100000, "lap15");
+    set_base; parti_blockmode_code=1; run_case(16'b0000000000100000, "rew_mse");
+    set_base; parti_blockmode_code=2; run_case(16'b0000000000100000, "rew_coef01");
+    set_base; parti_blockmode_code=3; run_case(16'b0000000000100000, "kl_unbalanced");
+    set_base; parti_blockmode_code=4; run_case(16'b0000000000100000, "continue_off");
+    set_base; parti_blockmode_code=5; run_case(16'b0000000000100000, "wm_grad01");
+    set_base; parti_blockmode_code=6; run_case(16'b0000000000100000, "wm_grad10");
+    set_base; parti_blockmode_code=7; run_case(16'b0000000000100000, "raw_prior");
+    set_base; parti_blockmode_code=8; run_case(16'b0000000000100000, "actor_magnitude");
+    set_base; parti_n_heads=1; npar=1688; run_case(16'b0000000000100000, "n1");
+    set_base; parti_n_heads=3; npar=1796; run_case(16'b0000000000100000, "n3");
+    set_base; parti_n_heads=5; npar=1904; run_case(16'b0000000000100000, "n5");
+    set_base; parti_n_heads=10; npar=2174; run_case(16'b0000000000100000, "n10");
+    set_base; parti_n_heads=20; npar=2714; run_case(16'b0000000000100000, "n20");
+    set_base; hidden_units=44; parti_scope_code=0; npar=1256; run_case(16'b0000000000100000, "mlp_hid44");
+    set_base; hidden_units=16; npar=5486; run_case(16'b0000000000100000, "hid16");
+    set_base; wd_micro=10000; run_case(16'b0000000000100000, "wd1e2");
+    set_base; wd_micro=0; run_case(16'b0000000000100000, "wd0");
+    set_base; parti_mode_code=3; run_case(16'b0000000000100000, "mode_backup_noent");
+    set_base; parti_mode_code=1; run_case(16'b0000000000100000, "mode_backup_max");
+    set_base; parti_mode_code=2; run_case(16'b0000000000100000, "mode_backup_sarsa");
+    set_base; parti_mode_code=5; run_case(16'b0000000000100000, "mode_backup_online");
+    set_base; parti_mode_code=6; run_case(16'b0000000000100000, "mode_backup_bc");
+    set_base; parti_mode_code=8; run_case(16'b0000000000100000, "mode_backup_greedy");
+    set_base; parti_mode_code=9; run_case(16'b0000000000100000, "mode_backup_none");
+    set_base; parti_delay=2; run_case(16'b0000000000100000, "delay2");
+    set_base; parti_delay=4; run_case(16'b0000000000100000, "delay4");
+    set_base; parti_delay=0; parti_actor_updates=0; run_case(16'b0000000000100000, "delay_never");
+    set_base; parti_noise_milli=200; run_case(16'b0000000000100000, "noise02");
+    set_base; parti_noise_milli=500; run_case(16'b0000000000100000, "noise05");
+    set_base; parti_clip_milli=100; run_case(16'b0000000000100000, "clip_dial01");
+    set_base; parti_clip_milli=10000; run_case(16'b0000000000100000, "clip_dial10");
+    set_base; parti_norm_code=0; run_case(16'b0000000000100000, "norm_meanabs");
+    set_base; parti_norm_code=2; run_case(16'b0000000000100000, "norm_meanq");
+    set_base; parti_norm_code=4; run_case(16'b0000000000100000, "norm_std");
+    set_base; parti_norm_code=5; run_case(16'b0000000000100000, "norm_persample");
+    set_base; parti_scope_code=0; npar=248; run_case(16'b0000000000100000, "arch_mlp");
+    set_base; parti_scope_code=2; run_case(16'b0000000000100000, "arch_raw_token");
+    set_base; parti_scope_code=3; run_case(16'b0000000000100000, "arch_nozsa");
+    set_base; parti_scope_code=4; run_case(16'b0000000000100000, "arch_nozs");
+    set_base; parti_scope_code=5; run_case(16'b0000000000100000, "arch_snapshot_post");
+    set_base; parti_scope_code=6; run_case(16'b0000000000100000, "arch_wmonly_enc");
+    set_base; parti_scope_code=7; run_case(16'b0000000000100000, "arch_nounroll");
+    set_base; parti_scope_code=8; run_case(16'b0000000000100000, "arch_no_kl");
+    set_base; parti_scope_code=9; run_case(16'b0000000000100000, "arch_frozentok");
+    set_base; parti_twin_code=1; run_case(16'b0000000000100000, "agg_mean");
+    set_base; parti_twin_code=2; run_case(16'b0000000000100000, "agg_max");
+    set_base; parti_twin_code=5; run_case(16'b0000000000100000, "agg_median");
+    set_base; parti_twin_code=6; run_case(16'b0000000000100000, "agg_trfmed");
+    set_base; parti_alr_micro=100000; run_case(16'b0000000000100000, "alr01");
+    set_base; boot_code=1; run_case(16'b0000000000100000, "boot_min");
+    set_base; boot_code=2; run_case(16'b0000000000100000, "boot_uniform");
+    set_base; boot_code=4; run_case(16'b0000000000100000, "boot_mu");
+    set_base; replay_code=4; run_case(16'b0000000000100000, "replay_lap");
+    set_base; target_code=0; run_case(16'b0000000000100000, "target_hard");
+    set_base; scheme_code=9; run_case(16'b0000000000100000, "scheme_bad");
+    set_base; coeff_code=1; run_case(16'b0000000000100000, "coeff_half");
+    set_base; delta_code=2; run_case(16'b0000000000100000, "delta_max");
+    set_base; rho_code=1; wess0_permille=1000; wess1_permille=1000; wess2_permille=1000; run_case(16'b0000000000100000, "rho_none");
+    set_base; opt_code=1; run_case(16'b0000000000100000, "opt_sgd");
+    set_base; opt_code=2; run_case(16'b0000000000100000, "opt_adam");
+    set_base; init_code=1; run_case(16'b0000000000100000, "init_small");
+    set_base; init_code=2; run_case(16'b0000000000100000, "init_large");
+    set_base; init_code=4; run_case(16'b0000000000100000, "tgtinit_zero");
+    set_base; base_code=1; run_case(16'b0000000000100000, "base_max");
+    set_base; parti_pred_loss_milli=-1; run_case(16'b0010000000000000, "pred_neg");
+    set_base; parti_pred_loss_milli=0; run_case(16'b0, "pred_zero_bound");
+    set_base; parti_blockmode_code=9; run_case(16'b0000000000100000, "no_cfg");
+    set_base; parti_blockmode_code=10; run_case(16'b0000000000100000, "no_rerank");
+    set_base; parti_blockmode_code=11; run_case(16'b0010000000100000, "blockmode_big");
+    set_base; parti_pred_loss_milli=60000; run_case(16'b0, "pred_at_bound");
+    set_base; parti_pred_loss_milli=60001; run_case(16'b0010000000000000, "pred_big");
+    set_base; pterms=0; run_case(16'b0000000001000000, "pterms0");
+    set_base; pterms=4; run_case(16'b0000000001000000, "pterms4");
+    set_base; horizon=0; run_case(16'b0000000001000000, "horizon0");
+    set_base; horizon=4; run_case(16'b0000000001000000, "horizon4");
+    set_base; pterms=1; run_case(16'b0000000001000000, "pterms1_corr");
+    set_base; pterms=2; run_case(16'b0000000001000000, "pterms2_corr");
+    set_base; hidden_units=65; npar=81098; run_case(16'b0000000010100000, "hidden65");
+    set_base; state_dim=8; npar=1774; run_case(16'b0000000010000000, "state_dim8");
+    set_base; npar=1741; run_case(16'b0000000010000000, "npar_wrong");
+    set_base; var_micro=-1; mse_micro=-1; run_case(16'b0000000100000000, "var_neg");
+    set_base; mse_micro=200000; run_case(16'b0000000100000000, "mse_far");
+    set_base; dual_declared=0; run_case(16'b0000001000000000, "dual_undeclared");
+    set_base; iter_declared=0; run_case(16'b0000001000000000, "iter_undeclared");
+    set_base; horizon_declared=0; run_case(16'b0000001000000000, "horizon_undeclared");
+    set_base; censor_declared=0; run_case(16'b0000001000000000, "censor_undeclared");
+    set_base; split_carrier=0; run_case(16'b0000001000000000, "claim_no_split");
+    set_base; v_lo=215; v_hi=95; run_case(16'b0000010000000000, "interval_inverted");
+    set_base; v_dr=255; run_case(16'b0000010000000000, "dr_outside");
+    set_base; buffer_size=2; capacity=2; batch_size=2; run_case(16'b0000100000000000, "buffer_small");
+    set_base; capacity=901; run_case(16'b0000100000000000, "capacity_big");
+    set_base; seen_permille=0; run_case(16'b0000100000000000, "seen_zero");
+    set_base; seen_permille=1001; run_case(16'b0000100000000000, "seen_big");
+    set_base; capacity=100; seen_permille=500; run_case(16'b0000100000000000, "seen_exceeds_window");
+    set_base; seen_permille=500; run_case(16'b0000100000000000, "seen_low_full");
+    set_base; sel_disagree_permille=1001; run_case(16'b0001000000000000, "sel_disagree_big");
+    set_base; tr_disagree_permille=1001; run_case(16'b0001000000000000, "tr_disagree_big");
+    set_base; gap_van_milli=-1; run_case(16'b0001000000000000, "gap_van_neg");
+    set_base; tr_gap_milli=-1; run_case(16'b0001000000000000, "tr_gap_neg");
+    set_base; ot_rms_milli=0; sel_disagree_permille=100; run_case(16'b0001000000000000, "ot0_disagree");
+    set_base; ot_rms_milli=0; gap_van_milli=5; run_case(16'b0001000000000000, "ot0_gap");
+    set_base; abs_td_milli=-1; run_case(16'b0001000000000000, "abs_td_neg");
+    set_base; qadv_milli=-1; run_case(16'b0001000000000000, "qadv_neg");
+    set_base; qmean_milli=3000; run_case(16'b0001000000000000, "qmean_huge");
+    set_base; parti_qdata_milli=1500; run_case(16'b0010000000000000, "qdata_above_qabs");
+    set_base; parti_qabs_milli=-5; parti_qdata_milli=0; run_case(16'b0010000000000000, "qabs_neg");
+    set_base; parti_bc_term_permille=1001; run_case(16'b0010000000000000, "bc_term_big");
+    set_base; parti_pi_mean_permille=1001; run_case(16'b0010000000000000, "pi_mean_big");
+    set_base; parti_argnot_permille=1001; run_case(16'b0010000000000000, "argnot_big");
+    set_base; parti_twingap_milli=-1; run_case(16'b0010000000000000, "twingap_neg");
+    set_base; parti_qdiff_milli=-3000; run_case(16'b0010000000000000, "qdiff_huge");
+    set_base; parti_obj_milli=3000000; run_case(16'b0010000000000000, "obj_huge");
+    set_base; parti_actor_updates=2001; run_case(16'b0010000000000000, "actor_updates_big");
+    set_base; parti_qdiff_milli=3000; run_case(16'b0010000000000000, "qdiff_pos_huge");
+    set_base; parti_ent_milli=695; run_case(16'b0010000000000000, "ent_above_ln2");
+    set_base; parti_ent_milli=-1; run_case(16'b0010000000000000, "ent_neg");
+    set_base; parti_spread_milli=-1; run_case(16'b0010000000000000, "spread_neg");
+    set_base; parti_spread_milli=5001; run_case(16'b0010000000000000, "spread_huge");
+    if (errors==0) $display("ALL PASS (%0d checks)", checks);
+    else $display("FAILURES %0d of %0d", errors, checks);
+    $finish;
+  end
+  always #5 clk=~clk;
+endmodule
+```
+
+
+
+### 16. Formal properties: what SBY would prove, and what was actually checked
+
+
+The formal harness (below) elaborates under Icarus; no SymbiYosys proof is claimed in this run. What was actually checked: gradcheck finite-differences the Python surrogate of exactly the declared formulas — world-model gradient worst FD error 4.558e-09, discriminator gradient including the spectral-normalization reparameterization 6.849e-10, generator gradient 1.296e-10, tanh latent backward 1.523e-09, with the power-iteration pair frozen at center as the declared gradient requires; sigma_est <= sigma_true with 1-iteration gap mean 0.190 and max 0.508; demodulation row-norm identity error 5.551e-16; alpha on the simplex, attention rows stochastic, pooling linear; and no_tokenizer, no_decoderattn, no_cfg and no_rerank each delete exactly their named term, deletion error 4.441e-16. A future SBY run would prove segmenter fail-bit properties (no clean audit with out-of-range codes, accounting identities) over all inputs; until then those properties are tested, not proven, and the article says so.
+
+
+```systemverilog
+// formal_check: formal harness
+// for fc_cureparti_report,
+// declared Parti miniature,
+// Yu et al. 2022
+// arXiv:2206.10789.
+// Elaborates under Icarus; no
+// SBY proof claimed unless run.
+/* verilator lint_off SYNCASYNCNET */
+module formal_check (
+    input  logic               clk,
+    input  logic               rst_n,
+    input  logic               valid_in,
+    input  logic signed [11:0] v_plug,
+    input  logic signed [11:0] v_dr,
+    input  logic signed [11:0] v_lo,
+    input  logic signed [11:0] v_hi,
+    input  logic signed [11:0] threshold,
+    input  logic signed [11:0] dm_plug,
+    input  logic signed [11:0] u100_plug,
+    input  logic signed [11:0] u20000_plug,
+    input  logic signed [11:0] proj_plug,
+    input  logic signed [11:0] v0_plug,
+    input  logic signed [11:0] corr0,
+    input  logic signed [11:0] corr1,
+    input  logic signed [11:0] corr2,
+    input  logic [15:0]        updates,
+    input  logic [15:0]        sync_period,
+    input  logic [15:0]        syncs_done,
+    input  logic [15:0]        pol_change_permille,
+    input  logic signed [31:0] q_change_milli,
+    input  logic               converged,
+    input  logic [7:0]         replay_code,
+    input  logic [7:0]         target_code,
+    input  logic signed [31:0] tau_micro,
+    input  logic [7:0]         hidden_units,
+    input  logic [7:0]         state_dim,
+    input  logic signed [31:0] parti_alpha_milli,
+    input  logic [7:0]         parti_mode_code,
+    input  logic [15:0]        parti_delay,
+    input  logic signed [31:0] parti_noise_milli,
+    input  logic [7:0]         parti_norm_code,
+    input  logic [7:0]         parti_form_code,
+    input  logic [7:0]         parti_scope_code,
+    input  logic [7:0]         parti_twin_code,
+    input  logic signed [31:0] parti_clip_milli,
+    input  logic signed [31:0] parti_alr_micro,
+    input  logic signed [31:0] parti_bc_coef_milli,
+    input  logic signed [31:0] parti_qabs_milli,
+    input  logic signed [31:0] parti_qdata_milli,
+    input  logic [15:0]        parti_bc_term_permille,
+    input  logic [15:0]        parti_pi_mean_permille,
+    input  logic signed [31:0] parti_obj_milli,
+    input  logic [15:0]        parti_argnot_permille,
+    input  logic signed [31:0] parti_twingap_milli,
+    input  logic signed [31:0] parti_qdiff_milli,
+    input  logic [15:0]        parti_actor_updates,
+    input  logic [7:0]         parti_init_code,
+    input  logic signed [31:0] parti_ent_milli,
+    input  logic signed [31:0] parti_alpha_final_milli,
+    input  logic signed [31:0] parti_spread_milli,
+    input  logic [7:0]         parti_blockmode_code,
+    input  logic [7:0]         parti_n_heads,
+    input  logic signed [31:0] parti_pred_loss_milli,
+    input  logic [15:0]        npar,
+    input  logic [15:0]        batch_size,
+    input  logic [15:0]        buffer_size,
+    input  logic [15:0]        capacity,
+    input  logic [15:0]        seen_permille,
+    input  logic signed [31:0] lr_micro,
+    input  logic signed [31:0] huber_milli,
+    input  logic signed [31:0] wd_micro,
+    input  logic signed [31:0] td_mse_micro,
+    input  logic signed [31:0] ot_rms_milli,
+    input  logic signed [31:0] weight_change_milli,
+    input  logic signed [31:0] weight_norm_milli,
+    input  logic signed [31:0] grad_norm_milli,
+    input  logic signed [15:0] gamma_milli,
+    input  logic [31:0]        wmean0_milli,
+    input  logic [31:0]        wmean1_milli,
+    input  logic [31:0]        wmean2_milli,
+    input  logic [15:0]        wess0_permille,
+    input  logic [15:0]        wess1_permille,
+    input  logic [15:0]        wess2_permille,
+    input  logic signed [31:0] var_micro,
+    input  logic signed [31:0] mse_micro,
+    input  logic [7:0]         scheme_code,
+    input  logic [7:0]         coeff_code,
+    input  logic [7:0]         delta_code,
+    input  logic [7:0]         rho_code,
+    input  logic [7:0]         opt_code,
+    input  logic [7:0]         act_code,
+    input  logic [7:0]         init_code,
+    input  logic [7:0]         boot_code,
+    input  logic [7:0]         base_code,
+    input  logic [7:0]         horizon,
+    input  logic [7:0]         pterms,
+    input  logic               dual_declared,
+    input  logic               iter_declared,
+    input  logic               horizon_declared,
+    input  logic               censor_declared,
+    input  logic               split_carrier,
+    input  logic [15:0]        sel_disagree_permille,
+    input  logic signed [31:0] gap_van_milli,
+    input  logic [15:0]        tr_disagree_permille,
+    input  logic signed [31:0] tr_gap_milli,
+    input  logic signed [31:0] qmean_milli,
+    input  logic signed [31:0] abs_td_milli,
+    input  logic signed [31:0] qadv_milli,
+    input  logic               claim_in,
+    output logic               valid_out,
+    output logic               audit_ok,
+    output logic               claim_scored,
+    output logic [15:0]        fail_bits
+);
+  fc_cureparti_report dut (.*);
+  logic past_valid_in, past_rst_n;
+  logic signed [11:0] past_lo, past_threshold;
+  logic past_claim, past_split;
+  always_ff @(posedge clk) begin
+    past_valid_in <= valid_in; past_rst_n <= rst_n;
+    past_lo <= v_lo; past_threshold <= threshold;
+    past_claim <= claim_in; past_split <= split_carrier;
+  end
+  always @(posedge clk) begin
+    if (past_rst_n) begin
+      assert (valid_out == past_valid_in);
+      if (past_valid_in) begin
+        assert (audit_ok == (fail_bits == 16'b0));
+        if (claim_scored) begin
+          assert (fail_bits == 16'b0);
+          assert (past_claim && past_split);
+          assert (past_lo > past_threshold);
+        end
+      end
+    end
+  end
+  // Combinational contract pinned by testbench mutations:
+  // updates outside [1,20000], gamma != 990, sync
+  // period < 1, syncs_done != updates/sync_period,
+  // tau_micro != 5000, convergence with syncs < horizon or
+  // nonzero policy change / online-target RMS, wd
+  // outside [0,100000] micro, batch outside
+  // [1,buffer], lr outside (0,20000] micro, Huber
+  // outside [0,1000] milli, negative TD MSE / RMS /
+  // weight change / grad norm, endpoint plug
+  // mismatch, ESS above 1000, any non-declared code
+  // (only replay=0 uniform, target_code=1
+  // Polyak, entropy coef parti_alpha_milli=0
+  // (magnitude actor, no entropy term),
+  // LAP carrier parti_bc_coef_milli=
+  // parti_alpha_final_milli=400 inert under
+  // uniform replay, mode=0, delay=1, noise=0,
+  // norm=1, form=2 mean-twin actor, scope=1
+  // MeanFlow declared tanh latent +
+  // average-velocity identity dynamics
+  // (logit-normal (r,t), 25% r!=t cap,
+  // sin-hash pseudo-noise),
+  // twin=0 twin-min (K=2 declared),
+  // clip=500 inert, actor lr=20000 micro,
+  // blockmode=0, n_heads=2, parti_init=0 zero,
+  // hidden=8, wd=100 micro, boot=0, base=0 audit
+  // clean; init-seed clean), MeanFlow-leg violations
+  // (arch scope>9, bmode blockmode>10, twin>8,
+  // form>6, mode/norm/init codes out of range,
+  // delay above 1000, noise/clip/alr out of range,
+  // LAP carrier milli outside [0,2000], entropy
+  // coef milli outside [0,1000], world-model
+  // pred loss milli outside [0,60000] (declared
+  // wide audit bound: MeanFlow
+  // average-velocity MSE plus reward CE
+  // and continue BCE over
+  // up to 3 unrolled steps; observed declared
+  // loss a few k milli), |qdata| above qabs+2, permille
+  // diagnostics above 1000, negative twin gap,
+  // spread outside [0,5000] or |spread-twingap|>2,
+  // actor_updates above updates or nonzero at
+  // delay=0, measured entropy above ln2=694
+  // milli, n_heads outside [1,64]),
+  // selection-accounting violations (negative gaps,
+  // disagreement above 1000, nonzero disagreement/gap
+  // at zero online-target RMS), truncated pterms with
+  // nonzero tail corrections, state_dim != 7, hidden
+  // outside [1,64], npar != 2*(H*ds+H+3*K*(H+1)
+  // +(scope!=0 ? H*ds+8H^2+21H+11 : 0))+12 (1742
+  // declared at ds=7,H=8,K=2,scope=1; 248 at
+  // scope=0), capacity outside [1,buffer], seen
+  // fraction above capacity window or below 990 after
+  // 20x draws, or undeclared dual/iteration/horizon/
+  // censoring leg can never audit clean.
+  // Sampling-budget generation is not executed
+  // in the offline plug evaluation this
+  // segmenter audits; the unroll is trained.
+endmodule
+/* verilator lint_on SYNCASYNCNET */
+```
+
+
+
+### 17. Pitfalls and one-line summary
+
+
+First, loss comparison across contrast rows: no_rerank loss 5.4541 deletes terms from the loss definition, so a lower loss there is accounting, not quality. Second, crediting a ViT-VQGAN tokenizer and a 20B Transformer that never ran: emb_a is a deterministic formula over a binary action, soft codebook injection is a fixed mixing at the same dimension with no argmin over an 8192-entry codebook, decoder attention is fixed-token attention with no autoregressive decoding, causal mask or Q/K/V projections, and the real tokenizer, Transformer, sampling, CoCa reranking and FID are declared not executed. Third, mistaking the extrapolation for classifier-free guidance: pred_pre = mean(raw) + 1.25*(raw - mean(raw)) is one fixed rescaling away from a coordinate mean, with no conditional/unconditional model pair and no logit extrapolation over a codebook, so no_cfg prices the extrapolation, not guidance quality at sampling time. Fourth, reading trimmed-grid rates finely: main claim 0.50 and safe 0.00 move in 50% steps over 2 reps and stress rates in 100% steps over 1 rep; a 0.50 main gap is one rep. Fifth, scale transfer: a ViT-VQGAN codebook of 8192 entries, 1024 image tokens, a 20B-parameter encoder-decoder Transformer, COCO FID 7.23 and PartiPrompts preferences are Parti, declared not executed here; the three pooled scales are scoring, not image resolutions. Sixth, claim-rate reading without safe-claim rate and family-wise control: best grid claim 1.00 with best safe 0.50 and selected true gain +0.0171 is selection arithmetic, not a tokenizer effect — choosing the best candidate, guidance scale or grid cell is only honest when the selection is declared and priced.
+
+One-line summary: declared Parti miniature (E = H = 8, frozen prompt/codebook formula emb_a, soft codebook injection u = 0.64z + 0.36*tanh(1.1z + 0.7*emb_a), w = tanh(Wm u + bm), s = Wa w_mix + ba crossover, position-mask mixing alpha = softmax(Asel^T w) over two fixed masks, modulation/demodulation, decoder attention eta = zsa + 0.55 self + 0.45 cross over four frozen text tokens, guidance extrapolation pred_pre = mean(raw) + 1.25*(raw - mean(raw)), three pooled scales with CoCa rerank score, matching hinge and contrastive terms, simultaneous declared gradient, trimmed 2-rep main grid) trains cleanly and changes nothing the audit can certify — parti tv 0.330 against identity 0.332, no_tokenizer 0.330, no_decoderattn 0.330, no_cfg 0.329, no_rerank 0.330 — because estimator, extraction and support are first-order in an offline audit and a frozen codebook embedding, however exactly extrapolated, only ever reaches the encoder gradient; Parti's actual claim is that scaling an encoder-decoder Transformer over ViT-VQGAN image tokens, with classifier-free guidance and CoCa reranking, buys fidelity and content-rich prompt following together, which a frozen binary-action buffer cannot express.
